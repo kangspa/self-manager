@@ -1,5 +1,5 @@
-import { useRef, useState } from "react";
-import { db, Filter, Row } from "../../lib/api";
+import { useEffect, useRef, useState } from "react";
+import { db, Filter, onChange, Row } from "../../lib/api";
 import { useAutosave, useLoad, useOptions, useRows } from "../../lib/hooks";
 import { useIdList, usePref, usePrefJson } from "../../lib/uiPrefs";
 import { monthRange, parseYmd, today, won, ym, ymd } from "../../lib/date";
@@ -226,8 +226,18 @@ export default function Expenses() {
   if (lStatus.length) filters.push({ col: "status_id", op: "in", value: lStatus });
   const { rows } = useRows("expenses", { filters, search, order: [[col, order], ["id", order]], limit: LIST_CAP });
   // Count and total over everything matched, not only the rows listed.
-  const statKey = JSON.stringify([filters, search, col]);
-  const { data: st } = useLoad(() => db.stats("expenses", { filters, search }, "amount", col), [statKey], ["expenses"]);
+  // Totals are shown only for the exact query and data they were computed on:
+  // while the next ones load (other filters, or an expense changed) the figure
+  // says so instead of showing the previous one or the listed rows' sum.
+  const [tick, setTick] = useState(0);
+  useEffect(() => onChange((t) => (t === "expenses" || t === "*") && setTick((n) => n + 1)), []);
+  const statKey = JSON.stringify([filters, search, col, tick]);
+  const { data: st } = useLoad(
+    () => db.stats("expenses", { filters, search }, "amount", col).then((v) => ({ key: statKey, ok: true as const, ...v }), () => ({ key: statKey, ok: false as const })),
+    [statKey],
+    [],
+  );
+  const cur = st && st.key === statKey ? st : null;
   // The day shown first follows the basis; the other one shows under it when it differs.
   const dayOf = (r: Row) => (basis === "paid" ? paidDay(r) : basis === "delivery" ? r.expected_delivery ?? "" : r.purchased_at);
   const otherDay = (r: Row) => {
@@ -237,9 +247,9 @@ export default function Expenses() {
   };
   const filtered = lLoc.length + lItem.length + lStatus.length > 0;
   // The days actually covered, for open ends ("처음" / "마지막").
-  const shown = search ? "전체 기간 검색" : `${from ?? st?.first ?? "처음"} ~ ${to ?? st?.last ?? "마지막"}`;
-  const count = st?.count ?? rows.length;
-  const total = st?.sum ?? rows.reduce((s, r) => s + (r.amount ?? 0), 0);
+  const edge = (v: string | null | undefined, open: string) => (cur?.ok ? v ?? open : "…");
+  const shown = search ? "전체 기간 검색" : `${from ?? edge(cur?.ok ? cur.first : null, "처음")} ~ ${to ?? edge(cur?.ok ? cur.last : null, "마지막")}`;
+  const count = cur?.ok ? cur.count : null;
   const shift = (n: number) => {
     const d = new Date(`${month}-01T00:00`);
     d.setMonth(d.getMonth() + n);
@@ -298,9 +308,17 @@ export default function Expenses() {
           <button className={order === "asc" ? "on" : ""} onClick={() => setOrder("asc")}>오래된순</button>
         </div>
         <span className="spacer" />
-        <span className="muted">{count.toLocaleString("ko-KR")}건 · <b style={{ color: "var(--text)" }}>{won(total)}</b></span>
+        <span className="muted">
+          {!cur ? "합계 계산 중…" : cur.ok ? (
+            <>
+              {cur.count.toLocaleString("ko-KR")}건 · <b style={{ color: "var(--text)" }}>{won(cur.sum)}</b>
+            </>
+          ) : (
+            <span style={{ color: "var(--danger)" }}>건수·합계를 계산하지 못했습니다 (다시 열어 보세요)</span>
+          )}
+        </span>
       </div>
-      {count > rows.length && rows.length > 0 && (
+      {count !== null && count > rows.length && rows.length > 0 && (
         <div className="notice" style={{ marginBottom: 10 }}>
           목록은 정렬 순서대로 앞의 {rows.length.toLocaleString("ko-KR")}건만 보입니다. 건수와 합계는 전체 {count.toLocaleString("ko-KR")}건 기준입니다. 기간이나 필터를 좁히면 모두 볼 수 있습니다.
         </div>
