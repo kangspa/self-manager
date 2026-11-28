@@ -84,10 +84,12 @@ function Shell() {
   const loc = useLocation();
   // Apply the synced week start (changed in 설정 or on another device); week
   // views subscribe to it and re-render in place.
-  const { saved: weekStart } = useWeekStartSetting();
+  // A profile that never chose one uses Sunday, not the device's cached choice
+  // of another profile.
+  const { saved: weekStart, loading: weekLoading } = useWeekStartSetting();
   useEffect(() => {
-    if (weekStart !== null) setWeekStart(weekStart);
-  }, [weekStart]);
+    if (!weekLoading) setWeekStart(weekStart ?? 0);
+  }, [weekStart, weekLoading]);
   const title = loc.pathname.startsWith("/settings") ? "설정" : (NAV.find(([to]) => (to === "/" ? loc.pathname === "/" : loc.pathname.startsWith(to)))?.[2] ?? "");
   return (
     <div className="app">

@@ -30,7 +30,7 @@ export function setTheme(t: Theme) {
 export function initTheme() {
   apply();
   media().addEventListener("change", () => getTheme() === "system" && apply());
-  onPref((k) => k === KEY && apply()); // picked on another device
+  onPref((k) => (k === KEY || k === "*") && apply()); // picked on another device
 }
 
 const subscribe = (f: () => void) => {

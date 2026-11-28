@@ -176,7 +176,7 @@ export default function Chat() {
     api.chatSetWeb(loadWeb()).catch(() => {});
     // Switched on another device: follow it here too.
     return onPref((k) => {
-      if (k !== WEB_KEY) return;
+      if (k !== WEB_KEY && k !== "*") return;
       setWebState(loadWeb());
       api.chatSetWeb(loadWeb()).catch(() => {});
     });

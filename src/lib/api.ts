@@ -5,6 +5,8 @@ import { invoke as coreInvoke, InvokeArgs, InvokeOptions } from "@tauri-apps/api
 // profile was switched away (see crate::hold). Fixed for the life of the
 // screen: nothing later may make an old screen look current.
 const screenProfile: Promise<string> = coreInvoke<{ active: string }>("profile_list").then((l) => l.active);
+/** The profile this screen shows (see above). */
+export const currentProfile = () => screenProfile;
 const SCREEN_STALE = "다른 계정으로 바뀌어 이 화면의 요청은 처리하지 않았습니다.";
 
 async function invoke<T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions): Promise<T> {

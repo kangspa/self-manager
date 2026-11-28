@@ -15,5 +15,5 @@ export function useWeekStartSetting() {
   const row = rows[0];
   const saved: WeekStart | null = loading || !row ? null : row.value === "1" ? 1 : 0;
   const save = (v: WeekStart) => db.upsert("app_settings", row ? { id: row.id, value: String(v) } : { key: KEY, value: String(v) });
-  return { saved, save };
+  return { saved, save, loading };
 }
