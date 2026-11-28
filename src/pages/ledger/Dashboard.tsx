@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useChoice, usePrefJson } from "../../lib/uiPrefs";
 import { api } from "../../lib/api";
 import { useLoad } from "../../lib/hooks";
 import { addDays, fmtDate, monthRange, today, won } from "../../lib/date";
@@ -68,8 +68,11 @@ function HBars({ rows, total }: { rows: { label: string | null; color: string | 
 }
 
 export default function Dashboard() {
-  const [p, setP] = useState<Period>("month");
-  const [custom, setCustom] = useState<[string, string]>([addDays(today(), -30), today()]);
+  // The period (and a custom range) is remembered, like the list's.
+  const [p, setP] = useChoice<Period>("ledger.dash.period", ["month", "last", "3m", "year", "custom"], "month");
+  const [custom, setCustom] = usePrefJson<[string, string]>("ledger.dash.custom", (v) =>
+    Array.isArray(v) && v.length === 2 && v.every((x) => typeof x === "string" && /^\d{4}-\d{2}-\d{2}$/.test(x)) ? (v as [string, string]) : [addDays(today(), -30), today()],
+  );
   const [from, to] = range(p, custom);
   const [basis, setBasis] = useBasis();
   const byPaid = basis === "paid";

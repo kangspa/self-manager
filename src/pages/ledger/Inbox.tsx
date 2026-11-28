@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useChoice } from "../../lib/uiPrefs";
 import { Link } from "react-router-dom";
 import { api, db, Parsed, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
@@ -35,7 +36,7 @@ function TestModal({ apps, onClose }: { apps: Row[]; onClose: () => void }) {
 }
 
 export default function Inbox() {
-  const [tab, setTab] = useState<"pending" | "parsed" | "ignored">("pending");
+  const [tab, setTab] = useChoice("ledger.inbox.tab", ["pending", "parsed", "ignored"] as const, "pending");
   const [edit, setEdit] = useState<{ row: Partial<Row>; inbox: Row } | null>(null);
   const [test, setTest] = useState(false);
   const [access, setAccess] = useState<boolean | null>(null);

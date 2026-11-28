@@ -5,6 +5,23 @@ import { OptionItem, useOptions, useRows } from "../../lib/hooks";
 import { today } from "../../lib/date";
 import { OptionSetsButton } from "../settings/OptionsSection";
 import { Chip, Empty, OptionChip, PageHeader, SearchBox, useDebounced } from "../../components/ui";
+import { MultiFilter } from "../../components/MultiFilter";
+import { useChoice, useIdList } from "../../lib/uiPrefs";
+
+/** List order: the order you arranged, or by a date (goals without that date go last). */
+type Sort = "manual" | "start_asc" | "start_desc" | "end_asc" | "end_desc";
+const SORTS: [Sort, string][] = [["manual", "기본 순서"], ["start_asc", "시작일 빠른순"], ["start_desc", "시작일 늦은순"], ["end_asc", "종료일 빠른순"], ["end_desc", "종료일 늦은순"]];
+function sorted(rows: Row[], s: Sort) {
+  if (s === "manual") return rows;
+  const col = s.startsWith("start") ? "start_date" : "end_date";
+  const dir = s.endsWith("asc") ? 1 : -1;
+  return [...rows].sort((a, b) => {
+    const x = a[col] as string | null;
+    const y = b[col] as string | null;
+    if (!x || !y) return x ? -1 : y ? 1 : 0;
+    return x < y ? -dir : x > y ? dir : 0;
+  });
+}
 
 function period(g: Row) {
   if (!g.start_date && !g.end_date) return "";
@@ -47,11 +64,19 @@ export default function Goals() {
   const nav = useNavigate();
   const status = useOptions("goal.status");
   const cat = useOptions("goal.category");
-  const [view, setView] = useState<"board" | "category" | "list">("board");
+  // View, filters and order are remembered (and shared by the profile's devices).
+  const [view, setView] = useChoice("goals.view", ["board", "category", "list"] as const, "board");
+  const [sort, setSort] = useChoice("goals.sort", SORTS.map(([k]) => k), "manual");
+  const [fCat, setFCat] = useIdList("goals.filter.category");
+  const [fStatus, setFStatus] = useIdList("goals.filter.status");
   const [q, setQ] = useState("");
-  const [fCat, setFCat] = useState<number | null>(null);
   const search = useDebounced(q);
-  const { rows } = useRows("goals", { search, filters: fCat ? [{ col: "category_id", op: "=", value: fCat }] : [], order: [["sort", "asc"], ["start_date", "asc"], ["id", "desc"]] });
+  const filters = [
+    ...(fCat.length ? [{ col: "category_id", op: "in" as const, value: fCat }] : []),
+    ...(fStatus.length ? [{ col: "status_id", op: "in" as const, value: fStatus }] : []),
+  ];
+  const loaded = useRows("goals", { search, filters, order: [["sort", "asc"], ["start_date", "asc"], ["id", "desc"]] });
+  const rows = sorted(loaded.rows, sort);
 
   const add = async (status_id?: number) => {
     const r = await db.upsert("goals", { title: "", status_id: status_id ?? status[0]?.id ?? null, start_date: today() });
@@ -60,7 +85,7 @@ export default function Goals() {
 
   const groups: { key: string; label: string; color?: string | null; id?: number; items: Row[] }[] =
     view === "board"
-      ? [...status.filter((s) => !s.archived).map((s) => ({ key: `s${s.id}`, label: s.label, color: s.color, id: s.id, items: rows.filter((g) => g.status_id === s.id) })), { key: "none", label: "상태 없음", items: rows.filter((g) => !status.some((s) => s.id === g.status_id)) }]
+      ? [...status.filter((s) => !s.archived && (!fStatus.length || fStatus.includes(s.id))).map((s) => ({ key: `s${s.id}`, label: s.label, color: s.color, id: s.id, items: rows.filter((g) => g.status_id === s.id) })), { key: "none", label: "상태 없음", items: rows.filter((g) => !status.some((s) => s.id === g.status_id)) }]
       : view === "category"
         ? [...cat.map((c) => ({ key: `c${c.id}`, label: c.label, color: c.color, items: rows.filter((g) => g.category_id === c.id) })), { key: "none", label: "카테고리 없음", items: rows.filter((g) => !cat.some((c) => c.id === g.category_id)) }]
         : [{ key: "all", label: "", items: rows }];
@@ -84,10 +109,15 @@ export default function Goals() {
             <button key={k} className={view === k ? "on" : ""} onClick={() => setView(k)}>{l}</button>
           ))}
         </div>
-        <Chip label="전체" color={fCat ? "#9b9b9b" : "#4b8bf5"} onClick={() => setFCat(null)} />
-        {cat.map((c) => <Chip key={c.id} label={c.label} color={c.color} faded={fCat !== null && fCat !== c.id} onClick={() => setFCat(fCat === c.id ? null : c.id)} />)}
+        <MultiFilter label="카테고리" options={cat} value={fCat} onChange={setFCat} />
+        <MultiFilter label="상태" options={status} value={fStatus} onChange={setFStatus} />
+        {fCat.length + fStatus.length > 0 && <button className="link-btn small" onClick={() => (setFCat([]), setFStatus([]))}>필터 해제</button>}
+        <select value={sort} onChange={(e) => setSort(e.target.value as Sort)} title="정렬" style={{ width: "auto" }}>
+          {SORTS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+        </select>
+        <span className="faint small">{rows.length}개</span>
       </div>
-      {rows.length === 0 && <Empty>이루고 싶은 목표를 기록하고, 분기·월·주 단위로 진행 상황을 남겨 보세요</Empty>}
+      {rows.length === 0 && <Empty>{filters.length || search ? "조건에 맞는 목표가 없습니다" : "이루고 싶은 목표를 기록하고, 분기·월·주 단위로 진행 상황을 남겨 보세요"}</Empty>}
       {view === "list" ? (
         <div className="list">
           {rows.map((g) => (

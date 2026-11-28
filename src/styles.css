@@ -613,3 +613,4 @@ a.profile-item { text-decoration: none; }
 .multi-filter-item { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
 .multi-filter-item:hover { background: var(--bg-hover); }
 .inbox-guess { margin-top: 4px; font-size: 13px; }
+.range-end { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }

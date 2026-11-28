@@ -1,0 +1,33 @@
+import { useState } from "react";
+import { OptionItem } from "../lib/hooks";
+import { Chip } from "./ui";
+
+/** Several options of one set at once; none picked = no filter. */
+export function MultiFilter({ options, value, onChange, label }: { options: OptionItem[]; value: number[]; onChange: (v: number[]) => void; label: string }) {
+  const [open, setOpen] = useState(false);
+  const picked = options.filter((o) => value.includes(o.id));
+  const visible = options.filter((o) => !o.archived || value.includes(o.id));
+  const toggle = (id: number) => onChange(value.includes(id) ? value.filter((x) => x !== id) : [...value, id]);
+  return (
+    <div className="add-menu multi-filter">
+      <button className={`btn ${picked.length ? "on" : ""}`} onClick={() => setOpen(!open)}>
+        {picked.length === 0 ? `${label} 전체` : picked.length === 1 ? picked[0].label : `${label} ${picked.length}개`} ▾
+      </button>
+      {open && (
+        <>
+          <div className="add-menu-back" onClick={() => setOpen(false)} />
+          <div className="add-menu-pop multi-filter-pop">
+            {visible.length === 0 && <div className="faint small" style={{ padding: 8 }}>선택값이 없습니다</div>}
+            {visible.map((o) => (
+              <label key={o.id} className="multi-filter-item">
+                <input type="checkbox" checked={value.includes(o.id)} onChange={() => toggle(o.id)} />
+                <Chip label={o.label} color={o.color} />
+              </label>
+            ))}
+            {value.length > 0 && <button onClick={() => onChange([])}>모두 해제</button>}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

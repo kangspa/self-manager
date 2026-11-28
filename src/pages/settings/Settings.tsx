@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect } from "react";
+import { useChoice } from "../../lib/uiPrefs";
 import { useLocation, useNavigate } from "react-router-dom";
 import { PageHeader, Tabs } from "../../components/ui";
 import GeneralSection from "./GeneralSection";
@@ -18,9 +19,10 @@ export default function Settings() {
   const loc = useLocation();
   const nav = useNavigate();
   const fromHash = loc.hash.replace("#", "") as T;
-  const [tab, setTab] = useState<T>(TABS.some(([k]) => k === fromHash) ? fromHash : "general");
+  // A link to a section (#sync, ...) opens it; otherwise the section last open.
+  const [tab, setTab] = useChoice<T>("settings.tab", TABS.map(([k]) => k), "general");
   useEffect(() => {
-    if (TABS.some(([k]) => k === fromHash)) setTab(fromHash);
+    if (TABS.some(([k]) => k === fromHash) && fromHash !== tab) setTab(fromHash);
   }, [fromHash]);
   return (
     <div>

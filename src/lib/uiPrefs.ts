@@ -217,3 +217,26 @@ export function usePref(key: string): [string | null, (v: string) => void] {
   };
   return [v, set];
 }
+
+/** A shared preference that is one of `allowed` (anything else reads as `def`). */
+export function useChoice<T extends string>(key: string, allowed: readonly T[], def: T): [T, (v: T) => void] {
+  const [v, set] = usePref(key);
+  return [(allowed as readonly string[]).includes(v ?? "") ? (v as T) : def, set];
+}
+
+/** A shared preference holding JSON; `read` turns whatever is stored (or null) into a valid value. */
+export function usePrefJson<T>(key: string, read: (v: unknown) => T): [T, (v: T) => void] {
+  const [v, set] = usePref(key);
+  let parsed: unknown = null;
+  try {
+    parsed = v ? JSON.parse(v) : null;
+  } catch {
+    /* unreadable: read() gives the default */
+  }
+  return [read(parsed), (x: T) => set(JSON.stringify(x))];
+}
+
+/** A list of option ids kept as a shared preference (filters). */
+export function useIdList(key: string): [number[], (v: number[]) => void] {
+  return usePrefJson<number[]>(key, (v) => (Array.isArray(v) ? v.filter((x): x is number => typeof x === "number") : []));
+}

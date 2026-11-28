@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useChoice } from "../lib/uiPrefs";
 import { richPlain } from "../lib/rich";
 import { Link } from "react-router-dom";
 import { api, db, Row } from "../lib/api";
@@ -86,7 +87,7 @@ function DayModal({ date, day, presets, onClose }: { date: string; day: Day; pre
 
 export default function Daily() {
   useWeekStart();
-  const [mode, setMode] = useState<"week" | "month">("week");
+  const [mode, setMode] = useChoice("daily.mode", ["week", "month"] as const, "week");
   const [anchor, setAnchor] = useState(today());
   const [open, setOpen] = useState<string | null>(null);
   const presets = useRows("daily_presets", { filters: [{ col: "archived", op: "=", value: 0 }], order: [["sort", "asc"], ["id", "asc"]] });

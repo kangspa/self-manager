@@ -94,14 +94,15 @@ function useNotes(items: Row[], extra: Row[]) {
 }
 
 function ByProject({ projects }: { projects: Row[] }) {
-  const [sel, setSel] = useState<number | null>(() => Number(sessionStorage.getItem("work-project")) || null);
+  // The project last opened (a deleted one falls back to the first).
+  const [selPref, setSelPref] = usePref("work.project");
+  const sel = Number(selPref) || null;
   const [edit, setEdit] = useState<Partial<Row> | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const cur = projects.find((p) => p.id === sel) ?? projects.find((p) => !p.archived);
   const visible = projects.filter((p) => showArchived || !p.archived || p.id === cur?.id);
   const choose = (id: number) => {
-    setSel(id);
-    sessionStorage.setItem("work-project", String(id));
+    setSelPref(String(id));
   };
   // Only this project's rows are read from the database.
   // Newest first from the database, so a very large project keeps its recent work.

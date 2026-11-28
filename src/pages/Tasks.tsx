@@ -1,4 +1,5 @@
 import { FormEvent, useRef, useState } from "react";
+import { useChoice } from "../lib/uiPrefs";
 import { db, Row } from "../lib/api";
 import { useAutosave, useRows } from "../lib/hooks";
 import { daysUntil } from "../lib/date";
@@ -42,7 +43,7 @@ function TaskMemo({ task, focusTitle }: { task: Row; focusTitle?: boolean }) {
 }
 
 export default function Tasks() {
-  const [tab, setTab] = useState<"open" | "done" | "all">("open");
+  const [tab, setTab] = useChoice("tasks.tab", ["open", "done", "all"] as const, "open");
   const [title, setTitle] = useState("");
   const [due, setDue] = useState("");
   const [q, setQ] = useState("");

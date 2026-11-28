@@ -1,10 +1,11 @@
 import { useRef, useState } from "react";
 import { db, Filter, Row } from "../../lib/api";
-import { OptionItem, useAutosave, useOptions, useRows } from "../../lib/hooks";
-import { usePref } from "../../lib/uiPrefs";
-import { monthRange, today, won, ym } from "../../lib/date";
+import { useAutosave, useOptions, useRows } from "../../lib/hooks";
+import { useIdList, usePref, usePrefJson } from "../../lib/uiPrefs";
+import { monthRange, parseYmd, today, won, ym, ymd } from "../../lib/date";
+import { MultiFilter } from "../../components/MultiFilter";
 import { LooseFiles } from "../../components/Attachments";
-import { Chip, confirmDialog, toast, Empty, Field, Modal, OptionChip, OptionSelect, SearchBox, useDebounced } from "../../components/ui";
+import { confirmDialog, toast, Empty, Field, Modal, OptionChip, OptionSelect, SearchBox, useDebounced } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 
 export function useLedgerOptions() {
@@ -46,34 +47,42 @@ function useOrder() {
   return [(v === "asc" ? "asc" : "desc") as Order, (x: Order) => setV(x)] as const;
 }
 
-/** Several options of one set at once; none picked = no filter. */
-function MultiFilter({ options, value, onChange, label }: { options: OptionItem[]; value: number[]; onChange: (v: number[]) => void; label: string }) {
-  const [open, setOpen] = useState(false);
-  const picked = options.filter((o) => value.includes(o.id));
-  const visible = options.filter((o) => !o.archived || value.includes(o.id));
-  const toggle = (id: number) => onChange(value.includes(id) ? value.filter((x) => x !== id) : [...value, id]);
-  return (
-    <div className="add-menu multi-filter">
-      <button className={`btn ${picked.length ? "on" : ""}`} onClick={() => setOpen(!open)}>
-        {picked.length === 0 ? `${label} 전체` : picked.length === 1 ? picked[0].label : `${label} ${picked.length}개`} ▾
-      </button>
-      {open && (
-        <>
-          <div className="add-menu-back" onClick={() => setOpen(false)} />
-          <div className="add-menu-pop multi-filter-pop">
-            {visible.length === 0 && <div className="faint small" style={{ padding: 8 }}>선택값이 없습니다</div>}
-            {visible.map((o) => (
-              <label key={o.id} className="multi-filter-item">
-                <input type="checkbox" checked={value.includes(o.id)} onChange={() => toggle(o.id)} />
-                <Chip label={o.label} color={o.color} />
-              </label>
-            ))}
-            {value.length > 0 && <button onClick={() => onChange([])}>모두 해제</button>}
-          </div>
-        </>
-      )}
-    </div>
-  );
+/**
+ * What the list shows: one month (‹ ›), the last N months up to today, or a
+ * start/end of your own where an empty end is open (all earlier / all later).
+ * The choice is a shared preference; the month browsed stays for the session.
+ */
+type Range = { mode: "month" } | { mode: "last"; months: number } | { mode: "custom"; from: string | null; to: string | null };
+const LAST = [1, 3, 6, 12] as const;
+const isDay = (v: unknown): v is string => typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v);
+function readRange(v: unknown): Range {
+  const r = v as Partial<{ mode: string; months: number; from: unknown; to: unknown }> | null;
+  if (r?.mode === "last" && LAST.includes(r.months as (typeof LAST)[number])) return { mode: "last", months: r.months! };
+  if (r?.mode === "custom") return { mode: "custom", from: isDay(r.from) ? r.from : null, to: isDay(r.to) ? r.to : null };
+  return { mode: "month" };
+}
+function monthsAgo(n: number) {
+  const d = parseYmd(today());
+  d.setMonth(d.getMonth() - n);
+  return ymd(d);
+}
+function useMonth() {
+  const [m, setM] = useState(() => {
+    try {
+      return sessionStorage.getItem("ledger.month") || ym(new Date());
+    } catch {
+      return ym(new Date());
+    }
+  });
+  const set = (v: string) => {
+    setM(v);
+    try {
+      sessionStorage.setItem("ledger.month", v);
+    } catch {
+      /* this view only */
+    }
+  };
+  return [m, set] as const;
 }
 
 const md = (s?: string | null) => (s ?? "").slice(5, 10).replace("-", "/");
@@ -181,26 +190,32 @@ export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onC
 }
 
 export default function Expenses() {
-  const [month, setMonth] = useState(ym(new Date()));
+  const [month, setMonth] = useMonth();
+  const [range, setRange] = usePrefJson("ledger.range", readRange);
   const [q, setQ] = useState("");
-  const [fLoc, setFLoc] = useState<number[]>([]);
-  const [fItem, setFItem] = useState<number[]>([]);
-  const [fStatus, setFStatus] = useState<number[]>([]);
+  const [fLoc, setFLoc] = useIdList("ledger.filter.location");
+  const [fItem, setFItem] = useIdList("ledger.filter.item");
+  const [fStatus, setFStatus] = useIdList("ledger.filter.status");
   const [edit, setEdit] = useState<Partial<Row> | null>(null);
   const o = useLedgerOptions();
   const [basis, setBasis] = useBasis(true);
   const [order, setOrder] = useOrder();
   const col = basisCol(basis);
   const search = useDebounced(q);
-  const [from, to] = monthRange(new Date(`${month}-01T00:00`));
+  // null = open on that side.
+  const [from, to]: readonly [string | null, string | null] =
+    range.mode === "month" ? monthRange(new Date(`${month}-01T00:00`)) : range.mode === "last" ? [monthsAgo(range.months), today()] : [range.from, range.to];
   const filters: Filter[] = [];
   if (!search) {
-    filters.push({ col, op: ">=", value: from }, { col, op: "<", value: `${to} 99` });
+    if (from) filters.push({ col, op: ">=", value: from });
+    if (to) filters.push({ col, op: "<", value: `${to} 99` });
+    // An open range on the delivery day still means "has a delivery day".
+    if (!from && !to && basis === "delivery") filters.push({ col, op: "notnull" });
   }
   if (fLoc.length) filters.push({ col: "location_id", op: "in", value: fLoc });
   if (fItem.length) filters.push({ col: "item_id", op: "in", value: fItem });
   if (fStatus.length) filters.push({ col: "status_id", op: "in", value: fStatus });
-  const { rows } = useRows("expenses", { filters, search, order: [[col, order], ["id", order]], limit: 3000 });
+  const { rows } = useRows("expenses", { filters, search, order: [[col, order], ["id", order]], limit: 20000 });
   // The day shown first follows the basis; the other one shows under it when it differs.
   const dayOf = (r: Row) => (basis === "paid" ? paidDay(r) : basis === "delivery" ? r.expected_delivery ?? "" : r.purchased_at);
   const otherDay = (r: Row) => {
@@ -209,6 +224,9 @@ export default function Expenses() {
     return basis === "paid" ? `구매 ${md(r.purchased_at)}` : `출금 ${md(r.paid_at)}`;
   };
   const filtered = fLoc.length + fItem.length + fStatus.length > 0;
+  // The days actually covered, for open ends ("처음" / "마지막").
+  const days = rows.map(dayOf).filter(Boolean).map((d) => d.slice(0, 10)).sort();
+  const shown = search ? "전체 기간 검색" : `${from ?? days[0] ?? "처음"} ~ ${to ?? days.at(-1) ?? "마지막"}`;
   const total = rows.reduce((s, r) => s + (r.amount ?? 0), 0);
   const shift = (n: number) => {
     const d = new Date(`${month}-01T00:00`);
@@ -219,12 +237,41 @@ export default function Expenses() {
   return (
     <div>
       <div className="row" style={{ marginBottom: 12 }}>
-        <button className="icon-btn" onClick={() => shift(-1)}>‹</button>
-        <input type="month" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} disabled={!!search} />
-        <button className="icon-btn" onClick={() => shift(1)}>›</button>
+        <div className="seg" title="조회 기간">
+          <button className={range.mode === "month" ? "on" : ""} onClick={() => setRange({ mode: "month" })}>월별</button>
+          {LAST.map((n) => (
+            <button key={n} className={range.mode === "last" && range.months === n ? "on" : ""} onClick={() => setRange({ mode: "last", months: n })}>{n === 12 ? "1년" : `${n}개월`}</button>
+          ))}
+          <button className={range.mode === "custom" ? "on" : ""} onClick={() => range.mode !== "custom" && setRange({ mode: "custom", from, to })}>기간 지정</button>
+        </div>
         <SearchBox value={q} onChange={setQ} placeholder="전체 기간 검색" />
         <span className="spacer" />
         <button className="btn primary" onClick={() => setEdit({ purchased_at: today(), status_id: o.status[0]?.id ?? null })}>+ 지출 추가</button>
+      </div>
+      <div className="row" style={{ marginBottom: 12 }}>
+        {range.mode === "month" && (
+          <>
+            <button className="icon-btn" onClick={() => shift(-1)} disabled={!!search}>‹</button>
+            <input type="month" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} disabled={!!search} />
+            <button className="icon-btn" onClick={() => shift(1)} disabled={!!search}>›</button>
+          </>
+        )}
+        {range.mode === "custom" && (
+          <>
+            <label className="range-end">
+              <span className="muted small">시작일</span>
+              <input type="date" value={range.from ?? ""} max={range.to ?? undefined} onChange={(e) => setRange({ ...range, from: e.target.value || null })} disabled={!!search} />
+              {range.from ? <button className="link-btn small" onClick={() => setRange({ ...range, from: null })}>미정으로</button> : <span className="faint small">미정 (처음부터)</span>}
+            </label>
+            <span className="faint">~</span>
+            <label className="range-end">
+              <span className="muted small">종료일</span>
+              <input type="date" value={range.to ?? ""} min={range.from ?? undefined} onChange={(e) => setRange({ ...range, to: e.target.value || null })} disabled={!!search} />
+              {range.to ? <button className="link-btn small" onClick={() => setRange({ ...range, to: null })}>미정으로</button> : <span className="faint small">미정 (마지막까지)</span>}
+            </label>
+          </>
+        )}
+        <span className="muted small">{shown}</span>
       </div>
       <div className="row" style={{ marginBottom: 12 }}>
         <MultiFilter label="결제 위치" options={o.loc} value={fLoc} onChange={setFLoc} />
@@ -242,7 +289,7 @@ export default function Expenses() {
         <span className="muted">{rows.length}건 · <b style={{ color: "var(--text)" }}>{won(total)}</b></span>
       </div>
       {rows.length === 0 ? (
-        <Empty>{basis === "delivery" && !search ? "이 달에 도착 예정인 지출이 없습니다 (예상 배송일을 넣은 지출만 보입니다)" : "지출 내역이 없습니다"}</Empty>
+        <Empty>{basis === "delivery" && !search ? "이 기간에 도착 예정인 지출이 없습니다 (예상 배송일을 넣은 지출만 보입니다)" : "지출 내역이 없습니다"}</Empty>
       ) : (
         <div className="tbl-wrap">
           <table className="tbl">
