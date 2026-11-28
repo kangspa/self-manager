@@ -146,6 +146,12 @@ export const api = {
   dailyView: (from: string, to: string) => invoke<Record<string, { planned: number[]; logs: Row[] }>>("daily_view", { from, to }),
   notifPreview: (rule: unknown, title: string, text: string) => invoke<Parsed | null>("notif_preview", { rule, title, text }),
   notifSuggest: (items: RawNotif[]) => invoke<(Parsed | null)[]>("notif_suggest", { items }),
+  notifRegister: async (inboxId: number, expense: Record<string, unknown>) => {
+    const r = await invoke<Row>("notif_register", { inboxId, expense });
+    notifyChange("expenses");
+    notifyChange("notif_inbox");
+    return r;
+  },
   notifIngest: async (items: { package: string; title: string; text: string; posted_at: number }[]) => {
     const n = await invoke<number>("notif_ingest", { items });
     notifyChange("expenses");

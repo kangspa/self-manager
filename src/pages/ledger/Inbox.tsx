@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, db, Parsed, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
-import { Empty, Field, Modal, run, Tabs } from "../../components/ui";
+import { Empty, Field, Modal, run, Tabs, toast } from "../../components/ui";
 import { won } from "../../lib/date";
 import { ExpenseEditor, useLedgerOptions } from "./Expenses";
 
@@ -64,7 +64,10 @@ export default function Inbox() {
 
   // Opens the same editor as "+ 지출 추가", filled with what was read; nothing
   // is saved until the user presses 추가 there.
-  const convert = (n: Row) => {
+  const convert = async (n: Row) => {
+    // The list can be behind a sync: another device may have registered it.
+    const fresh = await db.get("notif_inbox", n.id);
+    if (fresh?.status !== "pending") return toast(fresh ? "이미 처리된 알림입니다" : "알림함에서 지워진 알림입니다", "error");
     const app = apps.rows.find((a) => a.package === n.package);
     const g = guess[n.id];
     const d = new Date(n.posted_at);
@@ -146,10 +149,9 @@ export default function Inbox() {
       {edit && (
         <ExpenseEditor
           row={edit.row}
-          // Only an expense the user actually added moves the notification to 등록함.
-          onSaved={async (e) => {
-            if (!edit.row.id) await db.upsert("notif_inbox", { id: edit.inbox.id, status: "parsed", expense_id: e.id });
-          }}
+          // Only an expense the user actually added moves the notification to
+          // 등록함; the backend refuses one that is already registered.
+          create={edit.row.id ? undefined : (r) => api.notifRegister(edit.inbox.id, r)}
           onClose={() => setEdit(null)}
         />
       )}

@@ -1,9 +1,9 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { db, Filter, Row } from "../../lib/api";
 import { OptionItem, useAutosave, useOptions, useRows } from "../../lib/hooks";
 import { monthRange, today, won, ym } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
-import { Chip, confirmDialog, Empty, Field, Modal, OptionChip, OptionSelect, SearchBox, useDebounced } from "../../components/ui";
+import { Chip, confirmDialog, toast, Empty, Field, Modal, OptionChip, OptionSelect, SearchBox, useDebounced } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 
 export function useLedgerOptions() {
@@ -97,18 +97,34 @@ function MultiFilter({ options, value, onChange, label }: { options: OptionItem[
 const md = (s?: string | null) => (s ?? "").slice(5, 10).replace("-", "/");
 
 /** Full editor for one expense. `row` without id = new expense. */
-export function ExpenseEditor({ row, onClose, onSaved }: { row: Partial<Row>; onClose: () => void; onSaved?: (r: Row) => void | Promise<void> }) {
+/**
+ * `create` replaces the plain insert of a new expense (the inbox adds it and
+ * links the notification in one step); when it throws, the editor stays open.
+ */
+export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onClose: () => void; create?: (r: Record<string, unknown>) => Promise<Row> }) {
   const o = useLedgerOptions();
   const isNew = !row.id;
   const [d, setD, flush] = useAutosave<Partial<Row>>(row, async (v) => {
     if (!isNew) await db.upsert("expenses", { ...v, id: row.id });
   });
   const set = (k: string, v: unknown) => setD((x) => ({ ...x, [k]: v }));
+  // A second press while the first add is still saving must not add it again.
+  const saving = useRef(false);
+  const [busy, setBusy] = useState(false);
   const save = async () => {
     if (isNew) {
-      const bought = d.purchased_at || today();
-      const saved = await db.upsert("expenses", { source: "manual", ...d, amount: Number(d.amount) || 0, purchased_at: bought });
-      await onSaved?.(saved);
+      if (saving.current) return;
+      saving.current = true;
+      setBusy(true);
+      try {
+        const r = { source: "manual", ...d, amount: Number(d.amount) || 0, purchased_at: d.purchased_at || today() };
+        await (create ? create(r) : db.upsert("expenses", r));
+      } catch (e) {
+        saving.current = false;
+        setBusy(false);
+        toast(String(e), "error");
+        return;
+      }
     } else flush();
     onClose();
   };
@@ -125,7 +141,7 @@ export function ExpenseEditor({ row, onClose, onSaved }: { row: Partial<Row>; on
           {!isNew && <button className="btn danger" onClick={async () => (await confirmDialog("이 지출을 삭제할까요?", true)) && (await db.remove("expenses", row.id!), onClose())}>삭제</button>}
           <span className="spacer" />
           {isNew && <button className="btn" onClick={onClose}>취소</button>}
-          <button className="btn primary" onClick={save}>{isNew ? "추가" : "완료"}</button>
+          <button className="btn primary" onClick={save} disabled={busy}>{isNew ? "추가" : "완료"}</button>
         </>
       }
     >

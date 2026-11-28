@@ -246,6 +246,13 @@ async fn notif_suggest(state: State<'_, AppState>, items: Vec<notif::RawNotifica
     state.db.with(|c| notif::suggest(c, &items))
 }
 
+/// The user confirmed an inbox notification as this expense.
+#[tauri::command]
+async fn notif_register(state: State<'_, AppState>, inbox_id: i64, expense: Map<String, Value>, profile_token: String) -> Result<Value> {
+    let _profile = hold(&state, Some(&profile_token))?;
+    state.db.write(|tx| notif::register(tx, inbox_id, &expense))
+}
+
 fn watched_packages(app: &AppHandle) -> Result<Vec<String>> {
     let rows = app.state::<AppState>().db.with(|c| db::query_json(c, "SELECT package FROM notif_apps WHERE enabled=1", &[]))?;
     Ok(rows.iter().filter_map(|r| r["package"].as_str().map(String::from)).collect())
@@ -1046,6 +1053,7 @@ pub fn run() {
             notif_preview,
             notif_ingest,
             notif_suggest,
+            notif_register,
             notif_sync,
             native_call,
             sync_status,

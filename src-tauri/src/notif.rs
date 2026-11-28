@@ -9,7 +9,7 @@ use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
 use crate::db;
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// Per-app parsing rule (stored as JSON in `notif_apps.rule_json`). All fields
 /// optional; empty fields fall back to the built-in Korean heuristics.
@@ -192,6 +192,27 @@ pub fn ingest(tx: &Connection, items: &[RawNotification]) -> Result<usize> {
     Ok(waiting)
 }
 
+/// Adds the expense the user confirmed for an inbox notification and moves the
+/// notification to 등록함, in one step. A notification already registered (a
+/// second press, or another device that synced first) adds nothing.
+pub fn register(tx: &Connection, inbox_id: i64, expense: &Map<String, Value>) -> Result<Value> {
+    let status: Option<String> = tx.query_row("SELECT status FROM notif_inbox WHERE id=?1", [inbox_id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten();
+    match status.as_deref() {
+        None => return Err(Error::msg("알림함에서 지워진 알림입니다")),
+        Some("parsed") => return Err(Error::msg("이미 지출로 등록된 알림입니다")),
+        _ => {}
+    }
+    let mut e = expense.clone();
+    e.remove("id");
+    let row = db::upsert(tx, "expenses", &e)?;
+    let mut n = Map::new();
+    n.insert("id".into(), json!(inbox_id));
+    n.insert("status".into(), json!("parsed"));
+    n.insert("expense_id".into(), row["id"].clone());
+    db::upsert(tx, "notif_inbox", &n)?;
+    Ok(row)
+}
+
 /// What each notification reads as under its app's rule (None: no amount found).
 pub fn suggest(conn: &Connection, items: &[RawNotification]) -> Result<Vec<Option<Parsed>>> {
     items.iter().map(|n| Ok(rule_of(conn, &n.package)?.and_then(|(_, rule)| parse(&rule, &n.title, &n.text, n.posted_at)))).collect()
@@ -282,6 +303,15 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        // Registering twice (double press, or another device first) adds one expense.
+        let id: i64 = d.with(|c| Ok(c.query_row("SELECT id FROM notif_inbox WHERE status='pending'", [], |r| r.get(0))?)).unwrap();
+        let mut e = Map::new();
+        e.insert("name".into(), json!("편의점"));
+        e.insert("amount".into(), json!(9900));
+        assert!(d.write(|tx| register(tx, id, &e)).is_ok());
+        assert!(d.write(|tx| register(tx, id, &e)).is_err());
+        let (n, st): (i64, String) = d.with(|c| Ok(c.query_row("SELECT (SELECT COUNT(*) FROM expenses), status FROM notif_inbox WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?)).unwrap();
+        assert_eq!((n, st.as_str()), (1, "parsed"));
     }
 
     #[test]
