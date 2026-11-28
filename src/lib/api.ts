@@ -68,6 +68,9 @@ const binaryBody = (bytes: Uint8Array): any => (isAndroid ? { b64: toB64(bytes) 
 
 export const db = {
   list: <T extends Row = Row>(table: Table, query?: Query) => invoke<T[]>("db_list", { table, query }),
+  /** Count, sum of `sum` and first/last `span` day over every row the query matches (lists stop at 5000). */
+  stats: (table: Table, query: Query, sum: string, span: string) =>
+    invoke<{ count: number; sum: number; first: string | null; last: string | null }>("db_stats", { table, query, sum, span }),
   get: <T extends Row = Row>(table: Table, id: number) => invoke<T | null>("db_get", { table, id }),
   async upsert<T extends Row = Row>(table: Table, row: Partial<T> & Record<string, unknown>): Promise<T> {
     const r = await invoke<T>("db_upsert", { table, row });

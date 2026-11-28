@@ -71,11 +71,14 @@ export default function Goals() {
   const [fStatus, setFStatus] = useIdList("goals.filter.status");
   const [q, setQ] = useState("");
   const search = useDebounced(q);
+  // A remembered value that was deleted since filters nothing (never hides goals).
+  const lCat = fCat.filter((id) => cat.some((c) => c.id === id));
+  const lStatus = fStatus.filter((id) => status.some((s) => s.id === id));
   const filters = [
-    ...(fCat.length ? [{ col: "category_id", op: "in" as const, value: fCat }] : []),
-    ...(fStatus.length ? [{ col: "status_id", op: "in" as const, value: fStatus }] : []),
+    ...(lCat.length ? [{ col: "category_id", op: "in" as const, value: lCat }] : []),
+    ...(lStatus.length ? [{ col: "status_id", op: "in" as const, value: lStatus }] : []),
   ];
-  const loaded = useRows("goals", { search, filters, order: [["sort", "asc"], ["start_date", "asc"], ["id", "desc"]] });
+  const loaded = useRows("goals", { search, filters, order: [["sort", "asc"], ["start_date", "asc"], ["id", "desc"]], limit: 5000 });
   const rows = sorted(loaded.rows, sort);
 
   const add = async (status_id?: number) => {
@@ -85,7 +88,7 @@ export default function Goals() {
 
   const groups: { key: string; label: string; color?: string | null; id?: number; items: Row[] }[] =
     view === "board"
-      ? [...status.filter((s) => !s.archived && (!fStatus.length || fStatus.includes(s.id))).map((s) => ({ key: `s${s.id}`, label: s.label, color: s.color, id: s.id, items: rows.filter((g) => g.status_id === s.id) })), { key: "none", label: "상태 없음", items: rows.filter((g) => !status.some((s) => s.id === g.status_id)) }]
+      ? [...status.filter((s) => !s.archived && (!lStatus.length || lStatus.includes(s.id))).map((s) => ({ key: `s${s.id}`, label: s.label, color: s.color, id: s.id, items: rows.filter((g) => g.status_id === s.id) })), { key: "none", label: "상태 없음", items: rows.filter((g) => !status.some((s) => s.id === g.status_id)) }]
       : view === "category"
         ? [...cat.map((c) => ({ key: `c${c.id}`, label: c.label, color: c.color, items: rows.filter((g) => g.category_id === c.id) })), { key: "none", label: "카테고리 없음", items: rows.filter((g) => !cat.some((c) => c.id === g.category_id)) }]
         : [{ key: "all", label: "", items: rows }];
@@ -111,7 +114,7 @@ export default function Goals() {
         </div>
         <MultiFilter label="카테고리" options={cat} value={fCat} onChange={setFCat} />
         <MultiFilter label="상태" options={status} value={fStatus} onChange={setFStatus} />
-        {fCat.length + fStatus.length > 0 && <button className="link-btn small" onClick={() => (setFCat([]), setFStatus([]))}>필터 해제</button>}
+        {lCat.length + lStatus.length > 0 && <button className="link-btn small" onClick={() => (setFCat([]), setFStatus([]))}>필터 해제</button>}
         <select value={sort} onChange={(e) => setSort(e.target.value as Sort)} title="정렬" style={{ width: "auto" }}>
           {SORTS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
         </select>

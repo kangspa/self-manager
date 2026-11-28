@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { db, Filter, Row } from "../../lib/api";
-import { useAutosave, useOptions, useRows } from "../../lib/hooks";
+import { useAutosave, useLoad, useOptions, useRows } from "../../lib/hooks";
 import { useIdList, usePref, usePrefJson } from "../../lib/uiPrefs";
 import { monthRange, parseYmd, today, won, ym, ymd } from "../../lib/date";
 import { MultiFilter } from "../../components/MultiFilter";
@@ -84,6 +84,9 @@ function useMonth() {
   };
   return [m, set] as const;
 }
+
+/** The most rows one list shows (the backend's cap); totals still count all. */
+const LIST_CAP = 5000;
 
 const md = (s?: string | null) => (s ?? "").slice(5, 10).replace("-", "/");
 
@@ -212,10 +215,19 @@ export default function Expenses() {
     // An open range on the delivery day still means "has a delivery day".
     if (!from && !to && basis === "delivery") filters.push({ col, op: "notnull" });
   }
-  if (fLoc.length) filters.push({ col: "location_id", op: "in", value: fLoc });
-  if (fItem.length) filters.push({ col: "item_id", op: "in", value: fItem });
-  if (fStatus.length) filters.push({ col: "status_id", op: "in", value: fStatus });
-  const { rows } = useRows("expenses", { filters, search, order: [[col, order], ["id", order]], limit: 20000 });
+  // A remembered filter value that was deleted since (or not synced here yet)
+  // filters nothing: it must never hide rows while the button says "전체".
+  const live = (ids: number[], opts: { id: number }[]) => ids.filter((id) => opts.some((x) => x.id === id));
+  const lLoc = live(fLoc, o.loc);
+  const lItem = live(fItem, o.item);
+  const lStatus = live(fStatus, o.status);
+  if (lLoc.length) filters.push({ col: "location_id", op: "in", value: lLoc });
+  if (lItem.length) filters.push({ col: "item_id", op: "in", value: lItem });
+  if (lStatus.length) filters.push({ col: "status_id", op: "in", value: lStatus });
+  const { rows } = useRows("expenses", { filters, search, order: [[col, order], ["id", order]], limit: LIST_CAP });
+  // Count and total over everything matched, not only the rows listed.
+  const statKey = JSON.stringify([filters, search, col]);
+  const { data: st } = useLoad(() => db.stats("expenses", { filters, search }, "amount", col), [statKey], ["expenses"]);
   // The day shown first follows the basis; the other one shows under it when it differs.
   const dayOf = (r: Row) => (basis === "paid" ? paidDay(r) : basis === "delivery" ? r.expected_delivery ?? "" : r.purchased_at);
   const otherDay = (r: Row) => {
@@ -223,11 +235,11 @@ export default function Expenses() {
     if (!r.paid_at || r.paid_at.slice(0, 10) === (r.purchased_at ?? "").slice(0, 10)) return "";
     return basis === "paid" ? `구매 ${md(r.purchased_at)}` : `출금 ${md(r.paid_at)}`;
   };
-  const filtered = fLoc.length + fItem.length + fStatus.length > 0;
+  const filtered = lLoc.length + lItem.length + lStatus.length > 0;
   // The days actually covered, for open ends ("처음" / "마지막").
-  const days = rows.map(dayOf).filter(Boolean).map((d) => d.slice(0, 10)).sort();
-  const shown = search ? "전체 기간 검색" : `${from ?? days[0] ?? "처음"} ~ ${to ?? days.at(-1) ?? "마지막"}`;
-  const total = rows.reduce((s, r) => s + (r.amount ?? 0), 0);
+  const shown = search ? "전체 기간 검색" : `${from ?? st?.first ?? "처음"} ~ ${to ?? st?.last ?? "마지막"}`;
+  const count = st?.count ?? rows.length;
+  const total = st?.sum ?? rows.reduce((s, r) => s + (r.amount ?? 0), 0);
   const shift = (n: number) => {
     const d = new Date(`${month}-01T00:00`);
     d.setMonth(d.getMonth() + n);
@@ -286,8 +298,13 @@ export default function Expenses() {
           <button className={order === "asc" ? "on" : ""} onClick={() => setOrder("asc")}>오래된순</button>
         </div>
         <span className="spacer" />
-        <span className="muted">{rows.length}건 · <b style={{ color: "var(--text)" }}>{won(total)}</b></span>
+        <span className="muted">{count.toLocaleString("ko-KR")}건 · <b style={{ color: "var(--text)" }}>{won(total)}</b></span>
       </div>
+      {count > rows.length && rows.length > 0 && (
+        <div className="notice" style={{ marginBottom: 10 }}>
+          목록은 정렬 순서대로 앞의 {rows.length.toLocaleString("ko-KR")}건만 보입니다. 건수와 합계는 전체 {count.toLocaleString("ko-KR")}건 기준입니다. 기간이나 필터를 좁히면 모두 볼 수 있습니다.
+        </div>
+      )}
       {rows.length === 0 ? (
         <Empty>{basis === "delivery" && !search ? "이 기간에 도착 예정인 지출이 없습니다 (예상 배송일을 넣은 지출만 보입니다)" : "지출 내역이 없습니다"}</Empty>
       ) : (

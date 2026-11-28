@@ -156,6 +156,14 @@ async fn db_list(state: State<'_, AppState>, table: String, query: Option<db::Li
     state.db.with(|c| db::list(c, &table, &q))
 }
 
+/// Totals over everything a list query matches (not only the rows it returns).
+#[tauri::command]
+async fn db_stats(state: State<'_, AppState>, table: String, query: Option<db::ListQuery>, sum: String, span: String, profile_token: String) -> Result<Value> {
+    let _profile = hold(&state, Some(&profile_token))?;
+    let q = query.unwrap_or_default();
+    state.db.with(|c| db::stats(c, &table, &q, &sum, &span))
+}
+
 #[tauri::command]
 async fn db_get(state: State<'_, AppState>, table: String, id: i64, profile_token: String) -> Result<Option<Value>> {
     let _profile = hold(&state, Some(&profile_token))?;
@@ -1052,6 +1060,7 @@ pub fn run() {
             daily_view,
             notif_preview,
             notif_ingest,
+            db_stats,
             notif_suggest,
             notif_register,
             notif_sync,

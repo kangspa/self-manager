@@ -672,9 +672,8 @@ fn check_col(t: &TableDef, col: &str) -> Result<()> {
     }
 }
 
-pub fn list(conn: &Connection, table: &str, q: &ListQuery) -> Result<Vec<Value>> {
-    let t = table_def(table)?;
-    let mut sql = format!("SELECT * FROM {}", t.name);
+/// The WHERE part of a list query (filters and search), shared by [`list`] and [`stats`].
+fn where_sql(t: &TableDef, q: &ListQuery) -> Result<(String, Vec<SqlValue>)> {
     let mut params: Vec<SqlValue> = Vec::new();
     let mut wheres: Vec<String> = Vec::new();
     for f in &q.filters {
@@ -714,10 +713,13 @@ pub fn list(conn: &Connection, table: &str, q: &ListQuery) -> Result<Vec<Value>>
             wheres.push(format!("({})", ors.join(" OR ")));
         }
     }
-    if !wheres.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&wheres.join(" AND "));
-    }
+    Ok((if wheres.is_empty() { String::new() } else { format!(" WHERE {}", wheres.join(" AND ")) }, params))
+}
+
+pub fn list(conn: &Connection, table: &str, q: &ListQuery) -> Result<Vec<Value>> {
+    let t = table_def(table)?;
+    let (wh, params) = where_sql(t, q)?;
+    let mut sql = format!("SELECT * FROM {}{wh}", t.name);
     if !q.order.is_empty() {
         let mut parts = Vec::new();
         for (c, d) in &q.order {
@@ -730,6 +732,17 @@ pub fn list(conn: &Connection, table: &str, q: &ListQuery) -> Result<Vec<Value>>
     }
     sql.push_str(&format!(" LIMIT {} OFFSET {}", q.limit.unwrap_or(500).clamp(1, 5000), q.offset.unwrap_or(0).max(0)));
     query_json(conn, &sql, &params)
+}
+
+/// Count, sum of `sum` and the range of `span` over every row the query
+/// matches: a list is capped (5000 rows), its totals must not be.
+pub fn stats(conn: &Connection, table: &str, q: &ListQuery, sum: &str, span: &str) -> Result<Value> {
+    let t = table_def(table)?;
+    let s = col_sql(t, sum)?;
+    let d = col_sql(t, span)?;
+    let (wh, params) = where_sql(t, q)?;
+    let sql = format!("SELECT COUNT(*) AS count, COALESCE(SUM({s}), 0) AS sum, MIN(substr({d},1,10)) AS first, MAX(substr({d},1,10)) AS last FROM {}{wh}", t.name);
+    Ok(query_json(conn, &sql, &params)?.into_iter().next().unwrap_or(Value::Null))
 }
 
 pub fn get(conn: &Connection, table: &str, id: i64) -> Result<Option<Value>> {
@@ -901,6 +914,27 @@ mod tests {
         // Listed by the day the money leaves, which is the purchase day here.
         let q = ListQuery { filters: vec![Filter { col: "paid_day".into(), op: ">=".into(), value: serde_json::json!("2026-11-20") }], ..Default::default() };
         assert_eq!(db.with(|c| list(c, "expenses", &q)).unwrap().len(), 1);
+    }
+
+    /// Totals cover every matching row, past the list's 5000-row cap.
+    #[test]
+    fn stats_count_past_the_list_cap() {
+        let dir = tmp("stats");
+        let db = Db::open(dir.join("live.db")).unwrap();
+        db.write(|tx| {
+            for i in 0..5003 {
+                let day = if i % 2 == 0 { "2026-01-10" } else { "2026-03-05" };
+                upsert(tx, "expenses", &row(serde_json::json!({"name": "x", "amount": 10, "purchased_at": day})))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let q: ListQuery = serde_json::from_value(serde_json::json!({"filters": [{"col": "paid_day", "op": ">=", "value": "2026-01-01"}], "limit": 20000})).unwrap();
+        let listed = db.with(|c| list(c, "expenses", &q)).unwrap().len();
+        let st = db.with(|c| stats(c, "expenses", &q, "amount", "paid_day")).unwrap();
+        assert_eq!(listed, 5000);
+        assert_eq!((st["count"].as_i64(), st["sum"].as_i64()), (Some(5003), Some(50030)));
+        assert_eq!((st["first"].as_str(), st["last"].as_str()), (Some("2026-01-10"), Some("2026-03-05")));
     }
 
     #[test]
