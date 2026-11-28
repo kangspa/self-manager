@@ -15,7 +15,16 @@ async function invoke<T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions
   const withScreen = plain ? { ...(args as Record<string, unknown> | undefined), profileToken: await screenProfile } : args;
   return coreInvoke<T>(cmd, withScreen, options).catch((e) => {
     // This screen belongs to the previous account: start over on the current one.
-    if (String(e).includes(SCREEN_STALE)) location.reload();
+    if (String(e).includes(SCREEN_STALE)) {
+      // Which profile comes next is unknown here: the reloaded screen starts on
+      // default screen preferences, never on this profile's (see uiPrefs).
+      try {
+        localStorage.setItem("ui.profile", "?");
+      } catch {
+        /* the reload still learns the profile */
+      }
+      location.reload();
+    }
     throw e;
   });
 }

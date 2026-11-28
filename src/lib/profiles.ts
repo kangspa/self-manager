@@ -1,5 +1,6 @@
 import { api, ProfileInfo } from "./api";
 import { flushAllSaves } from "./hooks";
+import { flushPrefs, nextProfile } from "./uiPrefs";
 
 /** Set before the reload that follows adding a profile: the new profile then starts its Google login. */
 export const LOGIN_NEW_PROFILE = "sm-login-new-profile";
@@ -15,7 +16,9 @@ export function profileLabel(p: ProfileInfo) {
  */
 export async function switchProfile(id: string) {
   await flushAllSaves();
+  await flushPrefs();
   await api.profileSwitch(id);
+  nextProfile(id); // the reloaded screen opens on that profile's choices
   location.hash = "#/";
   location.reload();
 }
@@ -23,7 +26,8 @@ export async function switchProfile(id: string) {
 /** A new, empty profile; it opens on the Google login for its account. */
 export async function addProfile() {
   await flushAllSaves();
-  await api.profileAdd();
+  await flushPrefs();
+  nextProfile(await api.profileAdd());
   try {
     sessionStorage.setItem(LOGIN_NEW_PROFILE, "1");
   } catch {
