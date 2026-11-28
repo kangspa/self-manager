@@ -199,8 +199,10 @@ pub fn register(tx: &Connection, inbox_id: i64, expense: &Map<String, Value>) ->
     let status: Option<String> = tx.query_row("SELECT status FROM notif_inbox WHERE id=?1", [inbox_id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten();
     match status.as_deref() {
         None => return Err(Error::msg("알림함에서 지워진 알림입니다")),
+        Some("pending") => {}
         Some("parsed") => return Err(Error::msg("이미 지출로 등록된 알림입니다")),
-        _ => {}
+        // Ignored here or on another device: only 되돌리기 brings it back.
+        Some(_) => return Err(Error::msg("무시한 알림입니다. 무시함에서 되돌린 뒤 등록하세요")),
     }
     let mut e = expense.clone();
     e.remove("id");
@@ -310,6 +312,9 @@ mod tests {
         e.insert("amount".into(), json!(9900));
         assert!(d.write(|tx| register(tx, id, &e)).is_ok());
         assert!(d.write(|tx| register(tx, id, &e)).is_err());
+        // An ignored notification adds nothing either.
+        let ad: i64 = d.with(|c| Ok(c.query_row("SELECT id FROM notif_inbox WHERE status='ignored'", [], |r| r.get(0))?)).unwrap();
+        assert!(d.write(|tx| register(tx, ad, &e)).is_err());
         let (n, st): (i64, String) = d.with(|c| Ok(c.query_row("SELECT (SELECT COUNT(*) FROM expenses), status FROM notif_inbox WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?)).unwrap();
         assert_eq!((n, st.as_str()), (1, "parsed"));
     }

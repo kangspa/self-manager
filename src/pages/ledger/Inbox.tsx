@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { api, db, Parsed, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
@@ -64,9 +64,14 @@ export default function Inbox() {
 
   // Opens the same editor as "+ 지출 추가", filled with what was read; nothing
   // is saved until the user presses 추가 there.
+  // Only the last press opens the editor: a slower check for an earlier
+  // notification must not open (and link) the wrong one.
+  const lastPress = useRef(0);
   const convert = async (n: Row) => {
+    const press = ++lastPress.current;
     // The list can be behind a sync: another device may have registered it.
     const fresh = await db.get("notif_inbox", n.id);
+    if (press !== lastPress.current) return;
     if (fresh?.status !== "pending") return toast(fresh ? "이미 처리된 알림입니다" : "알림함에서 지워진 알림입니다", "error");
     const app = apps.rows.find((a) => a.package === n.package);
     const g = guess[n.id];
@@ -148,6 +153,8 @@ export default function Inbox() {
       )}
       {edit && (
         <ExpenseEditor
+          // A new editor per notification, so a draft never carries over to another.
+          key={`${edit.inbox.id}-${edit.row.id ?? "new"}`}
           row={edit.row}
           // Only an expense the user actually added moves the notification to
           // 등록함; the backend refuses one that is already registered.
