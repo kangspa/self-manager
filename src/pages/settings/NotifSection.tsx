@@ -124,7 +124,7 @@ export default function NotifSection() {
   return (
     <div className="stack">
       <p className="muted" style={{ margin: 0 }}>
-        알림을 읽을 앱을 고르면 그 앱의 결제 알림에서 <b>지출명·결제 위치·구매 금액·구매 날짜</b>를 읽어 가계부에 자동으로 기록합니다. 기록은 PC와 동기화됩니다.
+        알림을 읽을 앱을 고르면 그 앱의 결제 알림에서 <b>지출명·결제 위치·구매 금액·구매 날짜</b>를 읽어 가계부 <b>알림함</b>에 모아 둡니다. 알림함에서 값을 확인·수정한 뒤 지출로 등록하며, PC와 동기화됩니다.
       </p>
       {access === false && (
         <div className="notice row">

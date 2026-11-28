@@ -608,3 +608,8 @@ a.profile-item { text-decoration: none; }
 .tt-day.full { background: var(--danger); color: #fff; }
 .tt-day.some { background: var(--ok); color: #fff; }
 .tt-day.open { border: 1px solid var(--ok); color: var(--ok); }
+.multi-filter .btn.on { border-color: var(--accent); color: var(--accent); }
+.multi-filter-pop { left: 0; right: auto; min-width: 180px; max-height: 320px; overflow-y: auto; }
+.multi-filter-item { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
+.multi-filter-item:hover { background: var(--bg-hover); }
+.inbox-guess { margin-top: 4px; font-size: 13px; }

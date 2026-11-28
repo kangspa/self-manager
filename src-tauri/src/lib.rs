@@ -239,6 +239,13 @@ async fn notif_ingest(state: State<'_, AppState>, items: Vec<notif::RawNotificat
     state.db.write(|tx| notif::ingest(tx, &items))
 }
 
+/// What the inbox notifications read as, to fill the expense editor.
+#[tauri::command]
+async fn notif_suggest(state: State<'_, AppState>, items: Vec<notif::RawNotification>, profile_token: String) -> Result<Vec<Option<notif::Parsed>>> {
+    let _profile = hold(&state, Some(&profile_token))?;
+    state.db.with(|c| notif::suggest(c, &items))
+}
+
 fn watched_packages(app: &AppHandle) -> Result<Vec<String>> {
     let rows = app.state::<AppState>().db.with(|c| db::query_json(c, "SELECT package FROM notif_apps WHERE enabled=1", &[]))?;
     Ok(rows.iter().filter_map(|r| r["package"].as_str().map(String::from)).collect())
@@ -1038,6 +1045,7 @@ pub fn run() {
             daily_view,
             notif_preview,
             notif_ingest,
+            notif_suggest,
             notif_sync,
             native_call,
             sync_status,

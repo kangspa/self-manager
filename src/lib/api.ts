@@ -125,7 +125,8 @@ export type Attachment = Row & {
   on_drive: boolean; downloading: boolean;
 };
 
-export type Parsed = { name: string; amount: number; purchased_at: string };
+export type Parsed = { name: string; amount: number; purchased_at: string; cancel: boolean };
+export type RawNotif = { package: string; title: string; text: string; posted_at: number };
 
 export type ChatSession = { id: number; title: string; created_at: number; updated_at: number };
 export type ChatTool = { name: string; label: string; note: string; links?: { title: string; url: string }[] };
@@ -144,6 +145,7 @@ export const api = {
   subscriptionSchedule: (from: string, to: string) => invoke<any[]>("subscription_schedule", { from, to }),
   dailyView: (from: string, to: string) => invoke<Record<string, { planned: number[]; logs: Row[] }>>("daily_view", { from, to }),
   notifPreview: (rule: unknown, title: string, text: string) => invoke<Parsed | null>("notif_preview", { rule, title, text }),
+  notifSuggest: (items: RawNotif[]) => invoke<(Parsed | null)[]>("notif_suggest", { items }),
   notifIngest: async (items: { package: string; title: string; text: string; posted_at: number }[]) => {
     const n = await invoke<number>("notif_ingest", { items });
     notifyChange("expenses");

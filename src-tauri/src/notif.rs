@@ -33,6 +33,8 @@ pub struct Parsed {
     pub name: String,
     pub amount: i64,
     pub purchased_at: String,
+    /// A cancellation or refund notice: worth a look before it becomes an expense.
+    pub cancel: bool,
 }
 
 #[derive(Deserialize, Clone)]
@@ -98,16 +100,26 @@ fn find_datetime(text: &str, posted: chrono::DateTime<Local>) -> Option<(chrono:
 fn clean_name(s: &str) -> String {
     static CUT: OnceLock<Regex> = OnceLock::new();
     let cut = re(&CUT, r"(누적|잔액|한도|일시불|할부|\d{1,3}(?:,\d{3})+원|\d+원).*$");
+    // Carriers prefix forwarded card texts with "[Web발신]".
+    let s = s.replace("[Web발신]", "");
     let s = cut.replace(s.trim(), "");
     s.trim().trim_matches(|c: char| c == '-' || c == '|' || c == ':' || c == ',').trim().chars().take(60).collect()
 }
 
+/// The app's rule says this notification is not about a payment (an ad, a
+/// delivery update, ...): it goes straight to "무시함".
+fn skipped(rule: &Rule, full: &str) -> bool {
+    (!rule.include.trim().is_empty() && !split_keywords(&rule.include).any(|k| full.contains(k))) || split_keywords(&rule.exclude).any(|k| full.contains(k))
+}
+
+fn is_cancel(full: &str) -> bool {
+    static C: OnceLock<Regex> = OnceLock::new();
+    re(&C, r"(승인|결제|주문|구매)\s?취소|취소\s?(완료|승인|처리|되었)|환불").is_match(full)
+}
+
 pub fn parse(rule: &Rule, title: &str, text: &str, posted_at_ms: i64) -> Option<Parsed> {
     let full = format!("{title}\n{text}");
-    if !rule.include.trim().is_empty() && !split_keywords(&rule.include).any(|k| full.contains(k)) {
-        return None;
-    }
-    if split_keywords(&rule.exclude).any(|k| full.contains(k)) {
+    if skipped(rule, &full) {
         return None;
     }
     let posted = Local.timestamp_millis_opt(posted_at_ms).single().unwrap_or_else(Local::now);
@@ -134,23 +146,23 @@ pub fn parse(rule: &Rule, title: &str, text: &str, posted_at_ms: i64) -> Option<
             })
         }
     };
-    Some(Parsed { name: if name.is_empty() { "알림 결제".into() } else { name }, amount, purchased_at })
+    Some(Parsed { name: if name.is_empty() { "알림 결제".into() } else { name }, amount, purchased_at, cancel: is_cancel(&full) })
 }
 
-fn default_status(conn: &Connection) -> Result<Option<i64>> {
-    Ok(conn.query_row("SELECT id FROM option_items WHERE set_key='expense.status' AND archived=0 ORDER BY sort, id LIMIT 1", [], |r| r.get(0)).optional()?)
+fn rule_of(conn: &Connection, package: &str) -> Result<Option<(i64, Rule)>> {
+    let app: Option<(i64, Option<String>)> = conn
+        .query_row("SELECT enabled, rule_json FROM notif_apps WHERE package=?1", [package], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    Ok(app.map(|(enabled, j)| (enabled, j.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default())))
 }
 
-/// Stores notifications in the inbox and creates expenses for the ones that parse.
-/// Returns the number of expenses created.
+/// Stores notifications in the inbox. Nothing becomes an expense until the
+/// user checks it there: "지출로 등록" opens the expense editor filled with what
+/// [`suggest`] read. Returns how many now wait in "확인 필요".
 pub fn ingest(tx: &Connection, items: &[RawNotification]) -> Result<usize> {
-    let mut created = 0;
-    let status = default_status(tx)?;
+    let mut waiting = 0;
     for n in items {
-        let app: Option<(i64, Option<i64>, Option<String>)> = tx
-            .query_row("SELECT enabled, location_id, rule_json FROM notif_apps WHERE package=?1", [&n.package], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()?;
-        let Some((enabled, location_id, rule_json)) = app else { continue };
+        let Some((enabled, rule)) = rule_of(tx, &n.package)? else { continue };
         if enabled == 0 {
             continue;
         }
@@ -165,35 +177,24 @@ pub fn ingest(tx: &Connection, items: &[RawNotification]) -> Result<usize> {
         if dup.is_some() {
             continue;
         }
-        let rule: Rule = rule_json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
-        let parsed = parse(&rule, &n.title, &n.text, n.posted_at);
+        let skip = skipped(&rule, &format!("{}\n{}", n.title, n.text));
         let mut inbox = Map::new();
         inbox.insert("package".into(), json!(n.package));
         inbox.insert("title".into(), json!(n.title));
         inbox.insert("text".into(), json!(n.text));
         inbox.insert("posted_at".into(), json!(n.posted_at));
-        match parsed {
-            Some(p) => {
-                let mut e = Map::new();
-                e.insert("name".into(), json!(p.name));
-                e.insert("amount".into(), json!(p.amount));
-                e.insert("purchased_at".into(), json!(p.purchased_at));
-                e.insert("location_id".into(), json!(location_id));
-                e.insert("status_id".into(), json!(status));
-                e.insert("source".into(), json!("notification"));
-                e.insert("raw_text".into(), json!(format!("{}\n{}", n.title, n.text)));
-                let row = db::upsert(tx, "expenses", &e)?;
-                inbox.insert("status".into(), json!("parsed"));
-                inbox.insert("expense_id".into(), row["id"].clone());
-                created += 1;
-            }
-            None => {
-                inbox.insert("status".into(), json!("pending"));
-            }
-        }
+        inbox.insert("status".into(), json!(if skip { "ignored" } else { "pending" }));
         db::upsert(tx, "notif_inbox", &inbox)?;
+        if !skip {
+            waiting += 1;
+        }
     }
-    Ok(created)
+    Ok(waiting)
+}
+
+/// What each notification reads as under its app's rule (None: no amount found).
+pub fn suggest(conn: &Connection, items: &[RawNotification]) -> Result<Vec<Option<Parsed>>> {
+    items.iter().map(|n| Ok(rule_of(conn, &n.package)?.and_then(|(_, rule)| parse(&rule, &n.title, &n.text, n.posted_at)))).collect()
 }
 
 pub fn preview(rule: &Value, title: &str, text: &str) -> Option<Parsed> {
@@ -233,6 +234,54 @@ mod tests {
         let r = Rule { amount_regex: r"합계\s*([\d,]+)".into(), name_source: "regex".into(), name_regex: r"상품:\s*(.+)".into(), ..Default::default() };
         let p = parse(&r, "알림", "상품: 무선 이어폰\n합계 89,000", 0).unwrap();
         assert_eq!((p.amount, p.name.as_str()), (89000, "무선 이어폰"));
+    }
+
+    #[test]
+    fn forwarded_card_text() {
+        let p = parse(&Rule::default(), "", "[Web발신]\n신한카드(1234)승인 홍*동 12,300원(일시불)11/28 13:20 스타벅스 누적1,234,560원", ts("2026-11-28 13:21")).unwrap();
+        assert_eq!((p.amount, p.name.as_str(), p.purchased_at.as_str(), p.cancel), (12300, "스타벅스", "2026-11-28", false));
+    }
+
+    #[test]
+    fn multi_line_card_text() {
+        let p = parse(&Rule::default(), "KB국민카드", "KB국민카드1234승인\n홍*동님\n45,000원 일시불\n11/27 19:05\n교보문고\n누적 600,000원", ts("2026-11-27 19:06")).unwrap();
+        assert_eq!((p.amount, p.name.as_str(), p.purchased_at.as_str()), (45000, "교보문고", "2026-11-27"));
+    }
+
+    #[test]
+    fn cancellations_are_marked() {
+        let p = parse(&Rule::default(), "현대카드", "승인취소 12,300원 11/28 14:00 스타벅스", ts("2026-11-28 14:01")).unwrap();
+        assert!(p.cancel);
+    }
+
+    #[test]
+    fn notifications_wait_for_the_user() {
+        let dir = std::env::temp_dir().join(format!("sm-notif-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = db::Db::open(dir.join("a.db")).unwrap();
+        d.write(|tx| {
+            let mut a = Map::new();
+            a.insert("package".into(), json!("com.card"));
+            a.insert("enabled".into(), json!(1));
+            a.insert("rule_json".into(), json!(r#"{"exclude":"광고"}"#));
+            db::upsert(tx, "notif_apps", &a)?;
+            Ok(())
+        })
+        .unwrap();
+        let pay = RawNotification { package: "com.card".into(), title: "카드".into(), text: "승인 9,900원 11/28 10:00 편의점".into(), posted_at: ts("2026-11-28 10:01") };
+        let ad = RawNotification { package: "com.card".into(), title: "(광고) 혜택".into(), text: "5,000원 할인".into(), posted_at: ts("2026-11-28 10:02") };
+        let n = d.write(|tx| ingest(tx, &[pay.clone(), ad, pay.clone()])).unwrap();
+        assert_eq!(n, 1);
+        d.with(|c| {
+            let expenses: i64 = c.query_row("SELECT COUNT(*) FROM expenses", [], |r| r.get(0))?;
+            let st: Vec<String> = c.prepare("SELECT status FROM notif_inbox ORDER BY id")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            assert_eq!((expenses, st), (0, vec!["pending".to_string(), "ignored".to_string()]));
+            let s = suggest(c, &[pay.clone()])?;
+            assert_eq!(s[0].as_ref().map(|p| (p.amount, p.name.as_str())), Some((9900, "편의점")));
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
