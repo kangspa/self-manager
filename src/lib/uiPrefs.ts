@@ -98,9 +98,10 @@ export const getPref = local;
 
 // Database writes: one at a time per key, always the value now on screen.
 const running = new Map<string, Promise<void>>();
-// When each key was last picked here, so a pull that started earlier skips it.
+// When each key was last picked or written here. A pull skips a key touched
+// after it started: what it read may predate that pick or write.
 let seq = 0;
-const pickedAt = new Map<string, number>();
+const touchedAt = new Map<string, number>();
 
 function send(key: string) {
   if (!ready || running.has(key)) return;
@@ -115,6 +116,7 @@ function send(key: string) {
         } catch {
           return; // stays unsent: sent again on the next sync or start
         }
+        touchedAt.set(key, ++seq);
         if (local(key) === v) return markUnsent(key, false);
         // Picked again while writing: write the newer one.
       }
@@ -126,7 +128,7 @@ function send(key: string) {
 }
 
 export function setPref(key: string, v: string) {
-  pickedAt.set(key, ++seq);
+  touchedAt.set(key, ++seq);
   if (!ready) {
     early.set(key, v);
     emit(key);
@@ -147,7 +149,7 @@ export async function flushPrefs() {
 /** Applies the profile's shared preferences to this device; resends unsent picks. */
 async function pull() {
   if (!ready) return;
-  const start = seq;
+  const start = ++seq;
   let rows;
   try {
     rows = await db.list("app_settings", { filters: [{ col: "key", op: "like", value: `${PREFIX}%` }] });
@@ -158,7 +160,7 @@ async function pull() {
   for (const r of rows) {
     const key = String(r.key).slice(PREFIX.length);
     if (!key || typeof r.value !== "string") continue;
-    if (mine.has(key) || running.has(key) || (pickedAt.get(key) ?? 0) > start) continue;
+    if (mine.has(key) || running.has(key) || (touchedAt.get(key) ?? 0) > start) continue;
     if (raw(nsKey(key)) === r.value) continue;
     setRaw(nsKey(key), r.value);
     emit(key);
