@@ -2,6 +2,7 @@ import { useState } from "react";
 import { richPlain } from "../../lib/rich";
 import { db, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
+import { usePref } from "../../lib/uiPrefs";
 import { addDays, daysBetween, fmtDate, monthGrid, overlaps, parseYmd, today } from "../../lib/date";
 import { Chip, confirmDialog, Empty, Field, Modal, PageHeader, SearchBox, Tabs, useDebounced } from "../../components/ui";
 import { RichText } from "../../components/RichText";
@@ -274,19 +275,15 @@ function SearchResults({ q, projects }: { q: string; projects: Row[] }) {
 }
 
 export default function Work() {
-  const [view, setView] = useState<View>(() => (localStorage.getItem("work-view") as View) || "project");
+  const [savedView, saveView] = usePref("work-view");
+  const view = (savedView as View) || "project";
   const [q, setQ] = useState("");
   const search = useDebounced(q).trim();
   // One table holds every kind of work; each view asks the database only for
   // the rows it shows (a project, a period, or a search).
   const projects = useRows("projects", { order: [["archived", "asc"], ["sort", "asc"], ["id", "asc"]] });
   const change = (v: View) => {
-    setView(v);
-    try {
-      localStorage.setItem("work-view", v);
-    } catch {
-      /* not persisted */
-    }
+    saveView(v);
   };
   return (
     <div>

@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { db, Filter, Row } from "../../lib/api";
 import { OptionItem, useAutosave, useOptions, useRows } from "../../lib/hooks";
+import { usePref } from "../../lib/uiPrefs";
 import { monthRange, today, won, ym } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
 import { Chip, confirmDialog, toast, Empty, Field, Modal, OptionChip, OptionSelect, SearchBox, useDebounced } from "../../components/ui";
@@ -18,32 +19,14 @@ export const basisCol = (b: Basis) => (b === "paid" ? "paid_day" : b === "delive
 const paidDay = (r: Partial<Row>) => (r.paid_at || r.purchased_at || "").slice(0, 10);
 const BASIS_LABEL: Record<Basis, string> = { purchase: "구매일", paid: "출금일", delivery: "배송일" };
 
-function remembered(key: string) {
-  try {
-    return localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-function remember(key: string, v: string) {
-  try {
-    localStorage.setItem(key, v);
-  } catch {
-    /* not remembered */
-  }
-}
-
 /**
- * Remembered per device, shared by the list and the dashboard. The dashboard
+ * Shared by the list, the dashboard and the profile's devices. The dashboard
  * counts money, so it has no delivery basis and reads that as the purchase day.
  */
 export function useBasis(withDelivery = false) {
-  const [b, setB] = useState<Basis>(() => {
-    const v = remembered("ledger.basis");
-    return v === "paid" || (withDelivery && v === "delivery") ? v : "purchase";
-  });
-  const set = (v: Basis) => (setB(v), remember("ledger.basis", v));
-  return [b, set] as const;
+  const [v, setV] = usePref("ledger.basis");
+  const b: Basis = v === "paid" || (withDelivery && v === "delivery") ? v : "purchase";
+  return [b, (x: Basis) => setV(x)] as const;
 }
 
 export function BasisToggle({ value, onChange, withDelivery = false }: { value: Basis; onChange: (b: Basis) => void; withDelivery?: boolean }) {
@@ -59,9 +42,8 @@ export function BasisToggle({ value, onChange, withDelivery = false }: { value: 
 
 type Order = "desc" | "asc";
 function useOrder() {
-  const [o, setO] = useState<Order>(() => (remembered("ledger.order") === "asc" ? "asc" : "desc"));
-  const set = (v: Order) => (setO(v), remember("ledger.order", v));
-  return [o, set] as const;
+  const [v, setV] = usePref("ledger.order");
+  return [(v === "asc" ? "asc" : "desc") as Order, (x: Order) => setV(x)] as const;
 }
 
 /** Several options of one set at once; none picked = no filter. */

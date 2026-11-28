@@ -15,7 +15,7 @@ export default function GeneralSection() {
     <div className="stack">
     <div className="card section">
       <div className="section-title">테마</div>
-      <div className="faint small" style={{ marginTop: -6, marginBottom: 10 }}>이 기기에만 적용됩니다.</div>
+      <div className="faint small" style={{ marginTop: -6, marginBottom: 10 }}>같은 프로필의 모든 기기에 동기화됩니다. 기기마다 다르게 쓰려면 "기기 설정 따르기"를 고르세요.</div>
       <div className="row">
         {themes.map(([v, label]) => (
           <label key={v} className="row">

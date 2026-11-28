@@ -1,8 +1,9 @@
 import { richPlain } from "../../lib/rich";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { db, Row } from "../../lib/api";
 import { useAutosave, useLoad, useOptions, useRows } from "../../lib/hooks";
+import { usePref } from "../../lib/uiPrefs";
 import { addDays, isoWeek, parseYmd, quarterKey, today, weekRange, ym, ymd } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
 import { confirmDialog, Empty, Field, OptionSelect, Tabs } from "../../components/ui";
@@ -89,10 +90,8 @@ export default function GoalDetail() {
   const status = useOptions("goal.status");
   const cat = useOptions("goal.category");
   const { data: goal } = useLoad(() => db.get("goals", gid), [gid], ["goals"]);
-  const [ptype, setPtype] = useState<PT>(() => (localStorage.getItem("goal-ptype") as PT) || "month");
-  useEffect(() => {
-    try { localStorage.setItem("goal-ptype", ptype); } catch { /* storage unavailable */ }
-  }, [ptype]);
+  const [savedPt, setPtype] = usePref("goal-ptype");
+  const ptype = (savedPt as PT) || "month";
   const notes = useRows("goal_notes", { filters: [{ col: "goal_id", op: "=", value: gid }, { col: "period_type", op: "=", value: ptype }] });
   const [d, setD] = useAutosave({ title: goal?.title ?? "", summary: goal?.summary ?? "", body: goal?.body ?? "" }, (v) => db.upsert("goals", { id: gid, ...v }));
 

@@ -1,10 +1,12 @@
 import { ReactNode, useState } from "react";
 import { monthGrid, parseYmd, periodLabel, periodRange, shiftPeriod, today, ViewMode, VIEW_LABEL, weekHead, WEEKDAYS } from "../lib/date";
 import { useWeekStart } from "../lib/weekStart";
+import { usePref } from "../lib/uiPrefs";
 
 /**
  * Day / week / month view state for a page. The chosen mode is remembered per
- * page; the date being viewed survives navigating away and back in a session.
+ * page (and shared by the profile's devices); the date being viewed survives
+ * navigating away and back in a session.
  */
 export function usePeriod(key: string, def: ViewMode = "day") {
   useWeekStart();
@@ -22,15 +24,10 @@ export function usePeriod(key: string, def: ViewMode = "day") {
       /* storage unavailable: keep it in memory only */
     }
   };
-  const [mode, setModeS] = useState<ViewMode>(() => {
-    const m = read(localStorage, `view-${key}`);
-    return m === "day" || m === "week" || m === "month" ? m : def;
-  });
+  const [saved, saveMode] = usePref(`view-${key}`);
+  const mode: ViewMode = saved === "day" || saved === "week" || saved === "month" ? saved : def;
   const [anchor, setAnchorS] = useState(() => read(sessionStorage, `anchor-${key}`) || today());
-  const setMode = (m: ViewMode) => {
-    setModeS(m);
-    write(localStorage, `view-${key}`, m);
-  };
+  const setMode = (m: ViewMode) => saveMode(m);
   const setAnchor = (a: string) => {
     setAnchorS(a);
     write(sessionStorage, `anchor-${key}`, a);

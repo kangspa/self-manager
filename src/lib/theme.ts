@@ -1,7 +1,8 @@
 import { useSyncExternalStore } from "react";
+import { getPref, onPref, setPref } from "./uiPrefs";
 
-// Colour theme of this device (Settings > 일반). Kept per device, not synced:
-// a phone and a PC may well want different ones.
+// Colour theme (Settings > 일반), shared by the profile's devices. "system"
+// lets each device follow its own light/dark setting.
 
 export type Theme = "light" | "dark" | "system";
 const KEY = "ui.theme";
@@ -9,13 +10,8 @@ const media = () => window.matchMedia("(prefers-color-scheme: dark)");
 const listeners = new Set<() => void>();
 
 export function getTheme(): Theme {
-  try {
-    const v = localStorage.getItem(KEY);
-    if (v === "dark" || v === "system") return v;
-  } catch {
-    /* storage unavailable: default */
-  }
-  return "light";
+  const v = getPref(KEY);
+  return v === "dark" || v === "system" ? v : "light";
 }
 
 const resolved = (t: Theme) => (t === "system" ? (media().matches ? "dark" : "light") : t);
@@ -26,11 +22,7 @@ function apply() {
 }
 
 export function setTheme(t: Theme) {
-  try {
-    localStorage.setItem(KEY, t);
-  } catch {
-    /* applied for this run only */
-  }
+  setPref(KEY, t);
   apply();
 }
 
@@ -38,6 +30,7 @@ export function setTheme(t: Theme) {
 export function initTheme() {
   apply();
   media().addEventListener("change", () => getTheme() === "system" && apply());
+  onPref((k) => k === KEY && apply()); // picked on another device
 }
 
 const subscribe = (f: () => void) => {

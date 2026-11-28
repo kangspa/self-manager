@@ -2,6 +2,7 @@ import { useState } from "react";
 import { richFirstLine, richPlain } from "../lib/rich";
 import { db, Row } from "../lib/api";
 import { useAutosave, useRows } from "../lib/hooks";
+import { getPref, setPref } from "../lib/uiPrefs";
 import { relTs } from "../lib/date";
 import { LooseFiles } from "../components/Attachments";
 import { confirmDialog, Empty, Modal, PageHeader, SearchBox, useDebounced } from "../components/ui";
@@ -10,26 +11,16 @@ import { RichText } from "../components/RichText";
 export const COLORS = ["", "#f56c6c", "#f5a623", "#f2d024", "#3bb273", "#4b8bf5", "#b06cf5"];
 
 const FULL_KEY = "memo.full";
-const loadFull = () => {
-  try {
-    return localStorage.getItem(FULL_KEY) === "1";
-  } catch {
-    return false;
-  }
-};
+const loadFull = () => getPref(FULL_KEY) === "1";
 
 function MemoEditor({ memo, onClose }: { memo: Row; onClose: () => void }) {
   const [draft, setDraft, flush] = useAutosave({ title: memo.title ?? "", body: memo.body ?? "" }, (v) => db.upsert("memos", { id: memo.id, ...v }));
-  // Full screen is remembered on this device: whoever writes that way keeps doing so.
+  // Full screen is remembered (on every device): whoever writes that way keeps doing so.
   const [full, setFullState] = useState(loadFull);
   const setFull = (on: boolean) => {
     flush();
     setFullState(on);
-    try {
-      localStorage.setItem(FULL_KEY, on ? "1" : "0");
-    } catch {
-      /* this time only */
-    }
+    setPref(FULL_KEY, on ? "1" : "0");
   };
   const close = () => {
     flush();

@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, ChatMessage, ChatSession, ChatStream, ChatTool } from "../lib/api";
+import { getPref, onPref, setPref } from "../lib/uiPrefs";
 import { confirmDialog, toast } from "../components/ui";
 
 // The answer being made lives outside the page: it keeps going (and is shown
@@ -24,15 +25,9 @@ listen<ChatStream>("chat-stream", (e) => {
   if (live) setLive({ ...live, session: e.payload.session, text: e.payload.text, tools: e.payload.tools, status: e.payload.status });
 });
 
-// The internet switch (on by default), remembered on this device.
+// The internet switch (on by default), shared by the profile's devices.
 const WEB_KEY = "chat.web";
-function loadWeb() {
-  try {
-    return localStorage.getItem(WEB_KEY) !== "off";
-  } catch {
-    return true;
-  }
-}
+const loadWeb = () => getPref(WEB_KEY) !== "off";
 
 async function send(session: number | null, text: string, web: boolean): Promise<number | null> {
   setLive({ session, fresh: session === null, question: text, text: "", tools: [], status: "보내는 중" });
@@ -174,13 +169,17 @@ export default function Chat() {
       setWebBusy(false);
     }
     setWebState(on);
-    try {
-      localStorage.setItem(WEB_KEY, on ? "on" : "off");
-    } catch {}
+    setPref(WEB_KEY, on ? "on" : "off");
   };
   // The app starts with the switch on; tell it what this device chose.
   useEffect(() => {
     api.chatSetWeb(loadWeb()).catch(() => {});
+    // Switched on another device: follow it here too.
+    return onPref((k) => {
+      if (k !== WEB_KEY) return;
+      setWebState(loadWeb());
+      api.chatSetWeb(loadWeb()).catch(() => {});
+    });
   }, []);
   const logRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
