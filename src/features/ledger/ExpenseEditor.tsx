@@ -1,0 +1,110 @@
+import { useRef, useState } from "react";
+import { db, Row } from "../../lib/api";
+import { useAutosave } from "../../lib/hooks";
+import { today } from "../../lib/date";
+import { LooseFiles } from "../../components/Attachments";
+import { confirmDialog, toast, Field, Modal, OptionSelect } from "../../components/ui";
+import { RichText } from "../../components/RichText";
+import { paidDay, useLedgerOptions } from "./ledgerShared";
+
+/** Full editor for one expense. `row` without id = new expense. */
+/**
+ * `create` replaces the plain insert of a new expense (the inbox adds it and
+ * links the notification in one step); when it throws, the editor stays open.
+ */
+export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onClose: () => void; create?: (r: Record<string, unknown>) => Promise<Row> }) {
+  const o = useLedgerOptions();
+  const isNew = !row.id;
+  const [d, setD, flush] = useAutosave<Partial<Row>>(row, async (v) => {
+    if (!isNew) await db.upsert("expenses", { ...v, id: row.id });
+  });
+  const set = (k: string, v: unknown) => setD((x) => ({ ...x, [k]: v }));
+  // A second press while the first add is still saving must not add it again.
+  const saving = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const save = async () => {
+    if (isNew) {
+      if (saving.current) return;
+      saving.current = true;
+      setBusy(true);
+      try {
+        const r = { source: "manual", ...d, amount: Number(d.amount) || 0, purchased_at: d.purchased_at || today() };
+        await (create ? create(r) : db.upsert("expenses", r));
+      } catch (e) {
+        saving.current = false;
+        setBusy(false);
+        toast(String(e), "error");
+        return;
+      }
+    } else flush();
+    onClose();
+  };
+  // An empty withdrawal day follows the purchase day; a chosen one stays as
+  // chosen (even on the purchase day) until "구매 날짜와 같게" empties it.
+  return (
+    <Modal
+      open
+      wide
+      onClose={isNew ? onClose : save}
+      title={isNew ? "지출 추가" : "지출 상세"}
+      footer={
+        <>
+          {!isNew && <button className="btn danger" onClick={async () => (await confirmDialog("이 지출을 삭제할까요?", true)) && (await db.remove("expenses", row.id!), onClose())}>삭제</button>}
+          <span className="spacer" />
+          {isNew && <button className="btn" onClick={onClose}>취소</button>}
+          <button className="btn primary" onClick={save} disabled={busy}>{isNew ? "추가" : "완료"}</button>
+        </>
+      }
+    >
+      <div className="grid2" style={{ gap: "0 14px" }}>
+        <Field label="지출명">
+          <input value={d.name ?? ""} onChange={(e) => set("name", e.target.value)} autoFocus={isNew} />
+        </Field>
+        <Field label="구매 금액 (원)">
+          <input type="number" inputMode="numeric" value={d.amount ?? ""} onChange={(e) => set("amount", e.target.value === "" ? null : Number(e.target.value))} />
+        </Field>
+        <Field label="구매 날짜">
+          <input type="date" value={(d.purchased_at ?? "").slice(0, 10)} onChange={(e) => e.target.value && set("purchased_at", e.target.value)} />
+        </Field>
+        <Field
+          label="출금 날짜"
+          hint={
+            d.paid_at ? (
+              <button type="button" className="link-btn" onClick={(e) => (e.preventDefault(), set("paid_at", null))}>구매 날짜와 같게</button>
+            ) : (
+              "구매 날짜를 따라갑니다"
+            )
+          }
+        >
+          <input type="date" value={paidDay(d)} onChange={(e) => e.target.value && set("paid_at", e.target.value)} />
+        </Field>
+        <Field label="결제 위치">
+          <OptionSelect options={o.loc} value={d.location_id} onChange={(v) => set("location_id", v)} setKey="expense.location" />
+        </Field>
+        <Field label="품목">
+          <OptionSelect options={o.item} value={d.item_id} onChange={(v) => set("item_id", v)} setKey="expense.item" />
+        </Field>
+        <Field label="현재 상태">
+          <OptionSelect options={o.status} value={d.status_id} onChange={(v) => set("status_id", v)} setKey="expense.status" />
+        </Field>
+        <Field label="예상 배송일">
+          <input type="date" value={d.expected_delivery ?? ""} onChange={(e) => set("expected_delivery", e.target.value || null)} />
+        </Field>
+        <Field label="URL">
+          <input type="url" value={d.url ?? ""} placeholder="https://" onChange={(e) => set("url", e.target.value)} />
+        </Field>
+      </div>
+      <Field label="메모">
+        <RichText value={d.memo ?? ""} onChange={(v) => set("memo", v)} placeholder="구매 이유, 옵션, 교환/환불 메모 등 자유롭게" owner={row.id ? { table: "expenses", id: row.id } : undefined} />
+      </Field>
+      {!isNew && <LooseFiles ownerTable="expenses" ownerId={row.id} texts={[d.memo]} />}
+      {d.raw_text && (
+        <details>
+          <summary className="muted small">원본 알림 문구</summary>
+          <pre className="notice" style={{ whiteSpace: "pre-wrap" }}>{d.raw_text}</pre>
+        </details>
+      )}
+      {!isNew && <div className="faint small">변경 사항은 자동 저장됩니다{row.source === "notification" ? " · 알림에서 가져옴" : ""}</div>}
+    </Modal>
+  );
+}

@@ -1,0 +1,170 @@
+import { isAndroid } from "../../lib/platform";
+import { useEffect, useRef, useState } from "react";
+import { useChoice } from "../../lib/uiPrefs";
+import { Link } from "react-router-dom";
+import { api, db, Parsed, Row } from "../../lib/api";
+import { useRows } from "../../lib/hooks";
+import { Empty, Field, Modal, run, Tabs, toast } from "../../components/ui";
+import { won } from "../../lib/date";
+import { ExpenseEditor } from "./ExpenseEditor";
+import { useLedgerOptions } from "./ledgerShared";
+
+function TestModal({ apps, onClose }: { apps: Row[]; onClose: () => void }) {
+  const [pkg, setPkg] = useState(apps[0]?.package ?? "");
+  const [title, setTitle] = useState("");
+  const [text, setText] = useState("");
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="알림 문구로 직접 추가"
+      footer={
+        <>
+          <button className="btn" onClick={onClose}>취소</button>
+          <button className="btn primary" onClick={async () => { await run(async () => { const n = await api.notifIngest([{ package: pkg, title, text, posted_at: Date.now() }]); return n; }, "알림함의 확인 필요에 넣었습니다"); onClose(); }} disabled={!pkg}>추가</button>
+        </>
+      }
+    >
+      <p className="muted small" style={{ marginTop: 0 }}>PC에서 파싱 규칙을 확인하거나, 받은 알림 문구를 붙여넣어 기록할 때 씁니다.</p>
+      <Field label="앱">
+        <select value={pkg} onChange={(e) => setPkg(e.target.value)}>
+          {apps.map((a) => <option key={a.id} value={a.package}>{a.label || a.package}</option>)}
+        </select>
+      </Field>
+      <Field label="알림 제목"><input value={title} onChange={(e) => setTitle(e.target.value)} /></Field>
+      <Field label="알림 내용"><textarea rows={4} value={text} onChange={(e) => setText(e.target.value)} /></Field>
+    </Modal>
+  );
+}
+
+export default function Inbox() {
+  const [tab, setTab] = useChoice("ledger.inbox.tab", ["pending", "parsed", "ignored"] as const, "pending");
+  const [edit, setEdit] = useState<{ row: Partial<Row>; inbox: Row } | null>(null);
+  const [test, setTest] = useState(false);
+  const [access, setAccess] = useState<boolean | null>(null);
+  const o = useLedgerOptions();
+  const apps = useRows("notif_apps", { order: [["label", "asc"]] });
+  const { rows } = useRows("notif_inbox", { filters: [{ col: "status", op: "=", value: tab }], order: [["posted_at", "desc"]], limit: 300 });
+  const appLabel = (p: string) => apps.rows.find((a) => a.package === p)?.label || p;
+  // What each waiting notification reads as, under its app's rule.
+  const [guess, setGuess] = useState<Record<number, Parsed | null>>({});
+  useEffect(() => {
+    if (tab !== "pending" || !rows.length) return;
+    let live = true;
+    api
+      .notifSuggest(rows.map((n) => ({ package: n.package, title: n.title ?? "", text: n.text ?? "", posted_at: n.posted_at })))
+      .then((g) => live && setGuess(Object.fromEntries(rows.map((n, i) => [n.id, g[i] ?? null]))))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [tab, rows]);
+
+  useEffect(() => {
+    if (isAndroid) api.native<{ granted: boolean }>("notificationAccess").then((r) => setAccess(r.granted)).catch(() => setAccess(null));
+  }, [isAndroid]);
+
+  // Opens the same editor as "+ 지출 추가", filled with what was read; nothing
+  // is saved until the user presses 추가 there.
+  // Only the last press opens the editor: a slower check for an earlier
+  // notification must not open (and link) the wrong one.
+  const lastPress = useRef(0);
+  const convert = async (n: Row) => {
+    const press = ++lastPress.current;
+    // The list can be behind a sync: another device may have registered it.
+    const fresh = await db.get("notif_inbox", n.id);
+    if (press !== lastPress.current) return;
+    if (fresh?.status !== "pending") return toast(fresh ? "이미 처리된 알림입니다" : "알림함에서 지워진 알림입니다", "error");
+    const app = apps.rows.find((a) => a.package === n.package);
+    const g = guess[n.id];
+    const d = new Date(n.posted_at);
+    const p = (x: number) => String(x).padStart(2, "0");
+    const day = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+    setEdit({
+      inbox: n,
+      row: {
+        name: g?.name ?? n.title,
+        amount: g?.amount ?? null,
+        purchased_at: g?.purchased_at ?? day,
+        location_id: app?.location_id ?? null,
+        status_id: o.status[0]?.id ?? null,
+        raw_text: `${n.title}\n${n.text}`,
+        source: "notification",
+      },
+    });
+  };
+
+  return (
+    <div>
+      <div className="notice" style={{ marginBottom: 14 }}>
+        {isAndroid ? (
+          <>
+            <Link to="/settings#notif">설정 › 알림 가계부</Link>에서 고른 앱의 알림이 <b>확인 필요</b>에 쌓입니다. <b>지출로 등록</b>을 누르면 알림에서 읽은 지출명·금액·날짜가 채워진 지출 추가 창이 열리고, 값을 확인·수정한 뒤 추가해야 기록됩니다.
+          </>
+        ) : (
+          <>휴대폰(Android 앱)이 결제 알림에서 읽은 내용이 동기화되어 보입니다. 알림을 읽을 앱은 휴대폰의 설정 › 알림 가계부에서 고릅니다.</>
+        )}
+        {isAndroid && access === false && (
+          <div className="row" style={{ marginTop: 8 }}>
+            <b style={{ color: "var(--danger)" }}>알림 접근 권한이 꺼져 있습니다.</b>
+            <button className="btn sm" onClick={() => api.native("openNotificationSettings")}>권한 설정 열기</button>
+          </div>
+        )}
+      </div>
+      <div className="row" style={{ marginBottom: 8 }}>
+        <Tabs value={tab} onChange={setTab} items={[["pending", "확인 필요"], ["parsed", "등록함"], ["ignored", "무시함"]]} />
+        <span className="spacer" />
+        {isAndroid && <button className="btn" onClick={() => run(async () => { const n = await api.notifSync(); return n; }, "알림을 가져왔습니다")}>지금 가져오기</button>}
+        {isAndroid && <button className="btn" onClick={() => setTest(true)} disabled={!apps.rows.length}>문구로 추가</button>}
+      </div>
+      {rows.length === 0 ? (
+        <Empty>{apps.rows.length ? "알림이 없습니다" : isAndroid ? "먼저 설정 › 알림 가계부에서 앱을 고르세요" : "휴대폰에서 알림을 읽을 앱을 고르면 여기에 보입니다"}</Empty>
+      ) : (
+        <div className="list">
+          {rows.map((n) => (
+            <div key={n.id} className="list-row">
+              <div className="grow">
+                <div className="row nowrap"><span className="badge">{appLabel(n.package)}</span><b className="ellipsis">{n.title}</b></div>
+                <div className="small muted" style={{ whiteSpace: "pre-wrap" }}>{n.text}</div>
+                <div className="faint small">{new Date(n.posted_at).toLocaleString("ko-KR")}</div>
+                {tab === "pending" && n.id in guess && (
+                  <div className="inbox-guess">
+                    {guess[n.id] ? (
+                      <>
+                        <span className="muted">읽은 값 </span>
+                        <b>{won(guess[n.id]!.amount)}</b> · {guess[n.id]!.name} · {guess[n.id]!.purchased_at.slice(5).replace("-", "/")}
+                        {guess[n.id]!.cancel && <b style={{ color: "var(--danger)" }}> · 취소·환불 알림일 수 있어요</b>}
+                      </>
+                    ) : (
+                      <span className="faint">금액을 읽지 못했습니다. 등록할 때 직접 입력하세요</span>
+                    )}
+                  </div>
+                )}
+              </div>
+              {tab === "pending" && (
+                <>
+                  <button className="btn sm primary" onClick={() => convert(n)}>지출로 등록</button>
+                  <button className="btn sm" onClick={() => db.upsert("notif_inbox", { id: n.id, status: "ignored" })}>무시</button>
+                </>
+              )}
+              {tab === "parsed" && n.expense_id && <button className="btn sm" onClick={async () => { const e = await db.get("expenses", n.expense_id); if (e) setEdit({ row: e, inbox: n }); }}>지출 보기</button>}
+              {tab === "ignored" && <button className="btn sm" onClick={() => db.upsert("notif_inbox", { id: n.id, status: "pending" })}>되돌리기</button>}
+            </div>
+          ))}
+        </div>
+      )}
+      {edit && (
+        <ExpenseEditor
+          // A new editor per notification, so a draft never carries over to another.
+          key={`${edit.inbox.id}-${edit.row.id ?? "new"}`}
+          row={edit.row}
+          // Only an expense the user actually added moves the notification to
+          // 등록함; the backend refuses one that is already registered.
+          create={edit.row.id ? undefined : (r) => api.notifRegister(edit.inbox.id, r)}
+          onClose={() => setEdit(null)}
+        />
+      )}
+      {test && <TestModal apps={apps.rows} onClose={() => setTest(false)} />}
+    </div>
+  );
+}

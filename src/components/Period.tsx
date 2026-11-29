@@ -2,6 +2,8 @@ import { ReactNode, useState } from "react";
 import { monthGrid, parseYmd, periodLabel, periodRange, shiftPeriod, today, ViewMode, VIEW_LABEL, weekHead, WEEKDAYS } from "../lib/date";
 import { useWeekStart } from "../lib/weekStart";
 import { usePref } from "../lib/uiPrefs";
+import { readStore, writeStore } from "../lib/storage";
+import { Seg } from "./ui";
 
 /**
  * Day / week / month view state for a page. The chosen mode is remembered per
@@ -10,27 +12,13 @@ import { usePref } from "../lib/uiPrefs";
  */
 export function usePeriod(key: string, def: ViewMode = "day") {
   useWeekStart();
-  const read = (s: Storage, k: string) => {
-    try {
-      return s.getItem(k);
-    } catch {
-      return null;
-    }
-  };
-  const write = (s: Storage, k: string, v: string) => {
-    try {
-      s.setItem(k, v);
-    } catch {
-      /* storage unavailable: keep it in memory only */
-    }
-  };
   const [saved, saveMode] = usePref(`view-${key}`);
   const mode: ViewMode = saved === "day" || saved === "week" || saved === "month" ? saved : def;
-  const [anchor, setAnchorS] = useState(() => read(sessionStorage, `anchor-${key}`) || today());
+  const [anchor, setAnchorS] = useState(() => readStore("session", `anchor-${key}`) || today());
   const setMode = (m: ViewMode) => saveMode(m);
   const setAnchor = (a: string) => {
     setAnchorS(a);
-    write(sessionStorage, `anchor-${key}`, a);
+    writeStore("session", `anchor-${key}`, a);
   };
   /** Open one day in day view (from a week/month cell). */
   const openDay = (d: string) => {
@@ -44,13 +32,7 @@ export type Period = ReturnType<typeof usePeriod>;
 export function PeriodNav({ p, extra }: { p: Period; extra?: ReactNode }) {
   return (
     <div className="period-nav">
-      <div className="seg">
-        {(["day", "week", "month"] as ViewMode[]).map((m) => (
-          <button key={m} className={p.mode === m ? "on" : ""} onClick={() => p.setMode(m)}>
-            {VIEW_LABEL[m]}
-          </button>
-        ))}
-      </div>
+      <Seg value={p.mode} items={(["day", "week", "month"] as ViewMode[]).map((m) => [m, VIEW_LABEL[m]] as const)} onChange={p.setMode} />
       <div className="row nowrap period-move">
         <button className="icon-btn" onClick={() => p.setAnchor(shiftPeriod(p.mode, p.anchor, -1))} aria-label="이전">‹</button>
         <b className="period-label">{periodLabel(p.mode, p.anchor)}</b>

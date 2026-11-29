@@ -1,0 +1,87 @@
+import { useState } from "react";
+import { richPlain } from "../../lib/rich";
+import { db, Row } from "../../lib/api";
+import { fmtDate } from "../../lib/date";
+import { Empty, Modal } from "../../components/ui";
+import { RichText } from "../../components/RichText";
+import { PresetIcon } from "../../components/EmojiPicker";
+
+export type Day = { planned: number[]; logs: Row[] };
+
+/** Checks (or unchecks) a check item on a day. Used by the day dialog and the home widget. */
+export async function toggleCheck(date: string, presetId: number, logs: Row[]) {
+  const ex = logs.filter((l) => l.preset_id === presetId);
+  if (ex.length) await db.remove("daily_logs", ex[0].id);
+  else await db.upsert("daily_logs", { date, preset_id: presetId, done: 1 });
+}
+
+/** One day's record: check items, memo items and free memos. Also opened from the home widget. */
+export function DayModal({ date, day, presets, onClose }: { date: string; day: Day; presets: Row[]; onClose: () => void }) {
+  const [memoFor, setMemoFor] = useState<number | null | undefined>(undefined);
+  const [note, setNote] = useState("");
+  const logsOf = (pid: number) => day.logs.filter((l) => l.preset_id === pid);
+
+  const toggle = async (p: Row) => {
+    if (p.kind === "memo") {
+      setMemoFor(p.id);
+      setNote("");
+      return;
+    }
+    await toggleCheck(date, p.id, day.logs);
+  };
+  const saveNote = async () => {
+    if (!note.trim()) return;
+    await db.upsert("daily_logs", { date, preset_id: memoFor ?? null, done: 1, note: note.trim() });
+    setMemoFor(undefined);
+    setNote("");
+  };
+
+  return (
+    <Modal open onClose={onClose} title={`${fmtDate(date)} 기록`} footer={<button className="btn primary" onClick={onClose}>완료</button>}>
+      <p className="muted small" style={{ marginTop: 0 }}>눌러서 오늘 한 일로 기록합니다. 점선 항목은 이 날 하기로 정해 둔 일입니다.</p>
+      <div className="preset-pick">
+        {presets.map((p) => {
+          const done = logsOf(p.id).length > 0;
+          const planned = day.planned.includes(p.id);
+          return (
+            <button key={p.id} className={`preset-btn ${done ? "done" : planned ? "planned" : ""}`} style={{ ["--c" as any]: p.color || "var(--accent)" }} onClick={() => toggle(p)}>
+              <PresetIcon emoji={p.emoji} color={p.color} />
+              {p.label}
+              {p.kind === "memo" && " ✎"}
+              {done && p.kind !== "memo" && " ✓"}
+            </button>
+          );
+        })}
+        <button className="preset-btn" onClick={() => { setMemoFor(null); setNote(""); }}>+ 자유 메모</button>
+      </div>
+      {memoFor !== undefined && (
+        <div className="section" style={{ marginTop: 14 }}>
+          <div className="field-label">{memoFor ? presets.find((p) => p.id === memoFor)?.label : "자유 메모"}</div>
+          <RichText value={note} onChange={setNote} autoFocus placeholder="무엇을 했는지 짧게" owner={undefined} />
+          <div className="row" style={{ marginTop: 6 }}>
+            <button className="btn primary sm" onClick={saveNote}>추가</button>
+            <button className="btn sm" onClick={() => setMemoFor(undefined)}>취소</button>
+          </div>
+        </div>
+      )}
+      <div className="section">
+        <div className="section-title">이 날의 기록</div>
+        {day.logs.length === 0 && <Empty>아직 기록이 없습니다</Empty>}
+        {day.logs.map((l) => {
+          const p = presets.find((x) => x.id === l.preset_id);
+          return (
+            <div key={l.id} className="list-row">
+              <PresetIcon emoji={p?.emoji} color={p?.color || "#9b9b9b"} />
+              <div className="grow">
+                <b>{p?.label ?? "메모"}</b>
+                {l.note && <div className="small" style={{ whiteSpace: "pre-wrap" }}>{richPlain(l.note)}</div>}
+              </div>
+              <span className="meta">{new Date(l.created_at).toTimeString().slice(0, 5)}</span>
+              <button className="icon-btn" onClick={() => db.remove("daily_logs", l.id)} aria-label="삭제">✕</button>
+            </div>
+          );
+        })}
+      </div>
+    </Modal>
+  );
+}

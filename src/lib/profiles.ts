@@ -1,3 +1,4 @@
+import { writeStore } from "./storage";
 import { api, ProfileInfo } from "./api";
 import { flushAllSaves } from "./hooks";
 import { flushPrefs, nextProfile } from "./uiPrefs";
@@ -28,11 +29,7 @@ export async function addProfile() {
   await flushAllSaves();
   await flushPrefs();
   nextProfile(await api.profileAdd());
-  try {
-    sessionStorage.setItem(LOGIN_NEW_PROFILE, "1");
-  } catch {
-    /* the login button is right there anyway */
-  }
+  writeStore("session", LOGIN_NEW_PROFILE, "1"); // SyncSection starts the login
   location.hash = "#/settings#sync";
   location.reload();
 }

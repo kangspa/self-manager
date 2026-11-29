@@ -1,0 +1,101 @@
+import { useEffect } from "react";
+import { Row } from "../../lib/api";
+import { useRows } from "../../lib/hooks";
+import { daysBetween, fmtDate, monthGrid, overlaps } from "../../lib/date";
+import { Empty } from "../../components/ui";
+import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
+import { addAiNote, addItem, AddMenu, AiNote, KIND, kindOf, WorkItem } from "./WorkItem";
+import { Capped, newest, NEWEST, LIMIT, uniq, useNotes, usePhases } from "./workData";
+
+/**
+ * `focus`: an item a link asked for on a day (shown on that day even past the
+ * list's cap). Leaving that day or the day view ends the request (`onLeave`):
+ * coming back later never opens it again.
+ */
+export function ByDate({ projects, focus, onLeave }: { projects: Row[]; focus: { id: number; date: string } | null; onLeave: () => void }) {
+  const p = usePeriod("work", "day");
+  const [from, to] = p.mode === "month" ? [monthGrid(p.anchor)[0], monthGrid(p.anchor)[41]] : p.range;
+  // Rows of this period only: starting in it, or starting earlier and still running.
+  const starting = useRows("work_logs", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: NEWEST, limit: LIMIT }).rows;
+  const running = useRows("work_logs", { filters: [{ col: "date", op: "<", value: from }, { col: "end_date", op: ">=", value: from }], order: NEWEST, limit: LIMIT }).rows;
+  // One cap for the whole period: the newest SHOW rows of both queries together.
+  const { rows: capItems, capped } = newest(uniq(starting, running));
+  const wanted = focus && p.mode === "day" && p.anchor === focus.date ? focus.id : null;
+  useEffect(() => {
+    if (focus && !wanted) onLeave();
+  }, [focus, wanted]);
+  const target = useRows("work_logs", { filters: [{ col: "id", op: "=", value: wanted ?? -1 }], limit: 1 }).rows;
+  const items = wanted ? uniq(capItems, target.filter((t) => t.id === wanted)) : capItems;
+  const dated = useRows("meetings", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"], ["id", "asc"]], limit: 5000 }).rows;
+  const notes = useNotes(items, dated);
+  const allPhases = usePhases();
+  const projOf = (i: Row) => projects.find((x) => x.id === i.project_id);
+  // Phases are periods: listed once for the range rather than on every day.
+  const phasesNow = items.filter((i) => kindOf(i) === "phase");
+  const work = items.filter((i) => kindOf(i) !== "phase");
+  const onDay = (d: string) => work.filter((i) => overlaps(i.date, i.end_date, d, d));
+  const notesOn = (d: string) => notes.filter((n) => n.date === d);
+  const chip = (i: Row) => (
+    <div key={i.id} className="cal-ev click" style={{ ["--c" as any]: projOf(i)?.color || undefined, whiteSpace: "normal" }} onClick={() => p.openDay(i.date < from ? from : i.date)}>
+      {KIND[kindOf(i)].icon} {i.title || "제목 없음"}{projOf(i) ? <span className="faint"> · {projOf(i)!.name}</span> : null}
+    </div>
+  );
+  const day = p.anchor;
+  const shownIds = new Set(onDay(day).map((i) => i.id));
+  const looseNotes = notesOn(day).filter((n) => !(n.work_log_id && shownIds.has(n.work_log_id)));
+
+  return (
+    <div>
+      <PeriodNav
+        p={p}
+        extra={p.mode === "day" && <AddMenu kinds={["log", "schedule", "ai"]} onPick={async (k) => (k === "ai" ? addAiNote({ date: day }) : addItem(k, { date: day }))} />}
+      />
+      <Capped on={capped} />
+      {phasesNow.length > 0 && (
+        <div className="phase-strip">
+          {phasesNow.map((ph) => (
+            <span key={ph.id} className="chip" style={{ ["--c" as any]: projOf(ph)?.color || "#9b9b9b" }} title={`${fmtDate(ph.date)} ~ ${fmtDate(ph.end_date)}`}>
+              📂 {projOf(ph)?.name ? `${projOf(ph)!.name} › ` : ""}{ph.title || "단계"}{ph.status ? ` · ${ph.status}` : ""}
+            </span>
+          ))}
+        </div>
+      )}
+      {p.mode === "day" && (
+        <>
+          {onDay(day).length === 0 && looseNotes.length === 0 && <Empty>이 날의 업무가 없습니다. ‘+ 추가’로 기록이나 일정을 만들어 보세요</Empty>}
+          {onDay(day).map((i) => <WorkItem key={i.id} item={i} projects={projects} phases={allPhases} notes={notes} showProject focus={i.id === wanted} />)}
+          {looseNotes.map((m) => <AiNote key={m.id} m={m} />)}
+        </>
+      )}
+      {p.mode === "week" && (
+        <WeekColumns
+          days={daysBetween(from, to)}
+          onPick={p.openDay}
+          render={(d) => (
+            <>
+              {onDay(d).map(chip)}
+              {notesOn(d).map((n) => <div key={`m${n.id}`} className="cal-ev click" onClick={() => p.openDay(d)}>🎙️ {n.title || "AI 노트"}</div>)}
+            </>
+          )}
+        />
+      )}
+      {p.mode === "month" && (
+        <MonthGrid
+          anchor={p.anchor}
+          onPick={p.openDay}
+          render={(d) => {
+            const list = onDay(d);
+            const n = notesOn(d).length;
+            return (
+              <>
+                {list.slice(0, 3).map((i) => <div key={i.id} className="cal-ev" style={{ ["--c" as any]: projOf(i)?.color || undefined }}>{KIND[kindOf(i)].icon} {i.title || "제목 없음"}</div>)}
+                {list.length > 3 && <span className="cal-more">+{list.length - 3}</span>}
+                {n > 0 && <span className="cal-more">🎙️ {n}</span>}
+              </>
+            );
+          }}
+        />
+      )}
+    </div>
+  );
+}

@@ -1,3 +1,4 @@
+import { isAndroid } from "../lib/platform";
 import { useState } from "react";
 
 const GROUPS: [string, string][] = [
@@ -29,7 +30,7 @@ export function EmojiPicker({ value, onChange }: { value: string | null; onChang
         <input
           className="grow"
           value={typed}
-          placeholder={navigator.userAgent.includes("Android") ? "다른 이모지 붙여넣기 (키보드의 이모지)" : "다른 이모지 붙여넣기 (Win+. 으로 입력)"}
+          placeholder={isAndroid ? "다른 이모지 붙여넣기 (키보드의 이모지)" : "다른 이모지 붙여넣기 (Win+. 으로 입력)"}
           onChange={(e) => {
             setTyped(e.target.value);
             // Keep one emoji (a grapheme, so flags and skin tones stay whole).

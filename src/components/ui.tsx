@@ -1,4 +1,4 @@
-import { lazy, ReactNode, Suspense, useEffect, useRef, useState } from "react";
+import { CSSProperties, lazy, ReactNode, Suspense, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { OptionItem } from "../lib/hooks";
 
@@ -120,6 +120,29 @@ export function Tabs<T extends string>({ value, onChange, items }: { value: T; o
   );
 }
 
+/**
+ * A row of joined toggle buttons where exactly one is on (e.g. 주 | 월).
+ * Used by: components/Period, features/daily/Daily, features/goals/Goals,
+ * features/ledger (Dashboard, Expenses), features/home/widgets (settings).
+ */
+export function Seg<T extends string | number>({ value, items, onChange, title, style, buttonType }: {
+  value: T;
+  items: readonly (readonly [T, ReactNode])[];
+  onChange: (v: T) => void;
+  title?: string;
+  style?: CSSProperties;
+  /** "button" inside forms/dialogs, so a press never submits anything. */
+  buttonType?: "button";
+}) {
+  return (
+    <div className="seg" title={title} style={style}>
+      {items.map(([k, label]) => (
+        <button key={String(k)} type={buttonType} className={value === k ? "on" : ""} onClick={() => onChange(k)}>{label}</button>
+      ))}
+    </div>
+  );
+}
+
 export function Field({ label, children, hint }: { label: string; children: ReactNode; hint?: ReactNode }) {
   return (
     <label className="field">
@@ -143,7 +166,7 @@ export function Chip({ label, color, faded, onClick, icon }: { label: string; co
   );
 }
 
-const OptionManager = lazy(() => import("../pages/settings/OptionsSection").then((m) => ({ default: m.OptionManager })));
+const OptionManager = lazy(() => import("../features/settings/OptionsSection").then((m) => ({ default: m.OptionManager })));
 const MANAGE = "__manage";
 
 /**

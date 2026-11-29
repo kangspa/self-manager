@@ -1,4 +1,6 @@
 import { invoke as coreInvoke, InvokeArgs, InvokeOptions } from "@tauri-apps/api/core";
+import { writeStore } from "./storage";
+import { isAndroid } from "./platform";
 
 // The profile this screen shows, learned once when the screen loads and sent
 // with every call; the backend requires it and refuses calls of a screen whose
@@ -18,11 +20,7 @@ async function invoke<T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions
     if (String(e).includes(SCREEN_STALE)) {
       // Which profile comes next is unknown here: the reloaded screen starts on
       // default screen preferences, never on this profile's (see uiPrefs).
-      try {
-        localStorage.setItem("ui.profile", "?");
-      } catch {
-        /* the reload still learns the profile */
-      }
+      writeStore("local", "ui.profile", "?");
       location.reload();
     }
     throw e;
@@ -58,7 +56,6 @@ export function onChange(fn: (table: string) => void) {
 
 // Android's WebView cannot carry binary IPC bodies (Tauri falls back to
 // postMessage), so binary chunks travel as base64 there.
-const isAndroid = navigator.userAgent.includes("Android");
 function toB64(bytes: Uint8Array) {
   let s = "";
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));

@@ -76,12 +76,21 @@ export function useStats(table: Table, query: Query, sum: string, span: string) 
 
 export type OptionItem = Row & { set_key: string; label: string; color: string | null; sort: number; archived: number };
 
-export function useOptions(setKey: string) {
-  const { rows } = useRows<OptionItem>("option_items", {
+/**
+ * One user-editable option set (설정 › 선택값: payment places, goal categories, ...),
+ * with `ready` once it loaded (a filter waits for it, so it never briefly shows everything).
+ */
+export function useOptionSet(setKey: string) {
+  const { rows, loading } = useRows<OptionItem>("option_items", {
     filters: [{ col: "set_key", op: "=", value: setKey }],
     order: [["sort", "asc"], ["id", "asc"]],
   });
-  return rows;
+  return { rows, ready: !loading };
+}
+
+/** The options of one set (see useOptionSet). */
+export function useOptions(setKey: string) {
+  return useOptionSet(setKey).rows;
 }
 
 // Every mounted autosave, so pending edits can be written before the data

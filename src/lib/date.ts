@@ -1,3 +1,5 @@
+import { readStore, writeStore } from "./storage";
+
 const pad = (n: number) => String(n).padStart(2, "0");
 
 export const ymd = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -30,13 +32,7 @@ export type WeekStart = 0 | 1;
 const WEEK_START_KEY = "sm-week-start";
 // Cached per device so the first screen already uses it; the synced value in
 // app_settings (week_start) overrides it once loaded.
-let weekStart: WeekStart = (() => {
-  try {
-    return localStorage.getItem(WEEK_START_KEY) === "1" ? 1 : 0;
-  } catch {
-    return 0;
-  }
-})();
+let weekStart: WeekStart = readStore("local", WEEK_START_KEY) === "1" ? 1 : 0;
 const weekStartListeners = new Set<() => void>();
 export const getWeekStart = () => weekStart;
 /** Calls `fn` whenever the week start changes; returns the unsubscribe. */
@@ -50,11 +46,7 @@ export function setWeekStart(v: WeekStart) {
   if (v === weekStart) return;
   weekStart = v;
   weekStartListeners.forEach((fn) => fn());
-  try {
-    localStorage.setItem(WEEK_START_KEY, String(v));
-  } catch {
-    /* view still follows the in-memory value */
-  }
+  writeStore("local", WEEK_START_KEY, String(v));
 }
 
 /** The week containing `s`, starting on the chosen day (or `start`). */
@@ -156,6 +148,12 @@ export function monthGrid(anchor: string) {
 export const overlaps = (s: string, e: string | null | undefined, a: string, b: string) => s.slice(0, 10) <= b && (e || s).slice(0, 10) >= a;
 
 /** Days from today to `s` (negative = past). */
+/** Whole days from `a` to `b` ('YYYY-MM-DD'; negative when b is earlier). */
+export const dayDiff = (a: string, b: string) => Math.round((parseYmd(b).getTime() - parseYmd(a).getTime()) / 86400000);
+
+/** 'YYYY-MM-DD...' -> 'MM/DD' (short dates in lists; "" for none). */
+export const mmdd = (s?: string | null) => (s ?? "").slice(5, 10).replace("-", "/");
+
 export function daysUntil(s: string) {
   return Math.round((parseYmd(s).getTime() - parseYmd(today()).getTime()) / 86400000);
 }

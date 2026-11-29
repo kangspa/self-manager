@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { currentProfile, db, onChange } from "./api";
+import { readStore, storeKeys, writeStore } from "./storage";
 
 /**
  * Screen preferences (theme, list sort, day/week/month view, ...). Each one is
@@ -23,20 +24,9 @@ const MIGRATED = "ui.migrated";
 /** `key` "*" = every preference (the profile became known). */
 const listeners = new Set<(key: string) => void>();
 
-function raw(k: string): string | null {
-  try {
-    return localStorage.getItem(k);
-  } catch {
-    return null;
-  }
-}
-function setRaw(k: string, v: string) {
-  try {
-    localStorage.setItem(k, v);
-  } catch {
-    /* storage unavailable: this run only */
-  }
-}
+// This device's copy (localStorage); see lib/storage.
+const raw = (k: string) => readStore("local", k);
+const setRaw = (k: string, v: string) => writeStore("local", k, v);
 
 // The profile the last screen showed, or the one a switch is about to open,
 // until this screen's own is confirmed. Never empty once any profile was seen.
@@ -79,14 +69,7 @@ function markUnsent(key: string, on: boolean) {
 function claimOlderCopies() {
   if (raw(MIGRATED)) return;
   const older = ["ui.theme", "ledger.basis", "ledger.order", "goal-ptype", "work-view", "memo.full", "chat.web"];
-  try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (k?.startsWith("view-")) older.push(k);
-    }
-  } catch {
-    /* nothing to claim */
-  }
+  for (const k of storeKeys("local")) if (k.startsWith("view-")) older.push(k);
   for (const k of older) {
     const v = raw(k);
     if (v !== null && raw(nsKey(k)) === null) setRaw(nsKey(k), v);

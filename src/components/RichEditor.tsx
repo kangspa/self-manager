@@ -30,7 +30,7 @@ type Props = {
 };
 
 // The AI note block shows the note itself (recording, minutes, transcript).
-const AiNote = lazy(() => import("../pages/work/AiNote").then((m) => ({ default: m.AiNoteById })));
+const AiNote = lazy(() => import("../features/work/AiNote").then((m) => ({ default: m.AiNoteById })));
 const AiNoteBlock = createReactBlockSpec(
   { type: "aiNote", propSchema: { meetingId: { default: 0 } }, content: "none" },
   {
