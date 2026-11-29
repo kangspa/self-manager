@@ -170,9 +170,16 @@ export function useOptions(setKey: string) {
 // underneath goes away (a profile switch).
 const flushers = new Set<() => Promise<unknown> | void>();
 
-/** Writes every pending autosave now and waits until they are stored. */
+/**
+ * Writes every pending autosave now and waits until they are stored, and
+ * waits for the settings saves still queued (useSettingRow): after a profile
+ * switch they would be refused, and the last choice lost.
+ * Used by: lib/profiles (before switching or adding a profile).
+ */
 export async function flushAllSaves() {
   await Promise.all([...flushers].map((f) => Promise.resolve(f()).catch(() => undefined)));
+  // Each key's entry is the last save of its queue, so it finishes after the earlier ones.
+  await Promise.allSettled([...settingSaves.values()]);
 }
 
 // A plain object of fields (a row being edited), as opposed to text or a list.
