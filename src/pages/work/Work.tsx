@@ -179,8 +179,12 @@ function usePhases() {
   return useRows("work_logs", { filters: [{ col: "kind", op: "=", value: "phase" }], order: ORDER, limit: 5000 }).rows;
 }
 
-/** `focus`: an item a link asked for on a day (shown on that day even past the list's cap). */
-function ByDate({ projects, focus }: { projects: Row[]; focus: { id: number; date: string } | null }) {
+/**
+ * `focus`: an item a link asked for on a day (shown on that day even past the
+ * list's cap). Leaving that day or the day view ends the request (`onLeave`):
+ * coming back later never opens it again.
+ */
+function ByDate({ projects, focus, onLeave }: { projects: Row[]; focus: { id: number; date: string } | null; onLeave: () => void }) {
   const p = usePeriod("work", "day");
   const [from, to] = p.mode === "month" ? [monthGrid(p.anchor)[0], monthGrid(p.anchor)[41]] : p.range;
   // Rows of this period only: starting in it, or starting earlier and still running.
@@ -189,6 +193,9 @@ function ByDate({ projects, focus }: { projects: Row[]; focus: { id: number; dat
   // One cap for the whole period: the newest SHOW rows of both queries together.
   const { rows: capItems, capped } = newest(uniq(starting, running));
   const wanted = focus && p.mode === "day" && p.anchor === focus.date ? focus.id : null;
+  useEffect(() => {
+    if (focus && !wanted) onLeave();
+  }, [focus, wanted]);
   const target = useRows("work_logs", { filters: [{ col: "id", op: "=", value: wanted ?? -1 }], limit: 1 }).rows;
   const items = wanted ? uniq(capItems, target.filter((t) => t.id === wanted)) : capItems;
   const dated = useRows("meetings", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"], ["id", "asc"]], limit: 5000 }).rows;
@@ -297,6 +304,10 @@ export default function Work() {
   const go = useNavigate();
   const [jump, setJump] = useState(0);
   const [focus, setFocus] = useState<{ id: number; date: string } | null>(null);
+  // A search replaces the date view: the link's request ends there too.
+  useEffect(() => {
+    if (search) setFocus(null);
+  }, [search]);
   useEffect(() => {
     const qs = new URLSearchParams(loc.search);
     const d = qs.get("date");
@@ -324,7 +335,7 @@ export default function Work() {
     <div>
       <PageHeader title="업무 관리" icon="💼" actions={<SearchBox value={q} onChange={setQ} placeholder="업무·AI 노트 검색" />} />
       <Tabs<View> value={view} onChange={change} items={[["project", "프로젝트별"], ["date", "날짜별"]]} />
-      {search ? <SearchResults q={search} projects={projects.rows} /> : view === "project" ? <ByProject projects={projects.rows} /> : <ByDate key={jump} projects={projects.rows} focus={focus} />}
+      {search ? <SearchResults q={search} projects={projects.rows} /> : view === "project" ? <ByProject projects={projects.rows} /> : <ByDate key={jump} projects={projects.rows} focus={focus} onLeave={() => setFocus(null)} />}
     </div>
   );
 }
