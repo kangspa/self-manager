@@ -49,6 +49,16 @@ pub struct GoogleConfig {
     pub session: u64,
 }
 
+impl GoogleConfig {
+    /// A usable login: authorized, and (on desktop) with a refresh token.
+    /// Android asks the system's Google authorization for tokens when needed,
+    /// so it keeps no refresh token.
+    /// Used by: sync.rs (`logged_in`), profiles.rs (profile list).
+    pub fn logged_in(&self) -> bool {
+        self.authorized && (self.refresh_token.is_some() || cfg!(mobile))
+    }
+}
+
 /// On-device summary model (GGUF file name in models/llm). Empty = none chosen.
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]

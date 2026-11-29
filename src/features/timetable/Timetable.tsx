@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import { db, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
-import { daysBetween, fmtDate, monthGrid, parseYmd, today, WEEKDAYS } from "../../lib/date";
+import { daysBetween, fmtDate, monthSpan, parseYmd, today, WEEKDAYS } from "../../lib/date";
 import { MonthGrid, PeriodNav, usePeriod } from "../../components/Period";
 import { confirmDialog, Empty, Field, Modal, PageHeader, toast } from "../../components/ui";
-import { bookingAt, rangeText, runsOf, Slot, slotsOf, toHm, toMin, TtConfig, unitLabel, UNITS, useTimetableConfig } from "./slots";
+import { bookingAt, endFromInput, endToInput, overlapsSlot, rangeText, runsOf, Slot, slotsOf, toHm, toMin, TtConfig, unitLabel, UNITS, useTimetableConfig } from "./slots";
 
 /**
  * 타임테이블 page (route /timetable): book fixed time slots per day (e.g.
@@ -31,8 +31,7 @@ export default function Timetable() {
   const [setup, setSetup] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);
   // Month view: the whole 6-week grid (42 days), so the edge days get counts too.
-  const grid = monthGrid(p.anchor);
-  const [from, to] = p.mode === "month" ? [grid[0], grid[41]] : p.range;
+  const [from, to] = p.mode === "month" ? monthSpan(p.anchor) : p.range;
   const { rows } = useRows("bookings", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"], ["start_time", "asc"]], limit: 5000 });
   // useMemo = recompute only when the listed values change (config is a new object each render).
   const slots = useMemo(() => slotsOf(config), [config.unit, config.start, config.end]);
@@ -228,8 +227,8 @@ function SetupModal({ config, onSave, onClose }: { config: TtConfig; onSave: (c:
   const [unit, setUnit] = useState(config.unit);
   const [start, setStart] = useState(config.start);
   // A time input can't hold 24:00: midnight is shown (and picked) as 00:00.
-  const [end, setEnd] = useState(config.end === "24:00" ? "00:00" : config.end);
-  const endN = end === "00:00" ? "24:00" : end;
+  const [end, setEnd] = useState(endToInput(config.end));
+  const endN = endFromInput(end);
   const ok = !!start && !!end && toMin(start) < toMin(endN);
   const count = ok ? slotsOf({ unit, start, end: endN }).length : 0;
   // Keep a saved unit that is not in UNITS (e.g. set on another version) selectable.
@@ -272,9 +271,12 @@ function SetupModal({ config, onSave, onClose }: { config: TtConfig; onSave: (c:
  * Overlap with another booking of that day (the list is read fresh, so other devices' bookings count).
  * Returns the first clashing booking, or undefined. `except` = the booking being edited.
  */
+/** The message when a save would overlap booking `hit`. */
+const bookedMsg = (hit: Row) => `${hit.start_time}~${endLabel(hit.end_time)}에 이미 예약이 있습니다`;
+
 async function clash(date: string, ranges: Slot[], except?: number) {
   const others = (await db.list("bookings", { filters: [{ col: "date", op: "=", value: date }], limit: 1000 })).filter((b) => b.id !== except);
-  return others.find((b) => ranges.some((r) => toMin(b.start_time) < r.end && toMin(b.end_time) > r.start));
+  return others.find((b) => ranges.some((r) => overlapsSlot(b, r)));
 }
 
 /**
@@ -289,21 +291,21 @@ function BookingModal({ draft, onClose }: { draft: Draft; onClose: () => void })
   const [date, setDate] = useState<string>(row?.date ?? (draft.kind === "new" ? draft.date : today()));
   const [start, setStart] = useState<string>(row?.start_time ?? "");
   // Same midnight rule as SetupModal: the time input shows "24:00" as "00:00".
-  const [end, setEnd] = useState<string>(row?.end_time === "24:00" ? "00:00" : row?.end_time ?? "");
+  const [end, setEnd] = useState<string>(endToInput(row?.end_time ?? ""));
   const [busy, setBusy] = useState(false);
-  const endN = end === "00:00" ? "24:00" : end;
+  const endN = endFromInput(end);
 
   const save = async () => {
     setBusy(true);
     try {
       if (draft.kind === "new") {
         const hit = await clash(draft.date, draft.runs);
-        if (hit) return toast(`${hit.start_time}~${endLabel(hit.end_time)}에 이미 예약이 있습니다`, "error");
+        if (hit) return toast(bookedMsg(hit), "error");
         await db.bulk(draft.runs.map((r) => ({ table: "bookings" as const, row: { date: draft.date, start_time: toHm(r.start), end_time: toHm(r.end), memo } })));
       } else {
         if (!date || !start || !end || toMin(start) >= toMin(endN)) return toast("종료 시각은 시작 시각보다 늦어야 합니다", "error");
         const hit = await clash(date, [{ start: toMin(start), end: toMin(endN) }], row!.id);
-        if (hit) return toast(`${hit.start_time}~${endLabel(hit.end_time)}에 이미 예약이 있습니다`, "error");
+        if (hit) return toast(bookedMsg(hit), "error");
         await db.upsert("bookings", { id: row!.id, date, start_time: start, end_time: endN, memo });
       }
       onClose();

@@ -4,7 +4,7 @@ import { richPlain } from "../../lib/rich";
 import { Link } from "react-router-dom";
 import { api } from "../../lib/api";
 import { useLoad, useRows } from "../../lib/hooks";
-import { addDays, monthRange, parseYmd, today, weekHead, weekRange, WEEKDAYS, ym } from "../../lib/date";
+import { addDays, mmdd, monthRange, parseYmd, today, WEEKDAYS, weekHead, weekRange, ym } from "../../lib/date";
 import { useWeekStart } from "../../lib/weekStart";
 import { Chip, Empty, PageHeader, Seg } from "../../components/ui";
 import { PresetIcon } from "../../components/EmojiPicker";
@@ -81,7 +81,7 @@ export default function Daily() {
       <div className="row" style={{ marginBottom: 14 }}>
         <Seg value={mode} items={[["week", "주"], ["month", "월"]]} onChange={setMode} />
         <button className="icon-btn" onClick={() => shift(-1)}>‹</button>
-        <b>{mode === "week" ? `${from.slice(5).replace("-", "/")} ~ ${to.slice(5).replace("-", "/")}` : `${a.getFullYear()}년 ${a.getMonth() + 1}월`}</b>
+        <b>{mode === "week" ? `${mmdd(from)} ~ ${mmdd(to)}` : `${a.getFullYear()}년 ${a.getMonth() + 1}월`}</b>
         <button className="icon-btn" onClick={() => shift(1)}>›</button>
         <button className="btn sm" onClick={() => setAnchor(today())}>오늘</button>
       </div>

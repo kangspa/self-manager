@@ -123,6 +123,19 @@ pub fn schema_version(path: &Path) -> Result<i64> {
     Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?)
 }
 
+/// A random 16-hex-digit id (file names, profile ids, upload tokens).
+/// Used by: db.rs (staged files), profiles.rs (new profile), stt.rs (recordings).
+pub fn hex_id() -> String {
+    format!("{:016x}", rand::random::<u64>())
+}
+
+/// Sets one key of the `meta` table (insert or replace).
+/// Used by: db.rs (`touch`, staged loads), merge.rs, calendar.rs.
+pub fn set_meta(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+    conn.execute("INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [key, value])?;
+    Ok(())
+}
+
 /// Records that the last change was made by this app: `writer_lm` follows
 /// `last_modified` on every stamp written here. An older app moves only
 /// `last_modified`, so the two differ once it has written - see
@@ -459,7 +472,7 @@ impl Db {
         // The file this restore is for; checked again under the connection lock,
         // so a profile switch in between can never get another profile's content.
         let live = self.path();
-        let staged = PathBuf::from(format!("{}.incoming-{:016x}", live.display(), rand::random::<u64>()));
+        let staged = PathBuf::from(format!("{}.incoming-{}", live.display(), hex_id()));
         let remove_staged = || {
             let _ = std::fs::remove_file(&staged);
             for suffix in ["-wal", "-shm"] {
@@ -512,7 +525,7 @@ impl Db {
             // Up to three tries: a try whose copy went stale (another
             // connection committed between a and b) starts over with a new id.
             for _attempt in 0..3 {
-                let id = format!("{:016x}", rand::random::<u64>());
+                let id = hex_id();
                 let fresh = PathBuf::from(format!("{}.new-{id}", backup.display()));
                 let drop_fresh = || {
                     let _ = std::fs::remove_file(&fresh);
@@ -587,10 +600,7 @@ impl Db {
                                 tx.execute(&format!("INSERT INTO main.\"{t}\" ({list}) SELECT {list} FROM incoming.\"{t}\""), [])?;
                             }
                         }
-                        tx.execute(
-                            "INSERT INTO meta(key,value) VALUES('before_load_pending',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                            [&id],
-                        )?;
+                        set_meta(&tx, "before_load_pending", &id)?;
                         tx.commit()?;
                         Ok(true)
                     })();
@@ -694,10 +704,7 @@ fn copy_schema_and_rows(conn: &Connection, from: &str, to: &str) -> Result<()> {
 pub fn touch(conn: &Connection) -> Result<()> {
     let next = next_stamp(read_stamp(conn)?, now_ms())
         .ok_or_else(|| Error::msg("이 DB의 저장 시각이 한계(9999년)에 도달해 더 저장할 수 없습니다. 정상적인 백업을 불러와 주세요."))?;
-    conn.execute(
-        "INSERT INTO meta(key,value) VALUES('last_modified',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        [next.to_string()],
-    )?;
+    set_meta(conn, "last_modified", &next.to_string())?;
     mark_writer(conn)?;
     Ok(())
 }

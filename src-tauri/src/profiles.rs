@@ -144,7 +144,7 @@ pub fn list(app: &AppHandle) -> Result<Value> {
         .map(|p| {
             // Same rule as sync.rs `logged_in`, applied to any profile's account.
             let g = account_of(app, &p.id);
-            let logged_in = g.authorized && (g.refresh_token.is_some() || cfg!(mobile));
+            let logged_in = g.logged_in();
             json!({ "id": p.id, "email": g.email, "picture": g.picture, "logged_in": logged_in, "active": p.id == r.active, "default": p.id == DEFAULT_ID })
         })
         .collect();
@@ -226,7 +226,7 @@ pub async fn switch(app: &AppHandle, id: &str) -> Result<()> {
 /// then logs in to tie it to an account.
 pub async fn add(app: &AppHandle) -> Result<String> {
     let state = app.state::<AppState>();
-    let id = format!("{:016x}", rand::random::<u64>());
+    let id = crate::db::hex_id();
     {
         let mut reg = state.profiles.lock().map_err(|_| Error::msg("profiles lock poisoned"))?;
         reg.profiles.push(Profile { id: id.clone(), created_at: crate::db::now_ms() });

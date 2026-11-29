@@ -93,7 +93,7 @@ pub fn add_tombstone(app: &AppHandle, gcal_id: &str) -> Result<()> {
     list.push(gcal_id.to_string());
     let s = serde_json::to_string(&list)?;
     state.db.write(|tx| {
-        tx.execute("INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![TOMBSTONES, s])?;
+        crate::db::set_meta(tx, TOMBSTONES, &s)?;
         Ok(())
     })
 }

@@ -71,7 +71,18 @@ export function slotsOf(c: TtConfig): Slot[] {
 }
 
 /** The booking holding (part of) a slot, if any (any overlap counts, so bookings made with another unit still block). */
-export const bookingAt = (list: Row[], s: Slot) => list.find((b) => toMin(b.start_time) < s.end && toMin(b.end_time) > s.start);
+export const bookingAt = (list: Row[], s: Slot) => list.find((b) => overlapsSlot(b, s));
+
+/** Whether booking `b` overlaps slot `s` (touching ends do not count). Used by: bookingAt, Timetable (clash). */
+export const overlapsSlot = (b: Row, s: Slot) => toMin(b.start_time) < s.end && toMin(b.end_time) > s.start;
+
+/**
+ * A time input cannot hold "24:00" (the end of the day): it shows midnight as
+ * "00:00", and "00:00" picked as an end time means "24:00".
+ * Used by: Timetable (SetupModal, BookingModal).
+ */
+export const endToInput = (t: string) => (t === "24:00" ? "00:00" : t);
+export const endFromInput = (t: string) => (t === "00:00" ? "24:00" : t);
 
 /**
  * Selected slot starts -> back-to-back runs, one booking each.

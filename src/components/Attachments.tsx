@@ -11,7 +11,6 @@ import { confirmDialog, Modal, run, toast } from "./ui";
  * provides:
  *   AttachmentEditor  dialog to rename / delete / choose Drive sync of one file
  *   LooseFiles        the files of a record that are NOT placed in its text
- *   Attachments       a plain attachment list with an upload button
  *   fmtSize, useAttachmentList  small helpers for other screens
  * A file's own bytes may be missing on this device (`local` false): then only
  * its name and sync state show.
@@ -175,56 +174,6 @@ function Item({ a, onEdit, onPlace }: { a: Attachment; onEdit: () => void; onPla
           <img src={src} alt={a.name} style={{ maxWidth: "100%", display: "block", margin: "0 auto" }} />
         </Modal>
       )}
-    </div>
-  );
-}
-
-/**
- * Attachments of one record. `ensureOwner` lets a record that does not exist
- * yet (e.g. today's empty diary) be created on the first file.
- * `hideRoles`: leave out files with these roles (e.g. "audio" recordings
- * shown elsewhere). Uploads run one file at a time with a progress line.
- * (No page uses it at the moment; files go into the text instead.)
- */
-export function Attachments({ ownerTable, ownerId, ensureOwner, title = "첨부 파일", hideRoles = [] }: { ownerTable: Table; ownerId: number | null | undefined; ensureOwner?: () => Promise<number>; title?: string; hideRoles?: string[] }) {
-  const { items } = useAttachments(ownerTable, ownerId);
-  const [edit, setEdit] = useState<number | null>(null);
-  const [limit, setLimit] = useState(10);
-  const [progress, setProgress] = useState<string | null>(null);
-  // The hidden <input type="file">; the "+ 파일" button clicks it to open the file chooser.
-  const input = useRef<HTMLInputElement>(null);
-  // The sync size limit (MB) shown in the editor; re-read when the file count changes.
-  useEffect(() => {
-    api.attSummary().then((s) => setLimit(s.limit_mb)).catch(() => {});
-  }, [items.length]);
-
-  const add = async (files: FileList | null) => {
-    if (!files?.length) return;
-    let id = ownerId;
-    if (!id && ensureOwner) id = await ensureOwner();
-    if (!id) return;
-    for (const f of Array.from(files)) {
-      setProgress(`${f.name} 0%`);
-      await run(() => api.attUpload(ownerTable, id!, f, (p) => setProgress(`${f.name} ${Math.round(p * 100)}%`)));
-    }
-    setProgress(null);
-    // Clear the chooser so picking the same file again still fires onChange.
-    if (input.current) input.current.value = "";
-  };
-
-  const shown = items.filter((a) => !a.role || !hideRoles.includes(a.role));
-  const current = items.find((a) => a.id === edit);
-  return (
-    <div className="section">
-      <div className="section-title">
-        <span>{title} {shown.length > 0 && <span className="faint small">{shown.length}</span>}</span>
-        <button className="btn sm" onClick={() => input.current?.click()} disabled={!!progress}>+ 파일</button>
-      </div>
-      <input ref={input} type="file" multiple hidden onChange={(e) => add(e.target.files)} />
-      {progress && <div className="faint small" style={{ marginBottom: 6 }}>올리는 중: {progress}</div>}
-      {shown.length > 0 && <div className="att-grid">{shown.map((a) => <Item key={a.id} a={a} onEdit={() => setEdit(a.id)} />)}</div>}
-      {shown.length > 0 && <div className="faint small" style={{ marginTop: 4 }}>파일을 길게 누르거나 우클릭하면 이름·동기화 여부를 바꿀 수 있습니다.</div>}
-      {current && <AttachmentEditor a={current} limitMb={limit} onClose={() => setEdit(null)} />}
     </div>
   );
 }

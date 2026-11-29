@@ -4,7 +4,7 @@ import { diaryPreview as previewOf, moodStars as stars } from "./preview";
 import { Link } from "react-router-dom";
 import { db, Row } from "../../lib/api";
 import { useAutosave, useLoad, useRows } from "../../lib/hooks";
-import { daysBetween, fmtDate, monthGrid } from "../../lib/date";
+import { daysBetween, fmtDate, monthSpan } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
 import { confirmDialog, Empty, PageHeader, SearchBox, useDebounced } from "../../components/ui";
@@ -164,7 +164,7 @@ export default function Diary() {
   const search = useDebounced(q);
   const templates = useRows("diary_templates", { order: [["sort", "asc"], ["id", "asc"]] });
   // Month view shows a 6-week grid (42 days), so load all the days in it.
-  const [from, to] = p.mode === "month" ? [monthGrid(p.anchor)[0], monthGrid(p.anchor)[41]] : p.range;
+  const [from, to] = p.mode === "month" ? monthSpan(p.anchor) : p.range;
   const inRange = useRows("diary_entries", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"]], limit: 100 });
   // The side list in day view, and the search results while searching.
   const recent = useRows("diary_entries", { search, order: [["date", "desc"]], limit: 60 });

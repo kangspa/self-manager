@@ -5,6 +5,7 @@ import { addDays, dayDiff, fmtDate, today, won } from "../../lib/date";
 import { Empty, Seg } from "../../components/ui";
 import { BasisToggle, useBasis } from "./ledgerShared";
 import { dashRange, DASH_PERIODS, DashPeriod } from "./ledgerMath";
+import { isDay } from "../../lib/links";
 
 /**
  * 가계부 > "대시보드" tab (rendered by Ledger.tsx).
@@ -88,7 +89,7 @@ export default function Dashboard() {
   // The period (and a custom range) is remembered, like the list's.
   const [p, setP] = useChoice<Period>("ledger.dash.period", ["month", "last", "3m", "year", "custom"], "month");
   const [custom, setCustom] = usePrefJson<[string, string]>("ledger.dash.custom", (v) =>
-    Array.isArray(v) && v.length === 2 && v.every((x) => typeof x === "string" && /^\d{4}-\d{2}-\d{2}$/.test(x)) ? (v as [string, string]) : [addDays(today(), -30), today()],
+    Array.isArray(v) && v.length === 2 && v.every((x) => typeof x === "string" && isDay(x)) ? (v as [string, string]) : [addDays(today(), -30), today()],
   );
   const [from, to] = range(p, custom);
   const [basis, setBasis] = useBasis();

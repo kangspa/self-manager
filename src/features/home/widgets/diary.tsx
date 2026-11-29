@@ -1,7 +1,7 @@
 import { useRows } from "../../../lib/hooks";
 import { fmtDate, today } from "../../../lib/date";
 import { link } from "../../../lib/links";
-import { diaryPreview as previewOf } from "../../diary/preview";
+import { diaryPreview as previewOf, moodStars } from "../../diary/preview";
 import type { WidgetDef } from "./types";
 
 /**
@@ -33,7 +33,7 @@ function DiaryView() {
       {rows.filter((r) => r.date !== t).map((r) => (
         <div key={r.id} className="w-row" tabIndex={0} data-go={link.diaryDay(r.date)}>
           <span className="meta">{fmtDate(r.date)}</span>
-          <span className="ellipsis grow">{r.mood ? `${"★".repeat(r.mood)} ` : ""}{previewOf(r) || "내용 없음"}</span>
+          <span className="ellipsis grow">{r.mood ? `${moodStars(r)} ` : ""}{previewOf(r) || "내용 없음"}</span>
         </div>
       ))}
     </>

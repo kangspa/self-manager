@@ -1,4 +1,4 @@
-import { CSSProperties, lazy, ReactNode, Suspense, useEffect, useRef, useState } from "react";
+import { CSSProperties, lazy, ReactNode, Suspense, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import type { OptionItem } from "../lib/hooks";
 
@@ -270,22 +270,6 @@ export function OptionChip({ options, id }: { options: OptionItem[]; id: number 
   return o ? <Chip label={o.label} color={o.color} /> : null;
 }
 
-/**
- * Textarea that grows with its content (Notion-like): after each change its
- * height is reset, then set to the content's full height.
- * (No caller in src/ at the moment.)
- */
-export function AutoText({ value, onChange, placeholder, className, minRows = 3, autoFocus }: { value: string; onChange: (v: string) => void; placeholder?: string; className?: string; minRows?: number; autoFocus?: boolean }) {
-  const ref = useRef<HTMLTextAreaElement>(null);
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${el.scrollHeight + 2}px`;
-  }, [value]);
-  return <textarea ref={ref} className={`autotext ${className ?? ""}`} rows={minRows} value={value} placeholder={placeholder} autoFocus={autoFocus} onChange={(e) => onChange(e.target.value)} />;
-}
-
 /** The search input of a list page; pair it with useDebounced so each key press does not query. */
 export function SearchBox({ value, onChange, placeholder = "검색" }: { value: string; onChange: (v: string) => void; placeholder?: string }) {
   return <input className="search" type="search" value={value} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} />;
@@ -302,43 +286,6 @@ export function useDebounced<T>(v: T, ms = 250) {
     return () => clearTimeout(t);
   }, [v, ms]);
   return d;
-}
-
-/**
- * Tiny markdown renderer for headings, bullets and checkboxes (meeting summaries).
- * Supports only: "#" headings, "- " bullets, "- [ ]"/"- [x]" checkboxes and
- * **bold**; everything else is a paragraph. (No caller in src/ at the moment.)
- */
-export function Markdown({ text }: { text: string }) {
-  const lines = text.split("\n");
-  const out: ReactNode[] = [];
-  // Consecutive list lines collect here; flush() wraps them in one <ul>.
-  let list: ReactNode[] = [];
-  const flush = () => {
-    if (list.length) out.push(<ul key={`u${out.length}`}>{list}</ul>);
-    list = [];
-  };
-  const inline = (s: string) => s.split(/(\*\*[^*]+\*\*)/g).map((p, i) => (p.startsWith("**") && p.endsWith("**") ? <b key={i}>{p.slice(2, -2)}</b> : p));
-  lines.forEach((l, i) => {
-    const t = l.trimEnd();
-    let m: RegExpMatchArray | null;
-    if ((m = t.match(/^(#{1,4})\s+(.*)/))) {
-      flush();
-      const lvl = Math.min(m[1].length + 1, 4);
-      out.push(lvl === 2 ? <h3 key={i}>{m[2]}</h3> : <h4 key={i}>{m[2]}</h4>);
-    } else if ((m = t.match(/^\s*[-*]\s+\[( |x)\]\s+(.*)/i))) {
-      list.push(<li key={i} className="md-check">{m[1].trim() ? "☑" : "☐"} {inline(m[2])}</li>);
-    } else if ((m = t.match(/^\s*[-*]\s+(.*)/))) {
-      list.push(<li key={i}>{inline(m[1])}</li>);
-    } else if (t.trim() === "") {
-      flush();
-    } else {
-      flush();
-      out.push(<p key={i}>{inline(t)}</p>);
-    }
-  });
-  flush();
-  return <div className="md">{out}</div>;
 }
 
 /**

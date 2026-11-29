@@ -72,7 +72,7 @@ fn wav_spec() -> hound::WavSpec {
 /// `<profile>/audio/meeting-<id>-<random hex>.wav`. Used by the
 /// `meeting_rec_start` and `meeting_import` commands.
 pub fn staged_path(app: &AppHandle, meeting_id: i64) -> PathBuf {
-    app.state::<AppState>().profile_dir().join("audio").join(format!("meeting-{meeting_id}-{:016x}.wav", rand::random::<u64>()))
+    app.state::<AppState>().profile_dir().join("audio").join(format!("meeting-{meeting_id}-{}.wav", crate::db::hex_id()))
 }
 
 /// Where recordings went before they became attachments (read for old meetings only).
@@ -104,7 +104,7 @@ impl Recorder {
         }
         std::fs::create_dir_all(path.parent().unwrap())?;
         let w = hound::WavWriter::create(path, wav_spec()).map_err(|e| Error::msg(e.to_string()))?;
-        let token = format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>());
+        let token = format!("{}{}", crate::db::hex_id(), crate::db::hex_id());
         map.insert(meeting_id, Open { token: token.clone(), path: path.to_path_buf(), before, writer: w });
         Ok(token)
     }

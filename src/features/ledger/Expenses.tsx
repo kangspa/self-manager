@@ -232,7 +232,7 @@ export default function Expenses() {
                   <td><OptionChip options={o.loc} id={r.location_id} /></td>
                   <td>
                     <OptionChip options={o.status} id={r.status_id} />
-                    {r.expected_delivery && basis !== "delivery" && <span className="faint small"> {r.expected_delivery.slice(5).replace("-", "/")} 도착</span>}
+                    {r.expected_delivery && basis !== "delivery" && <span className="faint small"> {mmdd(r.expected_delivery)} 도착</span>}
                   </td>
                   <td className="num"><b>{won(r.amount)}</b></td>
                 </tr>

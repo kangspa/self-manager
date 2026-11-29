@@ -16,14 +16,12 @@ import { readStore, writeStore } from "./storage";
 const pad = (n: number) => String(n).padStart(2, "0");
 
 // Format a Date (local time): ymd 'YYYY-MM-DD', ym 'YYYY-MM', hm 'HH:MM'.
-// nowLocal is the <input type="datetime-local"> shape ('YYYY-MM-DDTHH:MM');
-// nowSpace the same with a space instead of 'T'.
+// nowLocal is the <input type="datetime-local"> shape ('YYYY-MM-DDTHH:MM').
 export const ymd = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 export const ym = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
 export const hm = (d: Date) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 export const today = () => ymd(new Date());
 export const nowLocal = () => `${ymd(new Date())}T${hm(new Date())}`;
-export const nowSpace = () => `${ymd(new Date())} ${hm(new Date())}`;
 
 /** 'YYYY-MM-DD...' (anything after the day is ignored) -> Date at local midnight. A bare 'YYYY-MM' gives day 1. */
 export function parseYmd(s: string): Date {
@@ -166,6 +164,15 @@ export function daysBetween(a: string, b: string) {
 }
 
 /** The 6-week grid that shows the month of `anchor`: 42 days, from the week start on or before the 1st. */
+/**
+ * First and last day of the 6-week grid a month view shows (monthGrid()[0] and [41]).
+ * Used by: features/diary/Diary, features/work/ByDate, features/calendar/Calendar, features/timetable/Timetable.
+ */
+export function monthSpan(anchor: string) {
+  const g = monthGrid(anchor);
+  return [g[0], g[41]] as const;
+}
+
 export function monthGrid(anchor: string) {
   const [first] = monthRange(parseYmd(anchor));
   const start = weekRange(first)[0];
@@ -183,5 +190,5 @@ export const mmdd = (s?: string | null) => (s ?? "").slice(5, 10).replace("-", "
 
 /** Days from today to `s` (negative = past); the same as dayDiff(today(), s). */
 export function daysUntil(s: string) {
-  return Math.round((parseYmd(s).getTime() - parseYmd(today()).getTime()) / 86400000);
+  return dayDiff(today(), s);
 }

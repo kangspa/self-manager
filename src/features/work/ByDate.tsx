@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
-import { daysBetween, fmtDate, monthGrid, overlaps } from "../../lib/date";
+import { daysBetween, fmtDate, monthSpan, overlaps } from "../../lib/date";
 import { Empty } from "../../components/ui";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
 import { addAiNote, addItem, AddMenu, AiNote, KIND, kindOf, WorkItem } from "./WorkItem";
@@ -25,7 +25,7 @@ export function ByDate({ projects, focus, onLeave }: { projects: Row[]; focus: {
   const p = usePeriod("work", "day");
   // The month view draws a 6x7 grid that includes days of the neighbouring
   // months, so it loads from the grid's first cell to its last (index 41).
-  const [from, to] = p.mode === "month" ? [monthGrid(p.anchor)[0], monthGrid(p.anchor)[41]] : p.range;
+  const [from, to] = p.mode === "month" ? monthSpan(p.anchor) : p.range;
   // Rows of this period only: starting in it, or starting earlier and still running.
   const starting = useRows("work_logs", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: NEWEST, limit: LIMIT }).rows;
   const running = useRows("work_logs", { filters: [{ col: "date", op: "<", value: from }, { col: "end_date", op: ">=", value: from }], order: NEWEST, limit: LIMIT }).rows;

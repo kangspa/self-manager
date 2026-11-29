@@ -5,7 +5,7 @@ import { Link } from "react-router-dom";
 import { api, db, Parsed, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
 import { Empty, Field, Modal, run, Tabs, toast } from "../../components/ui";
-import { won } from "../../lib/date";
+import { mmdd, won, ymd } from "../../lib/date";
 import { ExpenseEditor } from "./ExpenseEditor";
 import { useLedgerOptions } from "./ledgerShared";
 
@@ -102,8 +102,7 @@ export default function Inbox() {
     const g = guess[n.id];
     // Fallback purchase day: the local day the notification arrived (posted_at is epoch ms).
     const d = new Date(n.posted_at);
-    const p = (x: number) => String(x).padStart(2, "0");
-    const day = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+    const day = ymd(d);
     setEdit({
       inbox: n,
       row: {
@@ -156,7 +155,7 @@ export default function Inbox() {
                     {guess[n.id] ? (
                       <>
                         <span className="muted">읽은 값 </span>
-                        <b>{won(guess[n.id]!.amount)}</b> · {guess[n.id]!.name} · {guess[n.id]!.purchased_at.slice(5).replace("-", "/")}
+                        <b>{won(guess[n.id]!.amount)}</b> · {guess[n.id]!.name} · {mmdd(guess[n.id]!.purchased_at)}
                         {guess[n.id]!.cancel && <b style={{ color: "var(--danger)" }}> · 취소·환불 알림일 수 있어요</b>}
                       </>
                     ) : (

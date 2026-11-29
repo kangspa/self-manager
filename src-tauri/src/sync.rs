@@ -66,8 +66,7 @@ pub struct SyncStatus {
 /// (mobile.rs), so it keeps no refresh token.
 /// Used by: lib.rs (auto settings, backup on switch/close), google.rs.
 pub fn logged_in(app: &AppHandle) -> bool {
-    let g = app.state::<AppState>().device.get().google;
-    g.authorized && (g.refresh_token.is_some() || cfg!(mobile))
+    app.state::<AppState>().device.get().google.logged_in()
 }
 
 /// Builds the [`SyncStatus`]. `with_drive` also asks Drive for the backup's

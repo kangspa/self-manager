@@ -353,10 +353,7 @@ pub fn merge_files(base: Option<&Path>, local: &Path, remote: &Path, out: &Path,
     if stones.is_empty() {
         tx.execute("DELETE FROM meta WHERE key='gcal_tombstones'", [])?;
     } else {
-        tx.execute(
-            "INSERT INTO meta(key,value) VALUES('gcal_tombstones',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            [serde_json::to_string(&stones.into_iter().collect::<Vec<_>>())?],
-        )?;
+        crate::db::set_meta(&tx, "gcal_tombstones", &serde_json::to_string(&stones.into_iter().collect::<Vec<_>>())?)?;
     }
     // Column-wise merging can combine edits that are each valid but not
     // together (one device turns a phase into a log, the other files an item

@@ -4,7 +4,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import { db, Row } from "../../lib/api";
 import { useAutosave, useLoad, useOptions, useRows } from "../../lib/hooks";
 import { usePref } from "../../lib/uiPrefs";
-import { addDays, isoWeek, parseYmd, quarterKey, today, weekRange, ym, ymd } from "../../lib/date";
+import { addDays, isoWeek, mmdd, parseYmd, quarterKey, today, weekRange, ym, ymd } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
 import { confirmDialog, Empty, Field, OptionSelect, Tabs } from "../../components/ui";
 import { RichText } from "../../components/RichText";
@@ -49,7 +49,7 @@ function periodKeys(type: PT, start?: string | null, end?: string | null): { key
       if (!seen.has(k)) {
         seen.add(k);
         const [s, e] = weekRange(d, 1);
-        out.push({ key: k, label: `${k.slice(5)} · ${s.slice(5).replace("-", "/")}~${e.slice(5).replace("-", "/")}` });
+        out.push({ key: k, label: `${k.slice(5)} · ${mmdd(s)}~${mmdd(e)}` });
       }
       d = addDays(d, 7);
     }

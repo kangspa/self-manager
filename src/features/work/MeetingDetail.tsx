@@ -5,8 +5,6 @@ import { AiNoteById } from "./AiNote";
 // button and the note, opened unfolded. Opened by: app/App (lazy route),
 // reached from RecordingPill.
 
-// Re-export of AiNote's status labels (no file imports it from here at present).
-export { MEETING_STATUS } from "./AiNote";
 
 /**
  * One AI note on its own page (route /work/meeting/:id): opened from the

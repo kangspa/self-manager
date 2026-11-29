@@ -2,7 +2,7 @@ import { useState } from "react";
 import { richFirstLine } from "../../lib/rich";
 import { api, db, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
-import { addDays, daysBetween, fmtDate, monthGrid, nowLocal, overlaps, today, ymd } from "../../lib/date";
+import { addDays, daysBetween, fmtDate, monthSpan, nowLocal, overlaps, today, ymd } from "../../lib/date";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
 import { scheduleReminder, cancelReminder } from "./reminders";
 import { confirmDialog, Empty, Field, Modal, PageHeader, run, toast } from "../../components/ui";
@@ -127,9 +127,8 @@ export default function Calendar() {
   // The day picked in the month grid (its events list below the grid).
   const [sel, setSel] = useState(today());
   const [edit, setEdit] = useState<Partial<Row> | null>(null);
-  // The month view shows a fixed 6x7 grid, so it spans from grid[0] to grid[41].
-  const grid = monthGrid(p.anchor);
-  const [from, to] = p.mode === "month" ? [grid[0], grid[41]] : p.range;
+  // The month view shows a fixed 6x7 grid (see monthSpan in lib/date).
+  const [from, to] = p.mode === "month" ? monthSpan(p.anchor) : p.range;
   // Events that started up to 40 days before the range can still be running in it.
   // (`${to}T99` sorts after any time on the last day.)
   const { rows } = useRows("events", { filters: [{ col: "start_at", op: "<=", value: `${to}T99` }, { col: "start_at", op: ">=", value: addDays(from, -40) }], order: [["all_day", "desc"], ["start_at", "asc"]], limit: 5000 });
