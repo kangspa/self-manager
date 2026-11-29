@@ -101,20 +101,22 @@ function toB64(bytes: Uint8Array) {
 }
 const binaryBody = (bytes: Uint8Array): any => (isAndroid ? { b64: toB64(bytes) } : bytes);
 
-// Database writes still running (upsert / remove / bulk), so a profile switch
-// can wait for every one of them, wherever it was started.
-const writes = new Set<Promise<unknown>>();
+// Database calls still running (reads and writes), so a profile switch can
+// wait for every one of them, wherever it was started. Reads count too: an
+// action that reads first and then writes (e.g. "기본으로" on a diary template)
+// has not started its write yet while its read runs.
+const calls = new Set<Promise<unknown>>();
 function tracked<T>(p: Promise<T>): Promise<T> {
-  writes.add(p);
-  const done = () => writes.delete(p);
+  calls.add(p);
+  const done = () => calls.delete(p);
   p.then(done, done);
   return p;
 }
-/** A database write started from this screen is still running. Used by: lib/profiles. */
-export const writesPending = () => writes.size > 0;
-/** Waits until no database write is running (new ones started meanwhile too). Used by: lib/profiles. */
-export async function settleWrites() {
-  while (writes.size) await Promise.allSettled([...writes]);
+/** A database call started from this screen is still running. Used by: lib/profiles. */
+export const dbPending = () => calls.size > 0;
+/** Waits until no database call is running (new ones started meanwhile too). Used by: lib/profiles. */
+export async function settleDb() {
+  while (calls.size) await Promise.allSettled([...calls]);
 }
 
 /**
@@ -124,11 +126,11 @@ export async function settleWrites() {
  */
 export const db = {
   /** Rows of `table` matching `query` (see Query). */
-  list: <T extends Row = Row>(table: Table, query?: Query) => invoke<T[]>("db_list", { table, query }),
+  list: <T extends Row = Row>(table: Table, query?: Query) => tracked(invoke<T[]>("db_list", { table, query })),
   /** Count, sum of `sum` and first/last `span` day over every row the query matches (lists stop at 5000). */
   stats: (table: Table, query: Query, sum: string, span: string) =>
-    invoke<{ count: number; sum: number; first: string | null; last: string | null }>("db_stats", { table, query, sum, span }),
-  get: <T extends Row = Row>(table: Table, id: number) => invoke<T | null>("db_get", { table, id }),
+    tracked(invoke<{ count: number; sum: number; first: string | null; last: string | null }>("db_stats", { table, query, sum, span })),
+  get: <T extends Row = Row>(table: Table, id: number) => tracked(invoke<T | null>("db_get", { table, id })),
   /** Insert (no `id`) or update (with `id`, only the given columns); returns the saved row (null if it was deleted meanwhile). */
   async upsert<T extends Row = Row>(table: Table, row: Partial<T> & Record<string, unknown>): Promise<T> {
     const r = await tracked(invoke<T>("db_upsert", { table, row }));

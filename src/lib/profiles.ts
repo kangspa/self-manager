@@ -1,5 +1,5 @@
 import { writeStore } from "./storage";
-import { api, ProfileInfo, settleWrites, writesPending } from "./api";
+import { api, dbPending, ProfileInfo, settleDb } from "./api";
 import { flushAllSaves, savesPending } from "./hooks";
 import { flushPrefs, nextProfile, prefsPending } from "./uiPrefs";
 
@@ -30,23 +30,42 @@ async function drainSaves() {
   do {
     await flushAllSaves();
     await flushPrefs();
-    await settleWrites();
-  } while (savesPending() || prefsPending() || writesPending());
+    await settleDb();
+  } while (savesPending() || prefsPending() || dbPending());
 }
 
 /**
  * Covers the screen while the profile changes, so nothing new can be typed or
  * picked into the old profile between the last save and the switch. The box
  * being typed in loses focus first: one that saves on leaving saves now (and
- * drainSaves waits for it). Returns the function that removes the cover.
+ * drainSaves waits for it). Everything under the cover is made `inert` (no
+ * clicks, no keyboard focus, not reachable with Tab). Returns the function
+ * that removes the cover.
  */
 function blockInput() {
   (document.activeElement as HTMLElement | null)?.blur?.();
   const el = document.createElement("div");
   el.className = "switch-block";
   el.textContent = "계정을 바꾸는 중…";
+  const under = [...document.body.children].filter((c): c is HTMLElement => c instanceof HTMLElement && !c.inert);
+  under.forEach((c) => (c.inert = true));
+  // A dialog or toast opened meanwhile (added to <body>) is inert too.
+  const later = new MutationObserver((changes) => {
+    for (const ch of changes)
+      ch.addedNodes.forEach((n) => {
+        if (n instanceof HTMLElement && n !== el && !n.inert) {
+          n.inert = true;
+          under.push(n);
+        }
+      });
+  });
+  later.observe(document.body, { childList: true });
   document.body.appendChild(el);
-  return () => el.remove();
+  return () => {
+    later.disconnect();
+    el.remove();
+    under.forEach((c) => (c.inert = false));
+  };
 }
 
 /**
