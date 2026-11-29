@@ -681,3 +681,6 @@ a.profile-item { text-decoration: none; }
   .widget-body { padding: 0 10px 8px; }
   .home .page-head h1 { font-size: 19px; }
 }
+
+/* Covers the screen while the account (profile) changes (lib/profiles blockInput). */
+.switch-block { position: fixed; inset: 0; z-index: 10000; display: flex; align-items: center; justify-content: center; background: color-mix(in srgb, var(--bg) 60%, transparent); color: var(--text); font-weight: 600; cursor: progress; }

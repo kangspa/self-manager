@@ -1,5 +1,5 @@
 import { writeStore } from "./storage";
-import { api, ProfileInfo } from "./api";
+import { api, ProfileInfo, settleWrites, writesPending } from "./api";
 import { flushAllSaves, savesPending } from "./hooks";
 import { flushPrefs, nextProfile, prefsPending } from "./uiPrefs";
 
@@ -30,7 +30,23 @@ async function drainSaves() {
   do {
     await flushAllSaves();
     await flushPrefs();
-  } while (savesPending() || prefsPending());
+    await settleWrites();
+  } while (savesPending() || prefsPending() || writesPending());
+}
+
+/**
+ * Covers the screen while the profile changes, so nothing new can be typed or
+ * picked into the old profile between the last save and the switch. The box
+ * being typed in loses focus first: one that saves on leaving saves now (and
+ * drainSaves waits for it). Returns the function that removes the cover.
+ */
+function blockInput() {
+  (document.activeElement as HTMLElement | null)?.blur?.();
+  const el = document.createElement("div");
+  el.className = "switch-block";
+  el.textContent = "계정을 바꾸는 중…";
+  document.body.appendChild(el);
+  return () => el.remove();
 }
 
 /**
@@ -39,8 +55,14 @@ async function drainSaves() {
  * may carry over into it).
  */
 export async function switchProfile(id: string) {
-  await drainSaves();
-  await api.profileSwitch(id);
+  const unblock = blockInput();
+  try {
+    await drainSaves();
+    await api.profileSwitch(id);
+  } catch (e) {
+    unblock(); // stays on this profile: the screen is usable again
+    throw e;
+  }
   nextProfile(id); // the reloaded screen opens on that profile's choices
   location.hash = "#/";
   location.reload();
@@ -48,8 +70,14 @@ export async function switchProfile(id: string) {
 
 /** A new, empty profile; it opens on the Google login for its account. */
 export async function addProfile() {
-  await drainSaves();
-  nextProfile(await api.profileAdd());
+  const unblock = blockInput();
+  try {
+    await drainSaves();
+    nextProfile(await api.profileAdd());
+  } catch (e) {
+    unblock();
+    throw e;
+  }
   writeStore("session", LOGIN_NEW_PROFILE, "1"); // SyncSection starts the login
   location.hash = "#/settings#sync";
   location.reload();
