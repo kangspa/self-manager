@@ -60,8 +60,17 @@ function blockInput() {
       });
   });
   later.observe(document.body, { childList: true });
+  // Keys are heard on the whole window (Escape closes a dialog, which saves
+  // its draft): drop every key before anything else sees it.
+  const keys = ["keydown", "keyup", "keypress"];
+  const swallow = (e: Event) => {
+    e.stopImmediatePropagation();
+    e.preventDefault();
+  };
+  keys.forEach((k) => window.addEventListener(k, swallow, true));
   document.body.appendChild(el);
   return () => {
+    keys.forEach((k) => window.removeEventListener(k, swallow, true));
     later.disconnect();
     el.remove();
     under.forEach((c) => (c.inert = false));
