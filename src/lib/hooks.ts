@@ -180,6 +180,9 @@ const autosaveWrites = new Set<Promise<unknown>>();
  * changed again) is waited for too.
  * Used by: lib/profiles (before switching or adding a profile).
  */
+/** Something is still unsaved or being saved (see flushAllSaves). Used by: lib/profiles. */
+export const savesPending = () => autosaveWrites.size > 0 || settingSaves.size > 0 || [...autosaves].some((a) => a.dirty());
+
 export async function flushAllSaves() {
   for (;;) {
     await Promise.all([...autosaves].map((a) => Promise.resolve(a.flush()).catch(() => undefined)));

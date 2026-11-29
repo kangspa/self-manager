@@ -153,6 +153,9 @@ export async function flushPrefs() {
   await Promise.allSettled([...running.values()]);
 }
 
+/** A preference write is still running (see flushPrefs). Used by: lib/profiles. */
+export const prefsPending = () => running.size > 0;
+
 /** Applies the profile's shared preferences to this device; resends unsent picks. */
 async function pull() {
   if (!ready) return;

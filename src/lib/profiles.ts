@@ -1,7 +1,7 @@
 import { writeStore } from "./storage";
 import { api, ProfileInfo } from "./api";
-import { flushAllSaves } from "./hooks";
-import { flushPrefs, nextProfile } from "./uiPrefs";
+import { flushAllSaves, savesPending } from "./hooks";
+import { flushPrefs, nextProfile, prefsPending } from "./uiPrefs";
 
 /*
  * Switching and adding profiles (one profile = one Google account's data).
@@ -21,14 +21,25 @@ export function profileLabel(p: ProfileInfo) {
 }
 
 /**
+ * Waits until everything typed or picked is stored in the current profile:
+ * autosaved edits and settings (lib/hooks) and screen preferences
+ * (lib/uiPrefs). One can start while another is awaited, so it repeats until
+ * neither has anything left. Used by: switchProfile, addProfile.
+ */
+async function drainSaves() {
+  do {
+    await flushAllSaves();
+    await flushPrefs();
+  } while (savesPending() || prefsPending());
+}
+
+/**
  * Pending edits are written into the current profile first; after the switch
  * the whole screen starts over on the other profile's data (nothing on screen
  * may carry over into it).
  */
 export async function switchProfile(id: string) {
-  await flushAllSaves();
-  await flushPrefs();
-  await flushAllSaves(); // anything saved while the preferences were written
+  await drainSaves();
   await api.profileSwitch(id);
   nextProfile(id); // the reloaded screen opens on that profile's choices
   location.hash = "#/";
@@ -37,9 +48,7 @@ export async function switchProfile(id: string) {
 
 /** A new, empty profile; it opens on the Google login for its account. */
 export async function addProfile() {
-  await flushAllSaves();
-  await flushPrefs();
-  await flushAllSaves(); // anything saved while the preferences were written
+  await drainSaves();
   nextProfile(await api.profileAdd());
   writeStore("session", LOGIN_NEW_PROFILE, "1"); // SyncSection starts the login
   location.hash = "#/settings#sync";
