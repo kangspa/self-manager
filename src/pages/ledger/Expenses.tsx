@@ -1,4 +1,5 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { db, Filter, Row } from "../../lib/api";
 import { useAutosave, useOptions, useRows, useStats } from "../../lib/hooks";
 import { Basis, basisCol, monthsAgo } from "../../lib/ledger";
@@ -192,6 +193,18 @@ export default function Expenses() {
   const [fItem, setFItem] = useIdList("ledger.filter.item");
   const [fStatus, setFStatus] = useIdList("ledger.filter.status");
   const [edit, setEdit] = useState<Partial<Row> | null>(null);
+  // "#/ledger/list?edit=<id>" (a home widget row) opens that expense.
+  const loc = useLocation();
+  const go = useNavigate();
+  useEffect(() => {
+    const id = Number(new URLSearchParams(loc.search).get("edit"));
+    if (!id) return;
+    db.get("expenses", id).then(
+      (r) => (r ? setEdit(r) : toast("지출을 찾을 수 없습니다 (지워졌을 수 있습니다)", "error")),
+      (e) => toast(String(e), "error"),
+    );
+    go("/ledger/list", { replace: true }); // the link is used once
+  }, [loc.search]);
   const o = useLedgerOptions();
   const [basis, setBasis] = useBasis(true);
   const [order, setOrder] = useOrder();

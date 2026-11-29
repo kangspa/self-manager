@@ -11,9 +11,17 @@ import { RichText } from "../components/RichText";
 import { PresetIcon } from "../components/EmojiPicker";
 import { DailyIcon } from "../components/icons";
 
-type Day = { planned: number[]; logs: Row[] };
+export type Day = { planned: number[]; logs: Row[] };
 
-function DayModal({ date, day, presets, onClose }: { date: string; day: Day; presets: Row[]; onClose: () => void }) {
+/** Checks (or unchecks) a check item on a day. Used by the day dialog and the home widget. */
+export async function toggleCheck(date: string, presetId: number, logs: Row[]) {
+  const ex = logs.filter((l) => l.preset_id === presetId);
+  if (ex.length) await db.remove("daily_logs", ex[0].id);
+  else await db.upsert("daily_logs", { date, preset_id: presetId, done: 1 });
+}
+
+/** One day's record: check items, memo items and free memos. Also opened from the home widget. */
+export function DayModal({ date, day, presets, onClose }: { date: string; day: Day; presets: Row[]; onClose: () => void }) {
   const [memoFor, setMemoFor] = useState<number | null | undefined>(undefined);
   const [note, setNote] = useState("");
   const logsOf = (pid: number) => day.logs.filter((l) => l.preset_id === pid);
@@ -24,9 +32,7 @@ function DayModal({ date, day, presets, onClose }: { date: string; day: Day; pre
       setNote("");
       return;
     }
-    const ex = logsOf(p.id);
-    if (ex.length) await db.remove("daily_logs", ex[0].id);
-    else await db.upsert("daily_logs", { date, preset_id: p.id, done: 1 });
+    await toggleCheck(date, p.id, day.logs);
   };
   const saveNote = async () => {
     if (!note.trim()) return;

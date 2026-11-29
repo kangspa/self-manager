@@ -60,6 +60,7 @@ function Frame({ w, def, editing, bad, onOpen, onMenu, onDrag, onKey }: {
       data-wid={w.id}
       aria-label={`${def?.label ?? "알 수 없는"} 위젯${editing ? " (방향키로 옮기기, Shift+방향키로 크기 변경, Enter로 완료)" : ""}`}
       onPointerDown={(e) => {
+        if (!e.currentTarget.contains(e.target as Node)) return; // inside a dialog the widget opened
         if (editing) {
           if (e.pointerType !== "mouse" || e.button === 0) onDrag(e, (e.target as HTMLElement).closest(".widget-handle") ? "resize" : "move");
           return;
@@ -84,6 +85,7 @@ function Frame({ w, def, editing, bad, onOpen, onMenu, onDrag, onKey }: {
       onPointerUp={cancel}
       onPointerCancel={cancel}
       onContextMenu={(e) => {
+        if (!e.currentTarget.contains(e.target as Node)) return;
         e.preventDefault();
         // From the press being held (touch / pen), or a mouse or the keyboard menu key.
         const pt = (e.nativeEvent as PointerEvent).pointerType;
@@ -94,8 +96,9 @@ function Frame({ w, def, editing, bad, onOpen, onMenu, onDrag, onKey }: {
         const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
         menu(inside ? e.clientX : r.left + 16, inside ? e.clientY : r.top + 16, fromPress);
       }}
-      onKeyDown={onKey}
+      onKeyDown={(e) => e.currentTarget.contains(e.target as Node) && onKey(e)}
       onClick={(e) => {
+        if (!e.currentTarget.contains(e.target as Node)) return;
         if (editing || Date.now() - menuAt.current < 800) return;
         const t = e.target as HTMLElement;
         if (t.closest("input, textarea, select, button, label, a")) return; // the widget's own controls
