@@ -1,20 +1,14 @@
 import { useChoice, usePrefJson } from "../../lib/uiPrefs";
 import { api } from "../../lib/api";
 import { useLoad } from "../../lib/hooks";
-import { addDays, fmtDate, monthRange, today, won } from "../../lib/date";
+import { addDays, fmtDate, today, won } from "../../lib/date";
 import { Empty } from "../../components/ui";
 import { BasisToggle, useBasis } from "./Expenses";
+import { dashRange, DashPeriod } from "../../lib/ledger";
 
-type Period = "month" | "last" | "3m" | "year" | "custom";
+type Period = DashPeriod | "custom";
 
-function range(p: Period, custom: [string, string]): [string, string] {
-  const now = new Date();
-  if (p === "month") return [...monthRange(now)] as [string, string];
-  if (p === "last") return [...monthRange(new Date(now.getFullYear(), now.getMonth() - 1, 1))] as [string, string];
-  if (p === "3m") return [monthRange(new Date(now.getFullYear(), now.getMonth() - 2, 1))[0], today()];
-  if (p === "year") return [`${now.getFullYear()}-01-01`, `${now.getFullYear()}-12-31`];
-  return custom;
-}
+const range = (p: Period, custom: [string, string]): [string, string] => (p === "custom" ? custom : dashRange(p));
 
 /** Every month from `a` to `b` ('YYYY-MM-DD'), as 'YYYY-MM'. */
 function monthsBetween(a: string, b: string) {

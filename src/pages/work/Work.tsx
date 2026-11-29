@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { richPlain } from "../../lib/rich";
 import { db, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
-import { usePref } from "../../lib/uiPrefs";
+import { setPref, usePref } from "../../lib/uiPrefs";
 import { addDays, daysBetween, fmtDate, monthGrid, overlaps, parseYmd, today } from "../../lib/date";
 import { Chip, confirmDialog, Empty, Field, Modal, PageHeader, SearchBox, Tabs, useDebounced } from "../../components/ui";
 import { RichText } from "../../components/RichText";
@@ -286,11 +287,35 @@ export default function Work() {
   const change = (v: View) => {
     saveView(v);
   };
+  // A home widget links to a day ("?date=") or a project ("?project=").
+  const loc = useLocation();
+  const go = useNavigate();
+  const [jump, setJump] = useState(0);
+  useEffect(() => {
+    const qs = new URLSearchParams(loc.search);
+    const d = qs.get("date");
+    const pr = Number(qs.get("project"));
+    if (d && /^\d{4}-\d{2}-\d{2}$/.test(d)) {
+      try {
+        sessionStorage.setItem("anchor-work", d);
+      } catch {
+        /* opens on the day last browsed */
+      }
+      setPref("view-work", "day");
+      saveView("date");
+      setJump((n) => n + 1); // the date view re-reads the day
+    } else if (pr) {
+      setPref("work.project", String(pr));
+      saveView("project");
+    } else return;
+    setQ("");
+    go("/work", { replace: true });
+  }, [loc.search]);
   return (
     <div>
       <PageHeader title="업무 관리" icon="💼" actions={<SearchBox value={q} onChange={setQ} placeholder="업무·AI 노트 검색" />} />
       <Tabs<View> value={view} onChange={change} items={[["project", "프로젝트별"], ["date", "날짜별"]]} />
-      {search ? <SearchResults q={search} projects={projects.rows} /> : view === "project" ? <ByProject projects={projects.rows} /> : <ByDate projects={projects.rows} />}
+      {search ? <SearchResults q={search} projects={projects.rows} /> : view === "project" ? <ByProject projects={projects.rows} /> : <ByDate key={jump} projects={projects.rows} />}
     </div>
   );
 }

@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
-import { db, Filter, onChange, Row } from "../../lib/api";
-import { useAutosave, useLoad, useOptions, useRows } from "../../lib/hooks";
+import { useRef, useState } from "react";
+import { db, Filter, Row } from "../../lib/api";
+import { useAutosave, useOptions, useRows, useStats } from "../../lib/hooks";
+import { Basis, basisCol, monthsAgo } from "../../lib/ledger";
 import { useIdList, usePref, usePrefJson } from "../../lib/uiPrefs";
-import { monthRange, parseYmd, today, won, ym, ymd } from "../../lib/date";
+import { monthRange, today, won, ym } from "../../lib/date";
 import { MultiFilter } from "../../components/MultiFilter";
 import { LooseFiles } from "../../components/Attachments";
 import { confirmDialog, toast, Empty, Field, Modal, OptionChip, OptionSelect, SearchBox, useDebounced } from "../../components/ui";
@@ -12,10 +13,6 @@ export function useLedgerOptions() {
   return { loc: useOptions("expense.location"), item: useOptions("expense.item"), status: useOptions("expense.status") };
 }
 
-/** Which day an expense counts on: bought, money leaves, or (list only) arrives. */
-export type Basis = "purchase" | "paid" | "delivery";
-/** `paid_day` = the withdrawal day, or the purchase day when none is set apart. */
-export const basisCol = (b: Basis) => (b === "paid" ? "paid_day" : b === "delivery" ? "expected_delivery" : "purchased_at");
 /** An empty withdrawal day means the purchase day. */
 const paidDay = (r: Partial<Row>) => (r.paid_at || r.purchased_at || "").slice(0, 10);
 const BASIS_LABEL: Record<Basis, string> = { purchase: "구매일", paid: "출금일", delivery: "배송일" };
@@ -60,11 +57,6 @@ function readRange(v: unknown): Range {
   if (r?.mode === "last" && LAST.includes(r.months as (typeof LAST)[number])) return { mode: "last", months: r.months! };
   if (r?.mode === "custom") return { mode: "custom", from: isDay(r.from) ? r.from : null, to: isDay(r.to) ? r.to : null };
   return { mode: "month" };
-}
-function monthsAgo(n: number) {
-  const d = parseYmd(today());
-  d.setMonth(d.getMonth() - n);
-  return ymd(d);
 }
 function useMonth() {
   const [m, setM] = useState(() => {
@@ -226,18 +218,9 @@ export default function Expenses() {
   if (lStatus.length) filters.push({ col: "status_id", op: "in", value: lStatus });
   const { rows } = useRows("expenses", { filters, search, order: [[col, order], ["id", order]], limit: LIST_CAP });
   // Count and total over everything matched, not only the rows listed.
-  // Totals are shown only for the exact query and data they were computed on:
-  // while the next ones load (other filters, or an expense changed) the figure
+  // While the next ones load (other filters, or an expense changed) the figure
   // says so instead of showing the previous one or the listed rows' sum.
-  const [tick, setTick] = useState(0);
-  useEffect(() => onChange((t) => (t === "expenses" || t === "*") && setTick((n) => n + 1)), []);
-  const statKey = JSON.stringify([filters, search, col, tick]);
-  const { data: st } = useLoad(
-    () => db.stats("expenses", { filters, search }, "amount", col).then((v) => ({ key: statKey, ok: true as const, ...v }), () => ({ key: statKey, ok: false as const })),
-    [statKey],
-    [],
-  );
-  const cur = st && st.key === statKey ? st : null;
+  const cur = useStats("expenses", { filters, search }, "amount", col);
   // The day shown first follows the basis; the other one shows under it when it differs.
   const dayOf = (r: Row) => (basis === "paid" ? paidDay(r) : basis === "delivery" ? r.expected_delivery ?? "" : r.purchased_at);
   const otherDay = (r: Row) => {

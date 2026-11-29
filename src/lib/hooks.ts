@@ -7,12 +7,17 @@ export function useRows<T extends Row = Row>(table: Table, query?: Query, extraT
   const [rows, setRows] = useState<T[]>([]);
   const [loading, setLoading] = useState(true);
   const key = JSON.stringify(query ?? {});
+  // Which query the rows came from: `fresh` is false while another one loads.
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
   const seq = useRef(0);
   const reload = useCallback(async () => {
     const my = ++seq.current;
     try {
       const r = await db.list<T>(table, query);
-      if (my === seq.current) setRows(r);
+      if (my === seq.current) {
+        setRows(r);
+        setLoadedKey(key);
+      }
     } catch (e) {
       toast(String(e), "error");
     } finally {
@@ -26,7 +31,7 @@ export function useRows<T extends Row = Row>(table: Table, query?: Query, extraT
     return onChange((t) => watch.has(t) && reload());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reload]);
-  return { rows, setRows, loading, reload };
+  return { rows, setRows, loading, reload, fresh: loadedKey === key };
 }
 
 /** Any async loader that should rerun when the given tables change. */
@@ -50,6 +55,23 @@ export function useLoad<T>(fn: () => Promise<T>, deps: unknown[], tables: Table[
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reload]);
   return { data, reload };
+}
+
+/**
+ * Count, sum and first/last day over every row the query matches. null while
+ * the figures for this exact query and the current data are computed (never
+ * the previous ones); `ok: false` when they could not be.
+ */
+export function useStats(table: Table, query: Query, sum: string, span: string) {
+  const [tick, setTick] = useState(0);
+  useEffect(() => onChange((t) => (t === table || t === "*") && setTick((n) => n + 1)), [table]);
+  const key = JSON.stringify([table, query, sum, span, tick]);
+  const { data } = useLoad(
+    () => db.stats(table, query, sum, span).then((v) => ({ key, ok: true as const, ...v }), () => ({ key, ok: false as const })),
+    [key],
+    [],
+  );
+  return data && data.key === key ? data : null;
 }
 
 export type OptionItem = Row & { set_key: string; label: string; color: string | null; sort: number; archived: number };

@@ -1,91 +1,386 @@
-import { useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
-import { api, db, Row } from "../lib/api";
-import { useLoad, useRows } from "../lib/hooks";
-import { addDays, daysUntil, fmtDate, today, WEEKDAYS, won } from "../lib/date";
-import { Chip, PageHeader, run } from "../components/ui";
-import { PresetIcon } from "../components/EmojiPicker";
+import { PointerEvent as RPointerEvent, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { useNavigate } from "react-router-dom";
+import { usePrefJson } from "../lib/uiPrefs";
+import { isAndroid } from "../lib/platform";
+import { WEEKDAYS } from "../lib/date";
+import { confirmDialog, Modal, PageHeader, toast } from "../components/ui";
+import { Cfg, defOf, DEFS, WidgetDef } from "./widgets/defs";
+import { defaultLayout, findFree, fits, HOME_KEY, Layout, MAX_CELLS, minGrid, newWidgetId, readLayout, Widget } from "./widgets/layout";
+
+const HOLD_MS = 500;
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+const HOW = isAndroid ? "누르면 그 메뉴로 이동 · 길게 누르면 설정값·크기 변경" : "클릭하면 그 메뉴로 이동 · 우클릭하면 설정값·크기 변경";
+
+type Drag = { id: string; mode: "move" | "resize"; sx: number; sy: number; cw: number; ch: number; start: Widget; cur: Widget };
+
+/**
+ * One widget. A tap / left click opens its page (or the row's own link); a
+ * long press (touch) or right click opens its menu. While it is being resized
+ * it only drags.
+ */
+function Frame({ w, def, editing, bad, onOpen, onMenu, onDrag }: {
+  w: Widget;
+  def: WidgetDef | undefined;
+  editing: boolean;
+  bad: boolean;
+  onOpen: (target: HTMLElement) => void;
+  onMenu: (x: number, y: number) => void;
+  onDrag: (e: RPointerEvent, mode: "move" | "resize") => void;
+}) {
+  const timer = useRef<number | undefined>(undefined);
+  const start = useRef<{ x: number; y: number } | null>(null);
+  // A long press may also bring a contextmenu event (and a click): one menu
+  // per press, and no navigation. Right clicks always open it.
+  const press = useRef(0);
+  const opened = useRef(-1);
+  const touchAt = useRef(0);
+  const menuAt = useRef(0);
+  const cancel = () => {
+    window.clearTimeout(timer.current);
+    start.current = null;
+  };
+  const menu = (x: number, y: number, fromPress: boolean) => {
+    if (fromPress) {
+      if (opened.current === press.current) return;
+      opened.current = press.current;
+    }
+    menuAt.current = Date.now();
+    onMenu(x, y);
+  };
+  const note = def?.note?.(w.cfg);
+  return (
+    <div
+      className={`widget ${editing ? "editing" : ""} ${bad ? "bad" : ""}`}
+      style={{ gridColumn: `${w.x + 1} / span ${w.w}`, gridRow: `${w.y + 1} / span ${w.h}` }}
+      onPointerDown={(e) => {
+        if (editing) {
+          if (e.pointerType !== "mouse" || e.button === 0) onDrag(e, (e.target as HTMLElement).closest(".widget-handle") ? "resize" : "move");
+          return;
+        }
+        if (e.pointerType === "mouse") return;
+        press.current++;
+        touchAt.current = Date.now();
+        const x = e.clientX;
+        const y = e.clientY;
+        start.current = { x, y };
+        window.clearTimeout(timer.current);
+        timer.current = window.setTimeout(() => {
+          start.current = null;
+          navigator.vibrate?.(15);
+          menu(x, y, true);
+        }, HOLD_MS);
+      }}
+      onPointerMove={(e) => {
+        const s = start.current;
+        if (s && Math.hypot(e.clientX - s.x, e.clientY - s.y) > 10) cancel(); // scrolling, not holding
+      }}
+      onPointerUp={cancel}
+      onPointerCancel={cancel}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        cancel();
+        if (!editing) menu(e.clientX, e.clientY, Date.now() - touchAt.current < 1500);
+      }}
+      onClick={(e) => {
+        if (editing || Date.now() - menuAt.current < 800) return;
+        const t = e.target as HTMLElement;
+        if (t.closest("input, textarea, select, button, label, a")) return; // the widget's own controls
+        onOpen(t);
+      }}
+    >
+      <div className="widget-head">
+        <span>{def?.icon ?? "❔"}</span>
+        <span className="ellipsis">{def?.label ?? "알 수 없는 위젯"}</span>
+        {note && <span className="faint ellipsis">· {note}</span>}
+      </div>
+      <div className="widget-body">
+        {def ? <def.View cfg={w.cfg} w={w.w} h={w.h} /> : <div className="w-empty">이 버전에서 쓸 수 없는 위젯입니다. 앱을 업데이트하거나 위젯을 삭제하세요</div>}
+      </div>
+      {editing && <div className="widget-handle" aria-label="크기 조절" />}
+    </div>
+  );
+}
+
+function ConfigModal({ w, def, onSave, onClose }: { w: Widget; def: WidgetDef; onSave: (cfg: Cfg) => void; onClose: () => void }) {
+  const [draft, setDraftState] = useState<Cfg>(w.cfg);
+  // Saved from the ref: a pick made right before "저장" is never lost to a render not yet done.
+  const cur = useRef(draft);
+  const setDraft = (p: Cfg) => {
+    cur.current = { ...cur.current, ...p };
+    setDraftState(cur.current);
+  };
+  const C = def.Config!;
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title={`${def.icon} ${def.label} 설정`}
+      footer={
+        <>
+          <button className="btn" onClick={onClose}>취소</button>
+          <button className="btn primary" onClick={() => { onSave(cur.current); onClose(); }}>저장</button>
+        </>
+      }
+    >
+      <C cfg={draft} set={setDraft} />
+    </Modal>
+  );
+}
+
+function GridModal({ layout, onSave, onReset, onClose }: { layout: Layout; onSave: (cols: number, rows: number) => void; onReset: () => void; onClose: () => void }) {
+  const [cols, setCols] = useState(layout.cols);
+  const [rows, setRows] = useState(layout.rows);
+  const min = minGrid(layout);
+  const Step = ({ label, v, set, lo }: { label: string; v: number; set: (n: number) => void; lo: number }) => (
+    <div className="row">
+      <span style={{ width: 92 }}>{label}</span>
+      <button className="btn sm" disabled={v <= lo} onClick={() => set(v - 1)} aria-label={`${label} 줄이기`}>−</button>
+      <b className="tabnum" style={{ width: 28, textAlign: "center" }}>{v}</b>
+      <button className="btn sm" disabled={v >= MAX_CELLS} onClick={() => set(v + 1)} aria-label={`${label} 늘리기`}>+</button>
+    </div>
+  );
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="홈 격자"
+      footer={
+        <>
+          <button className="btn ghost" onClick={onReset}>기본 배치로</button>
+          <span className="spacer" />
+          <button className="btn" onClick={onClose}>취소</button>
+          <button className="btn primary" onClick={() => { onSave(cols, rows); onClose(); }}>저장</button>
+        </>
+      }
+    >
+      <div className="stack">
+        <div className="faint small">홈 화면을 가로 × 세로 칸으로 나누고, 위젯은 이 칸에 맞춰 놓입니다. 칸은 화면에 보이지 않습니다.</div>
+        <Step label="가로 칸 (열)" v={cols} set={setCols} lo={min.cols} />
+        <Step label="세로 칸 (행)" v={rows} set={setRows} lo={min.rows} />
+        {(min.cols > 1 || min.rows > 1) && <div className="faint small">놓인 위젯보다 작게는 줄일 수 없습니다 (지금 최소 가로 {min.cols} · 세로 {min.rows}). 먼저 위젯을 옮기거나 줄이세요.</div>}
+        <div className="faint small">{isAndroid ? "이 홈 화면은 같은 프로필의 휴대폰끼리만 동기화되고, PC 홈 화면과는 따로입니다." : "이 홈 화면은 같은 프로필의 PC(설치형·무설치)끼리만 동기화되고, 휴대폰 홈 화면과는 따로입니다."}</div>
+      </div>
+    </Modal>
+  );
+}
 
 export default function Home() {
-  const t = today();
+  const [layout, setLayout] = usePrefJson<Layout>(HOME_KEY, readLayout);
+  // Handlers that run later (drags, dialogs) read the newest layout, not the one of their render.
+  const latest = useRef(layout);
+  latest.current = layout;
   const nav = useNavigate();
-  const [memo, setMemo] = useState("");
-  const tasks = useRows("tasks", { filters: [{ col: "done_at", op: "null" }], order: [["due_at", "asc"], ["id", "desc"]], limit: 200 });
-  const events = useRows("events", { filters: [{ col: "start_at", op: ">=", value: t }, { col: "start_at", op: "<", value: addDays(t, 1) }], order: [["start_at", "asc"]] });
-  const presets = useRows("daily_presets", { filters: [{ col: "archived", op: "=", value: 0 }], order: [["sort", "asc"]] });
-  const daily = useLoad(() => api.dailyView(t, t), [t], ["daily_logs", "daily_rules", "daily_presets"]);
-  const subs = useLoad(() => api.subscriptionSchedule(t, addDays(t, 7)), [t], ["subscriptions"]);
-  const d = new Date();
+  const grid = useRef<HTMLDivElement>(null);
+  const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [editId, setEditId] = useState<string | null>(null);
+  const [cfgId, setCfgId] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [gridOpen, setGridOpen] = useState(false);
+  const [drag, setDrag] = useState<Drag | null>(null);
+  const dragRef = useRef<Drag | null>(null);
 
-  const due = tasks.rows.filter((x) => x.due_at && x.due_at.slice(0, 10) <= addDays(t, 3));
-  const day = daily.data?.[t];
-  const doneIds = new Set(day?.logs.map((l) => l.preset_id));
+  const saveWidgets = (widgets: Widget[]) => setLayout({ ...latest.current, widgets });
+  const patch = (id: string, p: Partial<Widget>) => saveWidgets(latest.current.widgets.map((w) => (w.id === id ? { ...w, ...p } : w)));
+  const find = (id: string | null) => layout.widgets.find((w) => w.id === id);
 
-  const addMemo = async () => {
-    if (!memo.trim()) return;
-    await run(() => db.upsert("memos", { title: "", body: memo.trim() }), "메모를 저장했습니다");
-    setMemo("");
+  const open = (w: Widget, target: HTMLElement) => {
+    const def = defOf(w.type);
+    if (!def) return;
+    const link = target.closest("[data-go]")?.getAttribute("data-go");
+    if (!link) def.onOpen?.(w.cfg);
+    nav(link ?? def.path(w.cfg));
   };
 
+  const add = (d: WidgetDef) => {
+    const l = latest.current;
+    // The size it comes in, or the largest smaller one that still finds room.
+    const sizes: [number, number][] = [];
+    for (let w = Math.min(d.size[0], l.cols); w >= 1; w--) for (let h = Math.min(d.size[1], l.rows); h >= 1; h--) sizes.push([w, h]);
+    sizes.sort((a, b) => b[0] * b[1] - a[0] * a[1]);
+    for (const [w, h] of sizes) {
+      const at = findFree(l, w, h);
+      if (at) {
+        saveWidgets([...l.widgets, { id: newWidgetId(), type: d.type, ...at, w, h, cfg: {} }]);
+        setAdding(false);
+        toast(`${d.label} 위젯을 추가했습니다`, "ok");
+        return;
+      }
+    }
+    toast("빈 칸이 없습니다. 격자를 늘리거나 다른 위젯을 줄이거나 빼 주세요", "error");
+  };
+
+  const remove = async (id: string) => {
+    const w = find(id);
+    if (!w || !(await confirmDialog(`"${defOf(w.type)?.label ?? "알 수 없는"}" 위젯을 홈에서 뺄까요? 기록은 그대로 남습니다.`))) return;
+    if (editId === id) setEditId(null);
+    saveWidgets(latest.current.widgets.filter((x) => x.id !== id));
+  };
+
+  const startDrag = (e: RPointerEvent, w: Widget, mode: "move" | "resize") => {
+    const el = grid.current;
+    if (!el) return;
+    e.preventDefault();
+    const l = latest.current;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    const gx = parseFloat(cs.columnGap) || 0;
+    const gy = parseFloat(cs.rowGap) || 0;
+    const d: Drag = { id: w.id, mode, sx: e.clientX, sy: e.clientY, cw: (r.width - gx * (l.cols - 1)) / l.cols + gx, ch: (r.height - gy * (l.rows - 1)) / l.rows + gy, start: w, cur: w };
+    dragRef.current = d;
+    setDrag(d);
+    const move = (ev: PointerEvent) => {
+      const c = dragRef.current;
+      if (!c) return;
+      const L = latest.current;
+      const dx = Math.round((ev.clientX - c.sx) / c.cw);
+      const dy = Math.round((ev.clientY - c.sy) / c.ch);
+      const s = c.start;
+      const cur = c.mode === "move" ? { ...s, x: clamp(s.x + dx, 0, L.cols - s.w), y: clamp(s.y + dy, 0, L.rows - s.h) } : { ...s, w: clamp(s.w + dx, 1, L.cols - s.x), h: clamp(s.h + dy, 1, L.rows - s.y) };
+      if (cur.x === c.cur.x && cur.y === c.cur.y && cur.w === c.cur.w && cur.h === c.cur.h) return;
+      dragRef.current = { ...c, cur };
+      setDrag(dragRef.current);
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
+      const c = dragRef.current;
+      dragRef.current = null;
+      setDrag(null);
+      const L = latest.current;
+      // Dropped on another widget or off the grid: it goes back where it was.
+      if (c && L.widgets.some((x) => x.id === c.id) && fits(c.cur, L.widgets, L.cols, L.rows)) patch(c.id, { x: c.cur.x, y: c.cur.y, w: c.cur.w, h: c.cur.h });
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+  };
+
+  const editW = find(editId);
+  const can = (p: Partial<Widget>) => !!editW && fits({ ...editW, ...p }, layout.widgets, layout.cols, layout.rows);
+  const menuW = menu ? find(menu.id) : undefined;
+  const menuDef = menuW ? defOf(menuW.type) : undefined;
+  const cfgW = find(cfgId);
+  const cfgDef = cfgW ? defOf(cfgW.type) : undefined;
+  const d = new Date();
+
   return (
-    <div>
-      <PageHeader title={`${d.getMonth() + 1}월 ${d.getDate()}일 ${WEEKDAYS[d.getDay()]}요일`} sub="오늘 한눈에 보기" />
-      <div className="quick-add">
-        <input placeholder="빠른 메모… (Enter로 저장)" value={memo} onChange={(e) => setMemo(e.target.value)} onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && addMemo()} />
-        <button className="btn" onClick={addMemo}>저장</button>
+    <div className="home">
+      <PageHeader
+        title={`${d.getMonth() + 1}월 ${d.getDate()}일 ${WEEKDAYS[d.getDay()]}요일`}
+        sub={HOW}
+        actions={
+          <>
+            <button className="btn" onClick={() => setGridOpen(true)} title="홈 격자 크기">격자 {layout.cols}×{layout.rows}</button>
+            <button className="btn primary" onClick={() => setAdding(true)}>+ 위젯 추가</button>
+          </>
+        }
+      />
+      <div
+        ref={grid}
+        className={`home-grid ${editId ? "arranging" : ""}`}
+        style={{ ["--cols" as any]: layout.cols, ["--rows" as any]: layout.rows, ["--row-min" as any]: isAndroid ? "64px" : "84px" }}
+      >
+        {editId &&
+          Array.from({ length: layout.cols * layout.rows }, (_, i) => (
+            <div key={`c${i}`} className="home-cell" style={{ gridColumn: (i % layout.cols) + 1, gridRow: Math.floor(i / layout.cols) + 1 }} />
+          ))}
+        {layout.widgets.map((w) => {
+          const shown = drag && drag.id === w.id ? drag.cur : w;
+          return (
+            <Frame
+              key={w.id}
+              w={shown}
+              def={defOf(w.type)}
+              editing={editId === w.id}
+              bad={!!drag && drag.id === w.id && !fits(drag.cur, layout.widgets, layout.cols, layout.rows)}
+              // While one widget is being resized, a tap elsewhere ends that instead of leaving the page.
+              onOpen={(t) => (editId ? setEditId(null) : open(w, t))}
+              onMenu={(x, y) => {
+                setEditId(null);
+                setMenu({ id: w.id, x, y });
+              }}
+              onDrag={(e, mode) => startDrag(e, w, mode)}
+            />
+          );
+        })}
+        {layout.widgets.length === 0 && (
+          <button className="home-empty" style={{ gridColumn: `1 / span ${layout.cols}`, gridRow: `1 / span ${layout.rows}` }} onClick={() => setAdding(true)}>
+            + 위젯 추가로 홈 화면을 꾸며 보세요
+          </button>
+        )}
       </div>
-      <div className="grid2">
-        <div className="card">
-          <div className="section-title">
-            오늘 일정 <Link to="/calendar" className="small">전체 →</Link>
-          </div>
-          {events.rows.length === 0 && <div className="faint small">일정 없음</div>}
-          {events.rows.map((e: Row) => (
-            <div key={e.id} className="row nowrap" style={{ padding: "4px 0" }}>
-              <span className="meta" style={{ width: 52 }}>{e.all_day ? "종일" : e.start_at.slice(11, 16)}</span>
-              <span className="ellipsis">{e.title}</span>
+
+      {editW && (
+        <div className="home-editbar">
+          <b className="ellipsis">{defOf(editW.type)?.label ?? "위젯"} 크기 변경</b>
+          <span className="faint small">위젯을 끌어 옮기고, 오른쪽 아래 모서리를 끌어 크기를 바꿉니다</span>
+          <span className="row nowrap">
+            가로
+            <button className="btn sm" disabled={!can({ w: editW.w - 1 })} onClick={() => patch(editW.id, { w: editW.w - 1 })} aria-label="가로 줄이기">−</button>
+            <b className="tabnum">{editW.w}</b>
+            <button className="btn sm" disabled={!can({ w: editW.w + 1 })} onClick={() => patch(editW.id, { w: editW.w + 1 })} aria-label="가로 늘리기">+</button>
+          </span>
+          <span className="row nowrap">
+            세로
+            <button className="btn sm" disabled={!can({ h: editW.h - 1 })} onClick={() => patch(editW.id, { h: editW.h - 1 })} aria-label="세로 줄이기">−</button>
+            <b className="tabnum">{editW.h}</b>
+            <button className="btn sm" disabled={!can({ h: editW.h + 1 })} onClick={() => patch(editW.id, { h: editW.h + 1 })} aria-label="세로 늘리기">+</button>
+          </span>
+          <button className="btn primary sm" onClick={() => setEditId(null)}>완료</button>
+        </div>
+      )}
+
+      {menu &&
+        menuW &&
+        createPortal(
+          <>
+            {/* Closes on the next press, not on the release of the press that opened it. */}
+            <div className="ctx-back" onPointerDown={() => setMenu(null)} onContextMenu={(e) => { e.preventDefault(); setMenu(null); }} />
+            <div className="ctx-menu" style={{ left: Math.max(8, Math.min(menu.x, window.innerWidth - 188)), top: Math.max(8, Math.min(menu.y, window.innerHeight - 150)) }} onContextMenu={(e) => e.preventDefault()}>
+              {menuDef?.Config && <button onClick={() => { setCfgId(menuW.id); setMenu(null); }}>설정값 변경</button>}
+              <button onClick={() => { setEditId(menuW.id); setMenu(null); }}>크기 변경</button>
+              <button className="danger" onClick={() => { setMenu(null); void remove(menuW.id); }}>위젯 삭제</button>
             </div>
+          </>,
+          document.body,
+        )}
+
+      {cfgW && cfgDef?.Config && <ConfigModal key={cfgW.id} w={cfgW} def={cfgDef} onSave={(cfg) => patch(cfgW.id, { cfg })} onClose={() => setCfgId(null)} />}
+
+      <Modal open={adding} onClose={() => setAdding(false)} title="위젯 추가" wide>
+        <div className="faint small" style={{ marginBottom: 10 }}>빈 칸에 놓입니다. {HOW}.</div>
+        <div className="widget-picker">
+          {DEFS.map((def) => (
+            <button key={def.type} className="widget-pick" onClick={() => add(def)}>
+              <span className="widget-pick-icon">{def.icon}</span>
+              <span className="stack-tight">
+                <b>{def.label}</b>
+                <span className="faint small">{def.desc}</span>
+              </span>
+            </button>
           ))}
         </div>
-        <div className="card">
-          <div className="section-title">
-            마감 임박 할 일 <Link to="/tasks" className="small">전체 →</Link>
-          </div>
-          {due.length === 0 && <div className="faint small">3일 안에 마감인 할 일이 없습니다</div>}
-          {due.slice(0, 8).map((x) => {
-            const n = daysUntil(x.due_at);
-            return (
-              <div key={x.id} className="row nowrap" style={{ padding: "4px 0" }}>
-                <input type="checkbox" onChange={() => db.upsert("tasks", { id: x.id, done_at: Date.now() })} />
-                <span className="ellipsis grow">{x.title}</span>
-                <span className="meta" style={{ color: n < 0 ? "var(--danger)" : undefined }}>{n < 0 ? `${-n}일 지남` : n === 0 ? "오늘" : `D-${n}`}</span>
-              </div>
-            );
-          })}
-        </div>
-        <div className="card click" onClick={() => nav("/daily")}>
-          <div className="section-title">오늘의 일일 관리</div>
-          <div className="row">
-            {presets.rows.filter((p) => day?.planned.includes(p.id) || doneIds.has(p.id)).map((p) => (
-              <Chip key={p.id} label={p.label} color={p.color} icon={p.emoji ? <PresetIcon emoji={p.emoji} color={p.color} size={16} /> : undefined} faded={!doneIds.has(p.id)} />
-            ))}
-            {!day?.planned.length && !day?.logs.length && <span className="faint small">기록 없음 · 눌러서 추가</span>}
-          </div>
-        </div>
-        <div className="card">
-          <div className="section-title">
-            7일 내 정기 결제 <Link to="/ledger/subs" className="small">전체 →</Link>
-          </div>
-          {(subs.data ?? []).length === 0 && <div className="faint small">예정된 결제 없음</div>}
-          {(subs.data ?? []).map((s, i) => (
-            <div key={i} className="row nowrap" style={{ padding: "4px 0" }}>
-              <span className="meta" style={{ width: 70 }}>{fmtDate(s.date)}</span>
-              <span className="ellipsis grow">{s.name}</span>
-              <span className="meta">{won(s.amount)}</span>
-            </div>
-          ))}
-        </div>
-      </div>
+      </Modal>
+
+      {gridOpen && (
+        <GridModal
+          layout={layout}
+          onSave={(cols, rows) => {
+            const l = latest.current;
+            const m = minGrid(l);
+            setLayout({ ...l, cols: Math.max(cols, m.cols), rows: Math.max(rows, m.rows) });
+          }}
+          onReset={async () => {
+            if (!(await confirmDialog("홈 화면을 처음 배치로 되돌릴까요? 지금 놓인 위젯과 격자 설정이 바뀝니다."))) return;
+            setEditId(null);
+            setLayout(defaultLayout());
+            setGridOpen(false);
+          }}
+          onClose={() => setGridOpen(false)}
+        />
+      )}
     </div>
   );
 }

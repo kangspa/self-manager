@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { richFirstLine, richPlain } from "../lib/rich";
 import { db, Row } from "../lib/api";
 import { useAutosave, useRows } from "../lib/hooks";
@@ -91,6 +92,16 @@ export default function Memos() {
   const search = useDebounced(q);
   const { rows } = useRows("memos", { search, order: [["pinned", "desc"], ["updated_at", "desc"]], limit: 1000 });
   const open = rows.find((r) => r.id === openId);
+  // "#/memos?open=<id>" (a home widget) opens that memo.
+  const loc = useLocation();
+  const go = useNavigate();
+  useEffect(() => {
+    const id = Number(new URLSearchParams(loc.search).get("open"));
+    if (!id) return;
+    setQ("");
+    setOpenId(id);
+    go("/memos", { replace: true });
+  }, [loc.search]);
 
   const add = async () => {
     const text = quick.trim();

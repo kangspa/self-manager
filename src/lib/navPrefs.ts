@@ -1,5 +1,6 @@
 import { db } from "./api";
 import { useRows } from "./hooks";
+import { usePrefJson } from "./uiPrefs";
 
 const KEY = "hidden_nav";
 
@@ -19,4 +20,22 @@ export function useHiddenNav() {
     return db.upsert("app_settings", row ? { id: row.id, value } : { key: KEY, value });
   };
   return { hidden, save };
+}
+
+/**
+ * The sidebar order the user arranged (paths), shared by every device of the
+ * profile. A menu missing from it (added by a later version) keeps its
+ * default place.
+ */
+export function useNavOrder() {
+  return usePrefJson<string[]>("nav.order", (v) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []));
+}
+
+export function orderNav<T extends [string, ...unknown[]]>(nav: T[], order: string[]): T[] {
+  const known = new Set(nav.map((n) => n[0]));
+  const out = [...new Set(order)].filter((p) => known.has(p)).map((p) => nav.find((n) => n[0] === p)!);
+  nav.forEach((n, i) => {
+    if (!out.includes(n)) out.splice(Math.min(i, out.length), 0, n);
+  });
+  return out;
 }

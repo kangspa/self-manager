@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { Link } from "react-router-dom";
 import { db, Row } from "../lib/api";
 import { useAutosave, useLoad, useRows } from "../lib/hooks";
@@ -132,6 +133,16 @@ export default function Diary() {
   const recent = useRows("diary_entries", { search, order: [["date", "desc"]], limit: 60 });
   const byDate = new Map(inRange.rows.map((r) => [r.date, r]));
   const stars = (r?: Row) => (r?.mood ? "★".repeat(r.mood) : "");
+  // "#/diary?date=<day>" (a home widget) opens that day to read or write.
+  const loc = useLocation();
+  const go = useNavigate();
+  useEffect(() => {
+    const d = new URLSearchParams(loc.search).get("date");
+    if (!d || !/^\d{4}-\d{2}-\d{2}$/.test(d)) return;
+    setQ("");
+    p.openDay(d);
+    go("/diary", { replace: true });
+  }, [loc.search]);
 
   return (
     <div>

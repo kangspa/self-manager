@@ -9,7 +9,7 @@ import { setWeekStart } from "./lib/date";
 import { useWeekStartSetting } from "./lib/weekStart";
 import { AppLogo, DailyIcon } from "./components/icons";
 import ProfileSwitcher from "./components/ProfileSwitcher";
-import { useHiddenNav } from "./lib/navPrefs";
+import { orderNav, useHiddenNav, useNavOrder } from "./lib/navPrefs";
 import { fmtClock, useRecordings } from "./lib/recordings";
 
 // Route-level code splitting keeps startup fast.
@@ -42,13 +42,14 @@ export const NAV: [string, ReactNode, string][] = [
 ];
 
 function Sidebar({ open, onNavigate }: { open: boolean; onNavigate: () => void }) {
-  // Menus hidden in 설정 › 일반 (their pages stay reachable by link).
+  // Menus hidden or reordered in 설정 › 일반 (hidden pages stay reachable by link).
   const { hidden } = useHiddenNav();
+  const [order] = useNavOrder();
   return (
     <aside className={`sidebar ${open ? "open" : ""}`}>
       <div className="brand"><AppLogo size={22} /> Self Manager</div>
       <nav>
-        {NAV.filter(([to]) => !hidden.includes(to)).map(([to, icon, label]) => (
+        {orderNav(NAV, order).filter(([to]) => !hidden.includes(to)).map(([to, icon, label]) => (
           <NavLink key={to} to={to} end={to === "/"} className={({ isActive }) => `nav-item ${isActive ? "on" : ""}`} onClick={onNavigate}>
             <span className="nav-icon">{icon}</span>
             {label}
@@ -100,7 +101,7 @@ function Shell() {
           <button className="icon-btn" onClick={() => setDrawer(true)} aria-label="메뉴">☰</button>
           <span className="topbar-title">{title}</span>
         </div>
-        <div className={`content ${loc.pathname.startsWith("/chat") ? "full" : ""}`}>
+        <div className={`content ${loc.pathname.startsWith("/chat") ? "full" : loc.pathname === "/" ? "home-content" : ""}`}>
           <Suspense fallback={<div className="empty">불러오는 중…</div>}>
             <Routes>
               <Route path="/" element={<Home />} />
