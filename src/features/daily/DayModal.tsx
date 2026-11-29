@@ -2,7 +2,7 @@ import { useState } from "react";
 import { richPlain } from "../../lib/rich";
 import { db, Row } from "../../lib/api";
 import { fmtDate } from "../../lib/date";
-import { Empty, Modal } from "../../components/ui";
+import { Chip, Empty, Modal } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { PresetIcon } from "../../components/EmojiPicker";
 
@@ -17,6 +17,17 @@ import { PresetIcon } from "../../components/EmojiPicker";
 
 /** One day as api.dailyView returns it: preset ids planned for it, and its logs. */
 export type Day = { planned: number[]; logs: Row[] };
+
+/** A day with nothing planned or recorded (a day the loaded range has no entry for). */
+export const EMPTY_DAY: Day = { planned: [], logs: [] };
+
+/**
+ * A daily item as a chip: its emoji icon (if any) and label; `faded` = planned, not done yet.
+ * `hideLabel`: only the icon (narrow month cells). Used by: Daily, home widget (daily).
+ */
+export function PresetChip({ p, size = 16, hideLabel, faded }: { p: Row; size?: number; hideLabel?: boolean; faded?: boolean }) {
+  return <Chip label={hideLabel && p.emoji ? "" : p.label} color={p.color} faded={faded} icon={p.emoji ? <PresetIcon emoji={p.emoji} color={p.color} size={size} /> : undefined} />;
+}
 
 /**
  * Checks (or unchecks) a check item on a day: deletes its log if there is one,

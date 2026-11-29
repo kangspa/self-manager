@@ -84,15 +84,16 @@ function currentKey(type: PT) {
  */
 function PeriodNote({ goalId, type, pkey, label, note, isCurrent }: { goalId: number; type: PT; pkey: string; label: string; note?: Row; isCurrent: boolean }) {
   const [open, setOpen] = useState(isCurrent || !!note?.body);
+  // goal_notes has UNIQUE(goal_id, period_type, period_key): at most one row per period.
+  const findNote = async () => (await db.list("goal_notes", { filters: [{ col: "goal_id", op: "=", value: goalId }, { col: "period_type", op: "=", value: type }, { col: "period_key", op: "=", value: pkey }], limit: 1 }))[0];
   const [body, setBody] = useAutosave(note?.body ?? "", async (v) => {
-    // goal_notes has UNIQUE(goal_id, period_type, period_key): update the existing row or create it.
-    const existing = note?.id ? note : (await db.list("goal_notes", { filters: [{ col: "goal_id", op: "=", value: goalId }, { col: "period_type", op: "=", value: type }, { col: "period_key", op: "=", value: pkey }], limit: 1 }))[0];
+    // Update the existing row or create it.
+    const existing = note?.id ? note : await findNote();
     await db.upsert("goal_notes", existing ? { id: existing.id, body: v } : { goal_id: goalId, period_type: type, period_key: pkey, body: v });
   });
   // A file put into a period with no note yet creates the note first.
   const ensureNote = async () => {
-    const found = (await db.list("goal_notes", { filters: [{ col: "goal_id", op: "=", value: goalId }, { col: "period_type", op: "=", value: type }, { col: "period_key", op: "=", value: pkey }], limit: 1 }))[0];
-    const row = found ?? (await db.upsert("goal_notes", { goal_id: goalId, period_type: type, period_key: pkey, body }));
+    const row = (await findNote()) ?? (await db.upsert("goal_notes", { goal_id: goalId, period_type: type, period_key: pkey, body }));
     return { table: "goal_notes" as const, id: row.id as number };
   };
   return (
@@ -118,7 +119,9 @@ export default function GoalDetail() {
   const nav = useNavigate();
   const status = useOptions("goal.status");
   const cat = useOptions("goal.category");
-  const { data: goal } = useLoad(() => db.get("goals", gid), [gid], ["goals"]);
+  // Wrapped in { goal } so "still loading" (data null) and "no such goal" (goal null) differ.
+  const { data } = useLoad(() => db.get("goals", gid).then((goal) => ({ goal })), [gid], ["goals"]);
+  const goal = data?.goal;
   const [savedPt, setPtype] = usePref("goal-ptype");
   const ptype = (savedPt as PT) || "month";
   const notes = useRows("goal_notes", { filters: [{ col: "goal_id", op: "=", value: gid }, { col: "period_type", op: "=", value: ptype }] });
@@ -126,10 +129,8 @@ export default function GoalDetail() {
   // goal once it arrives (useAutosave follows its outside value).
   const [d, setD] = useAutosave({ title: goal?.title ?? "", summary: goal?.summary ?? "", body: goal?.body ?? "" }, (v) => db.upsert("goals", { id: gid, ...v }));
 
-  // useLoad gives null while loading. Note db.get also answers null for a
-  // missing id, so a deleted goal stays on "불러오는 중…" rather than reaching
-  // the not-found line. (These returns come after every hook call, as React requires.)
-  if (goal === null) return <Empty>불러오는 중…</Empty>;
+  // (These returns come after every hook call, as React requires.)
+  if (data === null) return <Empty>불러오는 중…</Empty>;
   if (!goal) return <Empty>목표를 찾을 수 없습니다</Empty>;
   // Selects and dates save immediately, without the autosave buffer.
   const set = (k: string, v: unknown) => db.upsert("goals", { id: gid, [k]: v });

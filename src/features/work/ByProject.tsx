@@ -8,7 +8,7 @@ import { Chip, Empty } from "../../components/ui";
 import { addAiNote, addItem, AddMenu, AiNote, Kind, kindOf, WorkItem } from "./WorkItem";
 import { ProjectModal } from "./ProjectModal";
 import { Timeline } from "./Timeline";
-import { Capped, newest, NEWEST, NONE, LIMIT, useNotes } from "./workData";
+import { Capped, LIMIT, newest, NEWEST, NONE, useMeetings, useNotes } from "./workData";
 
 // The "프로젝트별" (by project) view of the work page. Left: the project list
 // (archived ones hidden unless asked). Right: the selected project's dates,
@@ -34,7 +34,7 @@ export function ByProject({ projects }: { projects: Row[] }) {
   // Newest first from the database, so a very large project keeps its recent work.
   const mineRows = useRows("work_logs", { filters: cur ? [{ col: "project_id", op: "=", value: cur.id }] : NONE, order: NEWEST, limit: LIMIT }).rows;
   const { rows: mine, capped } = newest(mineRows);
-  const byProject = useRows("meetings", { filters: cur ? [{ col: "project_id", op: "=", value: cur.id }] : NONE, order: [["date", "asc"], ["id", "asc"]], limit: 5000 }).rows;
+  const byProject = useMeetings(cur ? [{ col: "project_id", op: "=", value: cur.id }] : NONE).rows;
   const notes = useNotes(mine, byProject);
   const ids = new Set(mine.map((i) => i.id));
   const phases = mine.filter((i) => kindOf(i) === "phase");

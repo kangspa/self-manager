@@ -95,18 +95,43 @@ export function useLoad<T>(fn: () => Promise<T>, deps: unknown[], tables: Table[
  * the figures for this exact query and the current data are computed (never
  * the previous ones); `ok: false` when they could not be.
  */
+/**
+ * One app_settings row by its key: a setting shared by the profile's devices
+ * (week start, hidden menus, timetable hours). `value` is its text (null when
+ * missing or still loading); `save(text)` updates the row or creates it.
+ * Before creating, it looks the key up again: the row may already exist
+ * without this screen having read it yet (another device's, just synced, or
+ * a save a moment ago), and the key is UNIQUE.
+ * Used by: lib/weekStart, app/navPrefs (hidden menus), features/timetable/slots.
+ */
+export function useSettingRow(key: string) {
+  const { rows, loading } = useRows("app_settings", { filters: [{ col: "key", op: "=", value: key }] });
+  const row = rows[0];
+  const save = async (value: string) => {
+    const cur = row ?? (await db.list("app_settings", { filters: [{ col: "key", op: "=", value: key }], limit: 1 }))[0];
+    return db.upsert("app_settings", cur ? { id: cur.id, value } : { key, value });
+  };
+  return { value: typeof row?.value === "string" ? (row.value as string) : null, loading, save };
+}
+
+/**
+ * Like useLoad, but the result is null until the one for the current `key`
+ * arrives: when `key` changes (another period, filter, day), the previous
+ * result is never shown in the meantime. Reloads when `tables` change.
+ * Used by: useStats, features/diary/Diary (DayEditor), features/home/widgets/ledger (dashboard, subscriptions).
+ */
+export function useKeyedLoad<T>(key: string, fn: () => Promise<T>, tables: Table[]): T | null {
+  const { data } = useLoad(() => fn().then((d) => ({ key, d })), [key], tables);
+  return data && data.key === key ? data.d : null;
+}
+
 export function useStats(table: Table, query: Query, sum: string, span: string) {
   // `tick` counts writes to the table; it is part of `key`, so a result is only
   // shown if it was computed after the latest write.
   const [tick, setTick] = useState(0);
   useEffect(() => onChange((t) => (t === table || t === "*") && setTick((n) => n + 1)), [table]);
   const key = JSON.stringify([table, query, sum, span, tick]);
-  const { data } = useLoad(
-    () => db.stats(table, query, sum, span).then((v) => ({ key, ok: true as const, ...v }), () => ({ key, ok: false as const })),
-    [key],
-    [],
-  );
-  return data && data.key === key ? data : null;
+  return useKeyedLoad(key, () => db.stats(table, query, sum, span).then((v) => ({ ok: true as const, ...v }), () => ({ ok: false as const })), []);
 }
 
 /** One choice in a user-editable list; `set_key` names the list it belongs to. */

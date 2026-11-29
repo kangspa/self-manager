@@ -120,7 +120,8 @@ impl AppState {
 pub fn hold<'a>(state: &'a AppState, screen: Option<&str>) -> Result<tokio::sync::RwLockReadGuard<'a, ()>> {
     let guard = state.profile_lock.try_read().map_err(|_| Error::msg(profiles::BUSY))?;
     if let Some(s) = screen {
-        let active = state.profiles.lock().map(|r| r.active.clone()).map_err(|_| Error::msg("profiles lock poisoned"))?;
+        // Unlike `profiles::active_id`, a poisoned lock is an error here.
+        let active = profiles::registry(state)?.active.clone();
         if active != s {
             return Err(Error::msg(profiles::SCREEN_STALE));
         }
@@ -547,6 +548,15 @@ async fn meeting_rec_start(app: AppHandle, id: i64, profile_token: String) -> Re
     Ok(token)
 }
 
+/// Runs `f` (heavy CPU or file work) on a worker thread and waits for it
+/// without blocking other commands. A worker that panicked becomes an error.
+/// `f` may itself return a `Result`; the caller then gets one inside another.
+/// Used by: `meeting_import`, `meeting_transcribe`, `meeting_summarize`,
+/// `att_finish`, `model_import`.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| Error::msg(e.to_string()))
+}
+
 /// Bytes of a binary IPC call. Desktop webviews deliver a raw body; Android's
 /// WebView has no custom-protocol IPC, so Tauri falls back to postMessage and the
 /// body arrives as JSON: `{"b64": "..."}` from our frontend, or a number array.
@@ -621,7 +631,7 @@ async fn meeting_import(app: AppHandle, id: i64, path: String, profile_token: St
         return Err(Error::msg(NO_MEETING));
     }
     set_meeting(&app, id, json!({ "status": "importing" }))?;
-    let dur = tauri::async_runtime::spawn_blocking(move || stt::import_audio(&src, &d2)).await.map_err(|e| Error::msg(e.to_string()))?;
+    let dur = blocking(move || stt::import_audio(&src, &d2)).await?;
     match dur {
         Ok(dur) => {
             let name = std::path::Path::new(&src_name).with_extension("wav").to_string_lossy().to_string();
@@ -667,7 +677,8 @@ fn job_start(app: &AppHandle, id: i64) -> Result<Arc<AtomicBool>> {
 /// no other job runs, the meeting can't be deleted and the profile can't be
 /// switched. `while_recording`: the job is the recording's own save.
 /// Returns the job's cancel flag (set by `meeting_cancel`, polled by the
-/// worker). The caller must end the job: with a `JobGuard`, or `job_end`.
+/// worker). The caller must end the job with a `JobGuard` (dropped early with
+/// `drop(guard)` where the job ends before the command does).
 fn job_start_inner(app: &AppHandle, id: i64, while_recording: bool) -> Result<Arc<AtomicBool>> {
     let state = app.state::<AppState>();
     let mut jobs = state.ai_jobs.lock().unwrap();
@@ -683,7 +694,7 @@ fn job_start_inner(app: &AppHandle, id: i64, while_recording: bool) -> Result<Ar
     Ok(flag)
 }
 
-/// Unregisters the job of meeting `id`.
+/// Unregisters the job of meeting `id`. Used by: `JobGuard`.
 fn job_end(app: &AppHandle, id: i64) {
     app.state::<AppState>().ai_jobs.lock().unwrap().remove(&id);
 }
@@ -724,14 +735,16 @@ async fn meeting_transcribe(app: AppHandle, id: i64, profile_token: String) -> R
         None => return Err(Error::msg("녹음 파일이 이 기기에 없습니다 (동기화되지 않음)")),
     };
     let model = models::path_of(&app, models::Kind::Stt, &cfg.model_file()).ok_or_else(|| Error::msg("음성 인식 모델이 없습니다. 설정 › AI 모델에서 내려받고 선택하세요"))?;
-    // Ended by the `job_end` below, not by a JobGuard: note that an error from
-    // the `set_meeting` right after `job_start` returns before `job_end` runs.
+    // The guard ends the job on every early return (an error from the
+    // `set_meeting` below included); on the normal path it is dropped as soon
+    // as the work is done, before the result is stored, as before.
     let cancel = job_start(&app, id)?;
+    let job = JobGuard(&app, id);
     set_meeting(&app, id, json!({ "status": "transcribing", "error": null }))?;
     let app2 = app.clone();
     let lang = if cfg.language == "auto" { "auto".to_string() } else { cfg.language.clone() };
-    let res = tauri::async_runtime::spawn_blocking(move || stt::transcribe(&app2, id, &wav, &model, &lang, cfg.threads, &cancel)).await.map_err(|e| Error::msg(e.to_string()));
-    job_end(&app, id);
+    let res = blocking(move || stt::transcribe(&app2, id, &wav, &model, &lang, cfg.threads, &cancel)).await;
+    drop(job);
     match res.and_then(|r| r) {
         Ok(segs) => set_meeting(&app, id, json!({ "status": "transcribed", "transcript_json": serde_json::to_string(&segs)? })),
         Err(e) => {
@@ -754,13 +767,15 @@ async fn meeting_summarize(app: AppHandle, id: i64, profile_token: String) -> Re
     let cfg = state.device.get();
     let model = models::path_of(&app, models::Kind::Llm, &cfg.llm.model).ok_or_else(|| Error::msg("요약 모델이 없습니다. 설정 › AI 모델에서 내려받고 선택하세요"))?;
     let prev_status = m["status"].as_str().unwrap_or("transcribed").to_string();
+    // Ended by the guard on every path, as in `meeting_transcribe`.
     let cancel = job_start(&app, id)?;
+    let job = JobGuard(&app, id);
     set_meeting(&app, id, json!({ "status": "summarizing", "error": null }))?;
     let title = m["title"].as_str().unwrap_or("회의").to_string();
     let app2 = app.clone();
     let threads = cfg.stt.threads;
-    let res = tauri::async_runtime::spawn_blocking(move || llm::summarize(&app2, id, &model, threads, &title, &segs, &cancel)).await.map_err(|e| Error::msg(e.to_string()));
-    job_end(&app, id);
+    let res = blocking(move || llm::summarize(&app2, id, &model, threads, &title, &segs, &cancel)).await;
+    drop(job);
     match res.and_then(|r| r) {
         Ok(md) => set_meeting(&app, id, json!({ "status": "done", "summary_md": md })),
         Err(e) => {
@@ -871,7 +886,7 @@ fn att_chunk(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<()> {
 async fn att_finish(app: AppHandle, token: String, profile_token: String) -> Result<Value> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     let app2 = app.clone();
-    tauri::async_runtime::spawn_blocking(move || attachments::finish(&app2, &token)).await.map_err(|e| Error::msg(e.to_string()))?
+    blocking(move || attachments::finish(&app2, &token)).await?
 }
 
 #[tauri::command]
@@ -888,18 +903,27 @@ async fn att_delete(app: AppHandle, id: i64, profile_token: String) -> Result<()
     Ok(())
 }
 
+/// The attachment row `id`, its stored file on this device, and its name as a
+/// file name (characters Windows forbids in names become `_`). Errors when the
+/// row is gone or its file is not on this device.
+/// Used by: `att_export`, `att_open`.
+fn attachment_source(app: &AppHandle, id: i64) -> Result<(Value, PathBuf, String)> {
+    let row = app.state::<AppState>().db.with(|c| db::get(c, "attachments", id))?.ok_or_else(|| Error::msg("첨부 파일이 없습니다"))?;
+    let src = attachments::local_path(app, row["sha256"].as_str().unwrap_or(""));
+    if !src.exists() {
+        return Err(Error::msg("이 기기에 파일이 없습니다 (동기화되지 않음)"));
+    }
+    let name: String = row["name"].as_str().unwrap_or("file").chars().map(|c| if r#"/\:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+    Ok((row, src, name))
+}
+
 /// Saves a copy of an attachment where the user can find it: to `dest` (the
 /// path picked in the save dialog, desktop) or to the phone's Download folder.
 /// Returns where it was saved.
 #[tauri::command]
 async fn att_export(app: AppHandle, id: i64, dest: Option<String>, profile_token: String) -> Result<String> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
-    let row = app.state::<AppState>().db.with(|c| db::get(c, "attachments", id))?.ok_or_else(|| Error::msg("첨부 파일이 없습니다"))?;
-    let src = attachments::local_path(&app, row["sha256"].as_str().unwrap_or(""));
-    if !src.exists() {
-        return Err(Error::msg("이 기기에 파일이 없습니다 (동기화되지 않음)"));
-    }
-    let name: String = row["name"].as_str().unwrap_or("file").chars().map(|c| if r#"/\:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+    let (row, src, name) = attachment_source(&app, id)?;
     match dest {
         Some(d) => {
             std::fs::copy(&src, &d)?;
@@ -917,12 +941,7 @@ async fn att_export(app: AppHandle, id: i64, dest: Option<String>, profile_token
 #[tauri::command]
 async fn att_open(app: AppHandle, id: i64, profile_token: String) -> Result<()> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
-    let row = app.state::<AppState>().db.with(|c| db::get(c, "attachments", id))?.ok_or_else(|| Error::msg("첨부 파일이 없습니다"))?;
-    let src = attachments::local_path(&app, row["sha256"].as_str().unwrap_or(""));
-    if !src.exists() {
-        return Err(Error::msg("이 기기에 파일이 없습니다 (동기화되지 않음)"));
-    }
-    let name: String = row["name"].as_str().unwrap_or("file").chars().map(|c| if r#"/\:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+    let (_, src, name) = attachment_source(&app, id)?;
     let dir = app.state::<AppState>().cache_dir.join("open").join(id.to_string());
     std::fs::create_dir_all(&dir)?;
     let dest = dir.join(name);
@@ -989,7 +1008,7 @@ async fn model_delete(app: AppHandle, kind: models::Kind, file: String) -> Resul
 #[tauri::command]
 async fn model_import(app: AppHandle, kind: models::Kind, path: String) -> Result<String> {
     let app2 = app.clone();
-    tauri::async_runtime::spawn_blocking(move || models::import(&app2, kind, std::path::Path::new(&path))).await.map_err(|e| Error::msg(e.to_string()))?
+    blocking(move || models::import(&app2, kind, std::path::Path::new(&path))).await?
 }
 
 // ---------------- App lifecycle ----------------

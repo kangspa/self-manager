@@ -4,12 +4,11 @@ import { richPlain } from "../../lib/rich";
 import { Link } from "react-router-dom";
 import { api } from "../../lib/api";
 import { useLoad, useRows } from "../../lib/hooks";
-import { addDays, mmdd, monthRange, parseYmd, today, WEEKDAYS, weekHead, weekRange, ym } from "../../lib/date";
+import { addDays, daysBetween, mmdd, monthRange, parseYmd, today, WEEKDAYS, weekHead, weekRange, ym } from "../../lib/date";
 import { useWeekStart } from "../../lib/weekStart";
-import { Chip, Empty, PageHeader, Seg } from "../../components/ui";
-import { PresetIcon } from "../../components/EmojiPicker";
+import { Empty, PageHeader, Seg } from "../../components/ui";
 import { DailyIcon } from "../../components/icons";
-import { DayModal } from "./DayModal";
+import { DayModal, EMPTY_DAY, PresetChip } from "./DayModal";
 
 /**
  * The daily-routine page (일일 관리, route "/daily"): a week or month calendar
@@ -32,8 +31,7 @@ export default function Daily() {
   // The days drawn: the week, or the month padded out to whole weeks.
   const [from, to] = mode === "week" ? weekRange(anchor) : (() => { const [a, b] = monthRange(parseYmd(anchor)); return [weekRange(a)[0], weekRange(b)[1]] as const; })();
   const { data } = useLoad(() => api.dailyView(from, to), [from, to], ["daily_logs", "daily_rules", "daily_presets"]);
-  const days: string[] = [];
-  for (let d = from; d <= to; d = addDays(d, 1)) days.push(d);
+  const days = daysBetween(from, to);
   const pmap = new Map(presets.rows.map((p) => [p.id, p]));
   const t = today();
   // ‹ / ›: n weeks, or n months (to the 1st, so e.g. Jan 31 + 1 never skips February).
@@ -51,7 +49,7 @@ export default function Daily() {
   // memo count; days of the neighbouring months are faded.
   // Logs with a note are memos; logs without one are checks.
   const cell = (d: string, compact: boolean) => {
-    const day = data?.[d] ?? { planned: [], logs: [] };
+    const day = data?.[d] ?? EMPTY_DAY;
     const loggedIds = new Set(day.logs.map((l) => l.preset_id));
     const pending = day.planned.filter((id) => !loggedIds.has(id));
     const checks = day.logs.filter((l) => !l.note);
@@ -64,8 +62,8 @@ export default function Daily() {
           {pending.length > 0 && <span className="faint small">{pending.length} 남음</span>}
         </div>
         <div className="row" style={{ gap: 4 }}>
-          {checks.map((l) => { const p = pmap.get(l.preset_id); return p ? <Chip key={l.id} label={compact && p.emoji ? "" : p.label} color={p.color} icon={p.emoji ? <PresetIcon emoji={p.emoji} color={p.color} size={16} /> : undefined} /> : null; })}
-          {pending.map((id) => { const p = pmap.get(id); return p ? <Chip key={`p${id}`} label={compact && p.emoji ? "" : p.label} color={p.color} icon={p.emoji ? <PresetIcon emoji={p.emoji} color={p.color} size={16} /> : undefined} faded /> : null; })}
+          {checks.map((l) => { const p = pmap.get(l.preset_id); return p ? <PresetChip key={l.id} p={p} hideLabel={compact} /> : null; })}
+          {pending.map((id) => { const p = pmap.get(id); return p ? <PresetChip key={`p${id}`} p={p} hideLabel={compact} faded /> : null; })}
         </div>
         {!compact && notes.map((l) => (
           <div key={l.id} className="daily-note" style={{ ["--c" as any]: pmap.get(l.preset_id)?.color }}>{richPlain(l.note)}</div>
@@ -94,7 +92,7 @@ export default function Daily() {
           {days.map((d) => cell(d, true))}
         </div>
       )}
-      {open && <DayModal date={open} day={data?.[open] ?? { planned: [], logs: [] }} presets={presets.rows} onClose={() => setOpen(null)} />}
+      {open && <DayModal date={open} day={data?.[open] ?? EMPTY_DAY} presets={presets.rows} onClose={() => setOpen(null)} />}
     </div>
   );
 }

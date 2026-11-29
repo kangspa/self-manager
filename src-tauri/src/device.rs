@@ -17,7 +17,7 @@
 //! fields are added. `Mutex<T>` is a lock that owns the value it protects;
 //! `.lock()` returns a guard that unlocks when it goes out of scope.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -110,7 +110,8 @@ pub struct DeviceConfig {
     pub drive_files_folder_id: Option<String>,
     /// The Drive backup file (`selfmanager-backup.db`).
     pub drive_file_id: Option<String>,
-    /// Bumped whenever the Drive state above is reset for another account.
+    /// Bumped whenever the Drive state above is reset: for another account,
+    /// and on logout (google.rs `forget_drive_ids`).
     /// Work that started before (a status check, a file sync) records what it
     /// found only while this is unchanged, so it never brings back the old
     /// account's ids.
@@ -137,16 +138,20 @@ pub struct Device {
     pub cfg: Mutex<DeviceConfig>,
 }
 
-/// Reads `device.json`; a missing or unreadable file yields the defaults
-/// (first run, or a new profile) instead of an error.
-fn read_config(path: &PathBuf) -> DeviceConfig {
+/// Reads a small JSON file (`device.json`, `profiles.json`); a missing,
+/// unreadable or unparsable file yields the type's defaults (first run, or a
+/// new profile) instead of an error. `T` is the type the file holds.
+/// Used by: `Device::load`, `Device::switch_to`, profiles.rs (`load`, `account_of`).
+pub fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
     std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
-fn write_config(path: &PathBuf, cfg: &DeviceConfig) -> Result<()> {
-    // Write-then-rename so a crash mid-write never corrupts the file.
+/// Writes a small JSON file (pretty-printed) via a temp file
+/// (`<name>.json.tmp`) and a rename, so a crash mid-write never leaves half a
+/// file. Used by: `Device::switch_to`, `Device::update`, profiles.rs (`save`).
+pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(cfg)?)?;
+    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -154,18 +159,24 @@ fn write_config(path: &PathBuf, cfg: &DeviceConfig) -> Result<()> {
 impl Device {
     /// Opens the settings file at `path` (defaults if it does not exist yet).
     pub fn load(path: PathBuf) -> Self {
-        let cfg = read_config(&path);
+        let cfg: DeviceConfig = read_json(&path);
         Device { path: Mutex::new(path), cfg: Mutex::new(cfg) }
+    }
+
+    /// The in-memory settings, locked (a poisoned lock is an error).
+    /// Used by: `switch_to`, `update`.
+    fn lock_cfg(&self) -> Result<std::sync::MutexGuard<'_, DeviceConfig>> {
+        self.cfg.lock().map_err(|_| Error::msg("config lock poisoned"))
     }
 
     /// Continues with another profile's settings file, carrying over the
     /// device-wide AI settings. Saved before it takes effect.
     pub fn switch_to(&self, path: PathBuf) -> Result<()> {
-        let mut guard = self.cfg.lock().map_err(|_| Error::msg("config lock poisoned"))?;
-        let mut next = read_config(&path);
+        let mut guard = self.lock_cfg()?;
+        let mut next: DeviceConfig = read_json(&path);
         next.llm = guard.llm.clone();
         next.stt = guard.stt.clone();
-        write_config(&path, &next)?;
+        write_json(&path, &next)?;
         *guard = next;
         *self.path.lock().map_err(|_| Error::msg("config path lock poisoned"))? = path;
         Ok(())
@@ -181,10 +192,10 @@ impl Device {
     /// away; returns the new settings. The lock is held for the whole edit, so
     /// two updates never interleave. Keep `f` quick (no network, no waiting).
     pub fn update(&self, f: impl FnOnce(&mut DeviceConfig)) -> Result<DeviceConfig> {
-        let mut guard = self.cfg.lock().map_err(|_| Error::msg("config lock poisoned"))?;
+        let mut guard = self.lock_cfg()?;
         f(&mut guard);
         let path = self.path.lock().map_err(|_| Error::msg("config path lock poisoned"))?.clone();
-        write_config(&path, &guard)?;
+        write_json(&path, &*guard)?;
         Ok(guard.clone())
     }
 }
@@ -197,9 +208,7 @@ mod tests {
     /// settings belong to the device and follow the switch.
     #[test]
     fn switching_keeps_sessions_apart_and_carries_the_ai_settings() {
-        let dir = std::env::temp_dir().join(format!("sm-dev-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::db::test_dir("dev", "switch");
         let (a, b) = (dir.join("a.json"), dir.join("b.json"));
         let dev = Device::load(a.clone());
         dev.update(|d| {

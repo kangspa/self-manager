@@ -3,6 +3,7 @@ import { useWeekStartSetting } from "../../lib/weekStart";
 import { orderNav, useHiddenNav, useNavOrder } from "../../app/navPrefs";
 import { NAV } from "../../app/nav";
 import { setTheme, Theme, useThemeSetting } from "../../lib/theme";
+import { swapped } from "./listEdit";
 
 // The 일반 (general) settings tab: theme, first day of the week, and the
 // sidebar menu (hide items, change their order). Each setting is a synced
@@ -21,9 +22,8 @@ export default function GeneralSection() {
   const nav = orderNav(NAV, order);
   // Swap entry i with its neighbour (d = -1 up, +1 down) and save the full order.
   const move = (i: number, d: number) => {
-    const next = nav.map(([to]) => to);
-    [next[i], next[i + d]] = [next[i + d], next[i]];
-    setOrder(next);
+    const next = swapped(nav.map(([to]) => to), i, d);
+    if (next) setOrder(next);
   };
   const theme = useThemeSetting();
   const themes: [Theme, string][] = [["light", "기본"], ["dark", "다크"], ["system", "기기 설정 따르기"]];

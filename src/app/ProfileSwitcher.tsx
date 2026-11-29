@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { NavLink } from "react-router-dom";
-import { listen } from "@tauri-apps/api/event";
+import { useTauriEvent } from "../lib/events";
 import { api, notifyChange, ProfileInfo, ProfileList } from "../lib/api";
 import { addProfile, profileLabel, switchProfile } from "../lib/profiles";
 import { confirmDialog, toast } from "../components/ui";
@@ -36,12 +36,9 @@ export default function ProfileSwitcher({ onNavigate }: { onNavigate?: () => voi
   const load = () => api.profileList().then(setList).catch(() => undefined);
   useEffect(() => {
     load();
-    // The account picture arrives after start (fetched in the background).
-    const off = listen("profile-updated", () => load());
-    return () => {
-      off.then((f) => f());
-    };
   }, []);
+  // The account picture arrives after start (fetched in the background).
+  useTauriEvent("profile-updated", () => load());
   // While the menu is open: refresh the list, and close it on a press anywhere
   // outside the menu (`box`).
   useEffect(() => {

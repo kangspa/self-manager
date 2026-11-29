@@ -96,7 +96,7 @@ fn configure(conn: &Connection) -> Result<()> {
 /// seed rows and its first `last_modified` / `created_at` stamps
 /// (`created_at == last_modified` later means "never edited", see sync.rs).
 fn migrate(conn: &mut Connection) -> Result<()> {
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let version = user_version(conn)?;
     let fresh = version == 0;
     for (i, sql) in schema::MIGRATIONS.iter().enumerate().skip(version as usize) {
         let tx = conn.transaction()?;
@@ -108,19 +108,32 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         let tx = conn.transaction()?;
         tx.execute_batch(schema::SEED)?;
         let now = now_ms().to_string();
-        tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('last_modified',?1)", [&now])?;
-        tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('created_at',?1)", [&now])?;
+        set_meta(&tx, "last_modified", &now)?;
+        set_meta(&tx, "created_at", &now)?;
         mark_writer(&tx)?;
         tx.commit()?;
     }
     Ok(())
 }
 
+/// Opens a DB file read-only, as it is: no settings, no migration, no repair.
+/// For looking at a file that is not (yet) ours to change.
+/// Used by: `schema_version`, `meta_of`, `writer_knows_bookings`, `validate_db_file`.
+fn open_read_only(path: &Path) -> Result<Connection> {
+    Ok(Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?)
+}
+
+/// The schema version of an open connection (`PRAGMA user_version`: how many
+/// migrations the file has had).
+/// Used by: `migrate`, `schema_version`, `writer_knows_bookings`.
+fn user_version(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
 /// The schema version a DB file was written with, read without migrating it.
 /// Used by: merge.rs, sync.rs (is this a copy from an older app?).
 pub fn schema_version(path: &Path) -> Result<i64> {
-    let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    user_version(&open_read_only(path)?)
 }
 
 /// A random 16-hex-digit id (file names, profile ids, upload tokens).
@@ -150,11 +163,18 @@ pub fn mark_writer(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// One value of the `meta` table of an open connection (None if the key is
+/// absent). The one place a `meta` value is read; [`set_meta`] writes one.
+/// Used by: `meta_of`, `writer_knows_bookings`, `open_live`, `validate_db_file`,
+/// `read_stamp`, `open_at`, `Db::meta_get`, `pending_before_load`, calendar.rs.
+pub fn meta_value(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get::<_, String>(0)).optional()?)
+}
+
 /// A `meta` value of a DB file, read without migrating it.
 /// Used by: merge.rs.
 pub fn meta_of(path: &Path, key: &str) -> Result<Option<String>> {
-    let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    Ok(c.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get::<_, String>(0)).optional()?)
+    meta_value(&open_read_only(path)?, key)
 }
 
 /// Whether the last change to this file was made by an app that has timetable
@@ -164,13 +184,11 @@ pub fn meta_of(path: &Path, key: &str) -> Result<Option<String>> {
 /// `writer_lm` equals `last_modified` (this app wrote last).
 /// Used by: merge.rs, sync.rs.
 pub fn writer_knows_bookings(path: &Path) -> Result<bool> {
-    let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version < schema::BOOKINGS_SINCE {
+    let c = open_read_only(path)?;
+    if user_version(&c)? < schema::BOOKINGS_SINCE {
         return Ok(false);
     }
-    let get = |k: &str| c.query_row("SELECT value FROM meta WHERE key=?1", [k], |r| r.get::<_, String>(0)).optional();
-    Ok(matches!((get("last_modified")?, get("writer_lm")?), (Some(a), Some(b)) if a == b))
+    Ok(matches!((meta_value(&c, "last_modified")?, meta_value(&c, "writer_lm")?), (Some(a), Some(b)) if a == b))
 }
 
 /// Opens (or creates) a DB file read-write, configured and migrated, without
@@ -192,7 +210,7 @@ fn open_live(path: &Path) -> Result<Connection> {
     let tx = conn.transaction()?;
     // A stamp that can't advance any more (only a hand-edited file has one)
     // restarts at the clock, as a change, so sync notices later edits again.
-    let lm: Option<String> = tx.query_row("SELECT value FROM meta WHERE key='last_modified'", [], |r| r.get(0)).optional()?;
+    let lm = meta_value(&tx, "last_modified")?;
     if lm.is_some_and(|v| parse_stamp(&v).is_none()) {
         tx.execute("UPDATE meta SET value=?1 WHERE key='last_modified'", [now_ms().to_string()])?;
         mark_writer(&tx)?;
@@ -280,15 +298,12 @@ pub fn normalize_work_all(conn: &Connection) -> Result<usize> {
 /// `last_modified` (if any) is a valid stamp. Returns that stamp (0 if none).
 /// Used by: sync.rs (before any downloaded or manual file is used), tests.
 pub fn validate_db_file(path: &Path) -> Result<i64> {
-    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let conn = open_read_only(path)?;
     let ok: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
     if ok != "ok" {
         return Err(Error::msg(format!("손상된 DB 파일입니다: {ok}")));
     }
-    let lm: Option<String> = conn
-        .query_row("SELECT value FROM meta WHERE key='last_modified'", [], |r| r.get(0))
-        .optional()
-        .map_err(|_| Error::msg("Self Manager DB 파일이 아닙니다"))?;
+    let lm = meta_value(&conn, "last_modified").map_err(|_| Error::msg("Self Manager DB 파일이 아닙니다"))?;
     // A missing stamp is an old/blank file (0); a present one must be a stamp
     // this app could have written. Anything else is refused, not guessed at.
     match lm {
@@ -327,12 +342,9 @@ pub fn checkpoint_fully(conn: &Connection) -> Result<()> {
 }
 
 /// The `last_modified` stamp of an open connection; 0 when missing or invalid.
-fn read_stamp(conn: &Connection) -> Result<i64> {
-    Ok(conn
-        .query_row("SELECT value FROM meta WHERE key='last_modified'", [], |r| r.get::<_, String>(0))
-        .optional()?
-        .and_then(|v| parse_stamp(&v))
-        .unwrap_or(0))
+/// Used by: `touch`, `replace_inner`, `Db::last_modified`, merge.rs.
+pub fn read_stamp(conn: &Connection) -> Result<i64> {
+    Ok(meta_value(conn, "last_modified")?.and_then(|v| parse_stamp(&v)).unwrap_or(0))
 }
 
 /// Opens the live DB at `path` and finishes what a crash may have left there.
@@ -347,7 +359,7 @@ fn open_at(path: &Path) -> Result<Connection> {
     // committed are removed (the current before-load is never among them).
     let backup = path.with_extension("db.before-load");
     promote_before_load(&conn, &backup);
-    let pending: Option<String> = conn.query_row("SELECT value FROM meta WHERE key='before_load_pending'", [], |r| r.get(0)).optional().ok().flatten();
+    let pending = meta_value(&conn, "before_load_pending").ok().flatten();
     if let (Some(dir), Some(base)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let n = e.file_name().to_string_lossy().to_string();
@@ -414,13 +426,13 @@ impl Db {
 
     /// A value from the live DB's `meta` table (None if the key is absent).
     pub fn meta_get(&self, key: &str) -> Result<Option<String>> {
-        self.with(|c| Ok(c.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0)).optional()?))
+        self.with(|c| meta_value(c, key))
     }
 
     /// The live DB's auto-save stamp (0 if missing). Sync compares it with
     /// `device.synced_local_modified` to see whether this device has edits.
     pub fn last_modified(&self) -> Result<i64> {
-        Ok(self.meta_get("last_modified")?.and_then(|v| parse_stamp(&v)).unwrap_or(0))
+        self.with(|c| read_stamp(c))
     }
 
     /// Consistent copy of the live DB (works while WAL has uncheckpointed pages).
@@ -462,7 +474,8 @@ impl Db {
     ///
     /// Rust note: `(|| -> Result<..> { ... })()` defines a closure and calls it
     /// at once, so `?` inside only leaves that block; the code after it can
-    /// then clean up (DETACH, delete temp files) whatever the outcome.
+    /// then clean up (delete temp files) whatever the outcome. [`with_attached`]
+    /// works the same way for the DETACH after each attached step.
     fn replace_inner(&self, src: &Path, expected_lm: Option<i64>) -> Result<bool> {
         // 1. Prepare the incoming file beside the live one: opened, migrated to
         //    this version and repaired there, so its tables match ours exactly.
@@ -532,25 +545,20 @@ impl Db {
                     let _ = std::fs::remove_file(format!("{}-journal", fresh.display()));
                 };
                 // a. The copy, under the write lock.
-                let taken = (|| -> Result<Option<i64>> {
-                    conn.execute("ATTACH DATABASE ?1 AS prev", [fresh.to_string_lossy().as_ref()])?;
-                    let r = (|| -> Result<Option<i64>> {
-                        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                        // "Only if nothing was typed meanwhile."
-                        if expected_lm.is_some_and(|e| e != read_stamp(&tx).unwrap_or(-1)) {
-                            return Ok(None);
-                        }
-                        if has_pending(&tx)? {
-                            return Err(pending_error());
-                        }
-                        copy_schema_and_rows(&tx, "main", "prev")?;
-                        let version = data_version(&tx)?;
-                        tx.commit()?;
-                        Ok(Some(version))
-                    })();
-                    let _ = conn.execute("DETACH DATABASE prev", []);
-                    r
-                })();
+                let taken = with_attached(conn, &fresh, "prev", |conn| -> Result<Option<i64>> {
+                    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    // "Only if nothing was typed meanwhile."
+                    if expected_lm.is_some_and(|e| e != read_stamp(&tx).unwrap_or(-1)) {
+                        return Ok(None);
+                    }
+                    if has_pending(&tx)? {
+                        return Err(pending_error());
+                    }
+                    copy_schema_and_rows(&tx, "main", "prev")?;
+                    let version = data_version(&tx)?;
+                    tx.commit()?;
+                    Ok(Some(version))
+                });
                 let version = match taken {
                     Ok(Some(v)) => v,
                     Ok(None) => {
@@ -563,50 +571,37 @@ impl Db {
                     }
                 };
                 // b. The restore - only if nothing at all was committed since (a).
-                let copied = (|| -> Result<bool> {
-                    conn.execute("ATTACH DATABASE ?1 AS incoming", [staged.to_string_lossy().as_ref()])?;
-                    let r = (|| -> Result<bool> {
-                        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                        if data_version(&tx)? != version {
-                            return Ok(false);
+                let copied = with_attached(conn, &staged, "incoming", |conn| -> Result<bool> {
+                    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    if data_version(&tx)? != version {
+                        return Ok(false);
+                    }
+                    // Never replace another restore's marker, and only point to
+                    // a copy that really is on disk.
+                    if has_pending(&tx)? {
+                        return Err(pending_error());
+                    }
+                    if !fresh.exists() {
+                        return Err(Error::msg("이전 상태 사본을 만들지 못해 불러오지 않았습니다. 다시 시도해 주세요."));
+                    }
+                    let tables = strings(&tx, "SELECT name FROM main.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")?;
+                    // Each table: empty it, then copy in the columns both
+                    // files have (the staged file was migrated to this
+                    // version above, so normally that is all of them).
+                    for t in &tables {
+                        let cols = |db: &str| strings(&tx, &format!("SELECT name FROM pragma_table_info('{t}', '{db}')"));
+                        let theirs = cols("incoming")?;
+                        let shared: Vec<String> = cols("main")?.into_iter().filter(|c| theirs.contains(c)).map(|c| format!("\"{c}\"")).collect();
+                        tx.execute(&format!("DELETE FROM main.\"{t}\""), [])?;
+                        if !shared.is_empty() {
+                            let list = shared.join(",");
+                            tx.execute(&format!("INSERT INTO main.\"{t}\" ({list}) SELECT {list} FROM incoming.\"{t}\""), [])?;
                         }
-                        // Never replace another restore's marker, and only point to
-                        // a copy that really is on disk.
-                        if has_pending(&tx)? {
-                            return Err(pending_error());
-                        }
-                        if !fresh.exists() {
-                            return Err(Error::msg("이전 상태 사본을 만들지 못해 불러오지 않았습니다. 다시 시도해 주세요."));
-                        }
-                        let tables: Vec<String> = {
-                            let mut st = tx.prepare("SELECT name FROM main.sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")?;
-                            let rows = st.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
-                            rows
-                        };
-                        // Each table: empty it, then copy in the columns both
-                        // files have (the staged file was migrated to this
-                        // version above, so normally that is all of them).
-                        for t in &tables {
-                            let cols = |db: &str| -> Result<Vec<String>> {
-                                let mut st = tx.prepare(&format!("SELECT name FROM pragma_table_info('{t}', '{db}')"))?;
-                                let rows = st.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
-                                Ok(rows)
-                            };
-                            let theirs = cols("incoming")?;
-                            let shared: Vec<String> = cols("main")?.into_iter().filter(|c| theirs.contains(c)).map(|c| format!("\"{c}\"")).collect();
-                            tx.execute(&format!("DELETE FROM main.\"{t}\""), [])?;
-                            if !shared.is_empty() {
-                                let list = shared.join(",");
-                                tx.execute(&format!("INSERT INTO main.\"{t}\" ({list}) SELECT {list} FROM incoming.\"{t}\""), [])?;
-                            }
-                        }
-                        set_meta(&tx, "before_load_pending", &id)?;
-                        tx.commit()?;
-                        Ok(true)
-                    })();
-                    let _ = conn.execute("DETACH DATABASE incoming", []);
-                    r
-                })();
+                    }
+                    set_meta(&tx, "before_load_pending", &id)?;
+                    tx.commit()?;
+                    Ok(true)
+                });
                 match copied {
                     Ok(true) => {
                         promote_before_load(conn, &backup);
@@ -636,6 +631,26 @@ fn data_version(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
 }
 
+/// Runs `f` with the file `path` attached to `conn` as database `alias`
+/// (its tables are then `alias.name`), and detaches it again afterwards
+/// whatever `f` returned; a failed DETACH is ignored. Returns what `f` returns.
+/// Used by: `replace_inner` (the rollback copy, the incoming file).
+fn with_attached<T>(conn: &mut Connection, path: &Path, alias: &str, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    conn.execute(&format!("ATTACH DATABASE ?1 AS {alias}"), [path.to_string_lossy().as_ref()])?;
+    let r = f(conn);
+    let _ = conn.execute(&format!("DETACH DATABASE {alias}"), []);
+    r
+}
+
+/// The first column of every row `sql` returns, as strings (a list of names).
+/// (The `let rows` is needed: the rows borrow `st`, which must outlive them.)
+/// Used by: `replace_inner` (table and column names).
+fn strings(conn: &Connection, sql: &str) -> Result<Vec<String>> {
+    let mut st = conn.prepare(sql)?;
+    let rows = st.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+    Ok(rows)
+}
+
 /// Puts the before-load copy of the last committed restore in place, if one is
 /// still waiting (the restore records its id; see `replace_inner`). Run after a
 /// restore and whenever the DB opens; a failure just leaves it for next time.
@@ -647,11 +662,7 @@ fn promote_before_load(conn: &Connection, backup: &Path) {
 
 /// The id of the before-load copy waiting to be put in place, if any.
 fn pending_before_load(conn: &Connection) -> Option<String> {
-    conn.query_row("SELECT value FROM meta WHERE key='before_load_pending'", [], |r| r.get::<_, String>(0))
-        .optional()
-        .ok()
-        .flatten()
-        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_hexdigit()))
+    meta_value(conn, "before_load_pending").ok().flatten().filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Puts the copy `id` in place and clears its marker - that marker only.
@@ -1008,21 +1019,26 @@ pub fn delete(conn: &Connection, table: &str, id: i64) -> Result<()> {
     Ok(())
 }
 
+/// Tests only: a fresh, empty temp folder `sm-<area>-<pid>-<name>`. `area`
+/// keeps the modules' folders apart (tests run in parallel), `name` the tests'
+/// within one module; whatever an earlier run left there is removed first.
+/// Used by: the tests of db.rs, merge.rs, profiles.rs, device.rs, calendar.rs.
+#[cfg(test)]
+pub(crate) fn test_dir(area: &str, name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("sm-{area}-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("sm-test-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
     /// A profile switch moves every later read and write to the other file, and back.
     #[test]
     fn switch_to_moves_reads_and_writes_to_the_other_file() {
-        let dir = tmp("switch");
+        let dir = test_dir("test", "switch");
         let (a, b) = (dir.join("a").join("live.db"), dir.join("b").join("live.db"));
         std::fs::create_dir_all(a.parent().unwrap()).unwrap();
         std::fs::create_dir_all(b.parent().unwrap()).unwrap();
@@ -1048,7 +1064,7 @@ mod tests {
 
     #[test]
     fn opening_fills_withdrawal_days_left_by_an_older_app() {
-        let dir = tmp("expense-open");
+        let dir = test_dir("test", "expense-open");
         let path = dir.join("live.db");
         drop(Db::open(path.clone()).unwrap());
         // What 0.2.0 writes into a file that already has the column.
@@ -1067,7 +1083,7 @@ mod tests {
     /// Totals cover every matching row, past the list's 5000-row cap.
     #[test]
     fn stats_count_past_the_list_cap() {
-        let dir = tmp("stats");
+        let dir = test_dir("test", "stats");
         let db = Db::open(dir.join("live.db")).unwrap();
         db.write(|tx| {
             for i in 0..5003 {
@@ -1087,7 +1103,7 @@ mod tests {
 
     #[test]
     fn expenses_keep_days_and_a_withdrawal_day() {
-        let dir = tmp("expense");
+        let dir = test_dir("test", "expense");
         let db = Db::open(dir.join("live.db")).unwrap();
         let j = |v: Value| row(v);
         // A writer that still sends a time and no withdrawal day.
@@ -1107,7 +1123,7 @@ mod tests {
 
     #[test]
     fn work_items_nest_and_deleting_moves_contents_up() {
-        let dir = tmp("work");
+        let dir = test_dir("test", "work");
         let db = Db::open(dir.join("live.db")).unwrap();
         let j = |v: Value| row(v);
         let p = db.write(|tx| upsert(tx, "projects", &j(serde_json::json!({"name": "P", "start_date": "2026-11-01", "end_date": "2026-12-31"})))).unwrap()["id"].as_i64().unwrap();
@@ -1159,7 +1175,7 @@ mod tests {
 
     #[test]
     fn moving_a_phase_takes_every_item_and_note_along() {
-        let dir = tmp("move");
+        let dir = test_dir("test", "move");
         let db = Db::open(dir.join("live.db")).unwrap();
         let j = |v: Value| row(v);
         let a = db.write(|tx| upsert(tx, "projects", &j(serde_json::json!({"name": "A"})))).unwrap()["id"].as_i64().unwrap();
@@ -1186,7 +1202,7 @@ mod tests {
 
     #[test]
     fn opening_a_file_repairs_its_work_tree() {
-        let dir = tmp("repair");
+        let dir = test_dir("test", "repair");
         let path = dir.join("live.db");
         let db = Db::open(path.clone()).unwrap();
         let log = db.write(|tx| upsert(tx, "work_logs", &row(serde_json::json!({"kind": "log", "date": "2026-11-01"})))).unwrap()["id"].as_i64().unwrap();
@@ -1220,7 +1236,7 @@ mod tests {
 
     #[test]
     fn absurd_stamps_are_refused_and_never_freeze() {
-        let dir = tmp("stamp");
+        let dir = test_dir("test", "stamp");
         let path = dir.join("live.db");
         drop(Db::open(path.clone()).unwrap());
         let set = |v: &str| Connection::open(&path).unwrap().execute("UPDATE meta SET value=?1 WHERE key='last_modified'", [v]).unwrap();
@@ -1261,7 +1277,7 @@ mod tests {
 
     #[test]
     fn a_restore_that_cannot_open_keeps_the_previous_db() {
-        let dir = tmp("restore");
+        let dir = test_dir("test", "restore");
         let db = Db::open(dir.join("live.db")).unwrap();
         let mine = db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "mine"})))).unwrap()["id"].as_i64().unwrap();
         // A backup that passes validation but can't be opened as live: stamp at
@@ -1301,7 +1317,7 @@ mod tests {
 
     #[test]
     fn a_restore_is_safe_with_other_connections_on_the_file() {
-        let dir = tmp("ckpt");
+        let dir = test_dir("test", "ckpt");
         let live = dir.join("live.db");
         let db = Db::open(live.clone()).unwrap();
         let mine = db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "before"})))).unwrap()["id"].as_i64().unwrap();
@@ -1338,7 +1354,7 @@ mod tests {
 
     #[test]
     fn restore_rollback_copy_and_concurrent_restores() {
-        let dir = tmp("restore2");
+        let dir = test_dir("test", "restore2");
         let live = dir.join("live.db");
         let db = std::sync::Arc::new(Db::open(live.clone()).unwrap());
         db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "original"})))).unwrap();
@@ -1381,14 +1397,14 @@ mod tests {
             assert!(db.with(|c| Ok(titles(c))).unwrap().iter().all(|t| t.starts_with("B-")));
             drop(held);
             assert_eq!(std::fs::read(&kept).unwrap(), old, "the old copy was never touched");
-            let pending: Option<String> = db.with(|c| Ok(c.query_row("SELECT value FROM meta WHERE key='before_load_pending'", [], |r| r.get(0)).optional()?)).unwrap();
+            let pending: Option<String> = db.meta_get("before_load_pending").unwrap();
             assert!(pending.is_some(), "the new copy is waiting");
             // While it waits, another restore would replace its marker: refused,
             // nothing changes, the waiting copy stays.
             let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&kept).unwrap();
             assert!(db.replace_with(&a).is_err(), "no second restore while a copy is pending");
             assert!(db.with(|c| Ok(titles(c))).unwrap().iter().all(|t| t.starts_with("B-")), "content unchanged");
-            let still: Option<String> = db.with(|c| Ok(c.query_row("SELECT value FROM meta WHERE key='before_load_pending'", [], |r| r.get(0)).optional()?)).unwrap();
+            let still: Option<String> = db.meta_get("before_load_pending").unwrap();
             assert_eq!(still, pending);
             drop(held);
             db.with(|c| {
@@ -1397,7 +1413,7 @@ mod tests {
             })
             .unwrap();
             assert_eq!(titles(&Connection::open(&kept).unwrap()), vec!["edited".to_string(), "original".to_string()], "now it holds what that restore replaced");
-            let pending: Option<String> = db.with(|c| Ok(c.query_row("SELECT value FROM meta WHERE key='before_load_pending'", [], |r| r.get(0)).optional()?)).unwrap();
+            let pending: Option<String> = db.meta_get("before_load_pending").unwrap();
             assert!(pending.is_none());
         }
 
@@ -1423,7 +1439,7 @@ mod tests {
     #[test]
     fn a_pending_before_load_copy_is_put_in_place_at_the_next_start() {
         use std::os::windows::fs::OpenOptionsExt;
-        let dir = tmp("pending");
+        let dir = test_dir("test", "pending");
         let live = dir.join("live.db");
         let kept = live.with_extension("db.before-load");
         let db = Db::open(live.clone()).unwrap();
@@ -1451,7 +1467,7 @@ mod tests {
     /// restore's marker, then the old one is settled.
     #[test]
     fn promotion_only_clears_its_own_marker() {
-        let dir = tmp("marker");
+        let dir = test_dir("test", "marker");
         let live = dir.join("live.db");
         let backup = live.with_extension("db.before-load");
         let db = Db::open(live.clone()).unwrap();
@@ -1490,7 +1506,7 @@ mod tests {
     /// Change detection between the two locks doesn't depend on the stamp.
     #[test]
     fn data_version_sees_commits_that_skip_the_stamp() {
-        let dir = tmp("dv");
+        let dir = test_dir("test", "dv");
         let live = dir.join("live.db");
         let db = Db::open(live.clone()).unwrap();
         let before = db.with(|c| data_version(c)).unwrap();
@@ -1520,7 +1536,7 @@ mod tests {
 
     #[test]
     fn crud_filters_and_whitelist() {
-        let dir = tmp("crud");
+        let dir = test_dir("test", "crud");
         let db = Db::open(dir.join("live.db")).unwrap();
         let seeded: i64 = db.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM option_items", [], |r| r.get(0))?)).unwrap();
         assert!(seeded > 10, "seed options inserted");
@@ -1541,7 +1557,7 @@ mod tests {
 
     #[test]
     fn snapshot_and_replace_roundtrip() {
-        let dir = tmp("snap");
+        let dir = test_dir("test", "snap");
         let db = Db::open(dir.join("live.db")).unwrap();
         db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"body": "before"})))).unwrap();
         let lm_saved = db.last_modified().unwrap();

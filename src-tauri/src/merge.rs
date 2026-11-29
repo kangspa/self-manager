@@ -28,6 +28,7 @@ use std::path::Path;
 use rusqlite::types::Value;
 use rusqlite::Connection;
 
+use crate::calendar::{read_tombstones, write_tombstones};
 use crate::db::{self, open_conn, touch};
 use crate::error::Result;
 use crate::schema::TABLES;
@@ -258,13 +259,6 @@ fn dedupe(table: &str, cols: &[String], rows: &mut Vec<Merged>, prefer: Prefer) 
     collisions
 }
 
-/// Google Calendar event ids deleted here but not yet on Google (a JSON list in
-/// `meta`, written by calendar.rs `add_tombstone`). Both sides' lists are
-/// united in the result, so a delete made on either device still reaches Google.
-fn tombstones(conn: &Connection) -> Vec<String> {
-    conn.query_row("SELECT value FROM meta WHERE key='gcal_tombstones'", [], |r| r.get::<_, String>(0)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
-}
-
 /// Merges `local` and `remote` (given `base`) into `out`.
 /// All inputs are throwaway copies; they are migrated to the current schema in place.
 /// With conflicts and `prefer == None`, nothing is written and `applied == false`.
@@ -291,11 +285,8 @@ pub fn merge_files(base: Option<&Path>, local: &Path, remote: &Path, out: &Path,
     // Opening migrates each copy, so all three have this version's tables.
     let lc = open_conn(local)?;
     let rc = open_conn(remote)?;
-    let remote_lm: i64 = rc
-        .query_row("SELECT value FROM meta WHERE key='last_modified'", [], |r| r.get::<_, String>(0))
-        .ok()
-        .and_then(|v| db::parse_stamp(&v))
-        .unwrap_or(0);
+    // 0 when missing, invalid or unreadable.
+    let remote_lm = db::read_stamp(&rc).unwrap_or(0);
     let bc = match base {
         Some(p) => Some(open_conn(p)?),
         None => None,
@@ -303,6 +294,10 @@ pub fn merge_files(base: Option<&Path>, local: &Path, remote: &Path, out: &Path,
     let mut rep = Report::default();
     let mut merged: Vec<(&str, Vec<String>, Vec<Merged>)> = Vec::new();
     let mut conflicts = 0;
+    // The side conflicts are resolved by. Without a choice, a result with
+    // conflicts is not written (below) and one without doesn't depend on the
+    // side, so Local is only a placeholder then.
+    let side = prefer.unwrap_or(Prefer::Local);
     // Local's columns are the layout all three copies are read in.
     for t in TABLES {
         let mut l = load(&lc, t.name, None)?;
@@ -323,8 +318,8 @@ pub fn merge_files(base: Option<&Path>, local: &Path, remote: &Path, out: &Path,
         if t.name == "bookings" && remote_bookings_as_base {
             r = Table { cols: l.cols.clone(), rows: b.rows.clone() };
         }
-        let (mut rows, c) = merge_table(&l.cols, &b, &l, &r, prefer.unwrap_or(Prefer::Local), &mut rep);
-        conflicts += c + dedupe(t.name, &l.cols, &mut rows, prefer.unwrap_or(Prefer::Local));
+        let (mut rows, c) = merge_table(&l.cols, &b, &l, &r, side, &mut rep);
+        conflicts += c + dedupe(t.name, &l.cols, &mut rows, side);
         merged.push((t.name, l.cols, rows));
     }
     rep.conflicts = conflicts;
@@ -332,8 +327,11 @@ pub fn merge_files(base: Option<&Path>, local: &Path, remote: &Path, out: &Path,
     if conflicts > 0 && prefer.is_none() {
         return Ok(rep);
     }
-    let mut stones: BTreeSet<String> = tombstones(&lc).into_iter().collect();
-    stones.extend(tombstones(&rc));
+    // Google Calendar event ids deleted but not yet on Google (calendar.rs):
+    // both sides' lists are united, so a delete made on either device still
+    // reaches Google. A list that can't be read counts as empty.
+    let mut stones: BTreeSet<String> = read_tombstones(&lc).unwrap_or_default().into_iter().collect();
+    stones.extend(read_tombstones(&rc).unwrap_or_default());
     // Close the input files (Rust closes a connection when it is dropped).
     drop((lc, rc, bc));
 
@@ -350,11 +348,7 @@ pub fn merge_files(base: Option<&Path>, local: &Path, remote: &Path, out: &Path,
             ins.execute(rusqlite::params_from_iter(m.row.iter()))?;
         }
     }
-    if stones.is_empty() {
-        tx.execute("DELETE FROM meta WHERE key='gcal_tombstones'", [])?;
-    } else {
-        crate::db::set_meta(&tx, "gcal_tombstones", &serde_json::to_string(&stones.into_iter().collect::<Vec<_>>())?)?;
-    }
+    write_tombstones(&tx, &stones.into_iter().collect::<Vec<_>>())?;
     // Column-wise merging can combine edits that are each valid but not
     // together (one device turns a phase into a log, the other files an item
     // under it): restore the work tree rules on the merged result.
@@ -381,15 +375,9 @@ pub fn merge_files(base: Option<&Path>, local: &Path, remote: &Path, out: &Path,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{self, Db};
+    use crate::db::{self, test_dir, Db};
     use serde_json::json;
 
-    fn dir(name: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("sm-merge-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
     fn up(db: &Db, table: &str, v: serde_json::Value) -> i64 {
         db.write(|tx| db::upsert(tx, table, v.as_object().unwrap())).unwrap()["id"].as_i64().unwrap()
     }
@@ -403,7 +391,7 @@ mod tests {
     /// app) gives way to one set on the other device, without a conflict.
     #[test]
     fn filled_withdrawal_day_never_conflicts_with_a_set_one() {
-        let d = dir("paid");
+        let d = test_dir("merge", "paid");
         drop(Db::open(d.join("b.db")).unwrap());
         let c = Connection::open(d.join("b.db")).unwrap();
         c.execute("INSERT INTO expenses(id, name, amount, purchased_at, source) VALUES (9, 'card', 1, '2026-11-20 10:00', 'manual')", []).unwrap();
@@ -425,7 +413,7 @@ mod tests {
     /// uploads) keeps the days set here, while its own edits still come in.
     #[test]
     fn an_older_app_never_erases_withdrawal_days() {
-        let d = dir("old");
+        let d = test_dir("merge", "old");
         let base = Db::open(d.join("base.db")).unwrap();
         let id = up(&base, "expenses", json!({"name": "card", "amount": 1, "purchased_at": "2026-11-20", "paid_at": "2026-12-15"}));
         for f in ["b.db", "l.db", "r.db"] {
@@ -446,7 +434,7 @@ mod tests {
     /// those added here since stay, while its own edits still come in.
     #[test]
     fn an_older_app_never_drops_bookings() {
-        let d = dir("book");
+        let d = test_dir("merge", "book");
         let base = Db::open(d.join("base.db")).unwrap();
         let m = up(&base, "memos", json!({"title": "m"}));
         base.snapshot_to(&d.join("b.db")).unwrap();
@@ -473,7 +461,7 @@ mod tests {
     /// copy (it got the file after that device uploaded).
     #[test]
     fn bookings_added_elsewhere_come_through_an_older_app() {
-        let d = dir("book3");
+        let d = test_dir("merge", "book3");
         let base = Db::open(d.join("base.db")).unwrap();
         let m = up(&base, "memos", json!({"title": "m"}));
         base.snapshot_to(&d.join("b.db")).unwrap();
@@ -494,7 +482,7 @@ mod tests {
     /// synced here) never brings that booking back.
     #[test]
     fn a_stale_older_copy_never_resurrects_bookings() {
-        let d = dir("book4");
+        let d = test_dir("merge", "book4");
         let base = Db::open(d.join("base.db")).unwrap();
         let m = up(&base, "memos", json!({"title": "m"}));
         let bk = up(&base, "bookings", json!({"date": "2026-12-01", "start_time": "10:00", "end_time": "11:00"}));
@@ -516,7 +504,7 @@ mod tests {
     /// Edited on both sides of a newer older-app copy: a conflict, never a silent pick.
     #[test]
     fn bookings_edited_on_both_sides_conflict() {
-        let d = dir("book5");
+        let d = test_dir("merge", "book5");
         let base = Db::open(d.join("base.db")).unwrap();
         let bk = up(&base, "bookings", json!({"date": "2026-12-01", "start_time": "10:00", "end_time": "11:00", "memo": "a"}));
         base.snapshot_to(&d.join("b.db")).unwrap();
@@ -536,7 +524,7 @@ mod tests {
     /// A booking removed by a device that has the timetable is removed.
     #[test]
     fn a_removed_booking_stays_removed() {
-        let d = dir("book2");
+        let d = test_dir("merge", "book2");
         let base = Db::open(d.join("base.db")).unwrap();
         let bk = up(&base, "bookings", json!({"date": "2026-12-01", "start_time": "10:00", "end_time": "11:00"}));
         for f in ["b.db", "l.db", "r.db"] {
@@ -555,7 +543,7 @@ mod tests {
     /// never silently decided.
     #[test]
     fn two_set_withdrawal_days_conflict() {
-        let d = dir("paid2");
+        let d = test_dir("merge", "paid2");
         let base = Db::open(d.join("base.db")).unwrap();
         let id = up(&base, "expenses", json!({"name": "card", "amount": 1, "purchased_at": "2026-11-20"}));
         for f in ["b.db", "phone.db", "pc.db"] {
@@ -575,7 +563,7 @@ mod tests {
     /// sets the withdrawal day: both edits are kept, without a conflict.
     #[test]
     fn followed_withdrawal_day_gives_way_to_a_set_one() {
-        let d = dir("follow");
+        let d = test_dir("merge", "follow");
         let base = Db::open(d.join("base.db")).unwrap();
         let id = up(&base, "expenses", json!({"name": "card", "amount": 1, "purchased_at": "2026-11-20"}));
         for f in ["b.db", "phone.db", "pc.db"] {
@@ -601,7 +589,7 @@ mod tests {
     /// Scenario from the spec: phone edits (backup failed), PC edits and backs up.
     #[test]
     fn merges_both_sides_without_conflict() {
-        let d = dir("ok");
+        let d = test_dir("merge", "ok");
         let base = Db::open(d.join("base.db")).unwrap();
         let a = up(&base, "memos", json!({"title": "A", "body": "a"}));
         let b = up(&base, "memos", json!({"title": "B", "body": "b"}));
@@ -636,7 +624,7 @@ mod tests {
     /// under a log.
     #[test]
     fn merge_keeps_the_work_tree_valid() {
-        let d = dir("tree");
+        let d = test_dir("merge", "tree");
         let base = Db::open(d.join("base.db")).unwrap();
         let p = up(&base, "projects", json!({"name": "P"}));
         let ph = up(&base, "work_logs", json!({"kind": "phase", "date": "2026-11-01", "project_id": p}));
@@ -661,7 +649,7 @@ mod tests {
     /// result must still carry a larger stamp than both inputs.
     #[test]
     fn merged_stamp_passes_both_sides() {
-        let d = dir("stamp");
+        let d = test_dir("merge", "stamp");
         let base = Db::open(d.join("base.db")).unwrap();
         up(&base, "memos", json!({"title": "A"}));
         for f in ["l", "r", "b"] {
@@ -683,7 +671,7 @@ mod tests {
 
     #[test]
     fn conflicts_need_a_choice_and_honour_it() {
-        let d = dir("conflict");
+        let d = test_dir("merge", "conflict");
         let base = Db::open(d.join("base.db")).unwrap();
         let a = up(&base, "memos", json!({"title": "A"}));
         up(&base, "diary_entries", json!({"date": "2026-11-11", "values_json": "{}"}));
@@ -712,9 +700,29 @@ mod tests {
         assert_eq!(memos(&d.join("o3.db"))[0].1, "local");
     }
 
+    /// Calendar deletions queued on either side all reach the merged result.
+    #[test]
+    fn tombstones_of_both_sides_are_united() {
+        let d = test_dir("merge", "tomb");
+        let base = Db::open(d.join("base.db")).unwrap();
+        up(&base, "memos", json!({"title": "A"}));
+        for f in ["l", "r", "b"] {
+            base.snapshot_to(&d.join(format!("{f}.db"))).unwrap();
+        }
+        let l = Db::open(d.join("l.db")).unwrap();
+        let r = Db::open(d.join("r.db")).unwrap();
+        l.write(|tx| write_tombstones(tx, &["x".to_string(), "both".to_string()])).unwrap();
+        r.write(|tx| write_tombstones(tx, &["both".to_string(), "y".to_string()])).unwrap();
+        drop((l, r));
+        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        assert!(rep.applied);
+        let got = read_tombstones(&Connection::open(d.join("out.db")).unwrap()).unwrap();
+        assert_eq!(got, vec!["both".to_string(), "x".to_string(), "y".to_string()]);
+    }
+
     #[test]
     fn delete_vs_edit_is_a_conflict() {
-        let d = dir("del");
+        let d = test_dir("merge", "del");
         let base = Db::open(d.join("base.db")).unwrap();
         let a = up(&base, "tasks", json!({"title": "t"}));
         for f in ["l", "r", "b"] {

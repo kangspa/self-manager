@@ -1,4 +1,4 @@
-import type { Row } from "../../lib/api";
+import { db, Row } from "../../lib/api";
 import { richFirstLine, richPlain } from "../../lib/rich";
 
 // How a memo reads as plain text in lists and widgets (the body is rich text).
@@ -18,3 +18,9 @@ export function memoPreview(m: Row) {
   const text = richPlain(m.body);
   return m.title ? text : text.split("\n").filter((l) => l.trim()).slice(1).join("\n");
 }
+
+/**
+ * Saves `text` as a new untitled memo (its first line then reads as the title).
+ * Used by: features/memos/Memos (quick add), features/home/widgets (빠른 메모).
+ */
+export const addTextMemo = (text: string) => db.upsert("memos", { title: "", body: text });

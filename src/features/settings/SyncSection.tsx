@@ -1,6 +1,6 @@
 import { readStore, removeStore } from "../../lib/storage";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { useTauriEvent } from "../../lib/events";
 import { api, DeviceSettings, onChange, SyncStatus } from "../../lib/api";
 import { fmtTs } from "../../lib/date";
 import { confirmDialog, run, toast } from "../../components/ui";
@@ -76,19 +76,16 @@ export default function SyncSection() {
   }, [show]);
   useEffect(() => {
     load(true);
-    // The session can end in the background (expired login during an auto
-    // sync): show the logged-out state and the 구글 로그인 button right away.
-    const ended = listen("google-session-ended", () => load(false));
     // Keep the "자동 저장" time live while this screen is open.
     const off = onChange(() => {
       const n = ++issued.current;
       api.syncStatus(false).then((s) => show(n, s, false));
     });
-    return () => {
-      off();
-      ended.then((f) => f());
-    };
+    return () => off();
   }, [load, show]);
+  // The session can end in the background (expired login during an auto
+  // sync): show the logged-out state and the 구글 로그인 button right away.
+  useTauriEvent("google-session-ended", () => load(false));
 
   // Run one button's action (`run` toasts `ok` or the error), then reload;
   // Drive and login actions re-query Drive too.

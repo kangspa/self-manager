@@ -1,5 +1,5 @@
-import { db } from "../lib/api";
-import { useRows } from "../lib/hooks";
+import { useSettingRow } from "../lib/hooks";
+import { parseJson } from "../lib/json";
 import { usePrefJson } from "../lib/uiPrefs";
 
 /*
@@ -17,19 +17,11 @@ const KEY = "hidden_nav";
  * `save(paths)` stores them deduplicated and sorted (stable text, so equal sets compare equal).
  */
 export function useHiddenNav() {
-  const { rows } = useRows("app_settings", { filters: [{ col: "key", op: "=", value: KEY }] });
-  const row = rows[0];
-  let hidden: string[] = [];
-  try {
-    const v = row?.value ? JSON.parse(row.value) : [];
-    if (Array.isArray(v)) hidden = v.filter((x) => typeof x === "string");
-  } catch {
-    /* a broken value shows every menu */
-  }
-  const save = (next: string[]) => {
-    const value = JSON.stringify([...new Set(next)].sort());
-    return db.upsert("app_settings", row ? { id: row.id, value } : { key: KEY, value });
-  };
+  const { value, save: write } = useSettingRow(KEY);
+  // A broken value shows every menu.
+  const v = parseJson<unknown>(value, []);
+  const hidden = Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  const save = (next: string[]) => write(JSON.stringify([...new Set(next)].sort()));
   return { hidden, save };
 }
 

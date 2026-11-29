@@ -1,5 +1,5 @@
 import { api, Filter, Row } from "../../../lib/api";
-import { useLoad, useOptions, useRows, useStats } from "../../../lib/hooks";
+import { useKeyedLoad, useOptions, useRows, useStats } from "../../../lib/hooks";
 import { addDays, fmtDate, monthRange, parseYmd, relTs, today, won } from "../../../lib/date";
 import { Basis, basisCol, dashRange, DASH_PERIODS, DashPeriod, monthsAgo } from "../../ledger/ledgerMath";
 import { setPref } from "../../../lib/uiPrefs";
@@ -111,8 +111,7 @@ function DashView({ cfg, h }: ViewProps) {
   // previous result while a new one loads, and old figures must not show
   // under a new period.
   const key = `${from}|${to}|${byPaid}`;
-  const { data } = useLoad(() => api.expenseDashboard(from, to, byPaid).then((d) => ({ key, d })), [key], ["expenses", "subscriptions", "option_items"]);
-  const d = data?.key === key ? data.d : null;
+  const d = useKeyedLoad(key, () => api.expenseDashboard(from, to, byPaid), ["expenses", "subscriptions", "option_items"]);
   if (!d) return <Note>불러오는 중…</Note>;
   // Daily average over the days so far (a current period has not ended yet).
   const end = to < today() ? to : today();
@@ -152,8 +151,7 @@ const SUB_DAYS = [[7, "7일"], [14, "14일"], [30, "30일"]] as const;
 function SubsView({ cfg }: ViewProps) {
   const days = pick(cfg.days, SUB_DAYS, 7);
   const t = today();
-  const { data } = useLoad(() => api.subscriptionSchedule(t, addDays(t, days)).then((d) => ({ key: `${t}|${days}`, d })), [t, days], ["subscriptions"]);
-  const list = data?.key === `${t}|${days}` ? data.d : null;
+  const list = useKeyedLoad(`${t}|${days}`, () => api.subscriptionSchedule(t, addDays(t, days)), ["subscriptions"]);
   if (!list) return null;
   if (!list.length) return <Note>예정된 결제 없음</Note>;
   return (

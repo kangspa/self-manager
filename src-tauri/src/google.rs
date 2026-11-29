@@ -20,8 +20,9 @@
 //! - `session` changes on every login/logout/forced end; a refresh stores its
 //!   token only if the session is unchanged.
 //! - `drive_epoch` changes when the Drive state is reset for another
-//!   account; Drive work started earlier records nothing (`record_drive`) and
-//!   stops (`drive_state`, `session_at`) with `ACCOUNT_SWITCHED`.
+//!   account and on logout (`forget_drive_ids`); Drive work started earlier
+//!   records nothing (`record_drive`) and stops (`drive_state`, `session_at`)
+//!   with `ACCOUNT_SWITCHED`.
 //! Such errors are `Error::Session`; `is_stale_session_error` tells callers
 //! when one is not worth showing.
 //!
@@ -46,6 +47,10 @@ pub const SCOPES: &str = "https://www.googleapis.com/auth/drive.file https://www
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const BACKUP_NAME: &str = "selfmanager-backup.db";
 const FOLDER_NAME: &str = "SelfManager";
+/// Drive files endpoint (search, create, delete, `/<id>?alt=media` download).
+const DRIVE_FILES: &str = "https://www.googleapis.com/drive/v3/files";
+/// Events of the primary calendar.
+const EVENTS_URL: &str = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
 
 /// The token endpoint's JSON reply. `expires_in` is in seconds;
 /// `refresh_token` comes only with the first (authorization-code) exchange.
@@ -94,16 +99,74 @@ fn now_s() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// Passes a successful response through; otherwise an error with the status
-/// and the first 400 characters of the body. Callers match on the text
-/// "Google API 4..." to detect 4xx errors.
+/// When a token from the token endpoint stops being used: its reported
+/// lifetime (`expires_in`, one hour if missing) minus a minute of margin.
+/// Used by: `login_desktop`, `access_token` (desktop refresh).
+#[cfg_attr(mobile, allow(dead_code))]
+fn token_expiry(expires_in: Option<i64>) -> i64 {
+    now_s() + expires_in.unwrap_or(3600) - 60
+}
+
+/// Android does not report a token's lifetime; Google tokens last an hour,
+/// so one is treated as valid for 50 minutes (seconds).
+#[cfg_attr(desktop, allow(dead_code))]
+const ANDROID_TOKEN_SECS: i64 = 50 * 60;
+
+/// Expiry for a token from the Android plugin (see `ANDROID_TOKEN_SECS`).
+/// Used by: `login_mobile`, `access_token` (Android re-authorization).
+#[cfg_attr(desktop, allow(dead_code))]
+fn android_token_expiry() -> i64 {
+    now_s() + ANDROID_TOKEN_SECS
+}
+
+/// The error for a failed Google call: the status and the first 400
+/// characters of the body. Callers match on the text "Google API 4..." to
+/// detect 4xx errors. Used by: `check`, `access_token` (desktop refresh,
+/// which reads the body itself first).
+fn api_error(status: reqwest::StatusCode, body: &str) -> Error {
+    Error::msg(format!("Google API {status}: {}", body.chars().take(400).collect::<String>()))
+}
+
+/// Passes a successful response through; otherwise `api_error`.
 async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
     if resp.status().is_success() {
         return Ok(resp);
     }
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
-    Err(Error::msg(format!("Google API {status}: {}", body.chars().take(400).collect::<String>())))
+    Err(api_error(status, &body))
+}
+
+/// Sends a DELETE; success, or a status in `gone` ("already deleted"),
+/// counts as done, anything else is a `check` error.
+/// Used by: `calendar_delete` (404/410), `delete_file` (404).
+async fn delete_gone_ok(http: &reqwest::Client, url: &str, token: &str, gone: &[u16]) -> Result<()> {
+    let resp = http.delete(url).bearer_auth(token).send().await?;
+    if resp.status().is_success() || gone.contains(&resp.status().as_u16()) {
+        Ok(())
+    } else {
+        check(resp).await.map(|_| ())
+    }
+}
+
+/// GETs `url` with `query` page by page (following `nextPageToken`) and
+/// hands every page's JSON to `each`.
+/// Used by: `calendar_list`, `list_files`.
+async fn each_page(http: &reqwest::Client, url: &str, token: &str, query: Vec<(&str, String)>, mut each: impl FnMut(&Value)) -> Result<()> {
+    let mut page: Option<String> = None;
+    loop {
+        let mut q = query.clone();
+        if let Some(p) = &page {
+            q.push(("pageToken", p.clone()));
+        }
+        let v: Value = check(http.get(url).bearer_auth(token).query(&q).send().await?).await?.json().await?;
+        each(&v);
+        match v["nextPageToken"].as_str() {
+            Some(p) => page = Some(p.to_string()),
+            None => break,
+        }
+    }
+    Ok(())
 }
 
 // ---------------- Desktop OAuth ----------------
@@ -216,7 +279,7 @@ pub async fn login_desktop(app: &AppHandle) -> Result<String> {
     start_session(app, &profile, email.as_deref(), |d| {
         d.google.picture = picture.clone();
         d.google.access_token = Some(tok.access_token.clone());
-        d.google.expires_at = now_s() + tok.expires_in.unwrap_or(3600) - 60;
+        d.google.expires_at = token_expiry(tok.expires_in);
         // This session belongs to the built-in client now.
         d.google.client_id.clear();
         d.google.client_secret.clear();
@@ -239,11 +302,42 @@ fn same_account(d: &crate::device::DeviceConfig, email: Option<&str>) -> bool {
 /// ids and the sync point. Without the sync point the next sync merges both
 /// sides instead of taking the other account's backup as "only Drive changed".
 fn forget_drive_state(d: &mut crate::device::DeviceConfig) {
+    forget_drive_ids(d);
+    d.synced_local_modified = None;
+}
+
+/// Forgets the remembered Drive file ids and bumps `drive_epoch`, so Drive
+/// work already running records nothing more (`record_drive`) and stops at
+/// its next check (`drive_state`, `session_at`).
+/// Used by: `forget_drive_state` (account switch), `logout`.
+fn forget_drive_ids(d: &mut crate::device::DeviceConfig) {
     d.drive_epoch += 1;
     d.drive_file_id = None;
     d.drive_folder_id = None;
     d.drive_files_folder_id = None;
-    d.synced_local_modified = None;
+}
+
+/// Ends the stored session: no token, not signed in, and a new `session`
+/// number so refreshes of the old one still running cannot put a token back.
+/// Keeps the email (and Drive state), so signing in again as the same
+/// account continues it.
+/// Used by: `access_token` (Android: the session can no longer be renewed),
+/// `forget_login`.
+fn clear_session(g: &mut crate::device::GoogleConfig) {
+    g.session += 1;
+    g.access_token = None;
+    g.expires_at = 0;
+    g.authorized = false;
+}
+
+/// `clear_session` plus the refresh token and the client that issued it
+/// (the next login starts from the built-in client).
+/// Used by: `access_token` (desktop: refresh token rejected), `logout`.
+fn forget_login(g: &mut crate::device::GoogleConfig) {
+    clear_session(g);
+    g.refresh_token = None;
+    g.client_id.clear();
+    g.client_secret.clear();
 }
 
 /// Removes a file of the old account's Drive state; "already gone" is fine.
@@ -459,12 +553,9 @@ pub async fn access_token(app: &AppHandle) -> Result<String> {
                 // Unless a new login happened meanwhile.
                 if d.google.session == g.session {
                     ended = true;
-                    d.google.access_token = None;
-                    d.google.expires_at = 0;
-                    d.google.authorized = false;
-                    // Other refreshes of this session still running must not
-                    // put a token back.
-                    d.google.session += 1;
+                    // Keeps the address and Drive state; other refreshes of
+                    // this session still running cannot put a token back.
+                    clear_session(&mut d.google);
                 }
             })?;
             // A newer login is fine: say nothing about signing in again.
@@ -500,9 +591,7 @@ pub async fn access_token(app: &AppHandle) -> Result<String> {
             // never revive one that ended or was logged out meanwhile.
             if d.google.session == g.session && d.google.authorized && d.google.email == g.email {
                 d.google.access_token = Some(r.access_token.clone());
-                // Android does not report the lifetime; Google tokens last an
-                // hour, so treat it as valid for 50 minutes.
-                d.google.expires_at = now_s() + 50 * 60;
+                d.google.expires_at = android_token_expiry();
                 kept = true;
             }
         })?;
@@ -529,13 +618,7 @@ pub async fn access_token(app: &AppHandle) -> Result<String> {
                     // Unless a logout or a new login happened meanwhile.
                     if same_session(d, &g, &refresh) {
                         ended = true;
-                        d.google.access_token = None;
-                        d.google.refresh_token = None;
-                        d.google.expires_at = 0;
-                        d.google.authorized = false;
-                        d.google.client_id.clear();
-                        d.google.client_secret.clear();
-                        d.google.session += 1;
+                        forget_login(&mut d.google);
                     }
                 })?;
                 // The old token died, but a newer login (or a logout) replaced it:
@@ -546,7 +629,7 @@ pub async fn access_token(app: &AppHandle) -> Result<String> {
                 session_ended(app);
                 return Err(Error::session(LOGIN_EXPIRED));
             }
-            return Err(Error::msg(format!("Google API {status}: {}", body.chars().take(400).collect::<String>())));
+            return Err(api_error(status, &body));
         }
         let tok: TokenResp = resp.json().await?;
         let mut kept = false;
@@ -555,7 +638,7 @@ pub async fn access_token(app: &AppHandle) -> Result<String> {
             // handed out otherwise.
             if same_session(d, &g, &refresh) {
                 d.google.access_token = Some(tok.access_token.clone());
-                d.google.expires_at = now_s() + tok.expires_in.unwrap_or(3600) - 60;
+                d.google.expires_at = token_expiry(tok.expires_in);
                 kept = true;
             }
         })?;
@@ -583,7 +666,7 @@ pub async fn login_mobile(app: &AppHandle) -> Result<String> {
     start_session(app, &profile, email.as_deref(), |d| {
         d.google.picture = picture.clone();
         d.google.access_token = Some(r.access_token.clone());
-        d.google.expires_at = now_s() + 50 * 60;
+        d.google.expires_at = android_token_expiry();
         d.google.email = email.clone();
         d.google.authorized = true;
     })
@@ -603,19 +686,13 @@ pub async fn logout(app: &AppHandle) -> Result<()> {
         let _ = state.http.post("https://oauth2.googleapis.com/revoke").form(&[("token", t)]).send().await;
     }
     state.device.update(|d| {
-        // Work still running for the old session must not bring it back.
-        d.google.session += 1;
-        d.google.access_token = None;
-        d.google.refresh_token = None;
-        d.google.client_id.clear();
-        d.google.client_secret.clear();
+        // Work still running for the old session must not bring it back
+        // (new `session`), nor record Drive ids found with the old account
+        // (new `drive_epoch`).
+        forget_login(&mut d.google);
         d.google.email = None;
         d.google.picture = None;
-        d.google.authorized = false;
-        d.google.expires_at = 0;
-        d.drive_file_id = None;
-        d.drive_folder_id = None;
-        d.drive_files_folder_id = None;
+        forget_drive_ids(d);
         d.auto_backup = false;
         d.auto_load = false;
     })?;
@@ -660,7 +737,7 @@ pub async fn find_backup(app: &AppHandle) -> Result<Option<DriveFile>> {
     let v: Value = check(
         state
             .http
-            .get("https://www.googleapis.com/drive/v3/files")
+            .get(DRIVE_FILES)
             .bearer_auth(&token)
             .query(&[("q", q.as_str()), ("spaces", "drive"), ("fields", "files(id,name,modifiedTime,size,appProperties)"), ("orderBy", "modifiedTime desc")])
             .send()
@@ -679,32 +756,33 @@ pub async fn find_backup(app: &AppHandle) -> Result<Option<DriveFile>> {
 /// Id of the `SelfManager` folder on Drive: the remembered id, else found
 /// by name, else created. The id is remembered for next time.
 async fn ensure_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<String> {
-    let state = app.state::<AppState>();
     if let Some(id) = drive_state(app, epoch)?.drive_folder_id {
         return Ok(id);
     }
-    let q = format!("name='{FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder' and trashed=false");
-    let v: Value = check(state.http.get("https://www.googleapis.com/drive/v3/files").bearer_auth(token).query(&[("q", q.as_str()), ("fields", "files(id)")]).send().await?).await?.json().await?;
-    let id = match v["files"].as_array().and_then(|a| a.first()).and_then(|f| f["id"].as_str()) {
-        Some(id) => id.to_string(),
-        None => {
-            let created: Value = check(
-                state
-                    .http
-                    .post("https://www.googleapis.com/drive/v3/files")
-                    .bearer_auth(token)
-                    .json(&json!({"name": FOLDER_NAME, "mimeType": "application/vnd.google-apps.folder"}))
-                    .send()
-                    .await?,
-            )
-            .await?
-            .json()
-            .await?;
-            created["id"].as_str().unwrap_or("").to_string()
-        }
-    };
+    let id = find_or_create_folder(app, token, FOLDER_NAME, None).await?;
     record_drive(app, epoch, |d| d.drive_folder_id = Some(id.clone()))?;
     Ok(id)
+}
+
+/// Id of the Drive folder `name` (inside `parent` if given, else anywhere
+/// the app can see): the first one found, else a newly created one.
+/// Remembering the id is left to the caller.
+/// Used by: `ensure_folder`, `ensure_files_folder`.
+async fn find_or_create_folder(app: &AppHandle, token: &str, name: &str, parent: Option<&str>) -> Result<String> {
+    const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+    let state = app.state::<AppState>();
+    let in_parent = parent.map(|p| format!("'{p}' in parents and ")).unwrap_or_default();
+    let q = format!("name='{name}' and {in_parent}mimeType='{FOLDER_MIME}' and trashed=false");
+    let v: Value = check(state.http.get(DRIVE_FILES).bearer_auth(token).query(&[("q", q.as_str()), ("fields", "files(id)")]).send().await?).await?.json().await?;
+    if let Some(id) = v["files"].as_array().and_then(|a| a.first()).and_then(|f| f["id"].as_str()) {
+        return Ok(id.to_string());
+    }
+    let mut meta = json!({"name": name, "mimeType": FOLDER_MIME});
+    if let Some(p) = parent {
+        meta["parents"] = json!([p]);
+    }
+    let created: Value = check(state.http.post(DRIVE_FILES).bearer_auth(token).json(&meta).send().await?).await?.json().await?;
+    Ok(created["id"].as_str().unwrap_or("").to_string())
 }
 
 /// Uploads the DB snapshot at `path` (streamed, resumable: no 5MB multipart limit).
@@ -746,7 +824,7 @@ pub async fn upload_backup(app: &AppHandle, path: &std::path::Path, local_modifi
 pub async fn download_backup(app: &AppHandle, id: &str) -> Result<Vec<u8>> {
     let state = app.state::<AppState>();
     let token = access_token(app).await?;
-    let resp = check(state.http.get(format!("https://www.googleapis.com/drive/v3/files/{id}?alt=media")).bearer_auth(&token).send().await?).await?;
+    let resp = check(state.http.get(format!("{DRIVE_FILES}/{id}?alt=media")).bearer_auth(&token).send().await?).await?;
     Ok(resp.bytes().await?.to_vec())
 }
 
@@ -758,28 +836,20 @@ pub async fn download_backup(app: &AppHandle, id: &str) -> Result<Vec<u8>> {
 pub async fn calendar_list(app: &AppHandle, time_min: &str, time_max: &str) -> Result<Vec<Value>> {
     let state = app.state::<AppState>();
     let token = access_token(app).await?;
+    let q: Vec<(&str, String)> = vec![
+        ("timeMin", time_min.to_string()),
+        ("timeMax", time_max.to_string()),
+        ("singleEvents", "true".into()),
+        ("showDeleted", "true".into()),
+        ("maxResults", "2500".into()),
+    ];
     let mut out = Vec::new();
-    let mut page: Option<String> = None;
-    loop {
-        let mut q: Vec<(&str, String)> = vec![
-            ("timeMin", time_min.to_string()),
-            ("timeMax", time_max.to_string()),
-            ("singleEvents", "true".into()),
-            ("showDeleted", "true".into()),
-            ("maxResults", "2500".into()),
-        ];
-        if let Some(p) = &page {
-            q.push(("pageToken", p.clone()));
-        }
-        let v: Value = check(state.http.get("https://www.googleapis.com/calendar/v3/calendars/primary/events").bearer_auth(&token).query(&q).send().await?).await?.json().await?;
+    each_page(&state.http, EVENTS_URL, &token, q, |v| {
         if let Some(items) = v["items"].as_array() {
             out.extend(items.iter().cloned());
         }
-        match v["nextPageToken"].as_str() {
-            Some(p) => page = Some(p.to_string()),
-            None => break,
-        }
-    }
+    })
+    .await?;
     Ok(out)
 }
 
@@ -787,7 +857,7 @@ pub async fn calendar_list(app: &AppHandle, time_min: &str, time_max: &str) -> R
 pub async fn calendar_put(app: &AppHandle, gcal_id: Option<&str>, body: &Value) -> Result<Value> {
     let state = app.state::<AppState>();
     let token = access_token(app).await?;
-    let base = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
+    let base = EVENTS_URL;
     let req = match gcal_id {
         Some(id) => state.http.put(format!("{base}/{}", urlencoding::encode(id))),
         None => state.http.post(base),
@@ -799,13 +869,9 @@ pub async fn calendar_put(app: &AppHandle, gcal_id: Option<&str>, body: &Value) 
 pub async fn calendar_delete(app: &AppHandle, gcal_id: &str) -> Result<()> {
     let state = app.state::<AppState>();
     let token = access_token(app).await?;
-    let resp = state.http.delete(format!("https://www.googleapis.com/calendar/v3/calendars/primary/events/{}", urlencoding::encode(gcal_id))).bearer_auth(&token).send().await?;
+    let url = format!("{EVENTS_URL}/{}", urlencoding::encode(gcal_id));
     // 404/410 = already gone, which is what we wanted.
-    if resp.status().is_success() || resp.status().as_u16() == 404 || resp.status().as_u16() == 410 {
-        Ok(())
-    } else {
-        check(resp).await.map(|_| ())
-    }
+    delete_gone_ok(&state.http, &url, &token, &[404, 410]).await
 }
 
 // ---------------- Attachment files (SelfManager/files/<sha256>) ----------------
@@ -813,31 +879,11 @@ pub async fn calendar_delete(app: &AppHandle, gcal_id: &str) -> Result<()> {
 /// Id of `SelfManager/files` (remembered, found, or created), like
 /// `ensure_folder` one level down.
 async fn ensure_files_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<String> {
-    let state = app.state::<AppState>();
     if let Some(id) = drive_state(app, epoch)?.drive_files_folder_id {
         return Ok(id);
     }
     let parent = ensure_folder(app, token, epoch).await?;
-    let q = format!("name='files' and '{parent}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false");
-    let v: Value = check(state.http.get("https://www.googleapis.com/drive/v3/files").bearer_auth(token).query(&[("q", q.as_str()), ("fields", "files(id)")]).send().await?).await?.json().await?;
-    let id = match v["files"].as_array().and_then(|a| a.first()).and_then(|f| f["id"].as_str()) {
-        Some(id) => id.to_string(),
-        None => {
-            let created: Value = check(
-                state
-                    .http
-                    .post("https://www.googleapis.com/drive/v3/files")
-                    .bearer_auth(token)
-                    .json(&json!({"name": "files", "mimeType": "application/vnd.google-apps.folder", "parents": [parent]}))
-                    .send()
-                    .await?,
-            )
-            .await?
-            .json()
-            .await?;
-            created["id"].as_str().unwrap_or("").to_string()
-        }
-    };
+    let id = find_or_create_folder(app, token, "files", Some(&parent)).await?;
     record_drive(app, epoch, |d| d.drive_files_folder_id = Some(id.clone()))?;
     Ok(id)
 }
@@ -847,25 +893,16 @@ pub async fn list_files(app: &AppHandle, epoch: u64) -> Result<std::collections:
     let state = app.state::<AppState>();
     let token = session_at(app, epoch).await?;
     let folder = ensure_files_folder(app, &token, epoch).await?;
-    let q = format!("'{folder}' in parents and trashed=false");
+    let q: Vec<(&str, String)> = vec![("q", format!("'{folder}' in parents and trashed=false")), ("fields", "nextPageToken,files(id,name)".into()), ("pageSize", "1000".into())];
     let mut out = std::collections::HashMap::new();
-    let mut page: Option<String> = None;
-    loop {
-        let mut query: Vec<(&str, String)> = vec![("q", q.clone()), ("fields", "nextPageToken,files(id,name)".into()), ("pageSize", "1000".into())];
-        if let Some(p) = &page {
-            query.push(("pageToken", p.clone()));
-        }
-        let v: Value = check(state.http.get("https://www.googleapis.com/drive/v3/files").bearer_auth(&token).query(&query).send().await?).await?.json().await?;
+    each_page(&state.http, DRIVE_FILES, &token, q, |v| {
         for f in v["files"].as_array().into_iter().flatten() {
             if let (Some(name), Some(id)) = (f["name"].as_str(), f["id"].as_str()) {
                 out.insert(name.to_string(), id.to_string());
             }
         }
-        match v["nextPageToken"].as_str() {
-            Some(p) => page = Some(p.to_string()),
-            None => break,
-        }
-    }
+    })
+    .await?;
     Ok(out)
 }
 
@@ -933,7 +970,7 @@ pub async fn download_file(app: &AppHandle, epoch: u64, id: &str, dest: &std::pa
     use tokio::io::AsyncWriteExt;
     let state = app.state::<AppState>();
     let token = session_at(app, epoch).await?;
-    let resp = check(state.http.get(format!("https://www.googleapis.com/drive/v3/files/{id}?alt=media")).timeout(std::time::Duration::from_secs(6 * 3600)).bearer_auth(&token).send().await?).await?;
+    let resp = check(state.http.get(format!("{DRIVE_FILES}/{id}?alt=media")).timeout(std::time::Duration::from_secs(6 * 3600)).bearer_auth(&token).send().await?).await?;
     tokio::fs::create_dir_all(dest.parent().unwrap()).await?;
     let part = dest.with_extension("part");
     let mut f = tokio::fs::File::create(&part).await?;
@@ -958,12 +995,7 @@ pub async fn download_file(app: &AppHandle, epoch: u64, id: &str, dest: &std::pa
 pub async fn delete_file(app: &AppHandle, epoch: u64, id: &str) -> Result<()> {
     let state = app.state::<AppState>();
     let token = session_at(app, epoch).await?;
-    let resp = state.http.delete(format!("https://www.googleapis.com/drive/v3/files/{id}")).bearer_auth(&token).send().await?;
-    if resp.status().is_success() || resp.status().as_u16() == 404 {
-        Ok(())
-    } else {
-        check(resp).await.map(|_| ())
-    }
+    delete_gone_ok(&state.http, &format!("{DRIVE_FILES}/{id}"), &token, &[404]).await
 }
 
 #[cfg(test)]

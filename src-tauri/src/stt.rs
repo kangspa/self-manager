@@ -296,7 +296,7 @@ pub fn transcribe(app: &AppHandle, meeting_id: i64, wav: &Path, model: &Path, la
 /// Stub for builds without the `ai` feature: same signature, always an error.
 #[cfg(not(feature = "ai"))]
 pub fn transcribe(_: &AppHandle, _: i64, _: &Path, _: &Path, _: &str, _: i32, _: &std::sync::atomic::AtomicBool) -> Result<Vec<Segment>> {
-    Err(Error::msg("이 빌드에는 온디바이스 AI(ai 기능)가 포함되지 않았습니다"))
+    Err(Error::msg(crate::llm::NO_AI))
 }
 
 #[cfg(test)]

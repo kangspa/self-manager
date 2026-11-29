@@ -136,6 +136,20 @@ fn clean_name(s: &str) -> String {
     s.trim().trim_matches(|c: char| c == '-' || c == '|' || c == ':' || c == ',').trim().chars().take(60).collect()
 }
 
+/// What a rule reads a notification as: title and text on two lines.
+/// Used by: `parse`, `ingest`.
+fn full_text(title: &str, text: &str) -> String {
+    format!("{title}\n{text}")
+}
+
+/// What a rule's own regex picks out of `hay`: its first capture group, else
+/// the whole match. A regex that fails to compile simply finds nothing.
+/// Used by: `parse` (`amount_regex`, `name_regex`).
+fn user_capture<'h>(pattern: &str, hay: &'h str) -> Option<&'h str> {
+    let c = Regex::new(pattern).ok()?.captures(hay)?;
+    c.get(1).or(c.get(0)).map(|m| m.as_str())
+}
+
 /// The app's rule says this notification is not about a payment (an ad, a
 /// delivery update, ...): it goes straight to "무시함".
 fn skipped(rule: &Rule, full: &str) -> bool {
@@ -154,17 +168,16 @@ fn is_cancel(full: &str) -> bool {
 /// `name_source`, or by default from the line after the timestamp, then the
 /// title, then the text, then "알림 결제".
 pub fn parse(rule: &Rule, title: &str, text: &str, posted_at_ms: i64) -> Option<Parsed> {
-    let full = format!("{title}\n{text}");
+    let full = full_text(title, text);
     if skipped(rule, &full) {
         return None;
     }
     let posted = Local.timestamp_millis_opt(posted_at_ms).single().unwrap_or_else(Local::now);
 
-    // A user regex that fails to compile simply finds nothing.
     let amount = if rule.amount_regex.trim().is_empty() {
         find_amount(&full)
     } else {
-        Regex::new(&rule.amount_regex).ok().and_then(|r| r.captures(&full)).and_then(|c| c.get(1).or(c.get(0)).and_then(|m| to_amount(m.as_str())))
+        user_capture(&rule.amount_regex, &full).and_then(to_amount)
     }?;
 
     let dt = find_datetime(&full, posted);
@@ -173,7 +186,7 @@ pub fn parse(rule: &Rule, title: &str, text: &str, posted_at_ms: i64) -> Option<
     let name = match rule.name_source.as_str() {
         "title" => clean_name(title),
         "text" => clean_name(text.lines().next().unwrap_or("")),
-        "regex" => Regex::new(&rule.name_regex).ok().and_then(|r| r.captures(&full)).and_then(|c| c.get(1).or(c.get(0)).map(|m| clean_name(m.as_str()))).unwrap_or_default(),
+        "regex" => user_capture(&rule.name_regex, &full).map(clean_name).unwrap_or_default(),
         _ => {
             // Card approvals put the merchant right after the timestamp.
             let after_dt = dt.and_then(|(_, end)| full.get(end..)).map(|rest| clean_name(rest.lines().find(|l| !l.trim().is_empty()).unwrap_or(""))).filter(|n| !n.is_empty());
@@ -219,7 +232,7 @@ pub fn ingest(tx: &Connection, items: &[RawNotification]) -> Result<usize> {
         if dup.is_some() {
             continue;
         }
-        let skip = skipped(&rule, &format!("{}\n{}", n.title, n.text));
+        let skip = skipped(&rule, &full_text(&n.title, &n.text));
         let mut inbox = Map::new();
         inbox.insert("package".into(), json!(n.package));
         inbox.insert("title".into(), json!(n.title));

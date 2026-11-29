@@ -24,8 +24,15 @@ use crate::error::Result;
 /// The 'YYYY-MM-DD' at the start of `s` (any time after it is ignored).
 /// `None` (Python's None) when it is missing or not a date: `s.get(0..10)?`
 /// returns `None` early if the string is shorter than 10 bytes.
-fn parse_date(s: &str) -> Option<NaiveDate> {
+/// Used by: this module, calendar.rs.
+pub fn parse_date(s: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(s.get(0..10)?, "%Y-%m-%d").ok()
+}
+
+/// A date as 'YYYY-MM-DD', the form dates are stored and sent in.
+/// Used by: this module, calendar.rs.
+pub fn format_date(d: NaiveDate) -> String {
+    d.format("%Y-%m-%d").to_string()
 }
 
 /// 28..=31: the first day of the next month minus one day.
@@ -118,7 +125,7 @@ pub fn subscription_schedule(conn: &Connection, from: &str, to: &str) -> Result<
         );
         for d in dates {
             out.push(json!({
-                "date": d.format("%Y-%m-%d").to_string(),
+                "date": format_date(d),
                 "subscription_id": s["id"], "name": s["name"], "amount": s["amount"],
                 "item_id": s["item_id"], "location_id": s["location_id"], "cycle": s["cycle"],
             }));
@@ -155,7 +162,7 @@ fn subscription_monthly_total(conn: &Connection) -> Result<f64> {
 /// as `?1`/`?2` parameters.
 pub fn expense_dashboard(conn: &Connection, from: &str, to: &str, by_paid: bool) -> Result<Value> {
     // `to` is inclusive; compare with the next-day bound (older rows may still carry a time).
-    let to_excl = parse_date(to).map(|d| (d + Duration::days(1)).format("%Y-%m-%d").to_string()).unwrap_or_else(|| to.to_string());
+    let to_excl = parse_date(to).map(|d| format_date(d + Duration::days(1))).unwrap_or_else(|| to.to_string());
     let p = [SqlValue::Text(from.to_string()), SqlValue::Text(to_excl)];
     let day = if by_paid { "COALESCE(paid_at, purchased_at)" } else { "purchased_at" };
     // An empty withdrawal day means "the purchase day" (see schema.rs migration 5).
@@ -181,7 +188,7 @@ pub fn expense_dashboard(conn: &Connection, from: &str, to: &str, by_paid: bool)
     let by_status = group("status_id")?;
     let top = query_json(conn, &format!("SELECT id, name, amount, {day} AS day FROM expenses WHERE {range} ORDER BY amount DESC LIMIT 5"), &p)?;
     let today = chrono::Local::now().date_naive();
-    let upcoming = subscription_schedule(conn, &today.format("%Y-%m-%d").to_string(), &(today + Duration::days(30)).format("%Y-%m-%d").to_string())?;
+    let upcoming = subscription_schedule(conn, &format_date(today), &format_date(today + Duration::days(30)))?;
     Ok(json!({
         "total": totals[0]["total"], "count": totals[0]["count"],
         "by_month": by_month, "by_day": by_day, "by_item": by_item, "by_location": by_location, "by_status": by_status,
@@ -203,7 +210,7 @@ pub fn daily_view(conn: &Connection, from: &str, to: &str) -> Result<Value> {
     let mut days = serde_json::Map::new();
     let mut d = f;
     while d <= t && (d - f).num_days() <= 400 {
-        let key = d.format("%Y-%m-%d").to_string();
+        let key = format_date(d);
         let wd = d.weekday().num_days_from_sunday().to_string();
         let md = d.day().to_string();
         let mut planned: Vec<Value> = Vec::new();

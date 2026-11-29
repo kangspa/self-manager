@@ -20,13 +20,14 @@
 //! The REST calls live in google.rs (`calendar_put/list/delete`).
 
 use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, TimeZone};
-use rusqlite::params;
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
 use crate::db::{now_ms, query_json};
 use crate::error::Result;
 use crate::google;
+use crate::queries::{format_date, parse_date};
 use crate::AppState;
 
 /// `meta` key holding a JSON array of Google event ids still to delete there.
@@ -51,7 +52,7 @@ fn to_google(ev: &Value) -> Value {
     let (s, e) = if all_day {
         let sd = start.get(0..10).unwrap_or("").to_string();
         // Google's all-day end date is exclusive; ours is inclusive.
-        let ed = NaiveDate::parse_from_str(end.get(0..10).unwrap_or(""), "%Y-%m-%d").map(|d| (d + Duration::days(1)).format("%Y-%m-%d").to_string()).unwrap_or(sd.clone());
+        let ed = parse_date(end).map(|d| format_date(d + Duration::days(1))).unwrap_or(sd.clone());
         (json!({ "date": sd }), json!({ "date": ed }))
     } else {
         let st = local_to_rfc3339(start).unwrap_or_default();
@@ -76,7 +77,7 @@ fn to_google(ev: &Value) -> Value {
 /// no usable start (the `?` operator returns None early).
 fn from_google(g: &Value) -> Option<(String, String, i64)> {
     if let Some(d) = g["start"]["date"].as_str() {
-        let end = g["end"]["date"].as_str().and_then(|e| NaiveDate::parse_from_str(e, "%Y-%m-%d").ok()).map(|e| (e - Duration::days(1)).format("%Y-%m-%d").to_string()).unwrap_or(d.to_string());
+        let end = g["end"]["date"].as_str().and_then(|e| NaiveDate::parse_from_str(e, "%Y-%m-%d").ok()).map(|e| format_date(e - Duration::days(1))).unwrap_or(d.to_string());
         return Some((d.to_string(), end, 1));
     }
     let conv = |s: &str| DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Local).format("%Y-%m-%dT%H:%M").to_string());
@@ -85,17 +86,47 @@ fn from_google(g: &Value) -> Option<(String, String, i64)> {
     Some((s, e, 0))
 }
 
+/// The Google event ids still to delete there (the JSON list under
+/// `TOMBSTONES` in `meta`); empty when there is none (or it is unreadable).
+/// Used by: `push_tombstone`, `drop_tombstones`, `sync`, merge.rs (both
+/// sides' lists are united in a merge).
+pub fn read_tombstones(conn: &Connection) -> Result<Vec<String>> {
+    Ok(crate::db::meta_value(conn, TOMBSTONES)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default())
+}
+
+/// Stores the list of event ids still to delete on Google; an empty list
+/// removes the key. Used by: `push_tombstone`, `drop_tombstones`, merge.rs.
+pub fn write_tombstones(conn: &Connection, list: &[String]) -> Result<()> {
+    if list.is_empty() {
+        conn.execute("DELETE FROM meta WHERE key=?1", [TOMBSTONES])?;
+    } else {
+        crate::db::set_meta(conn, TOMBSTONES, &serde_json::to_string(list)?)?;
+    }
+    Ok(())
+}
+
+/// Adds one id to the list. Read and write happen on the caller's
+/// connection, which must be in a transaction (`Db::write`), so two deletions
+/// at the same moment can't both read the old list and lose one id.
+fn push_tombstone(conn: &Connection, gcal_id: &str) -> Result<()> {
+    let mut list = read_tombstones(conn)?;
+    list.push(gcal_id.to_string());
+    write_tombstones(conn, &list)
+}
+
+/// Removes the ids deleted on Google from the list, keeping any queued since
+/// they were read (an event deleted while `sync` talked to Google). In the
+/// caller's transaction, like `push_tombstone`.
+fn drop_tombstones(conn: &Connection, done: &[String]) -> Result<()> {
+    let mut list = read_tombstones(conn)?;
+    list.retain(|id| !done.contains(id));
+    write_tombstones(conn, &list)
+}
+
 /// Queues a Google event id for deletion on the next `sync`. Called by the
 /// `event_delete` command (lib.rs) after the local row is gone.
 pub fn add_tombstone(app: &AppHandle, gcal_id: &str) -> Result<()> {
-    let state = app.state::<AppState>();
-    let mut list: Vec<String> = state.db.meta_get(TOMBSTONES)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    list.push(gcal_id.to_string());
-    let s = serde_json::to_string(&list)?;
-    state.db.write(|tx| {
-        crate::db::set_meta(tx, TOMBSTONES, &s)?;
-        Ok(())
-    })
+    app.state::<AppState>().db.write(|tx| push_tombstone(tx, gcal_id))
 }
 
 /// Counts returned to the UI after a sync.
@@ -116,16 +147,13 @@ pub async fn sync(app: &AppHandle) -> Result<SyncReport> {
     let mut rep = SyncReport::default();
 
     // 1. Deletions made locally.
-    let tomb: Vec<String> = state.db.meta_get(TOMBSTONES)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let tomb = state.db.with(|c| read_tombstones(c))?;
     for id in &tomb {
         google::calendar_delete(app, id).await?;
         rep.deleted += 1;
     }
     if !tomb.is_empty() {
-        state.db.write(|tx| {
-            tx.execute("DELETE FROM meta WHERE key=?1", [TOMBSTONES])?;
-            Ok(())
-        })?;
+        state.db.write(|tx| drop_tombstones(tx, &tomb))?;
     }
 
     // 2. Push new / locally edited events. After each push, `gcal_updated` is
@@ -223,7 +251,7 @@ pub fn spawn_reminder_loop(app: AppHandle) {
             for ev in evs {
                 let start_s = ev["start_at"].as_str().unwrap_or("");
                 let start = if ev["all_day"].as_i64() == Some(1) {
-                    NaiveDate::parse_from_str(start_s.get(0..10).unwrap_or(""), "%Y-%m-%d").ok().and_then(|d| d.and_hms_opt(9, 0, 0))
+                    parse_date(start_s).and_then(|d| d.and_hms_opt(9, 0, 0))
                 } else {
                     NaiveDateTime::parse_from_str(start_s, "%Y-%m-%dT%H:%M").ok()
                 };
@@ -237,4 +265,38 @@ pub fn spawn_reminder_loop(app: AppHandle) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{test_dir, Db};
+
+    /// Deletions queued at the same moment are all kept (each reads and writes
+    /// the list in one transaction), and a sync removes only what it deleted.
+    #[test]
+    fn concurrent_deletions_keep_every_tombstone() {
+        let db = std::sync::Arc::new(Db::open(test_dir("cal", "tomb").join("live.db")).unwrap());
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let db = db.clone();
+                std::thread::spawn(move || {
+                    for i in 0..20 {
+                        db.write(|tx| push_tombstone(tx, &format!("ev-{t}-{i}"))).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let list = db.with(|c| read_tombstones(c)).unwrap();
+        assert_eq!(list.len(), 160);
+        // One queued while a sync talked to Google stays queued.
+        db.write(|tx| push_tombstone(tx, "late")).unwrap();
+        db.write(|tx| drop_tombstones(tx, &list)).unwrap();
+        assert_eq!(db.with(|c| read_tombstones(c)).unwrap(), vec!["late".to_string()]);
+        db.write(|tx| drop_tombstones(tx, &["late".to_string()])).unwrap();
+        assert!(db.meta_get(TOMBSTONES).unwrap().is_none(), "an empty list removes the key");
+    }
 }

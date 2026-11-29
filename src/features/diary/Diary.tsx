@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { isDay, useLinkQuery } from "../../lib/links";
 import { diaryPreview as previewOf, moodStars as stars } from "./preview";
+import { parseJson } from "../../lib/json";
 import { Link } from "react-router-dom";
 import { db, Row } from "../../lib/api";
-import { useAutosave, useLoad, useRows } from "../../lib/hooks";
+import { useAutosave, useKeyedLoad, useRows } from "../../lib/hooks";
 import { daysBetween, fmtDate, monthSpan } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
@@ -34,11 +35,25 @@ export type DiaryField = { key: string; label: string; type: "text" | "longtext"
  * Used by: this file, features/settings/TemplateSections.tsx.
  */
 export function parseFields(t?: Row | null): DiaryField[] {
-  try {
-    return JSON.parse(t?.fields_json ?? "[]");
-  } catch {
-    return [];
-  }
+  return parseJson<DiaryField[]>(t?.fields_json, []);
+}
+
+/** The entry of one date, if written (UNIQUE: at most one). Used by: Entry (save, ensureEntry), DayEditor. */
+async function entryOf(date: string): Promise<Row | undefined> {
+  return (await db.list("diary_entries", { filters: [{ col: "date", op: "=", value: date }], limit: 1 }))[0];
+}
+
+/**
+ * One entry in a list (date, stars, one-line preview); `active` = the day shown.
+ * Used by: the search results and the "최근 일기" list.
+ */
+function DiaryRow({ r, active, onClick }: { r: Row; active?: boolean; onClick: () => void }) {
+  return (
+    <div className="list-row click" onClick={onClick} style={{ background: active ? "var(--bg-hover)" : undefined, flexDirection: "column", alignItems: "flex-start", gap: 2 }}>
+      <span className="small"><b>{fmtDate(r.date)}</b> {stars(r)}</span>
+      <span className="faint small ellipsis" style={{ maxWidth: "100%" }}>{previewOf(r)}</span>
+    </div>
+  );
 }
 
 /**
@@ -87,28 +102,21 @@ function Entry({ date, entry, templates }: { date: string; entry: Row | undefine
   const [tid, setTid] = useState<number | undefined>(entry?.template_id ?? def?.id);
   const tpl = templates.find((t) => t.id === tid) ?? def;
   const fields = parseFields(tpl);
-  const initial = (() => {
-    try {
-      return JSON.parse(entry?.values_json ?? "{}");
-    } catch {
-      return {};
-    }
-  })();
+  const initial = parseJson<Record<string, any>>(entry?.values_json, {});
   // Every save writes the whole values object; the rating field (if any) is
   // also copied into `mood`, which lists and widgets show as stars.
   const [vals, setVals] = useAutosave<Record<string, any>>(initial, async (v) => {
     const mood = fields.find((f) => f.type === "rating");
     const row = { date, template_id: tpl?.id ?? null, values_json: JSON.stringify(v), mood: mood ? v[mood.key] ?? null : null };
     // One entry per date (UNIQUE): look it up again in case it was created meanwhile.
-    const existing = entry?.id ?? (await db.list("diary_entries", { filters: [{ col: "date", op: "=", value: date }], limit: 1 }))[0]?.id;
+    const existing = entry?.id ?? (await entryOf(date))?.id;
     await db.upsert("diary_entries", existing ? { id: existing, ...row } : row);
   });
   // The entry's id once it exists (attachments need it).
   const [entryId, setEntryId] = useState<number | undefined>(entry?.id);
   // The id of this date's entry, creating it (with the current values) if needed.
   const ensureEntry = async () => {
-    const found = (await db.list("diary_entries", { filters: [{ col: "date", op: "=", value: date }], limit: 1 }))[0];
-    const id = found?.id ?? (await db.upsert("diary_entries", { date, template_id: tpl?.id ?? null, values_json: JSON.stringify(vals) })).id;
+    const id = (await entryOf(date))?.id ?? (await db.upsert("diary_entries", { date, template_id: tpl?.id ?? null, values_json: JSON.stringify(vals) })).id;
     setEntryId(id);
     return id;
   };
@@ -151,9 +159,9 @@ function Entry({ date, entry, templates }: { date: string; entry: Row | undefine
  */
 function DayEditor({ date, templates }: { date: string; templates: Row[] }) {
   // Loaded once per date (not on every write) so the editor is not remounted while typing.
-  const { data: loaded } = useLoad(async () => ({ date, entry: (await db.list("diary_entries", { filters: [{ col: "date", op: "=", value: date }], limit: 1 }))[0] }), [date], []);
+  const loaded = useKeyedLoad(date, async () => ({ entry: await entryOf(date) }), []);
   if (templates.length === 0) return <Empty>설정 › 일기 템플릿에서 템플릿을 만들어 주세요</Empty>;
-  return loaded?.date === date ? <Entry key={date} date={date} entry={loaded.entry} templates={templates} /> : null;
+  return loaded ? <Entry key={date} date={date} entry={loaded.entry} templates={templates} /> : null;
 }
 
 /** The diary page: period navigation, search, and the day / week / month view. */
@@ -183,12 +191,7 @@ export default function Diary() {
       <PeriodNav p={p} />
       {search ? (
         <div className="list">
-          {recent.rows.map((r) => (
-            <div key={r.id} className="list-row click" onClick={() => { setQ(""); p.openDay(r.date); }} style={{ flexDirection: "column", alignItems: "flex-start", gap: 2 }}>
-              <span className="small"><b>{fmtDate(r.date)}</b> {stars(r)}</span>
-              <span className="faint small ellipsis" style={{ maxWidth: "100%" }}>{previewOf(r)}</span>
-            </div>
-          ))}
+          {recent.rows.map((r) => <DiaryRow key={r.id} r={r} onClick={() => { setQ(""); p.openDay(r.date); }} />)}
           {recent.rows.length === 0 && <Empty>찾는 일기가 없습니다</Empty>}
         </div>
       ) : p.mode === "day" ? (
@@ -197,12 +200,7 @@ export default function Diary() {
           <div>
             <div className="section-title">최근 일기</div>
             <div className="list">
-              {recent.rows.map((r) => (
-                <div key={r.id} className="list-row click" onClick={() => p.setAnchor(r.date)} style={{ background: r.date === p.anchor ? "var(--bg-hover)" : undefined, flexDirection: "column", alignItems: "flex-start", gap: 2 }}>
-                  <span className="small"><b>{fmtDate(r.date)}</b> {stars(r)}</span>
-                  <span className="faint small ellipsis" style={{ maxWidth: "100%" }}>{previewOf(r)}</span>
-                </div>
-              ))}
+              {recent.rows.map((r) => <DiaryRow key={r.id} r={r} active={r.date === p.anchor} onClick={() => p.setAnchor(r.date)} />)}
               {recent.rows.length === 0 && <Empty>아직 일기가 없습니다</Empty>}
             </div>
           </div>

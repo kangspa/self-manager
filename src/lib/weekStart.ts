@@ -1,6 +1,5 @@
 import { useSyncExternalStore } from "react";
-import { db } from "./api";
-import { useRows } from "./hooks";
+import { useSettingRow } from "./hooks";
 import { getWeekStart, subscribeWeekStart, WeekStart } from "./date";
 
 /*
@@ -24,9 +23,8 @@ const KEY = "week_start";
  * Used by: app/App (applies it), features/settings/GeneralSection (the picker).
  */
 export function useWeekStartSetting() {
-  const { rows, loading } = useRows("app_settings", { filters: [{ col: "key", op: "=", value: KEY }] });
-  const row = rows[0];
-  const saved: WeekStart | null = loading || !row ? null : row.value === "1" ? 1 : 0;
-  const save = (v: WeekStart) => db.upsert("app_settings", row ? { id: row.id, value: String(v) } : { key: KEY, value: String(v) });
+  const { value, loading, save: write } = useSettingRow(KEY);
+  const saved: WeekStart | null = loading || value === null ? null : value === "1" ? 1 : 0;
+  const save = (v: WeekStart) => write(String(v));
   return { saved, save, loading };
 }

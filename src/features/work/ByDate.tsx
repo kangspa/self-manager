@@ -5,7 +5,7 @@ import { daysBetween, fmtDate, monthSpan, overlaps } from "../../lib/date";
 import { Empty } from "../../components/ui";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
 import { addAiNote, addItem, AddMenu, AiNote, KIND, kindOf, WorkItem } from "./WorkItem";
-import { Capped, newest, NEWEST, LIMIT, uniq, useNotes, usePhases } from "./workData";
+import { Capped, LIMIT, newest, NEWEST, uniq, useMeetings, useNotes, usePhases } from "./workData";
 
 // The "날짜별" (by date) view of the work page: a day / week / month period
 // (usePeriod, remembered per page) and the work items and AI notes in it.
@@ -40,7 +40,7 @@ export function ByDate({ projects, focus, onLeave }: { projects: Row[]; focus: {
   const target = useRows("work_logs", { filters: [{ col: "id", op: "=", value: wanted ?? -1 }], limit: 1 }).rows;
   const items = wanted ? uniq(capItems, target.filter((t) => t.id === wanted)) : capItems;
   // AI notes dated in the period (including those not attached to any item).
-  const dated = useRows("meetings", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"], ["id", "asc"]], limit: 5000 }).rows;
+  const dated = useMeetings([{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }]).rows;
   const notes = useNotes(items, dated);
   const allPhases = usePhases();
   const projOf = (i: Row) => projects.find((x) => x.id === i.project_id);

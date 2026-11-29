@@ -16,7 +16,7 @@
 //! The registry (`profiles.json` in the app data folder) lists the profiles
 //! and which one is active. Commands in lib.rs (`profile_list`, `profile_switch`,
 //! `profile_add`, `profile_remove`) call [`list`], [`switch`], [`add`] and
-//! [`remove`]; lib.rs `hold` uses `BUSY` / `SCREEN_STALE`; google.rs uses
+//! [`remove`]; lib.rs `hold` uses `BUSY` / `SCREEN_STALE` and [`registry`]; google.rs uses
 //! [`active_id`] and [`profile_with_email`].
 //!
 //! Rust note: `AppState::profiles` is a `Mutex<Registry>`; `.lock()` returns a
@@ -85,7 +85,7 @@ pub fn dir_of(data_dir: &Path, id: &str) -> PathBuf {
 /// there, and an unknown active id falls back to the default.
 /// Used by: lib.rs (`run`, at start).
 pub fn load(data_dir: &Path) -> Registry {
-    let mut r: Registry = std::fs::read_to_string(registry_path(data_dir)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let mut r: Registry = crate::device::read_json(&registry_path(data_dir));
     r.profiles.retain(|p| valid_id(&p.id));
     if !r.profiles.iter().any(|p| p.id == DEFAULT_ID) {
         r.profiles.insert(0, Profile { id: DEFAULT_ID.into(), created_at: 0 });
@@ -99,17 +99,21 @@ pub fn load(data_dir: &Path) -> Registry {
 /// Writes `profiles.json` via a temp file and rename, so a crash never leaves
 /// half a file.
 fn save(data_dir: &Path, r: &Registry) -> Result<()> {
-    let path = registry_path(data_dir);
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(r)?)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    crate::device::write_json(&registry_path(data_dir), r)
+}
+
+/// The registry in memory (`AppState::profiles`), locked; a poisoned lock is
+/// an error. The guard keeps it locked until it goes out of scope.
+/// Used by: `active_id`, `profile_with_email`, `list`, `switch`, `add`,
+/// `remove`, lib.rs (`hold`).
+pub fn registry(state: &AppState) -> Result<std::sync::MutexGuard<'_, Registry>> {
+    state.profiles.lock().map_err(|_| Error::msg("profiles lock poisoned"))
 }
 
 /// The id of the active profile (the default one if the lock is poisoned).
 /// Used by: lib.rs (`profile_switch`), google.rs, this module.
 pub fn active_id(app: &AppHandle) -> String {
-    app.state::<AppState>().profiles.lock().map(|r| r.active.clone()).unwrap_or_else(|_| DEFAULT_ID.into())
+    registry(app.state::<AppState>().inner()).map(|r| r.active.clone()).unwrap_or_else(|_| DEFAULT_ID.into())
 }
 
 /// The Google account a profile's data belongs to (kept after logout or
@@ -122,7 +126,7 @@ fn account_of(app: &AppHandle, id: &str) -> crate::device::GoogleConfig {
         return state.device.get().google;
     }
     let path = dir_of(&state.data_dir, id).join("device.json");
-    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str::<crate::device::DeviceConfig>(&s).ok()).unwrap_or_default().google
+    crate::device::read_json::<crate::device::DeviceConfig>(&path).google
 }
 
 /// Another profile already holding `email`, if any: one account per profile,
@@ -130,14 +134,14 @@ fn account_of(app: &AppHandle, id: &str) -> crate::device::GoogleConfig {
 /// asking (it may hold the email itself). Compared case-insensitively.
 /// Used by: google.rs (login).
 pub fn profile_with_email(app: &AppHandle, email: &str, except: &str) -> Option<String> {
-    let ids: Vec<String> = app.state::<AppState>().profiles.lock().map(|r| r.profiles.iter().map(|p| p.id.clone()).collect()).unwrap_or_default();
+    let ids: Vec<String> = registry(app.state::<AppState>().inner()).map(|r| r.profiles.iter().map(|p| p.id.clone()).collect()).unwrap_or_default();
     ids.into_iter().filter(|id| id != except).find(|id| account_of(app, id).email.is_some_and(|e| e.eq_ignore_ascii_case(email)))
 }
 
 /// The profile menu's data (`profile_list` command): `{ active, profiles: [{
 /// id, email, picture, logged_in, active, default }] }`.
 pub fn list(app: &AppHandle) -> Result<Value> {
-    let r = app.state::<AppState>().profiles.lock().map_err(|_| Error::msg("profiles lock poisoned"))?.clone();
+    let r = registry(app.state::<AppState>().inner())?.clone();
     let items: Vec<Value> = r
         .profiles
         .iter()
@@ -192,7 +196,7 @@ pub async fn switch(app: &AppHandle, id: &str) -> Result<()> {
     if !idle(app) {
         return Err(Error::msg(BUSY));
     }
-    let mut reg = state.profiles.lock().map_err(|_| Error::msg("profiles lock poisoned"))?;
+    let mut reg = registry(&state)?;
     if !reg.profiles.iter().any(|p| p.id == id) {
         return Err(Error::msg("없는 프로필입니다"));
     }
@@ -228,7 +232,7 @@ pub async fn add(app: &AppHandle) -> Result<String> {
     let state = app.state::<AppState>();
     let id = crate::db::hex_id();
     {
-        let mut reg = state.profiles.lock().map_err(|_| Error::msg("profiles lock poisoned"))?;
+        let mut reg = registry(&state)?;
         reg.profiles.push(Profile { id: id.clone(), created_at: crate::db::now_ms() });
         if let Err(e) = save(&state.data_dir, &reg) {
             reg.profiles.retain(|p| p.id != id);
@@ -258,7 +262,7 @@ pub fn remove(app: &AppHandle, id: &str) -> Result<()> {
     // Read before taking the registry lock (account_of takes it too).
     let g = account_of(app, id);
     {
-        let mut reg = state.profiles.lock().map_err(|_| Error::msg("profiles lock poisoned"))?;
+        let mut reg = registry(&state)?;
         // Checked again under the lock: a switch to it may have happened since.
         if reg.active == id {
             return Err(in_use);
@@ -284,16 +288,9 @@ pub fn remove(app: &AppHandle, id: &str) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("sm-prof-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
     #[test]
     fn the_registry_always_has_the_default_profile_and_a_valid_active_one() {
-        let dir = tmp("reg");
+        let dir = crate::db::test_dir("prof", "reg");
         // No file yet (data from before profiles): the default profile, active.
         let r = load(&dir);
         assert_eq!(r.active, DEFAULT_ID);

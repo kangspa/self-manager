@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { useTauriEvent } from "../../lib/events";
 import { api, onChange } from "../../lib/api";
 import { fmtSize } from "../../components/Attachments";
 import { run, toast } from "../../components/ui";
@@ -30,13 +30,13 @@ export default function FileSyncCard({ loggedIn }: { loggedIn: boolean }) {
   useEffect(() => {
     load();
     const off1 = onChange((t) => (t === "attachments" || t === "*") && load());
-    const off2 = listen<{ stage: string; name: string; done: number; total: number }>("files-progress", (e) =>
-      setProgress(`${e.payload.stage === "upload" ? "올리는 중" : "받는 중"}: ${e.payload.name} (${e.payload.done + 1}/${e.payload.total})`),
-    );
-    const off3 = listen("files-synced", () => { setProgress(null); load(); });
-    return () => { off1(); off2.then((f) => f()); off3.then((f) => f()); };
+    return () => off1();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  useTauriEvent<{ stage: string; name: string; done: number; total: number }>("files-progress", (p) =>
+    setProgress(`${p.stage === "upload" ? "올리는 중" : "받는 중"}: ${p.name} (${p.done + 1}/${p.total})`),
+  );
+  useTauriEvent("files-synced", () => { setProgress(null); load(); });
 
   const saveLimit = async () => {
     const v = Number(mb);

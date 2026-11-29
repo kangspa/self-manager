@@ -1,4 +1,4 @@
-import { Row } from "../../lib/api";
+import { Filter, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
 
 // Shared query pieces and small data hooks for the work views (ByProject,
@@ -34,11 +34,16 @@ export const Capped = ({ on }: { on: boolean }) => (on ? <div className="notice"
  */
 export function useNotes(items: Row[], extra: Row[]) {
   const ids = items.map((i) => i.id);
-  const linked = useRows("meetings", { filters: ids.length ? [{ col: "work_log_id", op: "in", value: ids }] : NONE, order: [["date", "asc"], ["id", "asc"]], limit: 5000 });
+  const linked = useMeetings(ids.length ? [{ col: "work_log_id", op: "in", value: ids }] : NONE);
   return uniq(linked.rows, extra);
 }
 
 /** Every phase (for the "단계" selects); phases are few compared with items. */
 export function usePhases() {
   return useRows("work_logs", { filters: [{ col: "kind", op: "=", value: "phase" }], order: ORDER, limit: 5000 }).rows;
+}
+
+/** AI notes (meetings) matching `filters`, oldest first (date, then id). Used by: useNotes, ByDate, ByProject. */
+export function useMeetings(filters: Filter[]) {
+  return useRows("meetings", { filters, order: [["date", "asc"], ["id", "asc"]], limit: 5000 });
 }

@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { useTauriEvent } from "../../lib/events";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { api, db, Row } from "../../lib/api";
 import { useAutosave, useLoad } from "../../lib/hooks";
@@ -151,16 +151,10 @@ function AiNoteBody({ m }: { m: Row }) {
   // flag is false when the file has not reached this device (sync).
   const audio = files.find((a) => a.role === "audio");
 
-  // Progress events from Rust carry the note id; keep only this note's. `listen`
-  // resolves to an "unlisten" function, called when the body closes.
-  useEffect(() => {
-    const a = listen<{ id: number; progress: number }>("stt-progress", (e) => e.payload.id === mid && setProgress(e.payload.progress));
-    const b = listen<{ id: number; done: number; total: number; stage: string }>("llm-progress", (e) => e.payload.id === mid && setLlm(e.payload));
-    return () => {
-      a.then((f) => f());
-      b.then((f) => f());
-    };
-  }, [mid]);
+  // Progress events from Rust carry the note id; keep only this note's
+  // (listening ends when the body closes).
+  useTauriEvent<{ id: number; progress: number }>("stt-progress", (p) => p.id === mid && setProgress(p.progress));
+  useTauriEvent<{ id: number; done: number; total: number; stage: string }>("llm-progress", (p) => p.id === mid && setLlm(p));
 
   let segs: Seg[] = [];
   try {

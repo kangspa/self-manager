@@ -120,7 +120,7 @@ export default function Expenses() {
   const dayOf = (r: Row) => (basis === "paid" ? paidDay(r) : basis === "delivery" ? r.expected_delivery ?? "" : r.purchased_at);
   const otherDay = (r: Row) => {
     if (basis === "delivery") return r.purchased_at ? `구매 ${md(r.purchased_at)}` : "";
-    if (!r.paid_at || r.paid_at.slice(0, 10) === (r.purchased_at ?? "").slice(0, 10)) return "";
+    if (paidDay(r) === (r.purchased_at ?? "").slice(0, 10)) return ""; // withdrawn the day it was bought
     return basis === "paid" ? `구매 ${md(r.purchased_at)}` : `출금 ${md(r.paid_at)}`;
   };
   const filtered = lLoc.length + lItem.length + lStatus.length > 0;

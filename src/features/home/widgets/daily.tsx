@@ -1,12 +1,11 @@
 import { useState } from "react";
-import { api, Row } from "../../../lib/api";
+import { api } from "../../../lib/api";
 import { useLoad, useRows } from "../../../lib/hooks";
 import { daysBetween, fmtDate, parseYmd, today, weekRange, WEEKDAYS } from "../../../lib/date";
 import { setPref } from "../../../lib/uiPrefs";
 import { useWeekStart } from "../../../lib/weekStart";
-import { Chip, run } from "../../../components/ui";
-import { PresetIcon } from "../../../components/EmojiPicker";
-import { DayModal, toggleCheck } from "../../daily/DayModal";
+import { run } from "../../../components/ui";
+import { DayModal, EMPTY_DAY, PresetChip, toggleCheck } from "../../daily/DayModal";
 import type { ViewProps, WidgetDef } from "./types";
 
 /**
@@ -32,11 +31,10 @@ function DailyWeekView({ w, h }: ViewProps) {
   // Big enough (8+ cells) for labelled, clickable chips; smaller shows color dots.
   const roomy = w * h >= 8;
   // A day the data has nothing for (or before it loaded).
-  const empty = { planned: [] as number[], logs: [] as Row[] };
   return (
     <div className="w-week">
       {daysBetween(from, to).map((d) => {
-        const day = data?.[d] ?? empty;
+        const day = data?.[d] ?? EMPTY_DAY;
         const done = new Set(day.logs.map((l) => l.preset_id));
         const shown = presets.filter((p) => day.planned.includes(p.id) || done.has(p.id));
         // Each day is a <button>, so the widget frame leaves its clicks alone
@@ -67,7 +65,7 @@ function DailyWeekView({ w, h }: ViewProps) {
                       void run(() => toggleCheck(d, p.id, day.logs));
                     }}
                   >
-                    <Chip label={p.label} color={p.color} faded={!done.has(p.id)} icon={p.emoji ? <PresetIcon emoji={p.emoji} color={p.color} size={14} /> : undefined} />
+                    <PresetChip p={p} size={14} faded={!done.has(p.id)} />
                   </span>
                 ) : (
                   <span key={p.id} className={`w-dot ${done.has(p.id) ? "" : "faded"}`} title={p.label} style={{ ["--c" as any]: p.color || "#9b9b9b" }} />
@@ -77,7 +75,7 @@ function DailyWeekView({ w, h }: ViewProps) {
           </button>
         );
       })}
-      {open && <DayModal date={open} day={data?.[open] ?? empty} presets={presets} onClose={() => setOpen(null)} />}
+      {open && <DayModal date={open} day={data?.[open] ?? EMPTY_DAY} presets={presets} onClose={() => setOpen(null)} />}
     </div>
   );
 }

@@ -342,9 +342,14 @@ async fn reconcile_once(app: &AppHandle, mode: Mode, interactive: bool, prefer: 
     // A brand-new DB nobody has edited yet counts as unchanged.
     let untouched = state.db.meta_get("created_at")?.and_then(|v| v.parse::<i64>().ok()) == Some(local_lm);
     let local_changed = synced != Some(local_lm) && !(synced.is_none() && untouched);
+    // Whether this run may upload: any run but auto-load, which uploads only
+    // with auto-backup on - local changes alone, a merged result, or a first
+    // upload alike. Without it the changes simply wait (they count as local
+    // changes) until a backup or a manual sync sends them.
+    let may_upload = mode != Mode::Load || cfg.auto_backup;
 
     let Some(remote) = remote else {
-        if mode != Mode::Load || cfg.auto_backup {
+        if may_upload {
             upload_live(app).await?;
             return Ok(Some(Outcome::Uploaded));
         }
@@ -371,17 +376,12 @@ async fn reconcile_once(app: &AppHandle, mode: Mode, interactive: bool, prefer: 
         fetched = Some(tmp);
     }
 
-    // Auto-load uploads only with auto-backup on, merged or not (as for local
-    // changes alone, below). Without the upload the merged DB simply counts as
-    // a local change until a backup or a manual sync sends it.
-    let upload_after_merge = mode != Mode::Load || cfg.auto_backup;
-
     match (local_changed || keep_local, remote_changed) {
         (false, false) => Ok(Some(Outcome::Nothing)),
         (true, false) => {
             // Only this device changed. Auto-load also retries a backup that failed
             // earlier (e.g. the phone was offline) when auto-backup is on.
-            if mode != Mode::Load || cfg.auto_backup {
+            if may_upload {
                 upload_live(app).await?;
                 Ok(Some(Outcome::Uploaded))
             } else {
@@ -443,7 +443,7 @@ async fn reconcile_once(app: &AppHandle, mode: Mode, interactive: bool, prefer: 
             if !swapped? {
                 return Ok(None); // edited during the merge: redo with the new edit
             }
-            if upload_after_merge {
+            if may_upload {
                 upload_live(app).await?;
             }
             Ok(Some(Outcome::Merged { from_local: rep.from_local, from_remote: rep.from_remote, conflicts: rep.conflicts }))
@@ -456,11 +456,9 @@ async fn reconcile_once(app: &AppHandle, mode: Mode, interactive: bool, prefer: 
 /// conflict waits for the next start.
 #[cfg_attr(desktop, allow(dead_code))]
 pub async fn auto_backup(app: &AppHandle) -> Result<bool> {
-    let cfg = app.state::<AppState>().device.get();
-    if !cfg.auto_backup || !logged_in(app) {
+    let Some(o) = backup_if_on(app).await? else {
         return Ok(false);
-    }
-    let o = reconcile(app, Mode::Backup, false, None).await?;
+    };
     // Closing / going to background: push new files now (the caller bounds the time;
     // an interrupted upload simply happens again next time).
     if files_may_follow(&o) {
@@ -473,11 +471,18 @@ pub async fn auto_backup(app: &AppHandle) -> Result<bool> {
 /// (no conflict waiting, Drive not newer).
 /// Used by: lib.rs (window close, `backup_before_leaving` on a profile switch).
 pub async fn backup_db(app: &AppHandle) -> Result<bool> {
+    Ok(backup_if_on(app).await?.is_some_and(|o| files_may_follow(&o)))
+}
+
+/// The DB backup of an automatic backup, never prompting: `None` (nothing
+/// done) unless auto backup is on and the profile is logged in.
+/// Used by: `auto_backup`, `backup_db`.
+async fn backup_if_on(app: &AppHandle) -> Result<Option<Outcome>> {
     let cfg = app.state::<AppState>().device.get();
     if !cfg.auto_backup || !logged_in(app) {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(files_may_follow(&reconcile(app, Mode::Backup, false, None).await?))
+    Ok(Some(reconcile(app, Mode::Backup, false, None).await?))
 }
 
 /// Whether attachments may be uploaded after this outcome: not while a

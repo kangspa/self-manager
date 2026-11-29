@@ -1,10 +1,9 @@
 import { useState } from "react";
-import { db } from "../../../lib/api";
 import { useRows } from "../../../lib/hooks";
 import { relTs } from "../../../lib/date";
-import { run } from "../../../components/ui";
+import { onEnter, run } from "../../../components/ui";
 import { link } from "../../../lib/links";
-import { memoPreview, memoTitle } from "../../memos/memoText";
+import { addTextMemo, memoPreview, memoTitle } from "../../memos/memoText";
 import { F, Note, num } from "./shared";
 import type { ConfigProps, ViewProps, WidgetDef } from "./types";
 
@@ -23,12 +22,12 @@ function QuickMemo() {
   const save = async () => {
     const t = v.trim();
     if (!t) return;
-    if (await run(() => db.upsert("memos", { title: "", body: t }), "메모를 저장했습니다")) setV("");
+    if (await run(() => addTextMemo(t), "메모를 저장했습니다")) setV("");
   };
   // `isComposing`: an Enter that only finishes a Korean syllable is not a save.
   return (
     <div className="w-quick">
-      <input placeholder="빠른 메모… (Enter로 저장)" value={v} onChange={(e) => setV(e.target.value)} onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && save()} />
+      <input placeholder="빠른 메모… (Enter로 저장)" value={v} onChange={(e) => setV(e.target.value)} onKeyDown={onEnter(save)} />
       <button className="btn" onClick={save}>저장</button>
     </div>
   );

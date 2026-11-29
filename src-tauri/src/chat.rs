@@ -833,27 +833,8 @@ fn search_source(app: &AppHandle, src: &Source, args: &Value, default_limit: u64
     // decides on what the row reads as.
     let sql = format!("SELECT * FROM ({inner}) ORDER BY d DESC, id DESC LIMIT 400");
     // Each row becomes a JSON object {column: value} (blobs become null).
-    let rows: Vec<Value> = app.state::<AppState>().db.with(|c| {
-        let mut st = c.prepare(&sql)?;
-        let names: Vec<String> = st.column_names().iter().map(|n| n.to_string()).collect();
-        let rows = st
-            .query_map(rusqlite::params_from_iter(ps.iter()), |r| {
-                let mut m = serde_json::Map::new();
-                for (i, n) in names.iter().enumerate() {
-                    let v = match r.get_ref(i)? {
-                        rusqlite::types::ValueRef::Null => Value::Null,
-                        rusqlite::types::ValueRef::Integer(x) => json!(x),
-                        rusqlite::types::ValueRef::Real(x) => json!(x),
-                        rusqlite::types::ValueRef::Text(t) => json!(String::from_utf8_lossy(t)),
-                        rusqlite::types::ValueRef::Blob(_) => Value::Null,
-                    };
-                    m.insert(n.clone(), v);
-                }
-                Ok(Value::Object(m))
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
-    })?;
+    let ps: Vec<rusqlite::types::Value> = ps.into_iter().map(rusqlite::types::Value::Text).collect();
+    let rows: Vec<Value> = app.state::<AppState>().db.with(|c| db::query_json(c, &sql, &ps))?;
     // Words must be in what the row reads as (not only in its stored JSON).
     // Score = how many of the words the row contains.
     let mut scored: Vec<(usize, String, &Value)> = rows
@@ -1269,6 +1250,14 @@ fn agrees(text: &str) -> bool {
     !refuses(text) && YES.contains(&t.as_str())
 }
 
+/// The label of a record search shown to the user: "{what} 검색", plus
+/// ": {words}" when there are search words.
+/// Used by: `call_tool` (search_records, and a table called as a tool).
+fn search_label(what: &str, args: &Value) -> String {
+    let q = query_arg(args);
+    format!("{what} 검색{}", if q.is_empty() { String::new() } else { format!(": {q}") })
+}
+
 /// Runs one tool call: (label shown to the user, text for the model, short
 /// note). Pages it found or read go to `links` (shown as the answer's sources).
 /// Never fails: a tool error becomes "오류: ..." text so the model can react
@@ -1280,8 +1269,7 @@ fn call_tool(app: &AppHandle, name: &str, args: &Value, seen: &mut HashSet<Strin
     let (label, res) = match name {
         "search_records" => {
             let src = source(&arg("table")).map(|s| s.label).unwrap_or("전체 기록");
-            let q = query_arg(args);
-            (format!("{src} 검색{}", if q.is_empty() { String::new() } else { format!(": {q}") }), search_records(app, args))
+            (search_label(src, args), search_records(app, args))
         }
         "web_search" if *searches >= MAX_SEARCHES => (format!("인터넷 검색: {}", query_arg(args)), Err(Error::msg("이번 질문에서는 더 검색할 수 없습니다. 지금까지 찾은 내용으로 답하세요."))),
         "web_search" => {
@@ -1299,8 +1287,7 @@ fn call_tool(app: &AppHandle, name: &str, args: &Value, seen: &mut HashSet<Strin
             if let Some(o) = a.as_object_mut() {
                 o.insert("table".into(), json!(other));
             }
-            let q = query_arg(&a);
-            (format!("{} 검색{}", source(other).map(|s| s.label).unwrap_or("기록"), if q.is_empty() { String::new() } else { format!(": {q}") }), search_records(app, &a))
+            (search_label(source(other).map(|s| s.label).unwrap_or("기록"), &a), search_records(app, &a))
         }
         other => (format!("알 수 없는 도구: {other}"), Err(Error::msg("없는 도구입니다. search_records, web_search, fetch_page 중 하나를 쓰세요."))),
     };
@@ -1380,7 +1367,7 @@ pub async fn send(app: &AppHandle, session: Option<i64>, text: String, web: bool
 /// Stub for builds without the `ai` feature: same signature, always an error.
 #[cfg(not(feature = "ai"))]
 fn answer(_: &AppHandle, _: i64, _: &PathBuf, _: i32, _: &[(String, String)], _: &str, _: &AtomicBool) -> Result<(String, Vec<Value>)> {
-    Err(Error::msg("이 빌드에는 온디바이스 AI(ai 기능)가 포함되지 않았습니다"))
+    Err(Error::msg(llm::NO_AI))
 }
 
 /// Makes the answer: the model reads the conversation, calls tools as it
@@ -1534,18 +1521,7 @@ fn answer_with(app: &AppHandle, sid: i64, eng: &llm::Engine, history: &[(String,
         // model write it again, rather than answering with nothing.
         if call.is_none() && round < MAX_TOOL_ROUNDS && (out.contains("<tool_call>") || out.contains("<|tool_call>")) {
             let reply = "<tool_response>\n오류: 도구 호출을 읽을 수 없습니다. <tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call> 형식의 올바른 JSON으로 다시 부르세요.\n</tool_response>".to_string();
-            // Continue the same context when the prompt style allows it;
-            // otherwise rebuild the whole prompt with the call and the reply
-            // as two more turns.
-            match eng.tool_reply(&reply) {
-                Some(cont) => run.feed(&cont, cancel)?,
-                None => {
-                    turns.push(("assistant".into(), out.clone()));
-                    turns.push(("user".into(), reply));
-                    run.reset();
-                    run.feed(&eng.chat_prompt(&system, &as_refs(&turns))?, cancel)?;
-                }
-            }
+            feed_tool_reply(eng, &mut run, &system, &mut turns, &out, reply, cancel)?;
             last_shown.clear();
             continue;
         }
@@ -1629,18 +1605,28 @@ fn answer_with(app: &AppHandle, sid: i64, eng: &llm::Engine, history: &[(String,
             result = clip(&result, keep);
         }
         let reply = format!("<tool_response>\n{result}\n</tool_response>");
-        match eng.tool_reply(&reply) {
-            Some(cont) => run.feed(&cont, cancel)?,
-            None => {
-                turns.push(("assistant".into(), out.clone()));
-                turns.push(("user".into(), reply));
-                run.reset();
-                run.feed(&eng.chat_prompt(&system, &as_refs(&turns))?, cancel)?;
-            }
-        }
+        feed_tool_reply(eng, &mut run, &system, &mut turns, &out, reply, cancel)?;
         last_shown.clear();
     }
     Ok(("답을 만들지 못했습니다.".into(), tools))
+}
+
+/// Gives the model a tool's reply after its call (`out`, the round's raw
+/// output). Continues the same context when the prompt style allows it;
+/// otherwise rebuilds the whole prompt with the call and the reply as two
+/// more turns.
+/// Used by: `answer_with` (a tool result, and the "unreadable call" error).
+#[cfg(feature = "ai")]
+fn feed_tool_reply(eng: &llm::Engine, run: &mut llm::Run<'_>, system: &str, turns: &mut Vec<(String, String)>, out: &str, reply: String, cancel: &AtomicBool) -> Result<()> {
+    match eng.tool_reply(&reply) {
+        Some(cont) => run.feed(&cont, cancel),
+        None => {
+            turns.push(("assistant".into(), out.to_string()));
+            turns.push(("user".into(), reply));
+            run.reset();
+            run.feed(&eng.chat_prompt(system, &as_refs(turns))?, cancel)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -82,6 +82,27 @@ pub fn effective_sync(mode: &str, size: u64, limit: u64) -> bool {
     }
 }
 
+/// `effective_sync` for an `attachments` row as JSON (missing `sync_mode`
+/// counts as "auto", missing `size` as 0).
+/// Used by: `list`, `summary`, `wanted_files`.
+fn row_syncs(r: &Value, limit: u64) -> bool {
+    effective_sync(r["sync_mode"].as_str().unwrap_or("auto"), r["size"].as_u64().unwrap_or(0), limit)
+}
+
+/// A guard object that runs `f` when it is dropped: Rust runs `drop` when
+/// the guard goes out of scope, on success and on every early `?` return
+/// alike (like a C++ destructor, or Python's `finally`), and also when an
+/// async task holding it is dropped mid-way.
+/// Used by: `finish` (the `finishing` counter), `sync_files_with` (the
+/// "downloading" mark).
+struct OnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 // ---------------- Adding files ----------------
 
 /// In-progress uploads from the webview (`<input type=file>` works the same on
@@ -163,16 +184,10 @@ pub fn finish(app: &AppHandle, token: &str) -> Result<Value> {
         st.uploads.finishing.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         up
     };
-    // A guard object: Rust runs `drop` when `_done` goes out of scope, on
-    // success and on every early `?` return alike (like a C++ destructor, or
-    // Python's `finally`), so the counter always comes back down.
-    struct Done<'a>(&'a std::sync::atomic::AtomicUsize);
-    impl Drop for Done<'_> {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-    let _done = Done(&st.uploads.finishing);
+    // However this ends (`?` included), the counter comes back down.
+    let _done = OnDrop(|| {
+        st.uploads.finishing.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    });
     let sha = format!("{:x}", up.hasher.finalize());
     let _g = st.uploads.store_lock.lock().unwrap();
     store(app, &up.path, &sha)?;
@@ -338,7 +353,7 @@ pub fn list(app: &AppHandle, owner_table: &str, owner_id: i64) -> Result<Vec<Att
             let sha = r["sha256"].as_str().unwrap_or("").to_string();
             let p = local_path(app, &sha);
             let local = valid_sha(&sha) && p.exists();
-            let sync = effective_sync(r["sync_mode"].as_str().unwrap_or("auto"), r["size"].as_u64().unwrap_or(0), limit);
+            let sync = row_syncs(&r, limit);
             AttachmentView { local, path: local.then(|| p.to_string_lossy().to_string()), sync, on_drive: remote.contains(&sha), downloading: busy.contains(&sha), row: r }
         })
         .collect())
@@ -359,7 +374,7 @@ pub fn summary(app: &AppHandle) -> Result<Value> {
         n += 1;
         let size = r["size"].as_u64().unwrap_or(0);
         let local = local_path(app, &sha).exists();
-        if effective_sync(r["sync_mode"].as_str().unwrap_or("auto"), size, limit) {
+        if row_syncs(&r, limit) {
             synced += 1;
             synced_bytes += size;
         } else if local {
@@ -442,7 +457,7 @@ fn wanted_files(app: &AppHandle) -> Result<HashMap<String, (u64, String)>> {
     for r in &rows {
         let sha = r["sha256"].as_str().unwrap_or("").to_string();
         let size = r["size"].as_u64().unwrap_or(0);
-        if valid_sha(&sha) && effective_sync(r["sync_mode"].as_str().unwrap_or("auto"), size, limit) {
+        if valid_sha(&sha) && row_syncs(r, limit) {
             wanted.insert(sha, (size, r["name"].as_str().unwrap_or("").to_string()));
         }
     }
@@ -527,15 +542,11 @@ async fn sync_files_with(app: &AppHandle, downloads: bool, wait: bool) -> Result
                 let _ = app.emit("files-progress", json!({ "stage": "download", "name": name, "done": done, "total": total }));
                 state.file_sync.downloading.lock().unwrap().insert(sha.clone());
                 // Unmarked however this ends, also when the pass is dropped mid-download.
-                struct Unmark<'a>(&'a std::sync::Mutex<HashSet<String>>, &'a str);
-                impl Drop for Unmark<'_> {
-                    fn drop(&mut self) {
-                        if let Ok(mut d) = self.0.lock() {
-                            d.remove(self.1);
-                        }
+                let _unmark = OnDrop(|| {
+                    if let Ok(mut d) = state.file_sync.downloading.lock() {
+                        d.remove(sha);
                     }
-                }
-                let _unmark = Unmark(&state.file_sync.downloading, sha);
+                });
                 let r = crate::google::download_file(app, epoch, &remote[sha], &local, sha).await;
                 match r {
                     Ok(()) => down += 1,

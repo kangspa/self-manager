@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { db } from "../../lib/api";
 import { OptionItem, useOptions } from "../../lib/hooks";
-import { confirmDialog, Fold, Modal } from "../../components/ui";
+import { confirmDialog, Fold, Modal, onEnter } from "../../components/ui";
+import { HideButton, moveRow, saveLabel } from "./listEdit";
 
 // User-editable choice lists ("option sets") such as the ledger's payment
 // places or the goals' categories. Each value is a row of `option_items`
@@ -28,25 +29,18 @@ const PALETTE = ["#9b9b9b", "#f56c6c", "#f5a623", "#f2d024", "#3bb273", "#2bb3c0
  */
 function OptionRow({ o, list, i }: { o: OptionItem; list: OptionItem[]; i: number }) {
   const [label, setLabel] = useState(o.label);
-  // Swap with the neighbour, then rewrite every value's `sort` as 0, 1, 2...
-  // in one write, so the order stays clean even if old sort values clashed.
-  const move = async (dir: -1 | 1) => {
-    const j = i + dir;
-    if (j < 0 || j >= list.length) return;
-    const arr = [...list];
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-    await db.bulk(arr.map((x, k) => ({ table: "option_items" as const, row: { id: x.id, sort: k } })));
-  };
+  // Swap with the neighbour and save the whole order (see listEdit).
+  const move = (dir: -1 | 1) => moveRow("option_items", list, i, dir);
   return (
     <div className="list-row" style={{ opacity: o.archived ? 0.5 : 1 }}>
       {/* A color select: the box is painted with the chosen color and its text hidden. */}
       <select value={o.color ?? "#9b9b9b"} onChange={(e) => db.upsert("option_items", { id: o.id, color: e.target.value })} style={{ width: 44, padding: 2, background: o.color ?? "#9b9b9b", color: "transparent" }} aria-label="색">
         {PALETTE.map((c) => <option key={c} value={c} style={{ background: c }}>{c}</option>)}
       </select>
-      <input className="grow" value={label} onChange={(e) => setLabel(e.target.value)} onBlur={() => label.trim() && label !== o.label && db.upsert("option_items", { id: o.id, label: label.trim() })} />
+      <input className="grow" value={label} onChange={(e) => setLabel(e.target.value)} onBlur={() => saveLabel("option_items", o, label)} />
       <button className="icon-btn" onClick={() => move(-1)} aria-label="위로">↑</button>
       <button className="icon-btn" onClick={() => move(1)} aria-label="아래로">↓</button>
-      <button className="btn sm ghost" onClick={() => db.upsert("option_items", { id: o.id, archived: o.archived ? 0 : 1 })}>{o.archived ? "다시 사용" : "숨기기"}</button>
+      <HideButton table="option_items" row={o} />
       <button className="icon-btn" aria-label="삭제" onClick={async () => (await confirmDialog(`'${o.label}'을(를) 삭제할까요?\n이미 이 값을 쓰는 항목은 '선택 안 함'으로 보입니다. 기록을 유지하려면 '숨기기'를 쓰세요.`, true)) && db.remove("option_items", o.id)}>✕</button>
     </div>
   );
@@ -66,7 +60,7 @@ function OptionSetBody({ setKey, hint, autoFocus }: { setKey: string; hint: stri
       {hint && <div className="faint small" style={{ marginBottom: 8 }}>{hint}</div>}
       <div className="list">{list.map((o, i) => <OptionRow key={o.id} o={o} list={list} i={i} />)}</div>
       <div className="row" style={{ marginTop: 8 }}>
-        <input className="grow" placeholder="새 값" value={label} autoFocus={autoFocus} onChange={(e) => setLabel(e.target.value)} onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && add()} />
+        <input className="grow" placeholder="새 값" value={label} autoFocus={autoFocus} onChange={(e) => setLabel(e.target.value)} onKeyDown={onEnter(add)} />
         <button className="btn sm" onClick={add}>추가</button>
       </div>
     </>

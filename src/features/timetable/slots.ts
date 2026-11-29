@@ -1,5 +1,6 @@
-import { db, Row } from "../../lib/api";
-import { useRows } from "../../lib/hooks";
+import { Row } from "../../lib/api";
+import { useSettingRow } from "../../lib/hooks";
+import { parseJson } from "../../lib/json";
 
 /**
  * The timetable's data model, without any screen code: the day is cut into
@@ -43,19 +44,11 @@ function valid(c: Partial<TtConfig> | null): c is TtConfig {
  * the `isValid` check.
  */
 export function useTimetableConfig() {
-  const { rows, loading } = useRows("app_settings", { filters: [{ col: "key", op: "=", value: KEY }] });
-  const row = rows[0];
-  let config = TT_DEFAULT;
-  try {
-    const v = row?.value ? JSON.parse(row.value) : null;
-    if (valid(v)) config = { unit: v.unit, start: v.start, end: v.end };
-  } catch {
-    /* a broken value falls back to the default */
-  }
-  const save = (c: TtConfig) => {
-    const value = JSON.stringify(c);
-    return db.upsert("app_settings", row ? { id: row.id, value } : { key: KEY, value });
-  };
+  const { value, loading, save: write } = useSettingRow(KEY);
+  // A missing or broken value falls back to the default.
+  const v = parseJson<Partial<TtConfig> | null>(value, null);
+  const config = valid(v) ? { unit: v.unit, start: v.start, end: v.end } : TT_DEFAULT;
+  const save = (c: TtConfig) => write(JSON.stringify(c));
   return { config, save, loading, isValid: valid };
 }
 

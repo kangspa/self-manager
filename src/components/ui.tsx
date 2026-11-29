@@ -1,4 +1,4 @@
-import { CSSProperties, lazy, ReactNode, Suspense, useEffect, useState } from "react";
+import { CSSProperties, KeyboardEvent as RKeyboardEvent, lazy, ReactNode, Suspense, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import type { OptionItem } from "../lib/hooks";
 
@@ -269,6 +269,15 @@ export function OptionChip({ options, id }: { options: OptionItem[]; id: number 
   const o = options.find((x) => x.id === id);
   return o ? <Chip label={o.label} color={o.color} /> : null;
 }
+
+/**
+ * onKeyDown for a one-line box: runs `fn` on Enter, but not for the Enter that
+ * only finishes a Korean (IME) syllable (`isComposing`).
+ * Used by: features/memos/Memos, features/home/widgets/memo, features/settings (OptionsSection, TemplateSections).
+ */
+export const onEnter = (fn: () => void) => (e: RKeyboardEvent<HTMLElement>) => {
+  if (e.key === "Enter" && !e.nativeEvent.isComposing) fn();
+};
 
 /** The search input of a list page; pair it with useDebounced so each key press does not query. */
 export function SearchBox({ value, onChange, placeholder = "검색" }: { value: string; onChange: (v: string) => void; placeholder?: string }) {

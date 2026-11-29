@@ -328,7 +328,12 @@ mod engine {
 }
 
 #[cfg(feature = "ai")]
-pub use engine::Engine;
+pub use engine::{Engine, Run};
+
+/// Error text of the stubs used in builds without the `ai` feature.
+/// Used by: this module (`summarize`), stt.rs (`transcribe`), chat.rs (`answer`).
+#[cfg_attr(feature = "ai", allow(dead_code))]
+pub const NO_AI: &str = "이 빌드에는 온디바이스 AI(ai 기능)가 포함되지 않았습니다";
 
 /// The error a cancelled run ends with (`Run::feed` / `Run::sample`).
 pub const CANCELLED: &str = "취소했습니다";
@@ -426,7 +431,7 @@ pub fn summarize(app: &AppHandle, meeting_id: i64, model: &Path, threads: i32, t
 /// Stub for builds without the `ai` feature: same signature, always an error.
 #[cfg(not(feature = "ai"))]
 pub fn summarize(_: &AppHandle, _: i64, _: &Path, _: i32, _: &str, _: &[Segment], _: &AtomicBool) -> Result<String> {
-    Err(Error::msg("이 빌드에는 온디바이스 AI(ai 기능)가 포함되지 않았습니다"))
+    Err(Error::msg(NO_AI))
 }
 
 #[cfg(test)]

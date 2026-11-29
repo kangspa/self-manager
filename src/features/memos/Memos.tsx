@@ -1,10 +1,9 @@
 import { useEffect, useState } from "react";
 import { useLinkQuery } from "../../lib/links";
-import { memoPreview, memoTitle } from "./memoText";
-import { db } from "../../lib/api";
+import { addTextMemo, memoPreview, memoTitle } from "./memoText";
 import { useRows } from "../../lib/hooks";
 import { relTs } from "../../lib/date";
-import { Empty, PageHeader, SearchBox, toast, useDebounced } from "../../components/ui";
+import { Empty, onEnter, PageHeader, SearchBox, toast, useDebounced } from "../../components/ui";
 import { MemoEditor } from "./MemoEditor";
 
 /**
@@ -46,7 +45,7 @@ export default function Memos() {
   // empty memo is made and opened for writing.
   const add = async () => {
     const text = quick.trim();
-    const r = await db.upsert("memos", { title: "", body: text });
+    const r = await addTextMemo(text);
     setQuick("");
     if (!text) setOpenId(r.id);
   };
@@ -55,7 +54,7 @@ export default function Memos() {
     <div>
       <PageHeader title="메모" icon="📝" actions={<SearchBox value={q} onChange={setQ} />} />
       <div className="quick-add">
-        <input placeholder="떠오른 생각을 적고 Enter" value={quick} onChange={(e) => setQuick(e.target.value)} onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && add()} />
+        <input placeholder="떠오른 생각을 적고 Enter" value={quick} onChange={(e) => setQuick(e.target.value)} onKeyDown={onEnter(add)} />
         <button className="btn primary" onClick={add}>+ 새 메모</button>
       </div>
       {rows.length === 0 ? (

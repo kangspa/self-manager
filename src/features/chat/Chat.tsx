@@ -6,6 +6,12 @@ import { api, ChatMessage, ChatSession, ChatStream, ChatTool } from "../../lib/a
 import { getPref, onPref, setPref } from "../../lib/uiPrefs";
 import { confirmDialog, toast } from "../../components/ui";
 
+/** A link click inside an answer: open it in the system browser, not inside the app. */
+const openLink = (e: { preventDefault: () => void }, url: string) => {
+  e.preventDefault();
+  openUrl(url).catch(() => {});
+};
+
 // The 챗봇 (chat) page, route /chat: ask questions about your own records,
 // answered by the on-device text model (Rust, src-tauri/src/chat.rs), which can
 // call tools (search the records, web search, read a page).
@@ -97,7 +103,7 @@ function Answer({ text }: { text: string }) {
       const url = md ? md[2] : /^https?:\/\//.test(p) ? p : null;
       if (url)
         return (
-          <a key={k} href={url} onClick={(e) => { e.preventDefault(); openUrl(url).catch(() => {}); }}>
+          <a key={k} href={url} onClick={(e) => openLink(e, url)}>
             {md ? md[1] : p}
           </a>
         );
@@ -145,7 +151,7 @@ function Sources({ tools }: { tools: ChatTool[] }) {
     <div className="chat-sources">
       <span className="faint small">출처</span>
       {links.slice(0, 5).map((l) => (
-        <a key={l.url} href={l.url} title={l.url} onClick={(e) => { e.preventDefault(); openUrl(l.url).catch(() => {}); }}>
+        <a key={l.url} href={l.url} title={l.url} onClick={(e) => openLink(e, l.url)}>
           {l.title || l.url.split("/")[2]} <span className="faint">· {l.url.split("/")[2]}</span>
         </a>
       ))}

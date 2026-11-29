@@ -2,11 +2,12 @@ import { useState } from "react";
 import { db, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
 import { WEEKDAYS } from "../../lib/date";
-import { confirmDialog, Empty, Field, Modal, Fold } from "../../components/ui";
+import { confirmDialog, Empty, Field, Fold, Modal, onEnter } from "../../components/ui";
 import { EmojiPicker, PresetIcon } from "../../components/EmojiPicker";
 import { ColorPicker } from "../../components/ColorPicker";
 import { DiaryField, parseFields } from "../diary/Diary";
 import { COLORS } from "../../lib/colors";
+import { HideButton, moveRow, saveLabel, swapped } from "./listEdit";
 
 // Two settings tabs that edit "templates" used by other pages:
 //   - DiarySection (일기 템플릿): diary templates (`diary_templates`), each a
@@ -40,11 +41,8 @@ function TemplateEditor({ t }: { t: Row }) {
   };
   // Swap field i with its neighbour (d = -1 up, +1 down).
   const move = (i: number, d: number) => {
-    const j = i + d;
-    if (j < 0 || j >= fields.length) return;
-    const a = [...fields];
-    [a[i], a[j]] = [a[j], a[i]];
-    upd(a);
+    const a = swapped(fields, i, d);
+    if (a) upd(a);
   };
   return (
     <Fold head={<><b>{t.name || "이름 없는 템플릿"}</b> {t.is_default ? <span className="badge ok">기본</span> : null} <span className="faint small">항목 {fields.length}개</span></>}>
@@ -145,27 +143,21 @@ function PresetRow({ p, rules, i, list }: { p: Row; rules: Row[]; i: number; lis
     await db.bulk(ops);
   };
   const days = new Set(type === "weekday" ? value.split(",").filter(Boolean) : []);
-  // Swap with the neighbour and rewrite every item's `sort` as 0, 1, 2...
-  const move = async (d: number) => {
-    const j = i + d;
-    if (j < 0 || j >= list.length) return;
-    const a = [...list];
-    [a[i], a[j]] = [a[j], a[i]];
-    await db.bulk(a.map((x, k) => ({ table: "daily_presets" as const, row: { id: x.id, sort: k } })));
-  };
+  // Swap with the neighbour and save the whole order (see listEdit).
+  const move = (d: number) => moveRow("daily_presets", list, i, d);
   return (
     <Fold faded={!!p.archived} head={<><PresetIcon emoji={p.emoji} color={p.color} /> <b>{p.label}</b> <span className="faint small">{p.kind === "memo" ? "메모형" : "체크형"}{p.archived ? " · 숨김" : ""}</span></>}>
       <div className="row">
         <button className="btn icon-pick" onClick={() => setIconOpen(true)} title="이모지·배경색"><PresetIcon emoji={p.emoji} color={p.color} /></button>
         {iconOpen && <IconModal p={p} onClose={() => setIconOpen(false)} />}
-        <input className="grow" value={label} onChange={(e) => setLabel(e.target.value)} onBlur={() => label.trim() && label !== p.label && db.upsert("daily_presets", { id: p.id, label: label.trim() })} />
+        <input className="grow" value={label} onChange={(e) => setLabel(e.target.value)} onBlur={() => saveLabel("daily_presets", p, label)} />
         <select value={p.kind} onChange={(e) => db.upsert("daily_presets", { id: p.id, kind: e.target.value })} style={{ width: 110 }}>
           <option value="check">체크형</option>
           <option value="memo">메모형</option>
         </select>
         <button className="icon-btn" onClick={() => move(-1)}>↑</button>
         <button className="icon-btn" onClick={() => move(1)}>↓</button>
-        <button className="btn sm ghost" onClick={() => db.upsert("daily_presets", { id: p.id, archived: p.archived ? 0 : 1 })}>{p.archived ? "다시 사용" : "숨기기"}</button>
+        <HideButton table="daily_presets" row={p} />
         <button className="icon-btn" aria-label="삭제" onClick={async () => (await confirmDialog(`'${p.label}' 항목을 삭제할까요? 이미 남긴 기록은 '메모'로 표시됩니다.`, true)) && db.remove("daily_presets", p.id)}>✕</button>
       </div>
       <div className="row" style={{ marginTop: 8 }}>
@@ -216,7 +208,7 @@ export function DailySection() {
       </p>
       <Field label="새 항목">
         <div className="row nowrap">
-          <input className="grow" value={label} placeholder="예: 영양제, 스트레칭, 가계부 정리" onChange={(e) => setLabel(e.target.value)} onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && add()} />
+          <input className="grow" value={label} placeholder="예: 영양제, 스트레칭, 가계부 정리" onChange={(e) => setLabel(e.target.value)} onKeyDown={onEnter(add)} />
           <button className="btn primary" onClick={add}>추가</button>
         </div>
       </Field>

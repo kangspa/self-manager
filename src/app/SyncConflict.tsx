@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { useState } from "react";
+import { useTauriEvent } from "../lib/events";
 import { api, SyncOutcome } from "../lib/api";
 import { fmtTs } from "../lib/date";
 import { Modal, toast } from "../components/ui";
@@ -35,10 +35,7 @@ export function describe(o: SyncOutcome | undefined) {
 export function SyncConflictHost() {
   const [c, setC] = useState<Choice | null>(null);
   const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    const off = listen<Choice>("sync-conflict", (e) => setC(e.payload));
-    return () => { off.then((f) => f()); };
-  }, []);
+  useTauriEvent<Choice>("sync-conflict", setC);
   const pick = async (prefer: "local" | "remote") => {
     setBusy(true);
     try {

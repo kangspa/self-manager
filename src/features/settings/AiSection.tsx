@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { useTauriEvent } from "../../lib/events";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { api, DeviceSettings, ModelInfo, ModelKind, SttConfig } from "../../lib/api";
 import { confirmDialog, Field, run, toast } from "../../components/ui";
@@ -109,13 +109,11 @@ export default function AiSection() {
   }, []);
   useEffect(() => {
     reload();
-    const off = listen<{ file: string; got: number; total: number }>("model-progress", (e) => {
-      const { file, got, total } = e.payload;
-      // Finished (got >= total): drop the file's entry; otherwise store the fraction.
-      setProgress((p) => (total && got >= total ? (({ [file]: _, ...rest }) => rest)(p) : { ...p, [file]: total ? got / total : 0 }));
-    });
-    return () => { off.then((f) => f()); };
   }, [reload]);
+  useTauriEvent<{ file: string; got: number; total: number }>("model-progress", ({ file, got, total }) => {
+    // Finished (got >= total): drop the file's entry; otherwise store the fraction.
+    setProgress((p) => (total && got >= total ? (({ [file]: _, ...rest }) => rest)(p) : { ...p, [file]: total ? got / total : 0 }));
+  });
 
   if (!dev || !stt) return <div className="empty">불러오는 중…</div>;
   const android = dev.platform === "android";
