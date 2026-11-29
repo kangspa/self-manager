@@ -2,12 +2,28 @@ import { KeyboardEvent as RKeyboardEvent, PointerEvent as RPointerEvent, useRef 
 import { WidgetDef } from "./widgets";
 import { Widget } from "./layout";
 
+/**
+ * The frame around one home widget: places it on the grid, draws its header
+ * (icon, label, note) and its View, and turns raw pointer / mouse / key events
+ * into the few actions Home.tsx cares about (open, menu, drag, key).
+ * The hard part is telling a tap, a long press and a scroll apart on touch
+ * screens, where one press can fire pointerdown, contextmenu and click.
+ *
+ * Used by: features/home/Home.tsx.
+ */
+
+/** How long a touch must be held to open the widget menu, in ms. */
 export const HOLD_MS = 500;
 
 /**
  * One widget. A tap / left click (or Enter) opens its page (or the row's own
  * link); a long press (touch), right click or the menu key (Shift+F10) opens
  * its menu. While it is being resized it only drags (or moves with the arrow keys).
+ *
+ * Props: `w` the widget (already at its dragged position), `def` its kind
+ * (undefined = unknown, e.g. made by a newer app version), `editing` = in
+ * resize mode, `bad` = the dragged spot is not allowed; the on* callbacks
+ * report back to Home.
  */
 export function Frame({ w, def, editing, bad, onOpen, onMenu, onDrag, onKey }: {
   w: Widget;
@@ -19,10 +35,14 @@ export function Frame({ w, def, editing, bad, onOpen, onMenu, onDrag, onKey }: {
   onDrag: (e: RPointerEvent, mode: "move" | "resize") => void;
   onKey: (e: RKeyboardEvent<HTMLDivElement>) => void;
 }) {
+  // The long-press timer and where the press began (null once it moved or fired).
   const timer = useRef<number | undefined>(undefined);
   const start = useRef<{ x: number; y: number } | null>(null);
   // A long press may also bring a contextmenu event (and a click): one menu
   // per press, and no navigation. A mouse right click always opens it.
+  // `press` numbers the touches, `opened` is the touch that already opened the
+  // menu, `holding` is true while a finger is down, and `menuAt` is when the
+  // menu last opened (a click right after that is ignored).
   const press = useRef(0);
   const opened = useRef(-1);
   const holding = useRef(false);
@@ -40,6 +60,8 @@ export function Frame({ w, def, editing, bad, onOpen, onMenu, onDrag, onKey }: {
     menuAt.current = Date.now();
     onMenu(x, y);
   };
+  // The `contains` checks below: React passes events from a dialog the widget
+  // opened (drawn elsewhere in the page) up through this frame too; those are ignored.
   const note = def?.note?.(w.cfg);
   return (
     <div
@@ -55,6 +77,7 @@ export function Frame({ w, def, editing, bad, onOpen, onMenu, onDrag, onKey }: {
           if (e.pointerType !== "mouse" || e.button === 0) onDrag(e, (e.target as HTMLElement).closest(".widget-handle") ? "resize" : "move");
           return;
         }
+        // Mice use right click (onContextMenu); touch and pen start the hold timer.
         if (e.pointerType === "mouse") return;
         press.current++;
         holding.current = true;
@@ -82,6 +105,8 @@ export function Frame({ w, def, editing, bad, onOpen, onMenu, onDrag, onKey }: {
         const fromPress = pt ? pt === "touch" || pt === "pen" : holding.current;
         cancel();
         if (editing) return;
+        // At the pointer; the keyboard menu key gives no usable position, so
+        // then near the widget's top-left corner.
         const r = e.currentTarget.getBoundingClientRect();
         const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
         menu(inside ? e.clientX : r.left + 16, inside ? e.clientY : r.top + 16, fromPress);
@@ -89,6 +114,7 @@ export function Frame({ w, def, editing, bad, onOpen, onMenu, onDrag, onKey }: {
       onKeyDown={(e) => e.currentTarget.contains(e.target as Node) && onKey(e)}
       onClick={(e) => {
         if (!e.currentTarget.contains(e.target as Node)) return;
+        // The click that ends a long press arrives after the menu opened: not a tap.
         if (editing || Date.now() - menuAt.current < 800) return;
         const t = e.target as HTMLElement;
         if (t.closest("input, textarea, select, button, label, a")) return; // the widget's own controls
@@ -101,6 +127,7 @@ export function Frame({ w, def, editing, bad, onOpen, onMenu, onDrag, onKey }: {
         {note && <span className="faint ellipsis">· {note}</span>}
       </div>
       <div className="widget-body">
+        {/* The widget's own content; it gets its settings and its size in cells. */}
         {def ? <def.View cfg={w.cfg} w={w.w} h={w.h} /> : <div className="w-empty">이 버전에서 쓸 수 없는 위젯입니다. 앱을 업데이트하거나 위젯을 삭제하세요</div>}
       </div>
       {editing && <div className="widget-handle" aria-label="크기 조절" />}

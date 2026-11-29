@@ -5,6 +5,16 @@ import { RichText } from "../../components/RichText";
 import { COLORS } from "../../lib/colors";
 import { STATUSES } from "./WorkItem";
 
+// The dialog that creates or edits a project (name, overall dates, status,
+// description, color, archived). Opened by: ByProject ("+ 새로" and "설정").
+
+/**
+ * Project create/edit dialog. `p` is the project (or `{}` for a new one); edits
+ * go to a local copy `d` and are written only on 저장 (save), unlike most of the
+ * app which autosaves. Deleting a project keeps its items and AI notes, only
+ * unlinking them (done by `delete` in src-tauri/src/db.rs). The timestamp
+ * columns are dropped before saving; the database sets them itself.
+ */
 export function ProjectModal({ p, onClose }: { p: Partial<Row>; onClose: () => void }) {
   const [d, setD] = useState<Partial<Row>>({ ...p });
   return (

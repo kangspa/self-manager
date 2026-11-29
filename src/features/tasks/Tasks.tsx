@@ -8,12 +8,25 @@ import { confirmDialog, Empty, PageHeader, SearchBox, Tabs, toast, useDebounced 
 import { RichText } from "../../components/RichText";
 import { richFirstLine } from "../../lib/rich";
 
-/** "11/22" from a created_at timestamp. */
+/**
+ * The checklist page (route "/tasks"): an add form (title + optional due
+ * date), tabs 진행 중 / 완료 / 전체 (remembered as a synced preference), and the
+ * task table. Clicking a row unfolds TaskMemo under it to edit the title,
+ * note, due date and attachments.
+ *
+ * Used by: app/App.tsx (route). The home "할 일" widget reads the same table.
+ */
+
+/** "11/22" from a created_at timestamp ("24.11/22" when not this year). */
 const created = (ms: number) => {
   const d = new Date(ms);
   return `${d.getFullYear() !== new Date().getFullYear() ? `${String(d.getFullYear()).slice(2)}.` : ""}${d.getMonth() + 1}/${d.getDate()}`;
 };
 
+/**
+ * The due-date cell: "M/D", plus "N일 지남" / "오늘" / "내일" for open tasks,
+ * colored red when overdue and orange when due today or tomorrow.
+ */
 function Due({ due, done }: { due?: string | null; done: boolean }) {
   if (!due) return <span className="faint">-</span>;
   const n = daysUntil(due);
@@ -22,10 +35,15 @@ function Due({ due, done }: { due?: string | null; done: boolean }) {
   return <span style={{ color: done ? undefined : n < 0 ? "var(--danger)" : n <= 1 ? "#d9822b" : undefined }}>{date}{tail}</span>;
 }
 
-/** Inline memo editor shown under a row when it is clicked. */
+/**
+ * Inline memo editor shown under a row when it is clicked. Title and note are
+ * autosaved while typing; the due date and delete are saved at once.
+ * `focusTitle`: put the cursor in the title (a task just made without one).
+ */
 function TaskMemo({ task, focusTitle }: { task: Row; focusTitle?: boolean }) {
   const [d, setD] = useAutosave({ title: task.title ?? "", note: task.note ?? "" }, (v) => db.upsert("tasks", { id: task.id, ...v }));
   return (
+    // stopPropagation: clicks while editing stay in the editor (not passed to the list around it).
     <div className="task-memo" onClick={(e) => e.stopPropagation()}>
       <input className="bare task-title-edit" value={d.title} onChange={(e) => setD((x) => ({ ...x, title: e.target.value }))} placeholder="할 일" autoFocus={focusTitle} />
       <RichText value={d.note} onChange={(v) => setD((x) => ({ ...x, note: v }))} placeholder="메모를 적어 두세요" autoFocus={!focusTitle} owner={{ table: "tasks", id: task.id }} />
@@ -42,6 +60,7 @@ function TaskMemo({ task, focusTitle }: { task: Row; focusTitle?: boolean }) {
   );
 }
 
+/** The checklist page. `openId`: the task unfolded for editing (null = none). */
 export default function Tasks() {
   const [tab, setTab] = useChoice("tasks.tab", ["open", "done", "all"] as const, "open");
   const [title, setTitle] = useState("");
@@ -51,9 +70,12 @@ export default function Tasks() {
   // A task added with no title opens with its title field focused.
   const [freshId, setFreshId] = useState<number | null>(null);
   const search = useDebounced(q);
+  // A task is done when it has a done_at time (null = still open).
   const filters = tab === "open" ? [{ col: "done_at", op: "null" as const }] : tab === "done" ? [{ col: "done_at", op: "notnull" as const }] : [];
   const { rows } = useRows("tasks", { filters, search, order: [["done_at", "asc"], ["due_at", "asc"], ["id", "desc"]], limit: 2000 });
   // Dated tasks first (soonest due on top), then undated ones, newest first.
+  // (Open before done; the 완료 tab lists the most recently done first.)
+  // Sorted here because SQL would put the undated (null) ones first.
   const sorted = [...rows].sort((a, b) => {
     if (!!a.done_at !== !!b.done_at) return a.done_at ? 1 : -1;
     if (tab === "done") return (b.done_at ?? 0) - (a.done_at ?? 0);
@@ -90,6 +112,8 @@ export default function Tasks() {
       toast(`추가하지 못했습니다: ${e}`, "error");
     }
   };
+  // The 추가 button (form submit). Enter in the title box is handled by its
+  // onKeyDown instead (preventDefault there keeps it from submitting the form).
   const submit = (e: FormEvent) => {
     e.preventDefault();
     add(undefined, true);
@@ -141,6 +165,7 @@ export default function Tasks() {
             return (
               <div key={t.id} className={`task-item ${opened ? "open" : ""}`}>
                 <div className="task-row click" onClick={() => setOpenId(opened ? null : t.id)}>
+                  {/* Ticking the box must not also unfold the row (stopPropagation). */}
                   <input type="checkbox" checked={done} aria-label="완료" onClick={(e) => e.stopPropagation()} onChange={() => db.upsert("tasks", { id: t.id, done_at: done ? null : Date.now() })} />
                   <div className="task-main">
                     <span className={done ? "done-text" : ""}>{t.title || <span className="faint">제목 없음</span>}</span>

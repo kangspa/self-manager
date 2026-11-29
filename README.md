@@ -9,10 +9,14 @@
 ## 구조
 
 ```
-src/                React UI (페이지별 코드 분할)
+src/                React UI (자세한 지도: src/README.md)
+  app/              앱의 틀: 라우팅, 사이드바, 메뉴 목록
+  features/<메뉴>/  메뉴마다 한 폴더 (home, memos, tasks, ledger, goals, diary, daily,
+                    calendar, timetable, work, chat, settings) — 한 기능은 그 폴더만 보면 됨
   lib/api.ts        Rust 명령 호출 + 테이블 단위 변경 알림
   lib/hooks.ts      useRows / useAutosave 등
-  pages/            화면
+  lib/              그 밖의 공용 코드 (화면 설정 동기화, 바로가기 링크, 날짜, 저장소)
+  components/       여러 화면이 함께 쓰는 조각 (모달, 버튼 묶음, 기간 보기, 편집기)
 src-tauri/src/
   schema.rs         테이블 정의, 마이그레이션, 컬럼 화이트리스트
   db.rs             SQLite 연결, 범용 CRUD, 스냅샷/교체

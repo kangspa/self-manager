@@ -1,4 +1,13 @@
-/** Day-page calendar showing today's date: the 일일 관리 icon (일정 keeps 🗓️). */
+/*
+ * The app's few hand-drawn icons, as inline SVG components (everything else
+ * uses emoji). JSX attributes are SVG's own, camelCased (strokeWidth = stroke-width).
+ */
+
+/**
+ * Day-page calendar showing today's date: the 일일 관리 icon (일정 keeps 🗓️).
+ * The date is read when drawn, so it updates on the next re-render after midnight.
+ * Used by: app/nav (menu), features/daily/Daily.
+ */
 export function DailyIcon({ size = 18 }: { size?: number }) {
   const day = new Date().getDate();
   return (
@@ -15,6 +24,7 @@ export function DailyIcon({ size = 18 }: { size?: number }) {
 /**
  * App mark: a bold "M" (Manager) on a blue-violet tile, with a green check
  * badge - "taken care of". Same artwork as src-tauri/icons/app-icon.svg.
+ * Used by: app/Sidebar.
  */
 export function AppLogo({ size = 24 }: { size?: number }) {
   return (

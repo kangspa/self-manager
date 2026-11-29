@@ -9,21 +9,40 @@ import { LooseFiles } from "../../components/Attachments";
 import { confirmDialog, Empty, Field, OptionSelect, Tabs } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 
+/**
+ * One goal's page (route /goals/<id>, opened from Goals or link.goal).
+ *
+ * Top: title, status, category, dates, one-line summary, rich body and files.
+ * Text fields autosave; the selects and dates are written at once.
+ * Bottom "기간별 기록": a note per quarter, month or ISO week inside the goal's
+ * date range (the `goal_notes` table, one row per goal + period type + period
+ * key). Past and current periods are listed newest first; future ones are
+ * folded under a <details>. A period's note row is created on first typing.
+ */
+
+/** Period type of a note; the chosen tab is the synced pref "goal-ptype". */
 type PT = "quarter" | "month" | "week";
 
+/** Starter text the "템플릿 넣기" button puts into an empty period note. */
 const TEMPLATES: Record<PT, string> = {
   quarter: "### 이번 분기 목표\n- \n\n### 핵심 결과\n- \n\n### 회고\n- 잘한 점: \n- 아쉬운 점: \n",
   month: "### 이번 달 할 일\n- \n\n### 진행 상황\n- \n\n### 다음 달로 넘길 것\n- \n",
   week: "### 이번 주 할 일\n- \n\n### 한 일\n- \n\n### 메모\n- \n",
 };
 
-/** Every period key between start and end (default: current year), newest first. */
+/**
+ * Every period key between start and end (default: current year), newest first.
+ * Keys: "YYYY-Www" (isoWeek), "YYYY-MM" or quarterKey's "YYYY-Qn"; labels are
+ * for display. Capped at 260 weeks / 120 months so a far-off end date cannot
+ * build an endless list.
+ */
 function periodKeys(type: PT, start?: string | null, end?: string | null): { key: string; label: string }[] {
   const a = start || `${today().slice(0, 4)}-01-01`;
   const b = end && end > a ? end : `${(start ?? today()).slice(0, 4)}-12-31`;
   const out: { key: string; label: string }[] = [];
   const seen = new Set<string>();
   if (type === "week") {
+    // Monday-start weeks (the `1`) to match ISO week keys, whatever the user's week start.
     let d = weekRange(a, 1)[0];
     while (d <= b && out.length < 260) {
       const k = isoWeek(d);
@@ -35,6 +54,7 @@ function periodKeys(type: PT, start?: string | null, end?: string | null): { key
       d = addDays(d, 7);
     }
   } else {
+    // Step month by month; for quarters three months share a key and `seen` keeps one.
     const d = parseYmd(a);
     d.setDate(1);
     while (ymd(d) <= b && out.length < 120) {
@@ -50,11 +70,18 @@ function periodKeys(type: PT, start?: string | null, end?: string | null): { key
   return out.reverse();
 }
 
+/** Today's period key, in the same format as periodKeys. */
 function currentKey(type: PT) {
   const t = today();
   return type === "week" ? isoWeek(t) : type === "month" ? t.slice(0, 7) : quarterKey(t);
 }
 
+/**
+ * One foldable period card with its rich-text note. `note` is the existing
+ * goal_notes row, if any; it starts open for the current period or when it has
+ * text. The row is created lazily: by the first autosave, or by ensureNote when
+ * a file is attached before anything was typed.
+ */
 function PeriodNote({ goalId, type, pkey, label, note, isCurrent }: { goalId: number; type: PT; pkey: string; label: string; note?: Row; isCurrent: boolean }) {
   const [open, setOpen] = useState(isCurrent || !!note?.body);
   const [body, setBody] = useAutosave(note?.body ?? "", async (v) => {
@@ -74,6 +101,7 @@ function PeriodNote({ goalId, type, pkey, label, note, isCurrent }: { goalId: nu
         <span>{open ? "▾" : "▸"}</span>
         <b>{label}</b>
         {isCurrent && <span className="badge ok">현재</span>}
+        {/* Folded: a one-line plain-text preview (markdown marks and line breaks flattened). */}
         {!open && body && <span className="faint small ellipsis grow">{richPlain(body).replace(/[#\-\n]+/g, " ").trim()}</span>}
         <span className="spacer" />
         {open && !body && <button className="btn sm" onClick={(e) => { e.stopPropagation(); setBody(TEMPLATES[type]); }}>템플릿 넣기</button>}
@@ -83,6 +111,7 @@ function PeriodNote({ goalId, type, pkey, label, note, isCurrent }: { goalId: nu
   );
 }
 
+/** The goal page; the goal id comes from the address (/goals/:id). */
 export default function GoalDetail() {
   const { id } = useParams();
   const gid = Number(id);
@@ -93,10 +122,16 @@ export default function GoalDetail() {
   const [savedPt, setPtype] = usePref("goal-ptype");
   const ptype = (savedPt as PT) || "month";
   const notes = useRows("goal_notes", { filters: [{ col: "goal_id", op: "=", value: gid }, { col: "period_type", op: "=", value: ptype }] });
+  // Title, summary and body autosave as one set; the buffer picks up the loaded
+  // goal once it arrives (useAutosave follows its outside value).
   const [d, setD] = useAutosave({ title: goal?.title ?? "", summary: goal?.summary ?? "", body: goal?.body ?? "" }, (v) => db.upsert("goals", { id: gid, ...v }));
 
+  // useLoad gives null while loading. Note db.get also answers null for a
+  // missing id, so a deleted goal stays on "불러오는 중…" rather than reaching
+  // the not-found line. (These returns come after every hook call, as React requires.)
   if (goal === null) return <Empty>불러오는 중…</Empty>;
   if (!goal) return <Empty>목표를 찾을 수 없습니다</Empty>;
+  // Selects and dates save immediately, without the autosave buffer.
   const set = (k: string, v: unknown) => db.upsert("goals", { id: gid, [k]: v });
   const keys = periodKeys(ptype, goal.start_date, goal.end_date);
   const cur = currentKey(ptype);

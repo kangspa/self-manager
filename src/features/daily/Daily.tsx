@@ -11,18 +11,32 @@ import { PresetIcon } from "../../components/EmojiPicker";
 import { DailyIcon } from "../../components/icons";
 import { DayModal } from "./DayModal";
 
+/**
+ * The daily-routine page (일일 관리, route "/daily"): a week or month calendar
+ * of the items set up in 설정 (presets such as 운동, 독서). Each day shows the
+ * items done (logged), the items planned for it by the repeat rules but not
+ * done yet (faded), and memos. Clicking a day opens DayModal to record it.
+ * Which items are planned on which day is computed in Rust (api.dailyView).
+ *
+ * Used by: app/App.tsx (route). The home "일일 관리" widget shows the same data.
+ */
+
+/** The page. `anchor` is any day of the shown week/month; `open` = the day whose dialog is open. */
 export default function Daily() {
+  // Re-render when the first-day-of-week setting changes.
   useWeekStart();
   const [mode, setMode] = useChoice("daily.mode", ["week", "month"] as const, "week");
   const [anchor, setAnchor] = useState(today());
   const [open, setOpen] = useState<string | null>(null);
   const presets = useRows("daily_presets", { filters: [{ col: "archived", op: "=", value: 0 }], order: [["sort", "asc"], ["id", "asc"]] });
+  // The days drawn: the week, or the month padded out to whole weeks.
   const [from, to] = mode === "week" ? weekRange(anchor) : (() => { const [a, b] = monthRange(parseYmd(anchor)); return [weekRange(a)[0], weekRange(b)[1]] as const; })();
   const { data } = useLoad(() => api.dailyView(from, to), [from, to], ["daily_logs", "daily_rules", "daily_presets"]);
   const days: string[] = [];
   for (let d = from; d <= to; d = addDays(d, 1)) days.push(d);
   const pmap = new Map(presets.rows.map((p) => [p.id, p]));
   const t = today();
+  // ‹ / ›: n weeks, or n months (to the 1st, so e.g. Jan 31 + 1 never skips February).
   const shift = (n: number) => {
     if (mode === "week") setAnchor(addDays(anchor, 7 * n));
     else {
@@ -33,6 +47,9 @@ export default function Daily() {
   };
   const a = parseYmd(anchor);
 
+  // One day box. `compact` (month view): just the date, icon-only chips and a
+  // memo count; days of the neighbouring months are faded.
+  // Logs with a note are memos; logs without one are checks.
   const cell = (d: string, compact: boolean) => {
     const day = data?.[d] ?? { planned: [], logs: [] };
     const loggedIds = new Set(day.logs.map((l) => l.preset_id));

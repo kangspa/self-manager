@@ -6,12 +6,18 @@ import { useOptionSet } from "../../../lib/hooks";
  * Small helpers shared by the widget files in this folder.
  * Widget settings (`cfg`) are stored as JSON, so every value is checked when
  * read: a missing or broken value falls back to the default.
+ *
+ * Used by: calendar, tasks, memo, ledger, goals, work (the widget files here).
  */
 
 /** A number setting, or `d`. */
 export const num = (v: unknown, d: number) => (typeof v === "number" && Number.isFinite(v) ? v : d);
 
-/** A setting that must be one of `items` (pairs of value and label), or `d`. */
+/**
+ * A setting that must be one of `items` (pairs of value and label), or `d`.
+ * The `items` lists are the same ones the Config's buttons show, e.g.
+ * pick(cfg.days, [[1, "오늘"], [7, "7일"]], 1).
+ */
 export function pick<T extends string | number>(v: unknown, items: readonly (readonly [T, string])[], d: T): T {
   return items.some(([k]) => k === v) ? (v as T) : d;
 }

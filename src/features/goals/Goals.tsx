@@ -10,13 +10,24 @@ import { liveIds } from "../../lib/filters";
 import { useChoice, useIdList } from "../../lib/uiPrefs";
 import { GOAL_ORDER, GoalSort as Sort, GOAL_SORTS as SORTS, sortGoals as sorted } from "./goalSort";
 
+/**
+ * 개인 목표 page (route /goals): every goal as cards grouped by status
+ * ("상태별" board) or by category, or as a plain list.
+ *
+ * Flow: category/status filters and a search -> useRows reads the goals in the
+ * manual order -> sortGoals applies the chosen date sort -> grouped and drawn.
+ * "+ 새 목표" (or a board column's "+ 추가") inserts an empty goal right away and
+ * opens its page, GoalDetail (/goals/<id>), where it is edited.
+ * View, sort and filters are synced preferences (lib/uiPrefs).
+ */
 
+/** "start ~ end" for a card; "?" for a missing start, "" when neither is set. */
 function period(g: Row) {
   if (!g.start_date && !g.end_date) return "";
   return `${g.start_date ?? "?"} ~ ${g.end_date ?? ""}`;
 }
 
-/** How far through its date range a goal is (for the portfolio bar). */
+/** How far through its date range a goal is (for the portfolio bar): 0..1, or null without a valid range. */
 function timeProgress(g: Row) {
   if (!g.start_date || !g.end_date) return null;
   const a = new Date(g.start_date).getTime();
@@ -26,6 +37,7 @@ function timeProgress(g: Row) {
   return Math.min(1, Math.max(0, (n - a) / (b - a)));
 }
 
+/** One goal as a card: title, status, summary, category, period and the time-elapsed bar. */
 function GoalCard({ g, status, cat, onClick }: { g: Row; status: OptionItem[]; cat: OptionItem[]; onClick: () => void }) {
   const p = timeProgress(g);
   return (
@@ -48,6 +60,7 @@ function GoalCard({ g, status, cat, onClick }: { g: Row; status: OptionItem[]; c
   );
 }
 
+/** The goals list page. No props. */
 export default function Goals() {
   const nav = useNavigate();
   const status = useOptions("goal.status");
@@ -69,11 +82,15 @@ export default function Goals() {
   const loaded = useRows("goals", { search, filters, order: GOAL_ORDER, limit: 5000 });
   const rows = sorted(loaded.rows, sort);
 
+  /** Creates an empty goal (in a board column's status, or the first status) and opens it. */
   const add = async (status_id?: number) => {
     const r = await db.upsert("goals", { title: "", status_id: status_id ?? status[0]?.id ?? null, start_date: today() });
     nav(`/goals/${r.id}`);
   };
 
+  // The sections to draw. Board: one per non-archived status (only the filtered
+  // ones), category: one per category; both end with a "none" bucket for goals
+  // whose option is unset or deleted. List: a single unnamed group.
   const groups: { key: string; label: string; color?: string | null; id?: number; items: Row[] }[] =
     view === "board"
       ? [...status.filter((s) => !s.archived && (!lStatus.length || lStatus.includes(s.id))).map((s) => ({ key: `s${s.id}`, label: s.label, color: s.color, id: s.id, items: rows.filter((g) => g.status_id === s.id) })), { key: "none", label: "상태 없음", items: rows.filter((g) => !status.some((s) => s.id === g.status_id)) }]
@@ -117,6 +134,7 @@ export default function Goals() {
           ))}
         </div>
       ) : (
+        // Empty sections are hidden, except board status columns (they keep their "+ 추가").
         groups.filter((gr) => gr.items.length || (view === "board" && gr.id)).map((gr) => (
           <div key={gr.key} className="section">
             <div className="section-title">

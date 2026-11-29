@@ -6,19 +6,37 @@ import { confirmDialog, Empty, Field, Modal, OptionChip, OptionSelect, run } fro
 import { RichText } from "../../components/RichText";
 import { useLedgerOptions } from "./ledgerShared";
 
+/**
+ * 가계부 > "정기 결제" tab: recurring payments (subscriptions, phone bill, ...).
+ *
+ * Left column: the registered subscriptions with their next payment day.
+ * Right column: this month's schedule; a past or upcoming payment can be
+ * copied into the expense list with "지출로 기록" (marked 기록됨 once an
+ * expense with that subscription_id exists on that day).
+ * The schedule itself (which dates a cycle falls on, month-end clamping,
+ * start/end dates) is computed in Rust by api.subscriptionSchedule.
+ */
+
+/** Cycle values stored in `subscriptions.cycle`, with their labels. */
 const CYCLES: [string, string][] = [["monthly", "매월"], ["yearly", "매년"], ["weekly", "매주"]];
 
+/** "매월 25일" / "매년 3월 1일" / "매주 월요일". For weekly, `day` is a weekday index (0 = Sunday). */
 function cycleText(s: Row) {
   if (s.cycle === "weekly") return `매주 ${WEEKDAYS[(s.day ?? 1) % 7]}요일`;
   if (s.cycle === "yearly") return `매년 ${s.month ?? 1}월 ${s.day ?? 1}일`;
   return `매월 ${s.day ?? 1}일`;
 }
 
+/**
+ * Add/edit dialog for one subscription (`row` without id = new). Unlike
+ * ExpenseEditor it does not autosave: changes are written on "저장".
+ */
 function SubEditor({ row, onClose }: { row: Partial<Row>; onClose: () => void }) {
   const o = useLedgerOptions();
   const [d, setD] = useState<Partial<Row>>({ cycle: "monthly", day: new Date().getDate(), active: 1, ...row });
   const set = (k: string, v: unknown) => setD((x) => ({ ...x, [k]: v }));
   const save = async () => {
+    // Drop the timestamp columns (the backend sets them) and send id only when editing.
     const { id, created_at, updated_at, ...rest } = d;
     await db.upsert("subscriptions", { ...rest, ...(id ? { id } : {}), amount: Number(d.amount) || 0 });
     onClose();
@@ -71,19 +89,24 @@ function SubEditor({ row, onClose }: { row: Partial<Row>; onClose: () => void })
   );
 }
 
+/** The subscriptions screen. No props. */
 export default function Subscriptions() {
   const o = useLedgerOptions();
   const [edit, setEdit] = useState<Partial<Row> | null>(null);
   const { rows } = useRows("subscriptions", { order: [["active", "desc"], ["day", "asc"]] });
   const t = today();
   const [mFrom, mTo] = monthRange(new Date());
+  // Payments from today on; 400 days so even a yearly one has its next date.
   const next = useLoad(() => api.subscriptionSchedule(t, addDays(t, 400)), [t], ["subscriptions"]);
   const month = useLoad(() => api.subscriptionSchedule(mFrom, mTo), [mFrom], ["subscriptions"]);
+  // Expenses already recorded from a subscription this month (for the 기록됨 badge).
   const recorded = useRows("expenses", { filters: [{ col: "subscription_id", op: "notnull" }, { col: "purchased_at", op: ">=", value: mFrom }] });
   const nextOf = (id: number) => next.data?.find((s) => s.subscription_id === id)?.date;
+  // Same monthly equivalent as Rust's dashboard figure (queries.rs): yearly / 12, weekly * 52 / 12.
   const monthlyTotal = rows.filter((r) => r.active).reduce((s, r) => s + (r.cycle === "yearly" ? r.amount / 12 : r.cycle === "weekly" ? (r.amount * 52) / 12 : r.amount), 0);
   const isRecorded = (sid: number, date: string) => recorded.rows.some((e) => e.subscription_id === sid && (e.purchased_at ?? "").startsWith(date));
 
+  /** Copies one scheduled payment `s` into the expense list, tagged with its subscription_id. */
   const record = (s: any) =>
     run(
       () => db.upsert("expenses", { name: s.name, amount: s.amount, purchased_at: s.date, item_id: s.item_id, location_id: s.location_id, status_id: o.status[0]?.id ?? null, subscription_id: s.subscription_id, source: "subscription" }),

@@ -6,21 +6,42 @@ import { Empty, Modal } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { PresetIcon } from "../../components/EmojiPicker";
 
+/**
+ * The dialog for one day of 일일 관리: tap a check item to log it as done (tap
+ * again to undo), tap a memo item or "+ 자유 메모" to write a short note, and
+ * see / delete that day's logs. Every change is written to daily_logs at once;
+ * the lists that show the day reload by themselves (useRows / useLoad).
+ *
+ * Used by: features/daily/Daily.tsx, features/home/widgets/daily.tsx.
+ */
+
+/** One day as api.dailyView returns it: preset ids planned for it, and its logs. */
 export type Day = { planned: number[]; logs: Row[] };
 
-/** Checks (or unchecks) a check item on a day. Used by the day dialog and the home widget. */
+/**
+ * Checks (or unchecks) a check item on a day: deletes its log if there is one,
+ * otherwise adds one.
+ * Used by: the day dialog below and features/home/widgets/daily.tsx.
+ */
 export async function toggleCheck(date: string, presetId: number, logs: Row[]) {
   const ex = logs.filter((l) => l.preset_id === presetId);
   if (ex.length) await db.remove("daily_logs", ex[0].id);
   else await db.upsert("daily_logs", { date, preset_id: presetId, done: 1 });
 }
 
-/** One day's record: check items, memo items and free memos. Also opened from the home widget. */
+/**
+ * One day's record: check items, memo items and free memos. Also opened from the home widget.
+ * `day` comes from the opener (it reloads after each write), `presets` are the
+ * active items.
+ */
 export function DayModal({ date, day, presets, onClose }: { date: string; day: Day; presets: Row[]; onClose: () => void }) {
+  // The note being written: undefined = no note box, null = a free memo,
+  // a number = a memo for that preset.
   const [memoFor, setMemoFor] = useState<number | null | undefined>(undefined);
   const [note, setNote] = useState("");
   const logsOf = (pid: number) => day.logs.filter((l) => l.preset_id === pid);
 
+  // A memo item opens the note box; a check item is checked/unchecked at once.
   const toggle = async (p: Row) => {
     if (p.kind === "memo") {
       setMemoFor(p.id);
@@ -29,6 +50,7 @@ export function DayModal({ date, day, presets, onClose }: { date: string; day: D
     }
     await toggleCheck(date, p.id, day.logs);
   };
+  // A note is a log with `note` set (preset_id null for a free memo).
   const saveNote = async () => {
     if (!note.trim()) return;
     await db.upsert("daily_logs", { date, preset_id: memoFor ?? null, done: 1, note: note.trim() });

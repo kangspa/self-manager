@@ -4,6 +4,8 @@ import { DailyIcon } from "../components/icons";
 /**
  * The menus of the sidebar, in their default order: [address, icon, name].
  * The user can hide or reorder them (설정 › 일반, see navPrefs.ts).
+ * The icon is usually an emoji string; ReactNode also allows a drawn icon component.
+ * Settings is not listed here: it is reached from the bottom of the sidebar.
  * Used by: app/Sidebar, app/App (top bar title), features/settings/GeneralSection.
  */
 export const NAV: [string, ReactNode, string][] = [

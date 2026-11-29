@@ -4,8 +4,18 @@ import { api, SyncOutcome } from "../lib/api";
 import { fmtTs } from "../lib/date";
 import { Modal, toast } from "../components/ui";
 
+/*
+ * The dialog that asks which side wins a Drive sync conflict.
+ * Flow: a background sync in Rust (src-tauri/src/sync.rs) finds items changed
+ * on both sides and emits "sync-conflict" -> this host shows the dialog ->
+ * the pick re-runs the sync with that preference (api.syncNow).
+ * Mounted once by app/App, so it can appear over any page.
+ */
+
+// The one SyncOutcome variant that carries the conflict details.
 type Choice = Extract<SyncOutcome, { kind: "needs_choice" }>;
 
+/** A short Korean sentence for a sync result (toast text). Used by: this file, features/settings/SyncSection. */
 export function describe(o: SyncOutcome | undefined) {
   if (!o) return "";
   switch (o.kind) {
@@ -41,6 +51,7 @@ export function SyncConflictHost() {
       setBusy(false);
     }
   };
+  // No pending conflict: draw nothing. "나중에" (later) just closes; until a choice is made this device keeps its own content.
   if (!c) return null;
   return (
     <Modal open onClose={() => !busy && setC(null)} title="동기화: 어느 쪽을 우선할까요?">

@@ -11,8 +11,28 @@ import { confirmDialog, Empty, PageHeader, SearchBox, useDebounced } from "../..
 import { RichText, RichOwner } from "../../components/RichText";
 import { richPlain } from "../../lib/rich";
 
+/**
+ * The diary page (route "/diary"). Entries follow user-made templates
+ * (설정 › 일기 템플릿): a template is a list of fields (DiaryField), and an
+ * entry stores its values as one JSON object, at most one entry per date.
+ *
+ * Views (usePeriod, shared with other pages): day = the editor (DayEditor ->
+ * Entry) beside the recent entries; week / month = previews per day. Typing in
+ * the search box replaces the view with search results.
+ * Flow of a day: DayEditor loads that date's entry once -> Entry keeps the
+ * values in an autosave draft -> each pause writes the whole JSON back.
+ *
+ * Used by: app/App.tsx (route); DiaryField / parseFields also by
+ * features/settings/TemplateSections.tsx (the template editor).
+ */
+
+/** One field of a diary template; `options` (for "select") is comma-separated. */
 export type DiaryField = { key: string; label: string; type: "text" | "longtext" | "rating" | "number" | "checkbox" | "select"; options?: string };
 
+/**
+ * The fields of a template row (its `fields_json`), [] when missing or broken.
+ * Used by: this file, features/settings/TemplateSections.tsx.
+ */
 export function parseFields(t?: Row | null): DiaryField[] {
   try {
     return JSON.parse(t?.fields_json ?? "[]");
@@ -21,10 +41,16 @@ export function parseFields(t?: Row | null): DiaryField[] {
   }
 }
 
+/**
+ * The input for one field, by its type. `owner` / `ensureOwner` let the rich
+ * text editor attach files to the entry: `ensureOwner` creates the entry first
+ * when the day has none yet (a file needs a row to belong to).
+ */
 function FieldInput({ f, value, onChange, owner, ensureOwner }: { f: DiaryField; value: any; onChange: (v: any) => void; owner?: RichOwner; ensureOwner?: () => Promise<RichOwner> }) {
   switch (f.type) {
     case "longtext":
       return <RichText value={value ?? ""} onChange={onChange} owner={owner} ensureOwner={ensureOwner} />;
+    // 1-5 stars; tapping the current star again clears it (0).
     case "rating":
       return (
         <div className="row" style={{ fontSize: 22, gap: 4 }}>
@@ -37,6 +63,7 @@ function FieldInput({ f, value, onChange, owner, ensureOwner }: { f: DiaryField;
       return <input type="number" value={value ?? ""} onChange={(e) => onChange(e.target.value === "" ? null : Number(e.target.value))} style={{ width: 160 }} />;
     case "checkbox":
       return <input type="checkbox" checked={!!value} onChange={(e) => onChange(e.target.checked)} />;
+    // One button per option; tapping the chosen one again clears it.
     case "select":
       return (
         <div className="preset-pick">
@@ -50,6 +77,11 @@ function FieldInput({ f, value, onChange, owner, ensureOwner }: { f: DiaryField;
   }
 }
 
+/**
+ * The editor of one day's entry (`entry` undefined = not written yet; it is
+ * created on the first save). The template defaults to the entry's own, else
+ * the default template; switching it keeps the values (see `orphans`).
+ */
 function Entry({ date, entry, templates }: { date: string; entry: Row | undefined; templates: Row[] }) {
   const def = templates.find((t) => t.is_default) ?? templates[0];
   const [tid, setTid] = useState<number | undefined>(entry?.template_id ?? def?.id);
@@ -62,6 +94,8 @@ function Entry({ date, entry, templates }: { date: string; entry: Row | undefine
       return {};
     }
   })();
+  // Every save writes the whole values object; the rating field (if any) is
+  // also copied into `mood`, which lists and widgets show as stars.
   const [vals, setVals] = useAutosave<Record<string, any>>(initial, async (v) => {
     const mood = fields.find((f) => f.type === "rating");
     const row = { date, template_id: tpl?.id ?? null, values_json: JSON.stringify(v), mood: mood ? v[mood.key] ?? null : null };
@@ -69,7 +103,9 @@ function Entry({ date, entry, templates }: { date: string; entry: Row | undefine
     const existing = entry?.id ?? (await db.list("diary_entries", { filters: [{ col: "date", op: "=", value: date }], limit: 1 }))[0]?.id;
     await db.upsert("diary_entries", existing ? { id: existing, ...row } : row);
   });
+  // The entry's id once it exists (attachments need it).
   const [entryId, setEntryId] = useState<number | undefined>(entry?.id);
+  // The id of this date's entry, creating it (with the current values) if needed.
   const ensureEntry = async () => {
     const found = (await db.list("diary_entries", { filters: [{ col: "date", op: "=", value: date }], limit: 1 }))[0];
     const id = found?.id ?? (await db.upsert("diary_entries", { date, template_id: tpl?.id ?? null, values_json: JSON.stringify(vals) })).id;
@@ -108,6 +144,11 @@ function Entry({ date, entry, templates }: { date: string; entry: Row | undefine
   );
 }
 
+/**
+ * Loads `date`'s entry and shows its Entry editor. The result is tagged with
+ * its date so a just-switched day never shows the previous day's entry; `key`
+ * gives each date a fresh editor (and a fresh autosave draft).
+ */
 function DayEditor({ date, templates }: { date: string; templates: Row[] }) {
   // Loaded once per date (not on every write) so the editor is not remounted while typing.
   const { data: loaded } = useLoad(async () => ({ date, entry: (await db.list("diary_entries", { filters: [{ col: "date", op: "=", value: date }], limit: 1 }))[0] }), [date], []);
@@ -115,13 +156,17 @@ function DayEditor({ date, templates }: { date: string; templates: Row[] }) {
   return loaded?.date === date ? <Entry key={date} date={date} entry={loaded.entry} templates={templates} /> : null;
 }
 
+/** The diary page: period navigation, search, and the day / week / month view. */
 export default function Diary() {
+  // The view mode and shown day (`anchor`), with openDay() to jump to a day.
   const p = usePeriod("diary", "day");
   const [q, setQ] = useState("");
   const search = useDebounced(q);
   const templates = useRows("diary_templates", { order: [["sort", "asc"], ["id", "asc"]] });
+  // Month view shows a 6-week grid (42 days), so load all the days in it.
   const [from, to] = p.mode === "month" ? [monthGrid(p.anchor)[0], monthGrid(p.anchor)[41]] : p.range;
   const inRange = useRows("diary_entries", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"]], limit: 100 });
+  // The side list in day view, and the search results while searching.
   const recent = useRows("diary_entries", { search, order: [["date", "desc"]], limit: 60 });
   const byDate = new Map(inRange.rows.map((r) => [r.date, r]));
   // link.diaryDay(d) ("#/diary?date=<day>", a home widget) opens that day to read or write.

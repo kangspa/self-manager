@@ -10,13 +10,22 @@ import { ProjectModal } from "./ProjectModal";
 import { Timeline } from "./Timeline";
 import { Capped, newest, NEWEST, NONE, LIMIT, useNotes } from "./workData";
 
+// The "프로젝트별" (by project) view of the work page. Left: the project list
+// (archived ones hidden unless asked). Right: the selected project's dates,
+// description, a Timeline of its phases/schedules, its project-level AI notes,
+// then each phase (holding its children) and the items outside any phase.
+// Shown by: Work.
+
+/** The by-project view. `projects` is every project, already sorted by Work. */
 export function ByProject({ projects }: { projects: Row[] }) {
   // The project last opened (a deleted one falls back to the first).
   const [selPref, setSelPref] = usePref("work.project");
   const sel = Number(selPref) || null;
+  // The project open in ProjectModal: `{}` for a new one, null when closed.
   const [edit, setEdit] = useState<Partial<Row> | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const cur = projects.find((p) => p.id === sel) ?? projects.find((p) => !p.archived);
+  // The selected project stays listed even when archived and hidden.
   const visible = projects.filter((p) => showArchived || !p.archived || p.id === cur?.id);
   const choose = (id: number) => {
     setSelPref(String(id));
@@ -30,10 +39,13 @@ export function ByProject({ projects }: { projects: Row[] }) {
   const ids = new Set(mine.map((i) => i.id));
   const phases = mine.filter((i) => kindOf(i) === "phase");
   const phaseIds = new Set(phases.map((i) => i.id));
+  // Items not inside a phase of this project (no parent, or a parent not loaded).
   const loose = mine.filter((i) => kindOf(i) !== "phase" && !(i.parent_id && phaseIds.has(i.parent_id)));
   // Project-level notes: not inside any item of this project.
   const projectNotes = notes.filter((n) => n.project_id === cur?.id && !(n.work_log_id && ids.has(n.work_log_id)));
 
+  // "+ 추가" menu: a new phase starts on the project's start date when that is
+  // still ahead; anything else starts today.
   const pick = async (k: Kind | "ai") => {
     if (!cur) return;
     if (k === "ai") await addAiNote({ projectId: cur.id });

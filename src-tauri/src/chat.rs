@@ -10,6 +10,24 @@
 //! History: the newest turns that fit a token budget go to the model as they
 //! were; older ones are left out. Tool calls and results are not kept in the
 //! history, only the list of tools used (shown on the answer).
+//!
+//! Flow of one message (`send`, from the `chat_send` command in lib.rs):
+//! store the user's message -> build the prompt (system text + recent
+//! history) -> load or reuse the model (`engine`) -> sample the answer,
+//! streaming it to the screen as events; when the model writes a tool call,
+//! run the tool, feed the result back and keep sampling -> store the answer.
+//! Only one answer is made at a time (`RUNNING`).
+//!
+//! Other commands in lib.rs: `chat_sessions` -> `sessions`, `chat_messages`
+//! -> `messages`, `chat_rename` -> `rename`, `chat_delete` -> `delete`,
+//! `chat_set_web` -> `set_web`, `chat_cancel` -> `cancel` (also called by
+//! profiles.rs on a profile switch).
+//!
+//! The model itself is driven through llm.rs (`Engine` / `Run`); the model
+//! file is the summary model chosen in settings (models.rs).
+//!
+//! Note: several `const` strings below are prompts and messages for the
+//! model or user; their exact wording matters to the model's behaviour.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -25,10 +43,14 @@ use crate::{db, llm, models, AppState};
 
 // ---------------- Storage ----------------
 
+/// The active profile's `chat.db`.
 fn path(app: &AppHandle) -> PathBuf {
     app.state::<AppState>().profile_dir().join("chat.db")
 }
 
+/// Opens (creating if needed) a chat database and its two tables. Each
+/// function below opens its own short-lived connection (chat traffic is
+/// light); the main DB's `Db` wrapper is not used here.
 fn open_at(p: &std::path::Path) -> Result<Connection> {
     let c = Connection::open(p)?;
     c.execute_batch(
@@ -49,6 +71,7 @@ fn open(app: &AppHandle) -> Result<Connection> {
     open_at(&path(app))
 }
 
+/// All conversations, most recently active first (JSON array).
 pub fn sessions(app: &AppHandle) -> Result<Value> {
     let c = open(app)?;
     let mut st = c.prepare("SELECT id, title, created_at, updated_at FROM chat_sessions ORDER BY updated_at DESC")?;
@@ -58,11 +81,14 @@ pub fn sessions(app: &AppHandle) -> Result<Value> {
     Ok(json!(rows))
 }
 
+/// One message as the UI expects it; `tools` (stored as JSON text) becomes
+/// an array, empty when missing.
 fn message_json(id: i64, role: &str, content: &str, tools: Option<&str>, at: i64) -> Value {
     let tools: Value = tools.and_then(|t| serde_json::from_str(t).ok()).unwrap_or(json!([]));
     json!({ "id": id, "role": role, "content": content, "tools": tools, "created_at": at })
 }
 
+/// The messages of one conversation, oldest first.
 pub fn messages(app: &AppHandle, session: i64) -> Result<Value> {
     let c = open(app)?;
     let mut st = c.prepare("SELECT id, role, content, tools_json, created_at FROM chat_messages WHERE session_id=?1 ORDER BY id")?;
@@ -75,6 +101,7 @@ pub fn messages(app: &AppHandle, session: i64) -> Result<Value> {
     Ok(json!(rows))
 }
 
+/// Renames a conversation; an empty title becomes "새 대화".
 pub fn rename(app: &AppHandle, session: i64, title: &str) -> Result<()> {
     let t = title.trim();
     let t = if t.is_empty() { "새 대화" } else { t };
@@ -82,6 +109,8 @@ pub fn rename(app: &AppHandle, session: i64, title: &str) -> Result<()> {
     Ok(())
 }
 
+/// Deletes a conversation and its messages (one transaction). Refused while
+/// an answer is being made in it.
 pub fn delete(app: &AppHandle, session: i64) -> Result<()> {
     if running_session() == Some(session) {
         return Err(Error::msg("답변을 만드는 중인 대화입니다. 멈춘 뒤 지워 주세요."));
@@ -94,6 +123,8 @@ pub fn delete(app: &AppHandle, session: i64) -> Result<()> {
     Ok(())
 }
 
+/// A conversation title from its first message: whitespace collapsed, at
+/// most 40 characters plus "…".
 fn title_of(text: &str) -> String {
     let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut t: String = one.chars().take(40).collect();
@@ -107,6 +138,8 @@ fn title_of(text: &str) -> String {
 
 /// The answer being made: (session, cancel flag). One at a time - each needs
 /// the model's whole working memory.
+/// A global (`static`) rather than app state: it is process-wide anyway.
+/// `Arc<AtomicBool>`: a shared flag the running answer polls, set by `cancel`.
 static RUNNING: Mutex<Option<(i64, Arc<AtomicBool>)>> = Mutex::new(None);
 
 /// The 🌐 switch (set only by the switch itself). Read right before every
@@ -117,22 +150,29 @@ static WEB: AtomicBool = AtomicBool::new(true);
 /// never the switch: a message sent just before the switch went off can't
 /// turn the internet back on.
 static RUN_WEB: AtomicBool = AtomicBool::new(false);
+/// Error text for a web request blocked by the switch.
 const WEB_OFF: &str = "인터넷 사용이 꺼져 있습니다(입력창의 🌐 버튼).";
 
+/// The 🌐 switch was flipped (`chat_set_web` command).
 pub fn set_web(on: bool) {
     WEB.store(on, Ordering::SeqCst);
 }
 
+/// Internet allowed right now: the switch is on AND the answer being made
+/// was sent with it on.
 fn web_on() -> bool {
     WEB.load(Ordering::SeqCst) && RUN_WEB.load(Ordering::SeqCst)
 }
 
+/// Error text when a page redirects more than 5 times.
 const TOO_MANY_REDIRECTS: &str = "페이지가 다른 주소로 너무 여러 번 넘어가서 읽지 않았습니다";
 
 /// A failed request as the model should hear it. The redirect checks' own
 /// reasons sit under the HTTP library's generic wording; bring them up.
 fn sent_error(e: reqwest::Error) -> Error {
     if e.is_redirect() {
+        // Walk the chain of underlying causes (`source()`), like Python's
+        // `__cause__`, looking for one of our own messages.
         let mut src: Option<&dyn std::error::Error> = std::error::Error::source(&e);
         while let Some(s) = src {
             let m = s.to_string();
@@ -149,6 +189,7 @@ fn sent_error(e: reqwest::Error) -> Error {
     Error::msg(format!("연결하지 못했습니다: {e}"))
 }
 
+/// Error text for a request that timed out.
 const TIMED_OUT: &str = "응답이 늦어 읽지 못했습니다";
 
 /// A failure while the page's content was coming in (after it answered).
@@ -161,6 +202,8 @@ fn read_error(e: reqwest::Error) -> Error {
 
 /// The client for the chatbot's internet use. A redirect is a new request,
 /// so each hop checks the switch too.
+/// Built once and reused (cloning a `reqwest::Client` is cheap: clones share
+/// one connection pool). At most 5 redirects, 15 s to connect, 30 s total.
 fn web_client() -> reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT
@@ -186,6 +229,7 @@ fn web_client() -> reqwest::Client {
         .clone()
 }
 
+/// The conversation an answer is being made in, if any.
 fn running_session() -> Option<i64> {
     RUNNING.lock().ok().and_then(|r| r.as_ref().map(|(s, _)| *s))
 }
@@ -197,6 +241,8 @@ pub fn cancel() {
     }
 }
 
+/// Clears `RUNNING` when dropped, so the slot is freed however the answer
+/// ends (done, error, cancel, even a panic).
 struct RunGuard;
 impl Drop for RunGuard {
     fn drop(&mut self) {
@@ -206,6 +252,8 @@ impl Drop for RunGuard {
     }
 }
 
+/// Claims the single answer slot for `session`; refused if another answer is
+/// running. Keep the returned guard alive for the whole answer.
 fn begin(session: i64) -> Result<(RunGuard, Arc<AtomicBool>)> {
     let mut r = RUNNING.lock().map_err(|_| Error::msg("chat lock poisoned"))?;
     if r.is_some() {
@@ -223,6 +271,9 @@ static ENGINE: Mutex<Option<(PathBuf, Arc<llm::Engine>, std::time::Instant)>> = 
 #[cfg(feature = "ai")]
 const KEEP_LOADED: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// The loaded engine for `model`, loading it if another (or none) is
+/// loaded, and marking it as just used. `Arc` lets the cache and the running
+/// answer share the engine; it is freed when the last holder drops it.
 #[cfg(feature = "ai")]
 fn engine(model: &PathBuf, threads: i32) -> Result<Arc<llm::Engine>> {
     let mut slot = ENGINE.lock().map_err(|_| Error::msg("engine lock poisoned"))?;
@@ -238,6 +289,9 @@ fn engine(model: &PathBuf, threads: i32) -> Result<Arc<llm::Engine>> {
     Ok(e)
 }
 
+/// After an answer: a background thread waits a little longer than
+/// `KEEP_LOADED`, then drops the cached engine unless it was used again
+/// meanwhile or an answer is running.
 #[cfg(feature = "ai")]
 fn unload_later() {
     std::thread::spawn(|| {
@@ -255,8 +309,12 @@ fn unload_later() {
 
 // ---------------- Prompt ----------------
 
+/// Most tool calls one answer may make before it must answer.
 const MAX_TOOL_ROUNDS: usize = 4;
 
+/// The system prompt: role, today's date and weekday, rules, the tool-call
+/// format and the three tools with their arguments. (`{{` / `}}` are
+/// literal braces inside `format!`.)
 fn system_prompt() -> String {
     use chrono::Datelike;
     let now = chrono::Local::now();
@@ -289,6 +347,9 @@ fn system_prompt() -> String {
 
 /// The tool call in sampled text: `<tool_call>{json}</tool_call>`, or the bare
 /// JSON object some models write instead.
+/// Returns (tool name, arguments object); None if there is no call or its
+/// JSON cannot be read. Tolerates `parameters` instead of `arguments`, and
+/// arguments given as a JSON string.
 fn parse_call(out: &str) -> Option<(String, Value)> {
     let start = out.find("<tool_call>").or_else(|| out.find("<|tool_call>")).or_else(|| {
         let t = out.trim_start();
@@ -300,6 +361,8 @@ fn parse_call(out: &str) -> Option<(String, Value)> {
     // The JSON up to the closing tag; small models sometimes drop the last
     // brace or two ({"name": .., "arguments": {..}  then </tool_call>).
     let json_part = ["</tool_call>", "<tool_call|>"].iter().filter_map(|t| body.find(t)).min().map(|e| &body[..e]).unwrap_or(body).trim();
+    // First try: read the first complete JSON value and ignore what follows.
+    // Fallback: the part before the closing tag with 1-3 `}` appended.
     let v = serde_json::Deserializer::from_str(body)
         .into_iter::<Value>()
         .next()
@@ -314,6 +377,8 @@ fn parse_call(out: &str) -> Option<(String, Value)> {
 }
 
 /// The answer so far as the reader sees it (no tool call, no reasoning).
+/// Text after a tool-call tag is cut; text that is a bare JSON call shows
+/// nothing.
 fn shown(out: &str) -> String {
     let cut = ["<tool_call>", "<|tool_call>"].iter().filter_map(|t| out.find(t)).min().unwrap_or(out.len());
     let s = &out[..cut];
@@ -325,6 +390,7 @@ fn shown(out: &str) -> String {
 
 // ---------------- Tools ----------------
 
+/// At most `n` characters (not bytes), with "…" if cut.
 fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         return s.to_string();
@@ -334,6 +400,7 @@ fn clip(s: &str, n: usize) -> String {
     t
 }
 
+/// 1234567 -> "1,234,567원" (negative amounts keep their sign).
 fn won(n: i64) -> String {
     let s = n.unsigned_abs().to_string();
     let mut out = String::new();
@@ -348,6 +415,10 @@ fn won(n: i64) -> String {
 
 /// Readable text of a rich-text value (the editor's blocks as JSON) - the
 /// same as `richPlain` in the frontend. Other text is returned as it is.
+/// Blocks become lines (nested ones indented), list items get "- " or
+/// "[ ] "/"[x] ", and images/files/tables become placeholders like "[이미지]".
+/// The inner `fn`s are helpers visible only inside this function.
+/// Used by the record-search tool below (only within this module).
 pub fn rich_plain(v: &str) -> String {
     let t = v.trim();
     let blocks: Vec<Value> = match t.starts_with('[').then(|| serde_json::from_str::<Vec<Value>>(t).ok()).flatten() {
@@ -400,9 +471,13 @@ pub fn rich_plain(v: &str) -> String {
 }
 
 /// One table the search tool reads.
+/// (`&'static str`: a string constant compiled into the program.)
 struct Source {
+    /// The `table` value the model passes (see the system prompt).
     key: &'static str,
+    /// Korean name shown in results.
     label: &'static str,
+    /// Other names the model might use for `table`; matched by `source`.
     aliases: &'static [&'static str],
     /// SELECT ... FROM ... (the date column aliased `d`, the row id `id`).
     select: &'static str,
@@ -412,6 +487,8 @@ struct Source {
     date: &'static str,
 }
 
+/// Every searchable table, with its query. Option labels (place, item,
+/// status, category) are joined in so a search word can match them too.
 const SOURCES: &[Source] = &[
     Source {
         key: "expenses",
@@ -518,11 +595,13 @@ const SOURCES: &[Source] = &[
 /// Words that say nothing about which rows are meant.
 const GENERIC: &[&str] = &["기록", "내", "나의", "최근", "목록", "전체", "모든", "내역", "요약", "정리"];
 
+/// The table the model named (key or alias, case-insensitive), if known.
 fn source(name: &str) -> Option<&'static Source> {
     let n = name.trim().to_lowercase();
     SOURCES.iter().find(|s| s.key == n || s.aliases.iter().any(|a| *a == n))
 }
 
+/// Column `k` of a result row as trimmed text ("" for NULL or missing).
 fn s(r: &Value, k: &str) -> String {
     match &r[k] {
         Value::String(v) => v.trim().to_string(),
@@ -532,8 +611,11 @@ fn s(r: &Value, k: &str) -> String {
 }
 
 /// One found row as a line for the model.
+/// Format: "#<id> <date> | value | label: value | ..."; empty fields are left
+/// out and long text is clipped to keep the tool result short.
 fn describe(src: &Source, r: &Value) -> String {
     let mut parts: Vec<String> = vec![s(r, "d")];
+    // A closure that appends to `parts` (`mut` because it changes them).
     let mut add = |label: &str, v: String| {
         if !v.is_empty() {
             parts.push(if label.is_empty() { v } else { format!("{label}: {v}") });
@@ -610,6 +692,8 @@ fn describe(src: &Source, r: &Value) -> String {
             add("요약", clip(&rich_plain(&s(r, "summary_md")), 500));
         }
         "diary" => {
+            // Diary values are keyed by field; the template gives each key
+            // its label.
             let labels: Vec<Value> = serde_json::from_str(&s(r, "fields_json")).unwrap_or_default();
             let vals: serde_json::Map<String, Value> = serde_json::from_str(&s(r, "values_json")).unwrap_or_default();
             add("기분", s(r, "mood"));
@@ -647,6 +731,8 @@ fn describe(src: &Source, r: &Value) -> String {
     format!("#{} {}", s(r, "id"), parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" | "))
 }
 
+/// The value if it is a real "YYYY-MM-DD" date, else None (the model's
+/// from/to arguments are not trusted as-is).
 fn valid_date(v: &Value) -> Option<String> {
     let d = v.as_str()?.trim();
     chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok().map(|_| d.to_string())
@@ -718,6 +804,10 @@ fn search_source(app: &AppHandle, src: &Source, args: &Value, default_limit: u64
     let query = query_arg(args);
     let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase()).filter(|w| !w.is_empty()).take(6).collect();
     let (from, to) = (valid_date(&args["from"]), valid_date(&args["to"]));
+    // Builds the WHERE clause as text, but every user/model value goes in as
+    // a numbered parameter (?1, ?2, ...), never into the SQL itself. Column
+    // names come only from the constant `SOURCES`. "WHERE 1=1" lets every
+    // condition start with AND.
     let mut inner = format!("{} WHERE 1=1", src.select);
     let mut ps: Vec<String> = Vec::new();
     if !words.is_empty() {
@@ -739,7 +829,10 @@ fn search_source(app: &AppHandle, src: &Source, args: &Value, default_limit: u64
         ps.push(t.clone());
         inner += &format!(" AND {} <= ?{}", src.date, ps.len());
     }
+    // The SQL LIKE pre-filters (at most 400 newest rows); scoring below then
+    // decides on what the row reads as.
     let sql = format!("SELECT * FROM ({inner}) ORDER BY d DESC, id DESC LIMIT 400");
+    // Each row becomes a JSON object {column: value} (blobs become null).
     let rows: Vec<Value> = app.state::<AppState>().db.with(|c| {
         let mut st = c.prepare(&sql)?;
         let names: Vec<String> = st.column_names().iter().map(|n| n.to_string()).collect();
@@ -762,6 +855,7 @@ fn search_source(app: &AppHandle, src: &Source, args: &Value, default_limit: u64
         Ok(rows)
     })?;
     // Words must be in what the row reads as (not only in its stored JSON).
+    // Score = how many of the words the row contains.
     let mut scored: Vec<(usize, String, &Value)> = rows
         .iter()
         .map(|r| {
@@ -803,12 +897,16 @@ fn search_source(app: &AppHandle, src: &Source, args: &Value, default_limit: u64
 
 /// When the last web search was sent (searches are spaced out).
 static LAST_SEARCH: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// Tool result when the search engine refuses us (rate limit / bot check).
 const BLOCKED: &str = "인터넷 검색이 잠시 막혔습니다(짧은 시간에 검색이 많았음). 다시 검색하지 말고, 지금까지 찾은 내용으로 답하면서 몇 분 뒤 다시 물어봐 달라고 알려 주세요.";
 /// Web searches allowed for one question.
 const MAX_SEARCHES: usize = 2;
 
+/// Browser User-Agent sent with web requests (some sites refuse unknown clients).
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
 
+/// Decodes common HTML entities (`&lt;`, `&#39;`, `&#x27;`, ...).
+/// `&amp;` goes last so "&amp;lt;" becomes "&lt;", not "<".
 fn decode_entities(s: &str) -> String {
     let s = s.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#x27;", "'").replace("&#39;", "'");
     let re = regex::Regex::new(r"&#(x?)([0-9a-fA-F]+);").unwrap();
@@ -819,11 +917,13 @@ fn decode_entities(s: &str) -> String {
     s.replace("&amp;", "&")
 }
 
+/// Removes HTML tags and decodes entities (for search-result snippets).
 fn strip_tags(s: &str) -> String {
     let re = regex::Regex::new(r"(?s)<[^>]*>").unwrap();
     decode_entities(&re.replace_all(s, ""))
 }
 
+/// One web search result.
 struct Hit {
     title: String,
     url: String,
@@ -837,6 +937,8 @@ async fn space_out() -> Result<()> {
         let mut last = LAST_SEARCH.lock().map_err(|_| Error::msg("search lock poisoned"))?;
         let gap = std::time::Duration::from_millis(1500);
         let now = std::time::Instant::now();
+        // Reserve this search's slot under the lock (so concurrent searches
+        // queue up), then sleep outside it.
         let at = last.map(|t| (t + gap).max(now)).unwrap_or(now);
         *last = Some(at);
         at - now
@@ -880,6 +982,10 @@ async fn results_page(http: &reqwest::Client, url: &str, referer: &str) -> Resul
     Ok(html)
 }
 
+/// Searches DuckDuckGo's HTML (no-JavaScript) page and scrapes the results
+/// with regexes, skipping ads. Result links point to a DuckDuckGo redirect
+/// whose `uddg=` parameter holds the real address. Breaks if DuckDuckGo
+/// changes its page markup.
 async fn duckduckgo(http: &reqwest::Client, q: &str) -> Result<Vec<Hit>> {
     let html = results_page(http, &format!("https://html.duckduckgo.com/html/?q={}&kl=kr-kr", urlencoding::encode(q)), "https://html.duckduckgo.com/").await?;
     let link = regex::Regex::new(r#"(?s)class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).unwrap();
@@ -905,6 +1011,7 @@ async fn duckduckgo(http: &reqwest::Client, q: &str) -> Result<Vec<Hit>> {
 
 /// Brave Search, for when DuckDuckGo refuses. Its links go through a redirect;
 /// the address shown under each result ("https://host › a › b") is the real one.
+/// Scraped with regexes like `duckduckgo`.
 async fn brave(http: &reqwest::Client, q: &str) -> Result<Vec<Hit>> {
     let html = results_page(http, &format!("https://search.brave.com/search?q={}", urlencoding::encode(q)), "https://search.brave.com/").await?;
     let cite = regex::Regex::new(r#"(?s)<cite class="snippet-url[^"]*"[^>]*>(.*?)</cite>"#).unwrap();
@@ -931,6 +1038,10 @@ async fn brave(http: &reqwest::Client, q: &str) -> Result<Vec<Hit>> {
     Ok(out)
 }
 
+/// The web_search tool: up to 6 results as numbered text for the model,
+/// plus a short note ("6건") for the tool list shown on the answer.
+/// Every result URL is added to `seen` (fetch_page may then read it) and
+/// to `links` (shown under the answer as sources).
 async fn web_search(http: &reqwest::Client, query: &str, seen: &mut HashSet<String>, links: &mut Vec<Value>) -> Result<(String, String)> {
     let q = query.trim();
     if q.is_empty() {
@@ -957,6 +1068,7 @@ async fn web_search(http: &reqwest::Client, query: &str, seen: &mut HashSet<Stri
     Ok((format!("'{q}' 인터넷 검색 결과:\n{}", out.join("\n")), format!("{n}건")))
 }
 
+/// URL for comparison: no "#fragment", no trailing slash.
 fn norm_url(u: &str) -> String {
     u.trim().split('#').next().unwrap_or("").trim_end_matches('/').to_string()
 }
@@ -971,10 +1083,17 @@ fn allowed_url(url: &str, seen: &HashSet<String>) -> Option<String> {
     }
     let host = |u: &str| u.split('/').nth(2).map(|h| h.trim_start_matches("www.").to_lowercase());
     let h = host(url)?;
+    // Among the found addresses on the same host, pick the one sharing the
+    // longest prefix with the requested URL (shorter wins a tie).
     let common = |a: &str, b: &str| a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
     seen.iter().filter(|s| host(s).as_deref() == Some(h.as_str())).max_by_key(|s| (common(s, url), std::cmp::Reverse(s.len()))).cloned()
 }
 
+/// The fetch_page tool: reads an allowed page (see `allowed_url`) and
+/// returns its title, address and plain text (scripts, styles, navigation
+/// removed; at most 3500 characters). Text-like content types only, at most
+/// about 5 MB. A refused address returns the list of readable ones, so the
+/// model can retry correctly.
 async fn fetch_page(http: &reqwest::Client, url: &str, seen: &HashSet<String>, links: &mut Vec<Value>) -> Result<(String, String)> {
     let Some(url) = allowed_url(url.trim(), seen) else {
         let mut known: Vec<&String> = seen.iter().collect();
@@ -1070,6 +1189,8 @@ fn digit_runs(w: &str) -> Vec<String> {
 }
 
 impl Privacy {
+    /// Marks the words of record text the model saw (a search_records result,
+    /// an earlier answer) as private.
     fn read(&mut self, text: &str) {
         for w in words_of(text) {
             self.numbers.extend(digit_runs(&w));
@@ -1079,6 +1200,8 @@ impl Privacy {
         }
     }
 
+    /// Marks the words the user typed in the question as allowed; numbers
+    /// the user typed stop counting as private.
     fn typed(&mut self, text: &str) {
         for w in words_of(text) {
             self.numbers.retain(|n| !w.contains(n.as_str()));
@@ -1148,6 +1271,9 @@ fn agrees(text: &str) -> bool {
 
 /// Runs one tool call: (label shown to the user, text for the model, short
 /// note). Pages it found or read go to `links` (shown as the answer's sources).
+/// Never fails: a tool error becomes "오류: ..." text so the model can react
+/// to it. Runs on the blocking answer thread, so the async web calls are
+/// driven with `block_on` (wait here until the future completes).
 fn call_tool(app: &AppHandle, name: &str, args: &Value, seen: &mut HashSet<String>, links: &mut Vec<Value>, searches: &mut usize) -> (String, String, String) {
     let http = web_client();
     let arg = |k: &str| args[k].as_str().unwrap_or("").trim().to_string();
@@ -1186,6 +1312,8 @@ fn call_tool(app: &AppHandle, name: &str, args: &Value, seen: &mut HashSet<Strin
 
 // ---------------- Answering ----------------
 
+/// Streams the answer's progress to the UI as a "chat-stream" event: the
+/// visible text so far, the tools used, and an optional status line.
 fn emit(app: &AppHandle, session: i64, text: &str, tools: &[Value], status: Option<&str>) {
     let _ = app.emit("chat-stream", json!({ "session": session, "text": text, "tools": tools, "status": status }));
 }
@@ -1193,6 +1321,10 @@ fn emit(app: &AppHandle, session: i64, text: &str, tools: &[Value], status: Opti
 /// Sends `text` in `session` (a new conversation when None) and waits for the
 /// answer, streamed as `chat-stream` events meanwhile. Returns the session id
 /// and the saved answer.
+/// `web`: the 🌐 switch as the message was sent. The model runs on a
+/// blocking worker thread (`spawn_blocking`) so the async runtime stays free.
+/// The chat DB path is taken once at the start, so the answer is saved in
+/// the profile the question was asked in.
 pub async fn send(app: &AppHandle, session: Option<i64>, text: String, web: bool) -> Result<Value> {
     let text = text.trim().to_string();
     if text.is_empty() {
@@ -1217,6 +1349,7 @@ pub async fn send(app: &AppHandle, session: Option<i64>, text: String, web: bool
         };
         let mut st = tx.prepare("SELECT role, content FROM chat_messages WHERE session_id=?1 ORDER BY id")?;
         let history: Vec<(String, String)> = st.query_map([sid], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?;
+        // The prepared statement borrows `tx`; drop it before `tx` is used again.
         drop(st);
         tx.execute("INSERT INTO chat_messages(session_id, role, content, created_at) VALUES (?1, 'user', ?2, ?3)", params![sid, text, now])?;
         tx.execute("UPDATE chat_sessions SET updated_at=?2 WHERE id=?1", params![sid, now])?;
@@ -1244,6 +1377,7 @@ pub async fn send(app: &AppHandle, session: Option<i64>, text: String, web: bool
     Ok(json!({ "session": sid, "message": message_json(id, "assistant", &content, Some(&tools_json), at) }))
 }
 
+/// Stub for builds without the `ai` feature: same signature, always an error.
 #[cfg(not(feature = "ai"))]
 fn answer(_: &AppHandle, _: i64, _: &PathBuf, _: i32, _: &[(String, String)], _: &str, _: &AtomicBool) -> Result<(String, Vec<Value>)> {
     Err(Error::msg("이 빌드에는 온디바이스 AI(ai 기능)가 포함되지 않았습니다"))
@@ -1251,6 +1385,8 @@ fn answer(_: &AppHandle, _: i64, _: &PathBuf, _: i32, _: &[(String, String)], _:
 
 /// Makes the answer: the model reads the conversation, calls tools as it
 /// needs (their results fed back into the same context), then answers.
+/// Returns (answer text, tool entries). Gets the cached engine and
+/// schedules its unloading afterwards.
 #[cfg(feature = "ai")]
 fn answer(app: &AppHandle, sid: i64, model: &PathBuf, threads: i32, history: &[(String, String)], text: &str, cancel: &AtomicBool) -> Result<(String, Vec<Value>)> {
     let eng = engine(model, threads)?;
@@ -1267,6 +1403,8 @@ fn held_query(app: &AppHandle, sid: i64) -> Option<String> {
     held_query_in(&open(app).ok()?, sid)
 }
 
+/// `held_query` on a given connection (tests pass their own). Looks at the
+/// last two messages: the question just stored, and the answer before it.
 fn held_query_in(c: &Connection, sid: i64) -> Option<String> {
     let mut st = c.prepare("SELECT role, tools_json FROM chat_messages WHERE session_id=?1 ORDER BY id DESC LIMIT 2").ok()?;
     let last: Vec<(String, Option<String>)> = st.query_map([sid], |r| Ok((r.get(0)?, r.get(1)?))).ok()?.flatten().collect();
@@ -1279,10 +1417,22 @@ fn held_query_in(c: &Connection, sid: i64) -> Option<String> {
     }
 }
 
+/// Owned (String, String) pairs -> borrowed (&str, &str) pairs, the form
+/// `Engine::chat_prompt` takes.
 fn as_refs(t: &[(String, String)]) -> Vec<(&str, &str)> {
     t.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect()
 }
 
+/// The answering loop on a loaded engine.
+/// 1. Prompt: system text + the newest history turns within a third of the
+///    context + the question.
+/// 2. Set up what the tools may do: readable URLs (`seen`), the privacy
+///    filter, and whether the user is replying to a held-back search.
+/// 3. Up to `MAX_TOOL_ROUNDS` + 1 rounds: sample until a tool call or the
+///    end of the answer. No call: that is the answer. A call: check the web
+///    switch / refusal / privacy, run the tool (or stop and ask the user),
+///    feed the result back, sample again.
+/// Cancelling keeps what was written so far.
 #[cfg(feature = "ai")]
 fn answer_with(app: &AppHandle, sid: i64, eng: &llm::Engine, history: &[(String, String)], text: &str, cancel: &AtomicBool) -> Result<(String, Vec<Value>)> {
     let system = system_prompt();
@@ -1356,6 +1506,8 @@ fn answer_with(app: &AppHandle, sid: i64, eng: &llm::Engine, history: &[(String,
     let mut tools: Vec<Value> = Vec::new();
     let mut last_shown = String::new();
     for round in 0..=MAX_TOOL_ROUNDS {
+        // Called by `sample` with the text so far; sends an event only when
+        // the visible part changed.
         let mut on_text = |t: &str| {
             let v = shown(t);
             if v != last_shown {
@@ -1372,6 +1524,8 @@ fn answer_with(app: &AppHandle, sid: i64, eng: &llm::Engine, history: &[(String,
             }
             Err(e) => return Err(e),
         };
+        // Debug aid: with SM_CHAT_DEBUG set, each round's raw model output
+        // is written to the temp folder.
         if std::env::var_os("SM_CHAT_DEBUG").is_some() {
             let _ = std::fs::write(std::env::temp_dir().join(format!("sm-chat-round{round}.txt")), &out);
         }
@@ -1380,6 +1534,9 @@ fn answer_with(app: &AppHandle, sid: i64, eng: &llm::Engine, history: &[(String,
         // model write it again, rather than answering with nothing.
         if call.is_none() && round < MAX_TOOL_ROUNDS && (out.contains("<tool_call>") || out.contains("<|tool_call>")) {
             let reply = "<tool_response>\n오류: 도구 호출을 읽을 수 없습니다. <tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call> 형식의 올바른 JSON으로 다시 부르세요.\n</tool_response>".to_string();
+            // Continue the same context when the prompt style allows it;
+            // otherwise rebuild the whole prompt with the call and the reply
+            // as two more turns.
             match eng.tool_reply(&reply) {
                 Some(cont) => run.feed(&cont, cancel)?,
                 None => {
@@ -1392,6 +1549,7 @@ fn answer_with(app: &AppHandle, sid: i64, eng: &llm::Engine, history: &[(String,
             last_shown.clear();
             continue;
         }
+        // No tool call (or no rounds left): the sampled text is the answer.
         let Some((name, args)) = call.filter(|_| round < MAX_TOOL_ROUNDS) else {
             let answer = shown(&out);
             let answer = if answer.trim().is_empty() { "답을 만들지 못했습니다. 질문을 조금 바꿔 다시 물어봐 주세요.".to_string() } else { answer };
@@ -1424,6 +1582,8 @@ fn answer_with(app: &AppHandle, sid: i64, eng: &llm::Engine, history: &[(String,
             return Ok((ask, tools));
         }
         let leaks = if name == "web_search" && web && !declined { privacy.check(&query) } else { Vec::new() };
+        // Decide what the tool "returns": a refusal text (web off, declined,
+        // private words in the query) or the real result.
         let (label, mut result, note) = if web_tool && !web {
             (format!("인터넷 꺼짐: {query}"), "인터넷 사용이 꺼져 있습니다(입력창의 🌐 버튼). 인터넷 없이 답하고, 인터넷이 필요하면 🌐 버튼을 켜고 다시 물어봐 달라고 짧게 알려 주세요.".to_string(), "꺼짐".to_string())
         } else if declined && web_tool {
@@ -1440,6 +1600,7 @@ fn answer_with(app: &AppHandle, sid: i64, eng: &llm::Engine, history: &[(String,
         } else {
             call_tool(app, &name, &label_args, &mut seen, &mut links, &mut searches)
         };
+        // Record-search results are private from now on.
         if name != "web_search" && name != "fetch_page" {
             privacy.read(&result);
         }
@@ -1460,7 +1621,8 @@ fn answer_with(app: &AppHandle, sid: i64, eng: &llm::Engine, history: &[(String,
         if round + 1 == MAX_TOOL_ROUNDS {
             result += "\n\n(도구는 더 쓸 수 없습니다. 지금까지 찾은 내용으로 답하세요.)";
         }
-        // The result must leave room for the answer.
+        // The result must leave room for the answer (about 1400 tokens):
+        // shorten it by a quarter at a time until it fits.
         let room = n_ctx.saturating_sub(run.used() + 1400);
         while eng.count(&result) > room && result.chars().count() > 200 {
             let keep = result.chars().count() * 3 / 4;

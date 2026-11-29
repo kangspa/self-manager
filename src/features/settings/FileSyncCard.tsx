@@ -4,16 +4,29 @@ import { api, onChange } from "../../lib/api";
 import { fmtSize } from "../../components/Attachments";
 import { run, toast } from "../../components/ui";
 
+// The 첨부 파일 동기화 (attachment file sync) card of the 백업·동기화 tab:
+// the size limit for files synced to Google Drive, counts of files by sync
+// state, and a "sync files now" button with live progress from Rust
+// ("files-progress" / "files-synced" events). Shown by: SyncSection.
+
+/** What api.attSummary returns (the type is taken from the function itself). */
 type Summary = Awaited<ReturnType<typeof api.attSummary>>;
 
-/** Size limit for syncing attached files + a manual "sync files now". */
+/**
+ * Size limit for syncing attached files + a manual "sync files now".
+ * `loggedIn`: whether this profile is signed in to Google (needed to sync).
+ */
 export default function FileSyncCard({ loggedIn }: { loggedIn: boolean }) {
   const [sum, setSum] = useState<Summary | null>(null);
   const [mb, setMb] = useState("");
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<string | null>(null);
 
+  // Re-read the counts; the limit box is filled only the first time, so a
+  // value being typed is not overwritten.
   const load = () => api.attSummary().then((s) => { setSum(s); setMb((cur) => cur || String(s.limit_mb)); }).catch((e) => toast(String(e), "error"));
+  // Reload when attachments change; show progress while files sync (manual or
+  // the automatic run after a DB sync). The returned function unsubscribes.
   useEffect(() => {
     load();
     const off1 = onChange((t) => (t === "attachments" || t === "*") && load());

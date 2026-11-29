@@ -14,6 +14,11 @@ import { useBackendEvents } from "./backendEvents";
  * The app's frame: the sidebar, the phone top bar, and which page shows for
  * which address ("#/memos" -> the memo page). Every page lives in
  * src/features/<menu>/; see src/README.md for the map.
+ *
+ * Routing uses the part after "#" in the address (HashRouter): changing page
+ * only changes that part, so nothing is fetched from the app's bundled files
+ * and a reload stays on the same page. "#/goals/3" shows GoalDetail with id 3. To add a page: a lazy import below and a <Route> in Shell, and
+ * a menu entry in app/nav.tsx.
  */
 
 // Each page's code loads the first time it is opened (faster start).
@@ -32,6 +37,11 @@ const MeetingDetail = lazy(() => import("../features/work/MeetingDetail"));
 const Settings = lazy(() => import("../features/settings/Settings"));
 const Chat = lazy(() => import("../features/chat/Chat"));
 
+/**
+ * Everything inside the router: sidebar, top bar and the current page.
+ * `drawer` = the sidebar is slid open (phone width only; on a PC the sidebar
+ * always shows and the top bar is hidden by styles.css).
+ */
 function Shell() {
   const [drawer, setDrawer] = useState(false);
   const loc = useLocation();
@@ -54,7 +64,9 @@ function Shell() {
         </div>
         {/* The chat fills the page; the home grid uses the full width and height. */}
         <div className={`content ${loc.pathname.startsWith("/chat") ? "full" : loc.pathname === "/" ? "home-content" : ""}`}>
+          {/* Suspense shows the fallback while a lazy page's code is still loading. */}
           <Suspense fallback={<div className="empty">불러오는 중…</div>}>
+            {/* Routes shows the first Route whose path matches the address; "/ledger/*" has its own sub-routes. */}
             <Routes>
               <Route path="/" element={<Home />} />
               <Route path="/memos" element={<Memos />} />
@@ -74,11 +86,13 @@ function Shell() {
           </Suspense>
         </div>
       </div>
+      {/* Floating "recording" indicator, visible on every page while an AI note records. */}
       <RecordingPill />
     </div>
   );
 }
 
+/** The root component (drawn by main.tsx). Also starts listening to events sent by Rust. */
 export default function App() {
   useBackendEvents();
   return (

@@ -12,6 +12,17 @@
 //! happens when it can take that lock at once and nothing else is in flight
 //! (recording, transcription, an upload), so it never waits on them and they
 //! never finish into the wrong profile.
+//!
+//! The registry (`profiles.json` in the app data folder) lists the profiles
+//! and which one is active. Commands in lib.rs (`profile_list`, `profile_switch`,
+//! `profile_add`, `profile_remove`) call [`list`], [`switch`], [`add`] and
+//! [`remove`]; lib.rs `hold` uses `BUSY` / `SCREEN_STALE`; google.rs uses
+//! [`active_id`] and [`profile_with_email`].
+//!
+//! Rust note: `AppState::profiles` is a `Mutex<Registry>`; `.lock()` returns a
+//! guard that gives access until it goes out of scope (the `{ ... }` blocks
+//! below exist to release it early). A "poisoned" lock means a thread panicked
+//! while holding it; it is reported as an error here.
 
 use std::path::{Path, PathBuf};
 
@@ -22,16 +33,25 @@ use tauri::{AppHandle, Manager};
 use crate::error::{Error, Result};
 use crate::AppState;
 
+/// Id of the first profile, whose folder is the app data folder itself.
 pub const DEFAULT_ID: &str = "default";
+/// Error for a call sent by a screen of a profile that is no longer active
+/// (see lib.rs `hold`).
 pub const SCREEN_STALE: &str = "다른 계정으로 바뀌어 이 화면의 요청은 처리하지 않았습니다.";
+/// Error for a switch refused because work is in flight, and for profile work
+/// refused because a switch is under way (see lib.rs `hold`).
 pub const BUSY: &str = "동기화·녹음·받아쓰기·업로드가 진행 중입니다. 끝난 뒤 다시 바꿔 주세요.";
 
+/// One entry of `profiles.json`. The account (email, login) is not stored
+/// here but in the profile's own device.json.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Profile {
     pub id: String,
     pub created_at: i64,
 }
 
+/// The contents of `profiles.json`: all profiles and the active one's id.
+/// `#[serde(default)]`: fields missing from the file get their default value.
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 pub struct Registry {
@@ -49,6 +69,9 @@ fn valid_id(id: &str) -> bool {
     id == DEFAULT_ID || (id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// The data folder of profile `id`: the app data folder for the default
+/// profile, `profiles/<id>/` under it for the others.
+/// Used by: lib.rs (`run`, at start), this module.
 pub fn dir_of(data_dir: &Path, id: &str) -> PathBuf {
     if id == DEFAULT_ID {
         data_dir.to_path_buf()
@@ -57,6 +80,10 @@ pub fn dir_of(data_dir: &Path, id: &str) -> PathBuf {
     }
 }
 
+/// Reads `profiles.json`, never failing: a missing or broken file gives just
+/// the default profile. Invalid ids are dropped, the default profile is always
+/// there, and an unknown active id falls back to the default.
+/// Used by: lib.rs (`run`, at start).
 pub fn load(data_dir: &Path) -> Registry {
     let mut r: Registry = std::fs::read_to_string(registry_path(data_dir)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     r.profiles.retain(|p| valid_id(&p.id));
@@ -69,6 +96,8 @@ pub fn load(data_dir: &Path) -> Registry {
     r
 }
 
+/// Writes `profiles.json` via a temp file and rename, so a crash never leaves
+/// half a file.
 fn save(data_dir: &Path, r: &Registry) -> Result<()> {
     let path = registry_path(data_dir);
     let tmp = path.with_extension("json.tmp");
@@ -77,12 +106,16 @@ fn save(data_dir: &Path, r: &Registry) -> Result<()> {
     Ok(())
 }
 
+/// The id of the active profile (the default one if the lock is poisoned).
+/// Used by: lib.rs (`profile_switch`), google.rs, this module.
 pub fn active_id(app: &AppHandle) -> String {
     app.state::<AppState>().profiles.lock().map(|r| r.active.clone()).unwrap_or_else(|_| DEFAULT_ID.into())
 }
 
 /// The Google account a profile's data belongs to (kept after logout or
 /// expiry: the data is still that account's).
+/// The active profile's comes from memory; another's is read from its
+/// device.json (defaults when unreadable).
 fn account_of(app: &AppHandle, id: &str) -> crate::device::GoogleConfig {
     let state = app.state::<AppState>();
     if id == active_id(app) {
@@ -93,18 +126,23 @@ fn account_of(app: &AppHandle, id: &str) -> crate::device::GoogleConfig {
 }
 
 /// Another profile already holding `email`, if any: one account per profile,
-/// or two profiles would sync the same Drive backup.
+/// or two profiles would sync the same Drive backup. `except` is the profile
+/// asking (it may hold the email itself). Compared case-insensitively.
+/// Used by: google.rs (login).
 pub fn profile_with_email(app: &AppHandle, email: &str, except: &str) -> Option<String> {
     let ids: Vec<String> = app.state::<AppState>().profiles.lock().map(|r| r.profiles.iter().map(|p| p.id.clone()).collect()).unwrap_or_default();
     ids.into_iter().filter(|id| id != except).find(|id| account_of(app, id).email.is_some_and(|e| e.eq_ignore_ascii_case(email)))
 }
 
+/// The profile menu's data (`profile_list` command): `{ active, profiles: [{
+/// id, email, picture, logged_in, active, default }] }`.
 pub fn list(app: &AppHandle) -> Result<Value> {
     let r = app.state::<AppState>().profiles.lock().map_err(|_| Error::msg("profiles lock poisoned"))?.clone();
     let items: Vec<Value> = r
         .profiles
         .iter()
         .map(|p| {
+            // Same rule as sync.rs `logged_in`, applied to any profile's account.
             let g = account_of(app, &p.id);
             let logged_in = g.authorized && (g.refresh_token.is_some() || cfg!(mobile));
             json!({ "id": p.id, "email": g.email, "picture": g.picture, "logged_in": logged_in, "active": p.id == r.active, "default": p.id == DEFAULT_ID })
@@ -119,6 +157,11 @@ fn idle(app: &AppHandle) -> bool {
     !state.recorder.busy() && !state.uploads.busy() && !crate::ai_jobs_running(app)
 }
 
+/// Makes profile `id` the active one: swaps the live DB and device.json to
+/// its folder, saves the registry and points `profile_root` there. Refused
+/// with `BUSY` while work of the current profile is in flight. lib.rs wraps it
+/// (`profile_switch`): notifications are taken in and edits backed up before,
+/// auto-load runs after.
 pub async fn switch(app: &AppHandle, id: &str) -> Result<()> {
     let state = app.state::<AppState>();
     // A chatbot answer only reads this profile: stopped rather than waited for.
@@ -133,6 +176,8 @@ pub async fn switch(app: &AppHandle, id: &str) -> Result<()> {
     // this give up. It only tries (never waits in line), so calls keep running
     // normally until the moment the lock is actually free.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    // `loop { ... break g; }` yields `g` as the loop's value: the write guard,
+    // held until the end of the function so no profile work starts meanwhile.
     let _no_profile_work = loop {
         if let Ok(g) = state.profile_lock.try_write() {
             break g;
@@ -176,6 +221,9 @@ pub async fn switch(app: &AppHandle, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Creates a new, empty profile (random 16-hex-digit id), switches to it and
+/// returns its id. Its folder and live DB are created by the switch; the user
+/// then logs in to tie it to an account.
 pub async fn add(app: &AppHandle) -> Result<String> {
     let state = app.state::<AppState>();
     let id = format!("{:016x}", rand::random::<u64>());

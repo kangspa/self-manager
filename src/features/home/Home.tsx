@@ -10,11 +10,40 @@ import { defaultLayout, findFree, fits, HOME_KEY, Layout, minGrid, newWidgetId, 
 import { Frame } from "./WidgetFrame";
 import { ConfigModal, GridModal } from "./HomeDialogs";
 
+/**
+ * The home screen (route "/"): a grid of widgets the user arranges freely.
+ *
+ * Flow: the layout (grid size + widgets, see layout.ts) is a synced screen
+ * preference, one for PCs and one for phones. Each widget is drawn by <Frame>
+ * (WidgetFrame.tsx), which reports taps, long presses / right clicks and keys
+ * back here:
+ *   tap            -> open the widget's page (or the clicked row's own link)
+ *   long press / right click -> small menu: 설정값 변경 / 크기 변경 / 위젯 삭제
+ *   크기 변경       -> "resize mode" (editId): the grid shows its cells, the
+ *                     widget can be dragged to move it, dragged by its corner
+ *                     to resize it, or changed with the edit bar / arrow keys.
+ * "+ 위젯 추가" puts a new widget in the first free spot; "격자" opens GridModal.
+ *
+ * Used by: app/App.tsx (the home route).
+ */
+
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+/** The usage hint under the title (and in the add dialog): touch vs mouse wording. */
 const HOW = isAndroid ? "누르면 그 메뉴로 이동 · 길게 누르면 설정값·크기 변경" : "클릭하면 그 메뉴로 이동 · 우클릭하면 설정값·크기 변경";
 
+/**
+ * A drag in progress (resize mode only). `sx`/`sy`: pointer position at the
+ * start; `cw`/`ch`: one cell's width/height in pixels including the gap, so a
+ * pixel offset divided by them is an offset in cells; `start`: the widget as it
+ * was; `cur`: where it would land now (drawn live, saved only on release).
+ */
 type Drag = { id: string; mode: "move" | "resize"; sx: number; sy: number; cw: number; ch: number; start: Widget; cur: Widget };
 
+/**
+ * The home page component. State kept here: the layout, which widget's menu is
+ * open (`menu`), which one is in resize mode (`editId`), which one's settings
+ * dialog is open (`cfgId`), the add / grid dialogs, and the current drag.
+ */
 export default function Home() {
   const [layout, setLayout] = usePrefJson<Layout>(HOME_KEY, readLayout);
   // Handlers that run later (drags, dialogs) read the newest layout, not the one of their render.
@@ -30,10 +59,14 @@ export default function Home() {
   const [drag, setDrag] = useState<Drag | null>(null);
   const dragRef = useRef<Drag | null>(null);
 
+  // Every change goes through setLayout, which saves the synced preference.
   const saveWidgets = (widgets: Widget[]) => setLayout({ ...latest.current, widgets });
   const patch = (id: string, p: Partial<Widget>) => saveWidgets(latest.current.widgets.map((w) => (w.id === id ? { ...w, ...p } : w)));
   const find = (id: string | null) => layout.widgets.find((w) => w.id === id);
 
+  // Opens what was tapped: a row inside the widget can carry its own address
+  // in `data-go` (one memo, one goal, ...); otherwise the widget's page, after
+  // its onOpen hook (e.g. choosing which tab that page shows).
   const open = (w: Widget, target: HTMLElement) => {
     const def = defOf(w.type);
     if (!def) return;
@@ -67,6 +100,9 @@ export default function Home() {
     saveWidgets(latest.current.widgets.filter((x) => x.id !== id));
   };
 
+  // Starts a move/resize drag. The pointer is followed with window listeners
+  // (not the widget's own), so the drag keeps working when the pointer leaves
+  // the widget; they are removed again when the press ends.
   const startDrag = (e: RPointerEvent, w: Widget, mode: "move" | "resize") => {
     const el = grid.current;
     if (!el) return;
@@ -76,9 +112,12 @@ export default function Home() {
     const cs = getComputedStyle(el);
     const gx = parseFloat(cs.columnGap) || 0;
     const gy = parseFloat(cs.rowGap) || 0;
+    // Cell pitch = (grid width minus all gaps) / columns, plus one gap.
     const d: Drag = { id: w.id, mode, sx: e.clientX, sy: e.clientY, cw: (r.width - gx * (l.cols - 1)) / l.cols + gx, ch: (r.height - gy * (l.rows - 1)) / l.rows + gy, start: w, cur: w };
     dragRef.current = d;
     setDrag(d);
+    // The ref, not `drag` state: these listeners were made once, at the start,
+    // and would otherwise keep seeing that first render's values.
     const move = (ev: PointerEvent) => {
       const c = dragRef.current;
       if (!c) return;
@@ -86,7 +125,10 @@ export default function Home() {
       const dx = Math.round((ev.clientX - c.sx) / c.cw);
       const dy = Math.round((ev.clientY - c.sy) / c.ch);
       const s = c.start;
+      // Snapped to whole cells and kept inside the grid; overlap is allowed
+      // while dragging (the frame gets the `bad` style) and is checked on release.
       const cur = c.mode === "move" ? { ...s, x: clamp(s.x + dx, 0, L.cols - s.w), y: clamp(s.y + dy, 0, L.rows - s.h) } : { ...s, w: clamp(s.w + dx, 1, L.cols - s.x), h: clamp(s.h + dy, 1, L.rows - s.y) };
+      // Same cell as before: skip the re-render.
       if (cur.x === c.cur.x && cur.y === c.cur.y && cur.w === c.cur.w && cur.h === c.cur.h) return;
       dragRef.current = { ...c, cur };
       setDrag(dragRef.current);
@@ -150,7 +192,10 @@ export default function Home() {
     if (refocus) focusWidget(id);
   };
 
+  // The widgets the resize bar, the menu and the settings dialog are about
+  // (undefined when that is closed or the widget is gone).
   const editW = find(editId);
+  // Whether the edit bar's −/+ change would still fit (disables the button).
   const can = (p: Partial<Widget>) => !!editW && fits({ ...editW, ...p }, layout.widgets, layout.cols, layout.rows);
   const menuW = menu ? find(menu.id) : undefined;
   const menuDef = menuW ? defOf(menuW.type) : undefined;
@@ -175,11 +220,13 @@ export default function Home() {
         className={`home-grid ${editId ? "arranging" : ""}`}
         style={{ ["--cols" as any]: layout.cols, ["--rows" as any]: layout.rows, ["--row-min" as any]: isAndroid ? "64px" : "84px" }}
       >
+        {/* In resize mode the otherwise invisible cells are drawn as a backdrop. */}
         {editId &&
           Array.from({ length: layout.cols * layout.rows }, (_, i) => (
             <div key={`c${i}`} className="home-cell" style={{ gridColumn: (i % layout.cols) + 1, gridRow: Math.floor(i / layout.cols) + 1 }} />
           ))}
         {layout.widgets.map((w) => {
+          // The dragged widget is drawn where it would land, not where it is saved.
           const shown = drag && drag.id === w.id ? drag.cur : w;
           return (
             <Frame
@@ -206,6 +253,7 @@ export default function Home() {
         )}
       </div>
 
+      {/* Resize mode: the bar with −/+ buttons for the widget being resized. */}
       {editW && (
         <div className="home-editbar">
           <b className="ellipsis">{defOf(editW.type)?.label ?? "위젯"} 크기 변경</b>
@@ -226,6 +274,8 @@ export default function Home() {
         </div>
       )}
 
+      {/* The widget menu, drawn into <body> (createPortal) so no widget or
+          scroll box clips it, kept inside the window, with arrow-key navigation. */}
       {menu &&
         menuW &&
         createPortal(
@@ -274,6 +324,7 @@ export default function Home() {
         </div>
       </Modal>
 
+      {/* Grid size: never smaller than the placed widgets need (minGrid). */}
       {gridOpen && (
         <GridModal
           layout={layout}

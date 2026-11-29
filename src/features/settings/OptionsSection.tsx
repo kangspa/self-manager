@@ -3,6 +3,15 @@ import { db } from "../../lib/api";
 import { OptionItem, useOptions } from "../../lib/hooks";
 import { confirmDialog, Fold, Modal } from "../../components/ui";
 
+// User-editable choice lists ("option sets") such as the ledger's payment
+// places or the goals' categories. Each value is a row of `option_items`
+// (set_key, label, color, sort, archived), read with useOptions (lib/hooks).
+// Three ways in, all sharing OptionSetBody:
+//   - OptionsSection: the 선택값 관리 settings tab (every set).
+//   - OptionSetsButton: "⚙ 선택값" in a page header (that page's sets).
+//   - OptionManager: one set in a dialog, opened from OptionSelect in components/ui.
+
+/** [set_key, title, hint] of every option set; set_key's prefix ("expense.") names the page. */
 export const OPTION_SETS: [string, string, string][] = [
   ["expense.location", "가계부 · 결제 위치", "휴대폰의 알림 가계부에서 앱을 고르면 앱 이름으로 자동 추가됩니다"],
   ["expense.item", "가계부 · 품목", ""],
@@ -10,10 +19,17 @@ export const OPTION_SETS: [string, string, string][] = [
   ["goal.status", "목표 · 상태", ""],
   ["goal.category", "목표 · 카테고리", ""],
 ];
+/** Colors a value can take; new values cycle through them. */
 const PALETTE = ["#9b9b9b", "#f56c6c", "#f5a623", "#f2d024", "#3bb273", "#2bb3c0", "#4b8bf5", "#b06cf5", "#e86fb0"];
 
+/**
+ * One value: color, label (saved when the box loses focus), move up/down,
+ * hide/show, delete. `list`/`i` are the whole set and this value's place in it.
+ */
 function OptionRow({ o, list, i }: { o: OptionItem; list: OptionItem[]; i: number }) {
   const [label, setLabel] = useState(o.label);
+  // Swap with the neighbour, then rewrite every value's `sort` as 0, 1, 2...
+  // in one write, so the order stays clean even if old sort values clashed.
   const move = async (dir: -1 | 1) => {
     const j = i + dir;
     if (j < 0 || j >= list.length) return;
@@ -23,6 +39,7 @@ function OptionRow({ o, list, i }: { o: OptionItem; list: OptionItem[]; i: numbe
   };
   return (
     <div className="list-row" style={{ opacity: o.archived ? 0.5 : 1 }}>
+      {/* A color select: the box is painted with the chosen color and its text hidden. */}
       <select value={o.color ?? "#9b9b9b"} onChange={(e) => db.upsert("option_items", { id: o.id, color: e.target.value })} style={{ width: 44, padding: 2, background: o.color ?? "#9b9b9b", color: "transparent" }} aria-label="색">
         {PALETTE.map((c) => <option key={c} value={c} style={{ background: c }}>{c}</option>)}
       </select>
@@ -35,6 +52,7 @@ function OptionRow({ o, list, i }: { o: OptionItem; list: OptionItem[]; i: numbe
   );
 }
 
+/** The editor of one set: its values (OptionRow each) and a "new value" box (Enter adds, except mid-IME). */
 function OptionSetBody({ setKey, hint, autoFocus }: { setKey: string; hint: string; autoFocus?: boolean }) {
   const list = useOptions(setKey);
   const [label, setLabel] = useState("");
@@ -55,6 +73,7 @@ function OptionSetBody({ setKey, hint, autoFocus }: { setKey: string; hint: stri
   );
 }
 
+/** One set as a foldable card (title + count of values in use). */
 function OptionSet({ setKey, title, hint }: { setKey: string; title: string; hint: string }) {
   const list = useOptions(setKey);
   return (
@@ -64,7 +83,10 @@ function OptionSet({ setKey, title, hint }: { setKey: string; title: string; hin
   );
 }
 
-/** One option set edited in place, from the page that uses it (no trip to 설정). */
+/**
+ * One option set edited in place, from the page that uses it (no trip to 설정).
+ * Used by: components/ui OptionSelect (lazy-loaded; opened by the select's last, "manage" entry).
+ */
 export function OptionManager({ setKey, onClose }: { setKey: string; onClose: () => void }) {
   const [, title, hint] = OPTION_SETS.find(([k]) => k === setKey) ?? [setKey, "선택값", ""];
   return (
@@ -74,7 +96,11 @@ export function OptionManager({ setKey, onClose }: { setKey: string; onClose: ()
   );
 }
 
-/** A page's option sets (e.g. 가계부: 결제 위치·품목·현재 상태), from its header. */
+/**
+ * A page's option sets (e.g. 가계부: 결제 위치·품목·현재 상태), from its header.
+ * `prefix` picks the sets ("expense.", "goal.").
+ * Used by: features/ledger/Ledger, features/goals/Goals.
+ */
 export function OptionSetsButton({ prefix }: { prefix: string }) {
   const [open, setOpen] = useState(false);
   const sets = OPTION_SETS.filter(([k]) => k.startsWith(prefix));
@@ -90,6 +116,7 @@ export function OptionSetsButton({ prefix }: { prefix: string }) {
   );
 }
 
+/** The 선택값 관리 settings tab: every option set. Shown by: Settings. */
 export default function OptionsSection() {
   return (
     <div>

@@ -8,20 +8,38 @@ import { confirmDialog } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { AiNote } from "./AiNote";
 
+// Work items: the rows of `work_logs`, three kinds in one table (`kind`):
+//   phase    (세부 단계) a period of a project that holds other items,
+//   schedule (업무 일정) a planned task with a date range and status,
+//   log      (업무 기록) a record of one day's work.
+// The tree is at most two levels: project -> phase -> schedule/log
+// (`parent_id` points at the phase). Any item can hold AI notes.
+// This file has the kind constants, create helpers, the "+ 추가" menu and the
+// WorkItem card. Used by: ByDate, ByProject, SearchResults, Timeline,
+// ProjectModal (STATUSES).
+
+// Re-exported so the views can take AiNote from here along with WorkItem.
 export { AiNote };
 
 export type Kind = "phase" | "schedule" | "log";
+/** Icon and Korean label of each kind. */
 export const KIND: Record<Kind, { icon: string; label: string }> = {
   phase: { icon: "📂", label: "세부 단계" },
   schedule: { icon: "🗓️", label: "업무 일정" },
   log: { icon: "📝", label: "업무 기록" },
 };
+/** Status choices for projects, phases and schedules: planned, in progress, done, on hold. */
 export const STATUSES = ["예정", "진행", "완료", "보류"];
 const STATUS_COLOR: Record<string, string> = { 예정: "#9b9b9b", 진행: "#4b8bf5", 완료: "#3bb273", 보류: "#f5a623" };
 
+/** The item's kind; any other or missing value counts as "log". */
 export const kindOf = (r: Row): Kind => (r.kind === "phase" || r.kind === "schedule" ? r.kind : "log");
 
-/** Create a work item and return it. */
+/**
+ * Create a work item and return it (untitled, so its card opens for typing).
+ * Phases and schedules start as 예정 (planned); logs have no status.
+ * Used by: ByDate, ByProject, WorkItem (adding inside a phase).
+ */
 export function addItem(kind: Kind, fields: { project_id?: number | null; parent_id?: number | null; date?: string }) {
   return db.upsert("work_logs", {
     kind,
@@ -33,7 +51,12 @@ export function addItem(kind: Kind, fields: { project_id?: number | null; parent
   });
 }
 
-/** Create an AI note attached to an item (or to a project when `item` is null). */
+/**
+ * Create an AI note attached to an item (or to a project when `item` is null).
+ * Its date: `owner.date` if given, else today for an item dated today or
+ * earlier, else the item's future date. The note starts as "recorded" (no audio yet).
+ * Used by: ByDate, ByProject, WorkItem (menu and the "/" note block in the text).
+ */
 export async function addAiNote(owner: { item?: Row | null; projectId?: number | null; date?: string }) {
   const it = owner.item;
   return db.upsert("meetings", {
@@ -62,6 +85,11 @@ async function changeKind(item: Row, kind: Kind) {
   await db.upsert("work_logs", { id: item.id, kind, ...(kind === "log" ? { end_date: null } : {}), ...(kind === "phase" ? { parent_id: null } : {}) });
 }
 
+/**
+ * The "+ 추가" button: with one kind it adds that kind directly; with several
+ * it opens a small pop-up list (a transparent backdrop closes it on outside
+ * click). `onPick` gets the chosen kind, or "ai" for an AI note.
+ */
 export function AddMenu({ label = "+ 추가", kinds, onPick }: { label?: string; kinds: (Kind | "ai")[]; onPick: (k: Kind | "ai") => void }) {
   const [open, setOpen] = useState(false);
   if (kinds.length === 1) return <button className="btn sm" onClick={() => onPick(kinds[0])}>{label}</button>;
@@ -84,6 +112,7 @@ export function AddMenu({ label = "+ 추가", kinds, onPick }: { label?: string;
   );
 }
 
+/** Start (and, unless `single`, end) date inputs, saved straight to the item. The start date cannot be cleared. */
 function DateRange({ item, single }: { item: Row; single: boolean }) {
   const set = (k: "date" | "end_date", v: string) => {
     if (k === "date" && !v) return;
@@ -109,6 +138,15 @@ function DateRange({ item, single }: { item: Row; single: boolean }) {
 /**
  * A work item card. Phases list their children (and can add more inside);
  * every item can hold AI notes. `projects`/`phases` feed the move selects.
+ *
+ * Props: `notes` = every loaded AI note (this card picks its own by
+ * work_log_id); `children` = a list of items that may include this phase's
+ * children (ByProject passes all of the project's items; the card filters by
+ * parent_id; it is passed as a normal prop, not as nested JSX); `showProject` adds the project select (views that mix projects).
+ * Folded it shows one line (icon, title, status, dates, counts); unfolded, the
+ * dates / status / kind / project / phase selects, delete, the rich-text body
+ * (autosaved with title and tags), AI notes and, for a phase, its children.
+ * Deleting moves its children and notes up a level (`delete` in src-tauri/src/db.rs).
  */
 export function WorkItem({ item, projects, phases, notes, children, showProject, openByDefault, nested, focus }: {
   item: Row;
@@ -124,8 +162,10 @@ export function WorkItem({ item, projects, phases, notes, children, showProject,
   focus?: boolean;
 }) {
   const kind = kindOf(item);
+  // A new (untitled) item starts open so the title can be typed at once.
   const [open, setOpen] = useState(!!openByDefault || !item.title || !!focus);
   const box = useRef<HTMLDivElement>(null);
+  // A linked item: open it, scroll it into view, and briefly highlight it ("flash" CSS class).
   useEffect(() => {
     if (!focus) return;
     setOpen(true);
@@ -133,6 +173,7 @@ export function WorkItem({ item, projects, phases, notes, children, showProject,
     box.current?.classList.add("flash");
   }, [focus]);
   const [d, setD] = useAutosave({ title: item.title ?? "", body: item.body ?? "", tags: item.tags ?? "" }, (v) => db.upsert("work_logs", { id: item.id, ...v }));
+  // Phases this item could be moved into: those of its own project.
   const projPhases = phases.filter((p) => p.project_id === item.project_id && p.id !== item.id);
   const project = projects.find((p) => p.id === item.project_id);
   const myNotes = notes.filter((n) => n.work_log_id === item.id);
@@ -141,6 +182,7 @@ export function WorkItem({ item, projects, phases, notes, children, showProject,
   const listedNotes = myNotes.filter((n) => !placed.has(n.id));
   const kids = kind === "phase" && !nested ? (children ?? []).filter((c) => c.parent_id === item.id && c.id !== item.id && kindOf(c) !== "phase") : [];
 
+  // "+ 이 단계에 추가" / "+ AI 노트": a new child starts on the phase's date.
   const pick = async (k: Kind | "ai") => {
     if (k === "ai") await addAiNote({ item });
     else await addItem(k, { project_id: item.project_id, parent_id: item.id, date: item.date });

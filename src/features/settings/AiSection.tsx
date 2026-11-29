@@ -4,17 +4,34 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { api, DeviceSettings, ModelInfo, ModelKind, SttConfig } from "../../lib/api";
 import { confirmDialog, Field, run, toast } from "../../components/ui";
 
+// The AI 모델 settings tab: choose, download, resume, import or delete the
+// on-device models, per device (not synced; models are large files).
+//   ① speech-to-text (whisper, kind "stt"): used by AI notes' 받아쓰기.
+//   ② text model (GGUF LLM, kind "llm"): AI-note summaries and the chatbot.
+// Downloads run in Rust and report "model-progress" events.
+// Shown by: Settings (linked from the chat page as /settings#ai).
+
+/** Bytes as "1.3GB" (from 1 GB) or "850MB" (decimal units). */
 const gb = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}GB` : `${Math.round(n / 1e6)}MB`);
 
+/**
+ * The models of one kind: a radio to pick the one in use (installed only),
+ * size and memory estimate (warned when above 70% of this device's RAM),
+ * download / resume / stop / delete, plus "download from a URL" and, on PC,
+ * "add from a file". `progress` = file -> 0..1 for downloads in progress;
+ * `reload` re-reads the list from Rust after a change.
+ */
 function ModelList({ kind, models, selected, onSelect, progress, reload, android, totalRam }: {
   kind: ModelKind; models: ModelInfo[]; selected: string; onSelect: (file: string) => void; totalRam: number;
   progress: Record<string, number>; reload: () => void; android: boolean;
 }) {
   const [url, setUrl] = useState("");
+  // A listed model by `file`, or any model by URL `u`; resumes a partial download.
   const download = async (file?: string, u?: string) => {
     await run(() => api.modelDownload(kind, file, u), "내려받기를 마쳤습니다");
     reload();
   };
+  // Delete an installed model or a half-downloaded file; a deleted model in use is unselected.
   const remove = async (m: ModelInfo) => {
     if (!(await confirmDialog(`${m.label} (${gb(m.size)})을(를) 삭제할까요?\n필요하면 다시 내려받을 수 있습니다.`, true))) return;
     await run(() => api.modelDelete(kind, m.file), "삭제했습니다");
@@ -73,6 +90,11 @@ function ModelList({ kind, models, selected, onSelect, progress, reload, android
   );
 }
 
+/**
+ * The AI tab. `dev` = this device's settings from Rust (platform, RAM, chosen
+ * models, total model size), `stt` = the speech-to-text options (model,
+ * language, threads), `models` = every known model with its install state.
+ */
 export default function AiSection() {
   const [dev, setDev] = useState<DeviceSettings | null>(null);
   const [stt, setStt] = useState<SttConfig | null>(null);
@@ -89,6 +111,7 @@ export default function AiSection() {
     reload();
     const off = listen<{ file: string; got: number; total: number }>("model-progress", (e) => {
       const { file, got, total } = e.payload;
+      // Finished (got >= total): drop the file's entry; otherwise store the fraction.
       setProgress((p) => (total && got >= total ? (({ [file]: _, ...rest }) => rest)(p) : { ...p, [file]: total ? got / total : 0 }));
     });
     return () => { off.then((f) => f()); };
@@ -96,6 +119,7 @@ export default function AiSection() {
 
   if (!dev || !stt) return <div className="empty">불러오는 중…</div>;
   const android = dev.platform === "android";
+  // Shown at once, saved in the background (an error only shows a toast).
   const saveStt = (next: SttConfig) => {
     setStt(next);
     api.setStt(next).catch((e) => toast(String(e), "error"));

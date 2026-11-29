@@ -23,7 +23,7 @@ export const link = {
   goal: (id: number) => `/goals/${id}`,
 };
 
-/** 'YYYY-MM-DD'? (links carry dates in this form) */
+/** 'YYYY-MM-DD'? (links carry dates in this form). Used by: Diary, Work, Expenses to check a query value. */
 export const isDay = (v: string | null): v is string => !!v && /^\d{4}-\d{2}-\d{2}$/.test(v);
 
 /**
@@ -33,6 +33,8 @@ export const isDay = (v: string | null): v is string => !!v && /^\d{4}-\d{2}-\d{
  * going back or re-rendering does not open the item again.
  *
  * Used by: Memos, Diary, Work, Expenses.
+ *
+ * Example: `useLinkQuery("/memos", (q) => { const id = Number(q.get("open")); if (!id) return false; open(id); })`.
  */
 export function useLinkQuery(page: string, handle: (q: URLSearchParams) => boolean | void) {
   const loc = useLocation();

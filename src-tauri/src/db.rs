@@ -1,6 +1,31 @@
 //! SQLite access. The live database file *is* the "auto-save": every write is
 //! committed immediately and stamps `meta.last_modified`, so what the UI shows
 //! always matches what is on disk.
+//!
+//! What lives here:
+//! - [`Db`]: the one open connection to the active profile's `live.db`, shared
+//!   by every command through `AppState::db`. `Db::with` runs a read,
+//!   `Db::write` runs a write in a transaction and stamps `last_modified`.
+//! - Opening a file: settings (`configure`), schema migrations (`migrate`),
+//!   and repairs of rows another writer may have left (`open_live`).
+//! - The `last_modified` stamp ([`touch`], [`parse_stamp`], [`next_stamp`]):
+//!   sync compares it with the stamp of the last sync to tell "changed".
+//! - Whole-file work for sync: [`Db::snapshot_to`] (a consistent copy) and
+//!   [`Db::replace_with`] / [`Db::replace_if_unchanged`] (swap in a restored or
+//!   merged file, keeping the old content as `live.db.before-load`).
+//! - Generic CRUD ([`list`], [`stats`], [`get`], [`upsert`], [`delete`]) behind
+//!   the `db_*` commands; table and column names are checked against
+//!   `schema::TABLES` before they reach SQL text.
+//! - JSON <-> SQLite value conversion ([`query_json`], [`to_sql`], [`from_sql`]).
+//!
+//! Rust notes: a `Connection` must not be used from two threads at once, so it
+//! sits in a `Mutex` (a lock: `lock()` waits for it and gives exclusive access
+//! until the guard goes out of scope - like `with lock:` in Python). Closures
+//! passed to `with`/`write` (`|c| ...`) are like Python lambdas that receive
+//! the connection.
+//!
+//! Used by: lib.rs (commands), sync.rs and merge.rs (files, stamps), queries.rs,
+//! notif.rs, calendar.rs, attachments.rs, chat.rs, google.rs.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -13,13 +38,19 @@ use serde_json::{Map, Value};
 use crate::error::{Error, Result};
 use crate::schema::{self, TableDef};
 
+/// The live database of the active profile. One per app (in `AppState`).
 pub struct Db {
+    /// `Option` so the slot can in principle be empty (then `with` reports
+    /// "DB가 닫혀 있습니다"); a profile switch puts another connection in it.
     conn: Mutex<Option<Connection>>,
     /// The live file. Changes only by `switch_to`, and only while `conn` is
     /// locked, so code holding the connection always sees the matching path.
     path: std::sync::RwLock<PathBuf>,
 }
 
+/// Current time in milliseconds since 1970 (UTC), the unit of every
+/// `created_at` / `updated_at` / stamp in the app.
+/// Used by: attachments.rs, calendar.rs, chat.rs, google.rs, profiles.rs, sync.rs.
 pub fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -27,6 +58,9 @@ pub fn now_ms() -> i64 {
 /// Row ids are unique across devices so two databases can be merged:
 /// `ms * 1000 + random(0..1000)`, strictly increasing within this process.
 /// Stays below 2^53 (JavaScript-safe) until the year ~2255.
+/// `LAST` is a process-wide atomic (a thread-safe integer): if two calls land
+/// on the same or a smaller candidate, the second takes `LAST + 1` instead.
+/// Used by: `upsert`, attachments.rs, calendar.rs.
 pub fn new_id() -> i64 {
     use rand::Rng;
     use std::sync::atomic::{AtomicI64, Ordering};
@@ -40,6 +74,7 @@ pub fn new_id() -> i64 {
     }
 }
 
+/// Per-connection SQLite settings, applied every time a file is opened.
 fn configure(conn: &Connection) -> Result<()> {
     // WAL keeps reads fast while writing; NORMAL sync is durable enough with WAL
     // and avoids an fsync per keystroke-driven save.
@@ -55,6 +90,11 @@ fn configure(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Brings a file up to the current schema: runs each migration it has not had
+/// (`user_version` says how many it has), one transaction per step so a crash
+/// leaves a valid earlier version. A brand-new file (version 0) also gets the
+/// seed rows and its first `last_modified` / `created_at` stamps
+/// (`created_at == last_modified` later means "never edited", see sync.rs).
 fn migrate(conn: &mut Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let fresh = version == 0;
@@ -77,6 +117,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 }
 
 /// The schema version a DB file was written with, read without migrating it.
+/// Used by: merge.rs, sync.rs (is this a copy from an older app?).
 pub fn schema_version(path: &Path) -> Result<i64> {
     let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?)
@@ -86,6 +127,7 @@ pub fn schema_version(path: &Path) -> Result<i64> {
 /// `last_modified` on every stamp written here. An older app moves only
 /// `last_modified`, so the two differ once it has written - see
 /// [`writer_knows_bookings`].
+/// Used by: `touch`, `migrate`, `open_live`, merge.rs.
 pub fn mark_writer(conn: &Connection) -> Result<()> {
     conn.execute(
         "INSERT INTO meta(key,value) SELECT 'writer_lm', value FROM meta WHERE key='last_modified'
@@ -96,6 +138,7 @@ pub fn mark_writer(conn: &Connection) -> Result<()> {
 }
 
 /// A `meta` value of a DB file, read without migrating it.
+/// Used by: merge.rs.
 pub fn meta_of(path: &Path, key: &str) -> Result<Option<String>> {
     let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     Ok(c.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get::<_, String>(0)).optional()?)
@@ -104,6 +147,9 @@ pub fn meta_of(path: &Path, key: &str) -> Result<Option<String>> {
 /// Whether the last change to this file was made by an app that has timetable
 /// bookings. One that hasn't keeps the table it found as it was (it can't
 /// read it) - its bookings say nothing about what was added or removed since.
+/// True only when the file is at least version `BOOKINGS_SINCE` *and* its
+/// `writer_lm` equals `last_modified` (this app wrote last).
+/// Used by: merge.rs, sync.rs.
 pub fn writer_knows_bookings(path: &Path) -> Result<bool> {
     let c = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let version: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -114,6 +160,9 @@ pub fn writer_knows_bookings(path: &Path) -> Result<bool> {
     Ok(matches!((get("last_modified")?, get("writer_lm")?), (Some(a), Some(b)) if a == b))
 }
 
+/// Opens (or creates) a DB file read-write, configured and migrated, without
+/// the live-file repairs of `open_live`. Used for throwaway copies.
+/// Used by: merge.rs (the files being merged), chat.rs.
 pub fn open_conn(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
     configure(&conn)?;
@@ -146,16 +195,21 @@ fn open_live(path: &Path) -> Result<Connection> {
 /// withdrawal day means the purchase day; one that was set is kept as set,
 /// even on the purchase day. Rows written some other way (an older app, a
 /// restored file) are fixed here; fixed rows get a new `updated_at`, as in
-/// [`normalize_work_all`].
+/// [`normalize_work_all`]. Returns how many rows it fixed.
+/// Used by: `open_live`, merge.rs.
 pub fn normalize_expenses_all(conn: &Connection) -> Result<usize> {
     Ok(conn.execute(&format!("UPDATE expenses SET {EXPENSE_DAYS}, updated_at = ?1 WHERE {EXPENSE_DAYS_OFF}"), [now_ms()])?)
 }
 
+// SQL fragments shared by `normalize_expenses_all` and `upsert`: cut both
+// expense days to their first 10 characters, and "a day still has a time".
 const EXPENSE_DAYS: &str = "purchased_at = substr(purchased_at, 1, 10), paid_at = substr(paid_at, 1, 10)";
 const EXPENSE_DAYS_OFF: &str = "(length(purchased_at) > 10 OR length(paid_at) > 10)";
 
 /// SQL for a column in a filter or an order. `paid_day` on expenses is the day
 /// the money leaves: the withdrawal day, or the purchase day when none is set.
+/// Any other name must pass `check_col` (the whitelist), so only known column
+/// names are ever formatted into SQL.
 fn col_sql(t: &TableDef, c: &str) -> Result<String> {
     if t.name == "expenses" && c == "paid_day" {
         return Ok("COALESCE(paid_at, purchased_at)".into());
@@ -167,6 +221,8 @@ fn col_sql(t: &TableDef, c: &str) -> Result<String> {
 /// Moves a work item to another project with everything it holds - a phase's
 /// items and every AI note inside either - in the caller's transaction. Done in
 /// SQL so nothing is missed, however many rows there are.
+/// The item itself becomes top-level (`parent_id = NULL`) in the new project.
+/// Used by: the `work_move` command (lib.rs).
 pub fn move_work_item(conn: &Connection, id: i64, project_id: Option<i64>) -> Result<()> {
     let now = now_ms();
     conn.execute(
@@ -181,6 +237,8 @@ pub fn move_work_item(conn: &Connection, id: i64, project_id: Option<i64>) -> Re
 /// The stamp after `old`: the clock, or `old + 1` when the clock is at or
 /// behind it (a device whose clock ran fast once keeps counting from there).
 /// Never smaller, never equal; `None` only once `old` has reached the limit.
+/// (`checked_add` returns `None` instead of overflowing; `?` then returns
+/// `None` from the function.) Used by: `touch`, merge.rs.
 pub fn next_stamp(old: i64, now: i64) -> Option<i64> {
     let next = now.max(old.checked_add(1)?);
     (next <= MAX_STAMP).then_some(next)
@@ -192,6 +250,7 @@ pub fn next_stamp(old: i64, now: i64) -> Option<i64> {
 /// is enough: it only clears `parent_id`, which no rule depends on.
 /// Returns how many rows it fixed; those get a new `updated_at` so a later
 /// merge sees the fix as the newer edit.
+/// Used by: `open_live`, merge.rs.
 pub fn normalize_work_all(conn: &Connection) -> Result<usize> {
     let now = now_ms();
     let a = conn.execute("UPDATE work_logs SET parent_id=NULL, updated_at=?1 WHERE parent_id IS NOT NULL AND (kind='phase' OR parent_id=id)", [now])?;
@@ -204,6 +263,9 @@ pub fn normalize_work_all(conn: &Connection) -> Result<usize> {
 }
 
 /// Opens a foreign database file read-only and checks that it looks like ours.
+/// Checks: SQLite's integrity check passes, a `meta` table exists, and its
+/// `last_modified` (if any) is a valid stamp. Returns that stamp (0 if none).
+/// Used by: sync.rs (before any downloaded or manual file is used), tests.
 pub fn validate_db_file(path: &Path) -> Result<i64> {
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let ok: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
@@ -228,6 +290,7 @@ pub const MAX_STAMP: i64 = 253_402_300_799_999;
 
 /// The one way a stored stamp is read, everywhere: plain decimal digits (no
 /// sign, spaces or other text), within 0..=MAX_STAMP.
+/// Used by: this module, merge.rs.
 pub fn parse_stamp(v: &str) -> Option<i64> {
     if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -239,6 +302,8 @@ pub fn parse_stamp(v: &str) -> Option<i64> {
 /// checkpoint (another reader still needs old pages) in its result row rather
 /// than as an error, so the row is checked: only then is the main file alone a
 /// complete copy that may be copied, renamed or have its side files removed.
+/// (WAL = write-ahead log: recent commits sit in a `-wal` side file until a
+/// checkpoint copies them into the main file.) Used by: `replace_inner`, merge.rs.
 pub fn checkpoint_fully(conn: &Connection) -> Result<()> {
     let (busy, log, done): (i64, i64, i64) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     // Not in WAL mode: log and done are -1 and there is nothing to move.
@@ -248,6 +313,7 @@ pub fn checkpoint_fully(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// The `last_modified` stamp of an open connection; 0 when missing or invalid.
 fn read_stamp(conn: &Connection) -> Result<i64> {
     Ok(conn
         .query_row("SELECT value FROM meta WHERE key='last_modified'", [], |r| r.get::<_, String>(0))
@@ -257,6 +323,8 @@ fn read_stamp(conn: &Connection) -> Result<i64> {
 }
 
 /// Opens the live DB at `path` and finishes what a crash may have left there.
+/// Side files it cleans up next to `live.db`: `live.db.incoming-*` (a staged
+/// restore) and `live.db.before-load.new-*` that no committed restore points to.
 fn open_at(path: &Path) -> Result<Connection> {
     // If the repair itself cannot run (only a hand-made file at the stamp
     // limit), the app still starts on the file as it is.
@@ -279,7 +347,11 @@ fn open_at(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+// `impl Db` = the methods of `Db` (like a Python class body). `&self` is
+// `self`; the struct is shared between threads, so mutation goes through its
+// locks rather than `&mut self`.
 impl Db {
+    /// Opens the live DB at app start (lib.rs `run`).
     pub fn open(path: PathBuf) -> Result<Self> {
         let conn = open_at(&path)?;
         Ok(Db { conn: Mutex::new(Some(conn)), path: std::sync::RwLock::new(path) })
@@ -292,6 +364,8 @@ impl Db {
 
     /// Continues on another live DB file (another profile's). The new file is
     /// opened before the current one is let go, so a failure changes nothing.
+    /// Assigning into `*guard` drops (closes) the old connection.
+    /// Used by: profiles.rs (`switch`).
     pub fn switch_to(&self, path: PathBuf) -> Result<()> {
         let conn = open_at(&path)?;
         let mut guard = self.conn.lock().map_err(|_| Error::msg("db lock poisoned"))?;
@@ -300,6 +374,11 @@ impl Db {
         Ok(())
     }
 
+    /// Runs `f` with the connection while holding the lock, and returns what
+    /// `f` returns. For reads (or writes that manage their own transaction);
+    /// it does not stamp `last_modified` - use `write` for edits.
+    /// `<T>` makes it generic: `f` may return any type.
+    /// Used by: nearly every command and module that reads data.
     pub fn with<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut guard = self.conn.lock().map_err(|_| Error::msg("db lock poisoned"))?;
         let conn = guard.as_mut().ok_or_else(|| Error::msg("DB가 닫혀 있습니다"))?;
@@ -307,6 +386,9 @@ impl Db {
     }
 
     /// Runs `f` in a transaction and stamps the auto-save time on success.
+    /// If `f` returns an error, `?` leaves before `commit`, and the dropped
+    /// transaction rolls back: nothing of it is saved.
+    /// Used by: every command and module that edits data.
     pub fn write<T>(&self, f: impl FnOnce(&rusqlite::Transaction) -> Result<T>) -> Result<T> {
         self.with(|conn| {
             let tx = conn.transaction()?;
@@ -317,15 +399,20 @@ impl Db {
         })
     }
 
+    /// A value from the live DB's `meta` table (None if the key is absent).
     pub fn meta_get(&self, key: &str) -> Result<Option<String>> {
         self.with(|c| Ok(c.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0)).optional()?))
     }
 
+    /// The live DB's auto-save stamp (0 if missing). Sync compares it with
+    /// `device.synced_local_modified` to see whether this device has edits.
     pub fn last_modified(&self) -> Result<i64> {
         Ok(self.meta_get("last_modified")?.and_then(|v| parse_stamp(&v)).unwrap_or(0))
     }
 
     /// Consistent copy of the live DB (works while WAL has uncheckpointed pages).
+    /// `VACUUM INTO` writes a fresh, compact single file; `dest` must not exist.
+    /// Used by: sync.rs (manual save, upload, merge input).
     pub fn snapshot_to(&self, dest: &Path) -> Result<()> {
         if dest.exists() {
             std::fs::remove_file(dest)?;
@@ -340,6 +427,7 @@ impl Db {
     /// Replaces the live DB's content with `src` (already validated), atomically
     /// and under SQLite's locks; the previous content is kept as
     /// `live.db.before-load`.
+    /// Used by: sync.rs (manual load, "드라이브 백업 불러오기").
     pub fn replace_with(&self, src: &Path) -> Result<()> {
         self.replace_inner(src, None).map(|_| ())
     }
@@ -348,10 +436,20 @@ impl Db {
     /// The check and the swap happen under the same lock, so an edit made after
     /// a sync decided "nothing changed here" can never be overwritten.
     /// Returns false (and changes nothing) when the DB was edited meanwhile.
+    /// Used by: sync.rs (automatic download and merge results).
     pub fn replace_if_unchanged(&self, src: &Path, expected_lm: i64) -> Result<bool> {
         self.replace_inner(src, Some(expected_lm))
     }
 
+    /// The work of `replace_with` (`expected_lm` None: always) and
+    /// `replace_if_unchanged` (Some: only at that stamp). The content is copied
+    /// table by table into the open live file instead of renaming files, so
+    /// every open connection (also another process) stays valid and sees the
+    /// change atomically. Steps are numbered in the comments below.
+    ///
+    /// Rust note: `(|| -> Result<..> { ... })()` defines a closure and calls it
+    /// at once, so `?` inside only leaves that block; the code after it can
+    /// then clean up (DETACH, delete temp files) whatever the outcome.
     fn replace_inner(&self, src: &Path, expected_lm: Option<i64>) -> Result<bool> {
         // 1. Prepare the incoming file beside the live one: opened, migrated to
         //    this version and repaired there, so its tables match ours exactly.
@@ -411,6 +509,8 @@ impl Db {
             if has_pending(conn)? {
                 return Err(pending_error());
             }
+            // Up to three tries: a try whose copy went stale (another
+            // connection committed between a and b) starts over with a new id.
             for _attempt in 0..3 {
                 let id = format!("{:016x}", rand::random::<u64>());
                 let fresh = PathBuf::from(format!("{}.new-{id}", backup.display()));
@@ -470,6 +570,9 @@ impl Db {
                             let rows = st.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
                             rows
                         };
+                        // Each table: empty it, then copy in the columns both
+                        // files have (the staged file was migrated to this
+                        // version above, so normally that is all of them).
                         for t in &tables {
                             let cols = |db: &str| -> Result<Vec<String>> {
                                 let mut st = tx.prepare(&format!("SELECT name FROM pragma_table_info('{t}', '{db}')"))?;
@@ -555,6 +658,8 @@ fn settle_before_load(conn: &Connection, backup: &Path, id: &str) {
 /// Builds a full copy of database `from` in the (empty) attached database
 /// `to` - same tables, indexes and rows, same schema version - inside the
 /// caller's transaction. Used where VACUUM INTO can't be (it can't run in one).
+/// It replays each object's stored `CREATE` statement with `to.` put before
+/// the name (via the regex), then copies the rows.
 fn copy_schema_and_rows(conn: &Connection, from: &str, to: &str) -> Result<()> {
     let objects: Vec<(String, String, String)> = {
         let mut st = conn.prepare(&format!(
@@ -585,6 +690,7 @@ fn copy_schema_and_rows(conn: &Connection, from: &str, to: &str) -> Result<()> {
 /// The limit (year 9999) is out of reach from any real clock; only a
 /// hand-made file can bring a stamp there. Then saving fails loudly rather
 /// than letting edits go unnoticed by sync.
+/// Used by: `Db::write`, `open_live`, merge.rs.
 pub fn touch(conn: &Connection) -> Result<()> {
     let next = next_stamp(read_stamp(conn)?, now_ms())
         .ok_or_else(|| Error::msg("이 DB의 저장 시각이 한계(9999년)에 도달해 더 저장할 수 없습니다. 정상적인 백업을 불러와 주세요."))?;
@@ -598,6 +704,8 @@ pub fn touch(conn: &Connection) -> Result<()> {
 
 // ---------- JSON <-> SQL conversion ----------
 
+/// A JSON value from the frontend as an SQLite value: booleans become 0/1,
+/// whole numbers INTEGER, other numbers REAL, arrays/objects their JSON text.
 pub fn to_sql(v: &Value) -> SqlValue {
     match v {
         Value::Null => SqlValue::Null,
@@ -611,6 +719,7 @@ pub fn to_sql(v: &Value) -> SqlValue {
     }
 }
 
+/// An SQLite value as JSON. BLOBs (not used by the schema) become null.
 pub fn from_sql(v: ValueRef) -> Value {
     match v {
         ValueRef::Null => Value::Null,
@@ -622,6 +731,9 @@ pub fn from_sql(v: ValueRef) -> Value {
 }
 
 /// Runs a query and returns every row as a JSON object keyed by column name.
+/// `params` fill the `?` placeholders in order. `prepare_cached` reuses the
+/// compiled statement when the same SQL text runs again.
+/// Used by: this module, queries.rs, attachments.rs, calendar.rs, lib.rs.
 pub fn query_json(conn: &Connection, sql: &str, params: &[SqlValue]) -> Result<Vec<Value>> {
     let mut stmt = conn.prepare_cached(sql)?;
     let names: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
@@ -639,6 +751,10 @@ pub fn query_json(conn: &Connection, sql: &str, params: &[SqlValue]) -> Result<V
 
 // ---------- Generic CRUD ----------
 
+/// One condition of a list query, as the frontend sends it:
+/// `{ col, op, value }`. `op` is one of `= != < <= > >= like null notnull in`
+/// (`in` takes an array). `#[derive(Deserialize)]` lets serde build it from
+/// the command's JSON argument; `Default` gives empty values for missing ones.
 #[derive(Deserialize, Default)]
 pub struct Filter {
     pub col: String,
@@ -647,6 +763,9 @@ pub struct Filter {
     pub value: Value,
 }
 
+/// The `query` argument of `db_list` / `db_stats`: filters (all must match),
+/// a free-text search over the table's `search` columns, the order, and paging
+/// (limit defaults to 500, at most 5000).
 #[derive(Deserialize, Default)]
 pub struct ListQuery {
     #[serde(default)]
@@ -660,10 +779,13 @@ pub struct ListQuery {
     pub offset: Option<i64>,
 }
 
+/// The whitelisted table `name`, or an "unknown table" error.
 fn table_def(name: &str) -> Result<&'static TableDef> {
     schema::table(name).ok_or_else(|| Error::msg(format!("unknown table {name}")))
 }
 
+/// Accepts a column that may appear in a filter or order: a writable column,
+/// or `id`, `updated_at` and (where the table has it) `created_at`.
 fn check_col(t: &TableDef, col: &str) -> Result<()> {
     if col == "id" || col == "updated_at" || (col == "created_at" && t.has_created) || t.cols.contains(&col) {
         Ok(())
@@ -673,6 +795,9 @@ fn check_col(t: &TableDef, col: &str) -> Result<()> {
 }
 
 /// The WHERE part of a list query (filters and search), shared by [`list`] and [`stats`].
+/// Returns the SQL text (empty, or starting with " WHERE") and the values for
+/// its `?` placeholders, in order. An `in` with an empty list matches nothing
+/// (`0` is false in SQL).
 fn where_sql(t: &TableDef, q: &ListQuery) -> Result<(String, Vec<SqlValue>)> {
     let mut params: Vec<SqlValue> = Vec::new();
     let mut wheres: Vec<String> = Vec::new();
@@ -716,6 +841,8 @@ fn where_sql(t: &TableDef, q: &ListQuery) -> Result<(String, Vec<SqlValue>)> {
     Ok((if wheres.is_empty() { String::new() } else { format!(" WHERE {}", wheres.join(" AND ")) }, params))
 }
 
+/// Rows of `table` matching `q`, as JSON objects (all columns).
+/// Used by: the `db_list` command (lib.rs).
 pub fn list(conn: &Connection, table: &str, q: &ListQuery) -> Result<Vec<Value>> {
     let t = table_def(table)?;
     let (wh, params) = where_sql(t, q)?;
@@ -736,6 +863,8 @@ pub fn list(conn: &Connection, table: &str, q: &ListQuery) -> Result<Vec<Value>>
 
 /// Count, sum of `sum` and the range of `span` over every row the query
 /// matches: a list is capped (5000 rows), its totals must not be.
+/// Returns `{count, sum, first, last}` (`first`/`last` = the earliest and
+/// latest 'YYYY-MM-DD' of `span`). Used by: the `db_stats` command (lib.rs).
 pub fn stats(conn: &Connection, table: &str, q: &ListQuery, sum: &str, span: &str) -> Result<Value> {
     let t = table_def(table)?;
     let s = col_sql(t, sum)?;
@@ -745,12 +874,20 @@ pub fn stats(conn: &Connection, table: &str, q: &ListQuery, sum: &str, span: &st
     Ok(query_json(conn, &sql, &params)?.into_iter().next().unwrap_or(Value::Null))
 }
 
+/// One row by id, or `None` if there is none.
+/// Used by: lib.rs (`db_get` and meeting/attachment/event commands), `upsert`.
 pub fn get(conn: &Connection, table: &str, id: i64) -> Result<Option<Value>> {
     let t = table_def(table)?;
     Ok(query_json(conn, &format!("SELECT * FROM {} WHERE id=?", t.name), &[SqlValue::Integer(id)])?.into_iter().next())
 }
 
 /// Insert when `row.id` is absent, otherwise update only the provided columns.
+/// Every key of `row` must be a writable column (else an error, nothing
+/// written); `id` / `created_at` / `updated_at` in it are ignored and set
+/// here. A new row gets a [`new_id`]. Returns the row as stored afterwards, or
+/// null when the row to update no longer exists. Also applies the per-table
+/// rules (work tree, expense days). Runs in the caller's transaction (`Db::write`).
+/// Used by: lib.rs (`db_upsert`, `db_bulk`, meetings), notif.rs, attachments.rs.
 pub fn upsert(conn: &Connection, table: &str, row: &Map<String, Value>) -> Result<Value> {
     let t = table_def(table)?;
     let now = now_ms();
@@ -827,6 +964,10 @@ fn normalize_work_tree(conn: &Connection, id: i64) -> Result<()> {
     Ok(())
 }
 
+/// Deletes one row and what hangs off it (see the cascade below). Deleting a
+/// row that does not exist is not an error.
+/// Used by: lib.rs (`db_delete`, `db_bulk`, `event_delete`, `meeting_delete`,
+/// `att_delete`).
 pub fn delete(conn: &Connection, table: &str, id: i64) -> Result<()> {
     let t = table_def(table)?;
     // Cascade by hand for parent/child pairs (keeps the schema FK-free so

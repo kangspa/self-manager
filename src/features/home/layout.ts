@@ -1,10 +1,21 @@
 import { isAndroid } from "../../lib/platform";
 
+/**
+ * The home screen's arrangement as plain data, with no screen code: the grid
+ * size, the widgets on it, and the geometry rules (fits / findFree / minGrid).
+ * readLayout() is the gate for stored values: whatever comes back from the
+ * synced preference (possibly from an older app or damaged) becomes a valid
+ * Layout here, so the rest of the home code never checks again.
+ *
+ * Used by: features/home/Home.tsx, HomeDialogs.tsx, WidgetFrame.tsx.
+ */
+
 /** One widget on the home grid: its cell (x, y from 0), size in cells and settings. */
 export type Widget = { id: string; type: string; x: number; y: number; w: number; h: number; cfg: Record<string, unknown> };
 /** The home screen: `cols` × `rows` invisible cells and the widgets placed on them. */
 export type Layout = { cols: number; rows: number; widgets: Widget[] };
 
+/** The most columns (and rows) a home grid can have. */
 export const MAX_CELLS = 12;
 
 /**
@@ -15,13 +26,20 @@ export const MAX_CELLS = 12;
 export const HOME_KEY = isAndroid ? "home.android" : "home.desktop";
 
 let seq = 0;
+/** A new id, unique across devices: time + counter + random, in base 36. */
 export const newWidgetId = () => `${Date.now().toString(36)}${(seq++).toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
+// An integer clamped to lo..hi, or the default `d` when it is not an integer.
 const int = (v: unknown, lo: number, hi: number, d: number) => (typeof v === "number" && Number.isInteger(v) ? Math.min(hi, Math.max(lo, v)) : d);
 
+// Two rectangles share at least one cell (right/bottom edges are exclusive).
 const overlap = (a: Widget, b: Widget) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
 
-/** Inside the grid and on no other widget. */
+/**
+ * Inside the grid and on no other widget. `c` itself may be in `widgets`
+ * (same id): it is not compared with itself, so a moved widget can be checked
+ * against the list that still holds its old position.
+ */
 export function fits(c: Widget, widgets: Widget[], cols: number, rows: number) {
   if (c.x < 0 || c.y < 0 || c.w < 1 || c.h < 1 || c.x + c.w > cols || c.y + c.h > rows) return false;
   return widgets.every((o) => o.id === c.id || !overlap(c, o));
@@ -42,6 +60,7 @@ export function minGrid(l: Layout) {
   };
 }
 
+// Shorthand for the default layout; ids are fixed so every device agrees on them.
 const W = (type: string, x: number, y: number, w: number, h: number, cfg: Record<string, unknown> = {}): Widget => ({ id: `default-${type}`, type, x, y, w, h, cfg });
 
 /** What a device shows before anything is arranged (the old fixed home, as widgets). */

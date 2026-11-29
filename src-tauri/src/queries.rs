@@ -1,5 +1,17 @@
 //! Read-heavy aggregate queries that would be wasteful to assemble on the
 //! frontend from generic lists.
+//!
+//! Three read-only reports, each one Tauri command in lib.rs:
+//! - [`expense_dashboard`] (`expense_dashboard` command): totals of the 지출
+//!   dashboard, grouped by month, day, item, location and status.
+//! - [`subscription_schedule`] (`subscription_schedule` command): the charge
+//!   days of 정기 결제 in a date range, computed from each subscription's cycle.
+//! - [`daily_view`] (`daily_view` command): per day, which 일일 관리 items the
+//!   rules plan and which logs were recorded.
+//!
+//! Each takes a borrowed SQLite connection (`&Connection`, handed in by
+//! `Db::with`) and returns JSON (`serde_json::Value`) the frontend reads as-is.
+//! Dates travel as 'YYYY-MM-DD' strings.
 
 use chrono::{Datelike, Duration, NaiveDate};
 use rusqlite::types::Value as SqlValue;
@@ -9,16 +21,27 @@ use serde_json::{json, Value};
 use crate::db::query_json;
 use crate::error::Result;
 
+/// The 'YYYY-MM-DD' at the start of `s` (any time after it is ignored).
+/// `None` (Python's None) when it is missing or not a date: `s.get(0..10)?`
+/// returns `None` early if the string is shorter than 10 bytes.
 fn parse_date(s: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(s.get(0..10)?, "%Y-%m-%d").ok()
 }
 
+/// 28..=31: the first day of the next month minus one day.
 fn last_day_of_month(y: i32, m: u32) -> u32 {
     let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
     (NaiveDate::from_ymd_opt(ny, nm, 1).unwrap() - Duration::days(1)).day()
 }
 
 /// Charge dates of one subscription between `from` and `to` inclusive.
+///
+/// - `cycle`: "weekly" (`day` = weekday, 0 = Sunday), "yearly" (`month` +
+///   `day`), anything else is monthly (`day` of the month).
+/// - A day past the month's end falls on its last day (31 -> Feb 28).
+/// - `start` / `end` (the subscription's own period, optional) narrow the range.
+///
+/// Pure function (no DB), so it is unit-tested below.
 pub fn subscription_dates(cycle: &str, day: Option<i64>, month: Option<i64>, start: Option<NaiveDate>, end: Option<NaiveDate>, from: NaiveDate, to: NaiveDate) -> Vec<NaiveDate> {
     let mut out = Vec::new();
     let lo = start.map_or(from, |s| s.max(from));
@@ -51,6 +74,7 @@ pub fn subscription_dates(cycle: &str, day: Option<i64>, month: Option<i64>, sta
             }
         }
         _ => {
+            // Monthly: one candidate per month from `lo`'s month until past `hi`.
             let (mut y, mut m) = (lo.year(), lo.month());
             loop {
                 let dd = (day.unwrap_or(1).max(1) as u32).min(last_day_of_month(y, m));
@@ -74,6 +98,10 @@ pub fn subscription_dates(cycle: &str, day: Option<i64>, month: Option<i64>, sta
 }
 
 /// Upcoming/past charges of active subscriptions within a date range.
+/// One JSON object per charge (date, subscription id, name, amount, ...),
+/// sorted by date. An unparsable `from`/`to` gives an empty list, not an error.
+/// Used by: the `subscription_schedule` command and [`expense_dashboard`]
+/// (next 30 days).
 pub fn subscription_schedule(conn: &Connection, from: &str, to: &str) -> Result<Vec<Value>> {
     let (Some(f), Some(t)) = (parse_date(from), parse_date(to)) else { return Ok(vec![]) };
     let subs = query_json(conn, "SELECT * FROM subscriptions WHERE active=1", &[])?;
@@ -100,7 +128,8 @@ pub fn subscription_schedule(conn: &Connection, from: &str, to: &str) -> Result<
     Ok(out)
 }
 
-/// Monthly-equivalent cost of all active subscriptions.
+/// Monthly-equivalent cost of all active subscriptions
+/// (yearly / 12, weekly * 52 / 12).
 fn subscription_monthly_total(conn: &Connection) -> Result<f64> {
     let rows = query_json(conn, "SELECT amount, cycle FROM subscriptions WHERE active=1", &[])?;
     Ok(rows
@@ -118,15 +147,24 @@ fn subscription_monthly_total(conn: &Connection) -> Result<f64> {
 
 /// Totals for `from..=to`, counted by the purchase day or, with `by_paid`, by
 /// the day the money leaves.
+///
+/// Returns one JSON object: `total`, `count`, `by_month`, `by_day`, `by_item`,
+/// `by_location`, `by_status` (each a list of `{key|id, total, count}`), `top`
+/// (5 largest), `subscription_monthly` and `upcoming` (charges in the next 30
+/// days). Only fixed column names are formatted into the SQL; the dates go in
+/// as `?1`/`?2` parameters.
 pub fn expense_dashboard(conn: &Connection, from: &str, to: &str, by_paid: bool) -> Result<Value> {
     // `to` is inclusive; compare with the next-day bound (older rows may still carry a time).
     let to_excl = parse_date(to).map(|d| (d + Duration::days(1)).format("%Y-%m-%d").to_string()).unwrap_or_else(|| to.to_string());
     let p = [SqlValue::Text(from.to_string()), SqlValue::Text(to_excl)];
     let day = if by_paid { "COALESCE(paid_at, purchased_at)" } else { "purchased_at" };
+    // An empty withdrawal day means "the purchase day" (see schema.rs migration 5).
     let range = format!("{day} >= ?1 AND {day} < ?2");
     let totals = query_json(conn, &format!("SELECT COUNT(*) AS count, COALESCE(SUM(amount),0) AS total FROM expenses WHERE {range}"), &p)?;
     let by_month = query_json(conn, &format!("SELECT substr({day},1,7) AS key, SUM(amount) AS total, COUNT(*) AS count FROM expenses WHERE {range} GROUP BY key ORDER BY key"), &p)?;
     let by_day = query_json(conn, &format!("SELECT substr({day},1,10) AS key, SUM(amount) AS total, COUNT(*) AS count FROM expenses WHERE {range} GROUP BY key ORDER BY key"), &p)?;
+    // A closure (a small local function, like a Python lambda): totals grouped
+    // by an option column, with that option's label and colour joined in.
     let group = |col: &str| {
         query_json(
             conn,
@@ -152,6 +190,12 @@ pub fn expense_dashboard(conn: &Connection, from: &str, to: &str, by_paid: bool)
 }
 
 /// For each date in range: presets that are *planned* by rules and logs the user added.
+///
+/// Returns `{ "YYYY-MM-DD": { "planned": [preset_id, ...], "logs": [row, ...] } }`.
+/// A rule (`daily_rules`) plans its preset on a day by `rule_type`: "daily",
+/// "weekday" (comma list, 0 = Sunday), "monthday" (comma list of days) or
+/// "date" (comma list of 'YYYY-MM-DD'). Archived presets plan nothing. The
+/// range is capped at about 400 days.
 pub fn daily_view(conn: &Connection, from: &str, to: &str) -> Result<Value> {
     let (Some(f), Some(t)) = (parse_date(from), parse_date(to)) else { return Ok(json!({})) };
     let rules = query_json(conn, "SELECT r.preset_id, r.rule_type, r.value FROM daily_rules r JOIN daily_presets p ON p.id=r.preset_id WHERE p.archived=0", &[])?;

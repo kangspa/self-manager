@@ -1,6 +1,12 @@
 import { isAndroid } from "../lib/platform";
 import { useState } from "react";
 
+/*
+ * Emoji choice for daily-management items (일일 관리), and the small icon
+ * that shows the chosen emoji/colour wherever such an item appears.
+ */
+
+// [tab name, space-separated emoji] per tab of the picker.
 const GROUPS: [string, string][] = [
   ["생활", "☀️ 🌙 🛏️ 🚿 🪥 🧴 💊 💉 🩺 🧘 🛁 🧺 🧹 🍽️ 🍳 🥗 🥛 💧 ☕ 🍵 🍎 🥦 🍚 🚭 🍺"],
   ["운동", "🏃 🚶 🚴 🏊 🏋️ 🤸 🧗 ⚽ 🏀 🎾 🏸 ⛳ 🥊 🧘‍♀️ 🦵 💪 🫀 🏔️ 🚵 🛹"],
@@ -10,7 +16,11 @@ const GROUPS: [string, string][] = [
   ["돈·집", "💰 💳 🪙 🧮 🏦 🛒 🏠 🔑 🧰 🪛 🚗 🚌 🚇 📦 🎁 📮 ☎️ 📱 🔋 🌐"],
 ];
 
-/** Grid of common emoji, plus a box to paste any other one. */
+/**
+ * Grid of common emoji, plus a box to paste any other one.
+ * `onChange(e)` gets the picked emoji, or null for "이모지 없음" (none).
+ * Used by: features/settings/TemplateSections (daily item editor).
+ */
 export function EmojiPicker({ value, onChange }: { value: string | null; onChange: (e: string | null) => void }) {
   const [group, setGroup] = useState(0);
   const [typed, setTyped] = useState("");
@@ -48,6 +58,7 @@ export function EmojiPicker({ value, onChange }: { value: string | null; onChang
 /**
  * How a daily item is marked everywhere: its emoji (on a circle of its
  * colour when it has one), or just a coloured dot when there is no emoji.
+ * Used by: features/daily (Daily, DayModal), home widget daily, features/settings/TemplateSections.
  */
 export function PresetIcon({ emoji, color, size = 22 }: { emoji?: string | null; color?: string | null; size?: number }) {
   if (!emoji) return <span className="dot" style={{ ["--c" as any]: color || "var(--accent)", width: Math.round(size * 0.4), height: Math.round(size * 0.4) }} />;

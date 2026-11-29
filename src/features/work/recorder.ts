@@ -1,6 +1,15 @@
 import { api } from "../../lib/api";
 
+// Microphone capture for AI notes (meeting recordings). Flow:
+//   getUserMedia (mic) -> AudioContext at 16 kHz -> AudioWorklet "sm-tap"
+//   -> Float32 frames to `push` -> about 1 s buffered -> `flush` converts to
+//   16-bit PCM -> api.recAppend sends it to Rust, which writes the audio file.
+// Rust commands: recStart (open, returns a token), recAppend, recStop.
+// Used by: recordings.ts (which keeps recorders alive across pages).
+
 // AudioWorklet that forwards mono Float32 frames to the main thread.
+// (An AudioWorklet is a small script the browser runs on its audio thread;
+// it is loaded from this string through a temporary blob: URL in `start`.)
 const WORKLET = `
 class Tap extends AudioWorkletProcessor {
   process(inputs) {
@@ -24,15 +33,21 @@ export class MeetingRecorder {
   private buf: Float32Array[] = [];
   private bufLen = 0;
   private wake?: { release: () => Promise<void> };
+  // The chain of chunk uploads; each new chunk waits for the previous one.
   private sending = Promise.resolve();
+  /** Seconds of audio recorded so far (pauses excluded). */
   seconds = 0;
+  /** Smoothed input loudness 0..1 (kept for a level meter; no screen reads it at present). */
   level = 0;
   paused = false;
 
   // Handed out when the recording opens; every chunk carries it (see stt::Recorder).
   private token = "";
+  // `private meetingId` in the parameter list also declares and sets the field.
+  // `onTick` is called after each chunk and on pause, so screens can update.
   constructor(private meetingId: number, private onTick: () => void) {}
 
+  /** Ask for the mic, open the recording in Rust, and start capturing. Throws (after cleaning up) on failure. */
   async start() {
     this.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
     // Open the recording (and get its token) before any audio is taken: a
@@ -68,6 +83,7 @@ export class MeetingRecorder {
     }
   }
 
+  /** One frame from the worklet: buffer it, update `level`, send once a second has built up. */
   private push(frame: Float32Array) {
     if (this.paused || !this.ctx) return;
     this.buf.push(frame);
@@ -78,6 +94,7 @@ export class MeetingRecorder {
     if (this.bufLen >= this.ctx.sampleRate) this.flush();
   }
 
+  /** Convert the buffered frames to 16-bit little-endian PCM (clamped to -1..1) and queue the upload. */
   private flush() {
     if (!this.bufLen) return;
     const pcm = new Int16Array(this.bufLen);
@@ -94,12 +111,14 @@ export class MeetingRecorder {
     this.onTick();
   }
 
+  /** Pause sends what is buffered; frames arriving while paused are dropped in `push`. */
   pause(p: boolean) {
     this.paused = p;
     if (p) this.flush();
     this.onTick();
   }
 
+  /** Send the rest, release the mic and audio context, wait for every upload, then close the recording in Rust. */
   async stop() {
     this.flush();
     this.node?.disconnect();

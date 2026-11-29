@@ -1,3 +1,27 @@
+//! The Tauri app: shared state, every command the frontend can call, and the
+//! app lifecycle (start, window close, Android pause/resume).
+//!
+//! How a call flows: the frontend calls `invoke("db_list", {...})`; Tauri
+//! deserializes the JSON arguments into the Rust parameters of the matching
+//! `#[tauri::command]` function below, runs it, and sends its `Result` back
+//! (`Ok` -> resolved value as JSON, `Err` -> rejected with the error message).
+//! All commands must be listed in `generate_handler!` at the end of `run`.
+//!
+//! Most commands are thin: take the profile guard ([`hold`]), then hand off to
+//! a module (db, queries, sync, chat, attachments, ...). Shared state lives in
+//! [`AppState`], which Tauri keeps for the app's lifetime; a command gets it
+//! as `State<'_, AppState>` or via `app.state::<AppState>()`.
+//!
+//! Rust notes for this file:
+//! - `async fn` commands run on Tauri's async runtime; heavy CPU work (audio,
+//!   AI) is moved to a worker thread with `spawn_blocking` so it does not
+//!   block other commands.
+//! - `'a` / `'_` are lifetimes: they tell the compiler a returned guard or
+//!   reference may not outlive the value it borrows from.
+//! - `Arc<AtomicBool>` is a thread-safe shared flag (used to cancel AI jobs).
+//! - `#[cfg(desktop)]` / `#[cfg(mobile)]` compile a line only for that platform.
+//
+// The backend's modules (one file each, see the README module table).
 mod attachments;
 mod calendar;
 mod chat;
@@ -27,27 +51,43 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::error::{Error, Result};
 
+/// Everything the commands share, created once in `run` (`app.manage`). The
+/// fields that change are behind locks or atomics, so many commands can use
+/// it at the same time from different threads.
 pub struct AppState {
+    /// The active profile's live database.
     pub db: db::Db,
+    /// The active profile's device.json (Google session, sync points, AI settings).
     pub device: device::Device,
+    /// One HTTP client for all network calls (Google, model downloads, web search).
     pub http: reqwest::Client,
     /// App data folder: shared files (AI models, profiles.json); also the
     /// default profile's folder.
     pub data_dir: PathBuf,
+    /// Temp files (sync downloads/uploads, merge copies, opened attachments).
     pub cache_dir: PathBuf,
     /// Profiles and the active one's folder (see profiles.rs).
     pub profiles: Mutex<profiles::Registry>,
     pub profile_root: std::sync::RwLock<PathBuf>,
     /// Read-held by work bound to the active profile; a switch takes it.
+    /// (A read-write lock guarding no data, `()`: many readers at once, or
+    /// one writer alone. Only the locking itself matters.)
     pub profile_lock: tokio::sync::RwLock<()>,
+    /// The meeting recording in progress, if any.
     pub recorder: stt::Recorder,
+    /// AI model downloads in progress.
     pub downloads: models::Downloads,
+    /// Attachment uploads from the screen in progress (att_begin .. att_finish).
     pub uploads: attachments::Uploads,
+    /// Attachment file sync with Drive in progress.
     pub file_sync: attachments::FileSync,
     /// One Drive sync at a time (resume, close, buttons can overlap; they share temp files).
     pub sync_lock: tokio::sync::Mutex<()>,
     /// Cancel flags of running transcribe/summarize jobs, by meeting id.
+    /// Also holds recording saves, imports and deletes of a meeting (see
+    /// `job_start_inner`): an entry means "someone is working on this meeting".
     ai_jobs: Mutex<HashMap<i64, Arc<AtomicBool>>>,
+    /// The window was closed and the app is backing up before it exits.
     closing: AtomicBool,
 }
 
@@ -57,6 +97,7 @@ impl AppState {
         self.profile_root.read().map(|p| p.clone()).unwrap_or_else(|_| self.data_dir.clone())
     }
 
+    /// The "수동 저장" copy of the active profile.
     pub fn manual_path(&self) -> PathBuf {
         self.profile_dir().join("manual.db")
     }
@@ -71,6 +112,11 @@ impl AppState {
 /// own background work passes None. Checked under the lock: a call from a screen whose profile
 /// was switched away - sent just before the switch, run just after - is
 /// refused instead of writing into the other account.
+///
+/// Usage: `let _profile = hold(&state, Some(&profile_token))?;` at the top of
+/// a command. The returned guard keeps the read lock until `_profile` goes out
+/// of scope (end of the command). `'a` says the guard borrows from `state`.
+/// Used by: almost every command here, sync.rs, attachments.rs, calendar.rs, google.rs.
 pub fn hold<'a>(state: &'a AppState, screen: Option<&str>) -> Result<tokio::sync::RwLockReadGuard<'a, ()>> {
     let guard = state.profile_lock.try_read().map_err(|_| Error::msg(profiles::BUSY))?;
     if let Some(s) = screen {
@@ -87,6 +133,8 @@ pub fn hold<'a>(state: &'a AppState, screen: Option<&str>) -> Result<tokio::sync
 /// until it is done (they register under the same jobs lock). The new content
 /// may lack the meeting or record they would save into, leaving an attachment
 /// that belongs to nothing.
+/// (The jobs lock is held while `f` runs: `jobs` lives until the function ends.)
+/// Used by: sync.rs (every DB swap).
 pub fn without_record_work<T>(app: &AppHandle, f: impl FnOnce() -> Result<T>) -> Result<T> {
     let state = app.state::<AppState>();
     let jobs = state.ai_jobs.lock().map_err(|_| Error::msg("jobs lock poisoned"))?;
@@ -97,11 +145,13 @@ pub fn without_record_work<T>(app: &AppHandle, f: impl FnOnce() -> Result<T>) ->
 }
 
 /// A transcription or summary still running (it writes into the active profile).
+/// A poisoned lock counts as running (the safe answer). Used by: profiles.rs.
 pub fn ai_jobs_running(app: &AppHandle) -> bool {
     app.state::<AppState>().ai_jobs.lock().map(|j| !j.is_empty()).unwrap_or(true)
 }
 
 // ---------------- Profiles ----------------
+// These take no `profile_token`: they are about choosing the profile itself.
 
 #[tauri::command]
 async fn profile_list(app: AppHandle) -> Result<Value> {
@@ -122,6 +172,8 @@ fn before_switch(app: &AppHandle) {
     }
 }
 
+/// Switches to profile `id`: take in notifications, back up unsynced edits of
+/// the profile being left, swap (profiles.rs `switch`), then tidy and sync.
 #[tauri::command]
 async fn profile_switch(app: AppHandle, id: String) -> Result<()> {
     before_switch(&app);
@@ -133,6 +185,7 @@ async fn profile_switch(app: AppHandle, id: String) -> Result<()> {
     Ok(())
 }
 
+/// Creates a new profile and switches to it (same steps as `profile_switch`).
 #[tauri::command]
 async fn profile_add(app: AppHandle) -> Result<String> {
     before_switch(&app);
@@ -148,7 +201,10 @@ async fn profile_remove(app: AppHandle, id: String) -> Result<()> {
 }
 
 // ---------------- Generic data commands ----------------
+// The UI reads and writes every table through these (see db.rs for the
+// rules). `profile_token` is the profile id the calling screen shows.
 
+/// Rows of a table matching `query` (filters, search, order, paging).
 #[tauri::command]
 async fn db_list(state: State<'_, AppState>, table: String, query: Option<db::ListQuery>, profile_token: String) -> Result<Vec<Value>> {
     let _profile = hold(&state, Some(&profile_token))?;
@@ -164,24 +220,28 @@ async fn db_stats(state: State<'_, AppState>, table: String, query: Option<db::L
     state.db.with(|c| db::stats(c, &table, &q, &sum, &span))
 }
 
+/// One row by id (null if none).
 #[tauri::command]
 async fn db_get(state: State<'_, AppState>, table: String, id: i64, profile_token: String) -> Result<Option<Value>> {
     let _profile = hold(&state, Some(&profile_token))?;
     state.db.with(|c| db::get(c, &table, id))
 }
 
+/// Insert (no `id` in `row`) or update; returns the stored row.
 #[tauri::command]
 async fn db_upsert(state: State<'_, AppState>, table: String, row: Map<String, Value>, profile_token: String) -> Result<Value> {
     let _profile = hold(&state, Some(&profile_token))?;
     state.db.write(|tx| db::upsert(tx, &table, &row))
 }
 
+/// Deletes a row with its dependent rows and attachments.
 #[tauri::command]
 async fn db_delete(state: State<'_, AppState>, table: String, id: i64, profile_token: String) -> Result<()> {
     let _profile = hold(&state, Some(&profile_token))?;
     state.db.write(|tx| db::delete(tx, &table, id))
 }
 
+/// One step of `db_bulk`: `{table, delete: id}` deletes, `{table, row}` upserts.
 #[derive(Deserialize)]
 struct BulkOp {
     table: String,
@@ -192,6 +252,8 @@ struct BulkOp {
 }
 
 /// Several writes in one transaction (reordering, template saves, ...).
+/// All or nothing: one failing step rolls back the others. Returns one result
+/// per step (null for a delete).
 #[tauri::command]
 async fn db_bulk(state: State<'_, AppState>, ops: Vec<BulkOp>, profile_token: String) -> Result<Vec<Value>> {
     let _profile = hold(&state, Some(&profile_token))?;
@@ -216,6 +278,7 @@ async fn work_move(state: State<'_, AppState>, id: i64, project_id: Option<i64>,
     state.db.write(|tx| db::move_work_item(tx, id, project_id))
 }
 
+// Read-only reports (this and the next two), see queries.rs.
 #[tauri::command]
 async fn expense_dashboard(state: State<'_, AppState>, from: String, to: String, by_paid: Option<bool>, profile_token: String) -> Result<Value> {
     let _profile = hold(&state, Some(&profile_token))?;
@@ -235,12 +298,15 @@ async fn daily_view(state: State<'_, AppState>, from: String, to: String, profil
 }
 
 // ---------------- Notifications → ledger ----------------
+// Android payment notifications become expense suggestions (see notif.rs).
 
+/// How a parsing rule reads a sample notification (rule editor preview).
 #[tauri::command]
 fn notif_preview(rule: Value, title: String, text: String) -> Option<notif::Parsed> {
     notif::preview(&rule, &title, &text)
 }
 
+/// Stores captured notifications in the inbox; returns how many were added.
 #[tauri::command]
 async fn notif_ingest(state: State<'_, AppState>, items: Vec<notif::RawNotification>, profile_token: String) -> Result<usize> {
     let _profile = hold(&state, Some(&profile_token))?;
@@ -261,12 +327,15 @@ async fn notif_register(state: State<'_, AppState>, inbox_id: i64, expense: Map<
     state.db.write(|tx| notif::register(tx, inbox_id, &expense))
 }
 
+/// Android package names of the enabled notification sources.
 fn watched_packages(app: &AppHandle) -> Result<Vec<String>> {
     let rows = app.state::<AppState>().db.with(|c| db::query_json(c, "SELECT package FROM notif_apps WHERE enabled=1", &[]))?;
     Ok(rows.iter().filter_map(|r| r["package"].as_str().map(String::from)).collect())
 }
 
 /// Android: push the watched list to the listener and import its queue.
+/// A no-op on desktop. Emits `notif-imported` with the count when any came in.
+/// Used by: `notif_sync`, `before_switch`, `spawn_auto_load`.
 fn notif_sync_inner(app: &AppHandle) -> Result<usize> {
     if !cfg!(target_os = "android") {
         return Ok(0);
@@ -288,12 +357,15 @@ async fn notif_sync(app: AppHandle, profile_token: String) -> Result<usize> {
     notif_sync_inner(&app)
 }
 
+/// Passes a command straight to the Android plugin (permissions, settings
+/// screens, ...); see mobile.rs.
 #[tauri::command]
 async fn native_call(app: AppHandle, cmd: String) -> Result<Value> {
     mobile::passthrough(&app, &cmd)
 }
 
 // ---------------- Backup / sync ----------------
+// Thin wrappers over sync.rs.
 
 #[tauri::command]
 async fn sync_status(app: AppHandle, with_drive: bool, profile_token: String) -> Result<sync::SyncStatus> {
@@ -333,6 +405,8 @@ async fn sync_drive_load(app: AppHandle, profile_token: String) -> Result<()> {
     sync::drive_load(&app).await
 }
 
+/// Turns auto backup (on close/background) and auto load (on start/resume)
+/// on or off; turning either on needs a Google login.
 #[tauri::command]
 async fn sync_set_auto(app: AppHandle, auto_backup: bool, auto_load: bool, profile_token: String) -> Result<()> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
@@ -347,6 +421,8 @@ async fn sync_set_auto(app: AppHandle, auto_backup: bool, auto_load: bool, profi
     Ok(())
 }
 
+/// Google login (desktop: browser + loopback; Android: system account picker).
+/// Returns the account's email. Only one of the two `return`s is compiled in.
 #[tauri::command]
 async fn google_login(app: AppHandle, profile_token: String) -> Result<String> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
@@ -368,6 +444,8 @@ async fn gcal_sync(app: AppHandle, profile_token: String) -> Result<calendar::Sy
     calendar::sync(&app).await
 }
 
+/// Deletes a calendar event; one linked to Google is remembered (tombstone)
+/// so the next calendar sync deletes it there too.
 #[tauri::command]
 async fn event_delete(app: AppHandle, id: i64, profile_token: String) -> Result<()> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
@@ -383,6 +461,8 @@ async fn event_delete(app: AppHandle, id: i64, profile_token: String) -> Result<
 
 // ---------------- Device settings (AI / STT) ----------------
 
+/// The settings screen's device info: AI/STT choices, Google account, model
+/// sizes, RAM, platform, data folder. Per device, not synced.
 #[tauri::command]
 async fn device_settings(app: AppHandle) -> Result<Value> {
     let cfg = app.state::<AppState>().device.get();
@@ -414,6 +494,11 @@ async fn device_set_stt(state: State<'_, AppState>, stt: device::SttConfig) -> R
 }
 
 // ---------------- Meetings ----------------
+// A meeting's audio goes: recording (or import) -> attachment -> transcript
+// (whisper, stt.rs) -> summary (llama, llm.rs). `meetings.status` follows:
+// recording / importing / recorded / transcribing / transcribed /
+// summarizing / done / error. Work on one meeting is registered in
+// `AppState::ai_jobs` so two jobs never touch the same meeting at once.
 
 /// The meeting is still there. Its audio is only ever stored onto an existing
 /// meeting, or the attachment would belong to nothing.
@@ -423,6 +508,8 @@ fn meeting_exists(app: &AppHandle, id: i64) -> Result<bool> {
 
 const NO_MEETING: &str = "이 회의는 이미 지워졌습니다";
 
+/// Updates the given fields of meeting `id` and tells the screens
+/// (`meeting-updated` event with the new row).
 fn set_meeting(app: &AppHandle, id: i64, fields: Value) -> Result<Value> {
     let mut row = fields.as_object().cloned().unwrap_or_default();
     row.insert("id".into(), json!(id));
@@ -433,6 +520,8 @@ fn set_meeting(app: &AppHandle, id: i64, fields: Value) -> Result<Value> {
 
 #[tauri::command]
 /// Returns the recording's token; the chunks of this recording must carry it.
+/// Starts recording into a staged file of meeting `id`; the audio itself
+/// arrives through `meeting_rec_append`.
 async fn meeting_rec_start(app: AppHandle, id: i64, profile_token: String) -> Result<String> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     let state = app.state::<AppState>();
@@ -461,6 +550,7 @@ async fn meeting_rec_start(app: AppHandle, id: i64, profile_token: String) -> Re
 /// Bytes of a binary IPC call. Desktop webviews deliver a raw body; Android's
 /// WebView has no custom-protocol IPC, so Tauri falls back to postMessage and the
 /// body arrives as JSON: `{"b64": "..."}` from our frontend, or a number array.
+/// Used by: `meeting_rec_append`, `att_chunk`.
 fn body_bytes(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>> {
     use base64::Engine;
     match request.body() {
@@ -474,6 +564,8 @@ fn body_bytes(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>> {
 }
 
 /// Raw body: little-endian i16 PCM at 16 kHz. Header `x-meeting-id`.
+/// Header `x-rec-token`: the token from `meeting_rec_start`. Not async, so the
+/// chunks are handled one after another in the order sent (see `chat_set_web`).
 #[tauri::command]
 fn meeting_rec_append(request: tauri::ipc::Request<'_>, state: State<'_, AppState>) -> Result<()> {
     // No profile lock: appends to the recording opened at start (see att_chunk).
@@ -482,6 +574,8 @@ fn meeting_rec_append(request: tauri::ipc::Request<'_>, state: State<'_, AppStat
     state.recorder.append(id, &token, &body_bytes(&request)?)
 }
 
+/// Stops the recording and stores it as the meeting's audio attachment
+/// (status "recorded"). An empty recording leaves the meeting as it was.
 #[tauri::command]
 async fn meeting_rec_stop(app: AppHandle, id: i64, profile_token: String) -> Result<Value> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
@@ -511,6 +605,8 @@ async fn meeting_rec_stop(app: AppHandle, id: i64, profile_token: String) -> Res
     set_meeting(&app, id, json!({ "status": "recorded", "duration_sec": stopped.seconds, "audio_path": null }))
 }
 
+/// Imports an audio file (any format stt.rs can decode) as the meeting's
+/// recording, converted to 16 kHz WAV on a worker thread.
 #[tauri::command]
 async fn meeting_import(app: AppHandle, id: i64, path: String, profile_token: String) -> Result<Value> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
@@ -562,6 +658,7 @@ fn status_without_recording(app: &AppHandle, id: i64, m: &Value, before: Option<
     })
 }
 
+/// [`job_start_inner`] for any job other than a recording's own save.
 fn job_start(app: &AppHandle, id: i64) -> Result<Arc<AtomicBool>> {
     job_start_inner(app, id, false)
 }
@@ -569,6 +666,8 @@ fn job_start(app: &AppHandle, id: i64) -> Result<Arc<AtomicBool>> {
 /// Registers work on meeting `id`. While it is registered no recording starts,
 /// no other job runs, the meeting can't be deleted and the profile can't be
 /// switched. `while_recording`: the job is the recording's own save.
+/// Returns the job's cancel flag (set by `meeting_cancel`, polled by the
+/// worker). The caller must end the job: with a `JobGuard`, or `job_end`.
 fn job_start_inner(app: &AppHandle, id: i64, while_recording: bool) -> Result<Arc<AtomicBool>> {
     let state = app.state::<AppState>();
     let mut jobs = state.ai_jobs.lock().unwrap();
@@ -584,11 +683,14 @@ fn job_start_inner(app: &AppHandle, id: i64, while_recording: bool) -> Result<Ar
     Ok(flag)
 }
 
+/// Unregisters the job of meeting `id`.
 fn job_end(app: &AppHandle, id: i64) {
     app.state::<AppState>().ai_jobs.lock().unwrap().remove(&id);
 }
 
 /// Ends the job of a meeting when dropped (every return path).
+/// `Drop` is Rust's destructor: it runs when the value goes out of scope,
+/// also on an early `return` or `?` - like a `finally:` block.
 struct JobGuard<'a>(&'a AppHandle, i64);
 impl Drop for JobGuard<'_> {
     fn drop(&mut self) {
@@ -596,6 +698,8 @@ impl Drop for JobGuard<'_> {
     }
 }
 
+/// Asks a running transcription / summary of meeting `id` to stop (it checks
+/// the flag and ends with an error).
 #[tauri::command]
 async fn meeting_cancel(app: AppHandle, id: i64, profile_token: String) -> Result<()> {
     // Only the screen of the profile the job runs in may stop it (ids alone could match).
@@ -606,6 +710,8 @@ async fn meeting_cancel(app: AppHandle, id: i64, profile_token: String) -> Resul
     Ok(())
 }
 
+/// Transcribes the meeting's recording with the chosen whisper model, on a
+/// worker thread; stores the segments as `transcript_json`.
 #[tauri::command]
 async fn meeting_transcribe(app: AppHandle, id: i64, profile_token: String) -> Result<Value> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
@@ -618,6 +724,8 @@ async fn meeting_transcribe(app: AppHandle, id: i64, profile_token: String) -> R
         None => return Err(Error::msg("녹음 파일이 이 기기에 없습니다 (동기화되지 않음)")),
     };
     let model = models::path_of(&app, models::Kind::Stt, &cfg.model_file()).ok_or_else(|| Error::msg("음성 인식 모델이 없습니다. 설정 › AI 모델에서 내려받고 선택하세요"))?;
+    // Ended by the `job_end` below, not by a JobGuard: note that an error from
+    // the `set_meeting` right after `job_start` returns before `job_end` runs.
     let cancel = job_start(&app, id)?;
     set_meeting(&app, id, json!({ "status": "transcribing", "error": null }))?;
     let app2 = app.clone();
@@ -633,6 +741,8 @@ async fn meeting_transcribe(app: AppHandle, id: i64, profile_token: String) -> R
     }
 }
 
+/// Summarizes the transcript with the chosen local LLM, on a worker thread;
+/// stores Markdown as `summary_md`. On failure the status goes back.
 #[tauri::command]
 async fn meeting_summarize(app: AppHandle, id: i64, profile_token: String) -> Result<Value> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
@@ -662,6 +772,7 @@ async fn meeting_summarize(app: AppHandle, id: i64, profile_token: String) -> Re
 }
 
 // ---------------- Chatbot ----------------
+// The assistant (chat.rs): conversations are stored per profile.
 
 #[tauri::command]
 async fn chat_sessions(app: AppHandle, profile_token: String) -> Result<Value> {
@@ -675,6 +786,8 @@ async fn chat_messages(app: AppHandle, session: i64, profile_token: String) -> R
     chat::messages(&app, session)
 }
 
+/// Sends a user message (to `session`, or a new one) and returns the answer;
+/// `web` allows web search.
 #[tauri::command]
 async fn chat_send(app: AppHandle, session: Option<i64>, text: String, web: bool, profile_token: String) -> Result<Value> {
     // Held for the whole answer: it reads this profile's records and saves
@@ -692,6 +805,7 @@ fn chat_set_web(on: bool) -> bool {
     on
 }
 
+/// Stops the answer being made.
 #[tauri::command]
 async fn chat_cancel() {
     chat::cancel();
@@ -709,6 +823,7 @@ async fn chat_delete(app: AppHandle, session: i64, profile_token: String) -> Res
     chat::delete(&app, session)
 }
 
+/// Deletes a meeting with its recording and attachments.
 #[tauri::command]
 async fn meeting_delete(app: AppHandle, id: i64, profile_token: String) -> Result<()> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
@@ -723,6 +838,9 @@ async fn meeting_delete(app: AppHandle, id: i64, profile_token: String) -> Resul
 }
 
 // ---------------- Attachments ----------------
+// Files attached to records (attachments.rs). The bytes are stored once per
+// content hash in the profile's `files/` folder; an upload from the screen is
+// att_begin -> att_chunk (repeated) -> att_finish.
 
 #[tauri::command]
 async fn att_list(app: AppHandle, owner_table: String, owner_id: i64, profile_token: String) -> Result<Vec<attachments::AttachmentView>> {
@@ -730,6 +848,8 @@ async fn att_list(app: AppHandle, owner_table: String, owner_id: i64, profile_to
     attachments::list(&app, &owner_table, owner_id)
 }
 
+/// Opens an upload for a new attachment of (`owner_table`, `owner_id`);
+/// returns its token.
 #[tauri::command]
 async fn att_begin(app: AppHandle, owner_table: String, owner_id: i64, name: String, mime: Option<String>, profile_token: String) -> Result<String> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
@@ -745,6 +865,8 @@ fn att_chunk(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<()> {
     attachments::chunk(&app, &token, &body_bytes(&request)?)
 }
 
+/// Completes the upload (hashing and storing the file, on a worker thread)
+/// and returns the new attachment row.
 #[tauri::command]
 async fn att_finish(app: AppHandle, token: String, profile_token: String) -> Result<Value> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
@@ -757,6 +879,7 @@ async fn att_cancel(app: AppHandle, token: String) {
     attachments::cancel(&app, &token)
 }
 
+/// Deletes an attachment row; its file goes once nothing else references it.
 #[tauri::command]
 async fn att_delete(app: AppHandle, id: i64, profile_token: String) -> Result<()> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
@@ -765,10 +888,9 @@ async fn att_delete(app: AppHandle, id: i64, profile_token: String) -> Result<()
     Ok(())
 }
 
-/// Opens an attachment with the system's default app. Stored files are named by
-/// hash, so a copy with the real name (and extension) is opened instead.
 /// Saves a copy of an attachment where the user can find it: to `dest` (the
 /// path picked in the save dialog, desktop) or to the phone's Download folder.
+/// Returns where it was saved.
 #[tauri::command]
 async fn att_export(app: AppHandle, id: i64, dest: Option<String>, profile_token: String) -> Result<String> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
@@ -789,6 +911,9 @@ async fn att_export(app: AppHandle, id: i64, dest: Option<String>, profile_token
     }
 }
 
+/// Opens an attachment with the system's default app. Stored files are named by
+/// hash, so a copy with the real name (and extension) is opened instead
+/// (in the cache folder; characters Windows forbids in names become `_`).
 #[tauri::command]
 async fn att_open(app: AppHandle, id: i64, profile_token: String) -> Result<()> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
@@ -805,12 +930,14 @@ async fn att_open(app: AppHandle, id: i64, profile_token: String) -> Result<()> 
     tauri_plugin_opener::open_path(dest, None::<&str>).map_err(|e| Error::msg(e.to_string()))
 }
 
+/// Totals for the storage settings (counts and sizes of attachments).
 #[tauri::command]
 async fn att_summary(app: AppHandle, profile_token: String) -> Result<Value> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     attachments::summary(&app)
 }
 
+/// Sets the size limit (MB) above which attachments are not synced by default.
 #[tauri::command]
 async fn att_set_limit(app: AppHandle, mb: f64, profile_token: String) -> Result<()> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
@@ -827,11 +954,15 @@ async fn files_sync(app: AppHandle, profile_token: String) -> Result<Value> {
     attachments::sync_files(&app).await
 }
 
+// ---------------- AI models ----------------
+// Model files (whisper / llama) are shared by all profiles; see models.rs.
+// These take no profile token for that reason.
 #[tauri::command]
 async fn models_list(app: AppHandle) -> Vec<models::ModelInfo> {
     models::list(&app)
 }
 
+/// Downloads (or resumes) a model: a catalogue `file`, or a custom `url`.
 #[tauri::command]
 async fn model_download(app: AppHandle, kind: models::Kind, file: Option<String>, url: Option<String>) -> Result<String> {
     models::download(&app, kind, file, url).await
@@ -854,6 +985,7 @@ async fn model_delete(app: AppHandle, kind: models::Kind, file: String) -> Resul
     Ok(())
 }
 
+/// Copies a model file the user picked into the models folder (worker thread).
 #[tauri::command]
 async fn model_import(app: AppHandle, kind: models::Kind, path: String) -> Result<String> {
     let app2 = app.clone();
@@ -862,6 +994,10 @@ async fn model_import(app: AppHandle, kind: models::Kind, path: String) -> Resul
 
 // ---------------- App lifecycle ----------------
 
+/// In the background (the caller does not wait): auto-load from Drive, import
+/// Android notifications, refresh the Google profile picture. Errors are
+/// reported (`sync-error` event) or logged, never returned.
+/// Used by: `run` (start), `after_switch`, Android resume.
 fn spawn_auto_load(app: &AppHandle) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -915,6 +1051,11 @@ async fn backup_before_leaving(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
+/// Builds and runs the app (main.rs on desktop; the Android entry point on
+/// mobile). Registers plugins, opens the active profile in `setup`, hooks the
+/// window events, lists every command, then runs until the app exits.
+/// Tauri's builder is chained: each `.plugin(..)` / `.setup(..)` returns the
+/// builder again.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
@@ -937,6 +1078,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(mobile::init())
+        // Runs once at start, before the window loads the frontend.
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let cache_dir = app.path().app_cache_dir()?;
@@ -956,6 +1098,7 @@ pub fn run() {
                 Err(e) => return Err(e.to_string().into()),
             };
             let device = device::Device::load(profile_dir.join("device.json"));
+            // Long overall timeout for big downloads (models, files); short connect timeout.
             let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(600)).connect_timeout(std::time::Duration::from_secs(15)).build()?;
             app.manage(AppState {
                 db,
@@ -1048,6 +1191,7 @@ pub fn run() {
             tauri::WindowEvent::Resumed => spawn_auto_load(window.app_handle()),
             _ => {}
         })
+        // Every command the frontend may `invoke`; one missing here is unknown to it.
         .invoke_handler(tauri::generate_handler![
             db_list,
             db_get,

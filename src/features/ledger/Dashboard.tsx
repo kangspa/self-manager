@@ -6,8 +6,20 @@ import { Empty, Seg } from "../../components/ui";
 import { BasisToggle, useBasis } from "./ledgerShared";
 import { dashRange, DASH_PERIODS, DashPeriod } from "./ledgerMath";
 
+/**
+ * 가계부 > "대시보드" tab (rendered by Ledger.tsx).
+ *
+ * Flow: pick a period (this month / last month / 3 months / this year / a
+ * custom range) and a day basis -> one Rust call, api.expenseDashboard, returns
+ * every figure at once (total, count, by day/month, by item/location/status,
+ * top 5, monthly subscription cost, subscriptions due in the next 30 days) ->
+ * stat cards, a bar chart over time and horizontal bars per category.
+ * The data reloads when expenses, subscriptions or option lists change.
+ */
+
 type Period = DashPeriod | "custom";
 
+/** The [from, to] days of a period; "custom" uses the remembered pair. */
 const range = (p: Period, custom: [string, string]): [string, string] => (p === "custom" ? custom : dashRange(p));
 
 /** Every month from `a` to `b` ('YYYY-MM-DD'), as 'YYYY-MM'. */
@@ -24,6 +36,11 @@ function monthsBetween(a: string, b: string) {
   return out;
 }
 
+/**
+ * Vertical bar chart over time. `data` keys are days ('YYYY-MM-DD') or months
+ * ('YYYY-MM'); the key length decides which. Bars scale to the largest total.
+ * Day labels show only the 1st and every 5th day to stay readable.
+ */
 function Bars({ data }: { data: { key: string; total: number }[] }) {
   const max = Math.max(1, ...data.map((d) => d.total));
   if (!data.length) return <Empty>데이터 없음</Empty>;
@@ -42,6 +59,11 @@ function Bars({ data }: { data: { key: string; total: number }[] }) {
   );
 }
 
+/**
+ * Horizontal bars, one per category (item, location or status), each as a
+ * share of `total`; a null label is "미지정" (unset). The bar color comes from
+ * the option's color through the CSS variable --c.
+ */
 function HBars({ rows, total }: { rows: { label: string | null; color: string | null; total: number; count: number }[]; total: number }) {
   if (!rows.length) return <Empty>데이터 없음</Empty>;
   return (
@@ -61,6 +83,7 @@ function HBars({ rows, total }: { rows: { label: string | null; color: string | 
   );
 }
 
+/** The ledger dashboard screen. No props. */
 export default function Dashboard() {
   // The period (and a custom range) is remembered, like the list's.
   const [p, setP] = useChoice<Period>("ledger.dash.period", ["month", "last", "3m", "year", "custom"], "month");
@@ -70,11 +93,13 @@ export default function Dashboard() {
   const [from, to] = range(p, custom);
   const [basis, setBasis] = useBasis();
   const byPaid = basis === "paid";
+  // useLoad(fn, deps, tables): rerun fn when deps change or any listed table is edited.
   const { data } = useLoad(() => api.expenseDashboard(from, to, byPaid), [from, to, byPaid], ["expenses", "subscriptions", "option_items"]);
   // Average over days that have actually passed (this month so far, not all 30).
   const end = to < today() ? to : today();
   const days = Math.max(1, dayDiff(from, end) + 1);
   const span = dayDiff(from, to) + 1;
+  // Bars per day for month-sized ranges (custom up to 45 days), else per month.
   const daily = p === "month" || p === "last" || (p === "custom" && span <= 45);
   // Show every day (or month) of the range, including ones with no spending.
   const series = daily

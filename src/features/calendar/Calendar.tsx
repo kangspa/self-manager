@@ -9,15 +9,36 @@ import { confirmDialog, Empty, Field, Modal, PageHeader, run, toast } from "../.
 import { RichText } from "../../components/RichText";
 import { COLORS } from "../../lib/colors";
 
+/**
+ * 일정 page (route /calendar): events in a day, week or month view.
+ *
+ * Flow: usePeriod (components/Period) holds the view mode and the anchor day
+ * -> useRows reads the events that can touch the visible range -> onDay picks
+ * each day's events -> day list / week columns / month grid plus the selected
+ * day's list. Clicking an event (or "+", or double-clicking a month cell)
+ * opens EventEditor. "구글 캘린더 동기화" runs the two-way sync in Rust.
+ *
+ * Event times are local strings: "YYYY-MM-DDTHH:MM", or "YYYY-MM-DD" for
+ * all-day events.
+ */
+
+/** Reminder choices: minutes before the start ("" = none). */
 const REMIND: [string, string][] = [["", "알림 없음"], ["0", "정시"], ["5", "5분 전"], ["10", "10분 전"], ["30", "30분 전"], ["60", "1시간 전"], ["1440", "하루 전"]];
 
+/**
+ * Add/edit dialog for one event (`ev` without id = new). Written on "저장"
+ * (no autosave); saving also (re)schedules the Android reminder, deleting
+ * cancels it. An event linked to Google Calendar is deleted there on the next sync.
+ */
 function EventEditor({ ev, onClose }: { ev: Partial<Row>; onClose: () => void }) {
   const [d, setD] = useState<Partial<Row>>({ all_day: 0, remind_minutes: 10, ...ev });
   const set = (k: string, v: unknown) => setD((x) => ({ ...x, [k]: v }));
   const allDay = !!d.all_day;
   const save = async () => {
     if (!d.title?.trim()) return;
+    // Leave out the columns this form must not write: timestamps and the Google sync bookkeeping.
     const { id, created_at, updated_at, gcal_id, gcal_etag, gcal_updated, ...rest } = d;
+    // Normalize the times to the shape of the all-day flag (date only, or date + time).
     let start = rest.start_at ?? nowLocal();
     let end = rest.end_at || null;
     if (allDay) {
@@ -78,6 +99,7 @@ function timeText(e: Row, d: string) {
   return et ? `${st}~${et}` : st;
 }
 
+/** The event list of one day (day view, and under the month grid). */
 function EventRows({ events, day, onOpen }: { events: Row[]; day: string; onOpen: (e: Row) => void }) {
   if (events.length === 0) return <Empty>일정이 없습니다</Empty>;
   return (
@@ -99,16 +121,21 @@ function EventRows({ events, day, onOpen }: { events: Row[]; day: string; onOpen
   );
 }
 
+/** The calendar page. No props. */
 export default function Calendar() {
   const p = usePeriod("calendar", "month");
+  // The day picked in the month grid (its events list below the grid).
   const [sel, setSel] = useState(today());
   const [edit, setEdit] = useState<Partial<Row> | null>(null);
+  // The month view shows a fixed 6x7 grid, so it spans from grid[0] to grid[41].
   const grid = monthGrid(p.anchor);
   const [from, to] = p.mode === "month" ? [grid[0], grid[41]] : p.range;
   // Events that started up to 40 days before the range can still be running in it.
+  // (`${to}T99` sorts after any time on the last day.)
   const { rows } = useRows("events", { filters: [{ col: "start_at", op: "<=", value: `${to}T99` }, { col: "start_at", op: ">=", value: addDays(from, -40) }], order: [["all_day", "desc"], ["start_at", "asc"]], limit: 5000 });
   const onDay = (d: string) => rows.filter((e) => overlaps(e.start_at, e.end_at, d, d));
   const newAt = (d: string) => setEdit({ start_at: `${d}T09:00`, end_at: `${d}T10:00` });
+  // The day "+ 일정" uses: the picked day in month view, else the shown day/week.
   const focus = p.mode === "month" ? sel : p.anchor;
 
   return (
@@ -150,6 +177,7 @@ export default function Calendar() {
               const evs = onDay(d);
               return (
                 <>
+                  {/* At most three events per cell, then "+N"; the time shows only on the start day. */}
                   {evs.slice(0, 3).map((e) => (
                     <div key={e.id} className="cal-ev" style={{ ["--c" as any]: e.color || undefined }} onClick={(x) => { x.stopPropagation(); setEdit(e); }}>
                       {!e.all_day && e.start_at.slice(0, 10) === d ? `${e.start_at.slice(11, 16)} ` : ""}{e.title}

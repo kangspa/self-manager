@@ -5,12 +5,21 @@
 // editor reads as markdown the first time it opens. Files placed in the text
 // are stored as `sm-att://<attachment id>`: the attachment belongs to the
 // record, and each device resolves the id to its own local file.
+//
+// This file reads and converts stored values without loading the editor
+// (components/RichEditor, which is large and loaded only when opened):
+// plain text for previews/search, markdown for the AI, and the ids of files
+// and AI notes placed in the text. It also lets components/Attachments put a
+// file into an editor that is open on the same record (registerInserter /
+// insertIntoText).
 
 export const ATT_SCHEME = "sm-att://";
 
+/** One editor (BlockNote) block as stored: `type` like "paragraph"/"heading", nested `children`. */
 export type RichBlock = { type?: string; props?: Record<string, unknown>; content?: unknown; children?: RichBlock[] };
 
-/** The blocks of a stored value, or null when it is plain text / markdown. */
+/** The blocks of a stored value, or null when it is plain text / markdown.
+ * Used by: components/RichEditor (initial content) and the helpers below. */
 export function parseBlocks(value: string | null | undefined): RichBlock[] | null {
   const v = (value ?? "").trim();
   if (!v.startsWith("[")) return null;
@@ -22,6 +31,7 @@ export function parseBlocks(value: string | null | undefined): RichBlock[] | nul
   }
 }
 
+// The text of a block's inline content (a list of text runs and links; styles dropped).
 function inlineText(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -36,7 +46,11 @@ function inlineText(content: unknown): string {
     .join("");
 }
 
-/** Readable text of a stored value: for previews, search hints and the AI. */
+/**
+ * Readable text of a stored value: for previews, search hints and the AI.
+ * One line per block, nested blocks indented, files shown as "[파일: name]".
+ * Used by: components/RichText, features (daily, diary, goals, memos, work).
+ */
 export function richPlain(value: string | null | undefined): string {
   const blocks = parseBlocks(value);
   if (!blocks) return value ?? "";
@@ -60,19 +74,20 @@ export function richPlain(value: string | null | undefined): string {
   return out.join("\n");
 }
 
-/** First non-empty line, for list previews. */
+/** First non-empty line, for list previews. Used by: features/calendar, memos/memoText, tasks. */
 export const richFirstLine = (value: string | null | undefined) =>
   richPlain(value)
     .split("\n")
     .map((l) => l.trim())
     .find(Boolean) ?? "";
 
-/** A stored value as simple markdown (blocks converted; text returned as is). */
+/** A stored value as simple markdown (blocks converted; text returned as is). Used by: features/work/AiNote. */
 export function richToMarkdown(value: string | null | undefined): string {
   const blocks = parseBlocks(value);
   if (!blocks) return value ?? "";
   const out: string[] = [];
   const walk = (bs: RichBlock[], depth: number) => {
+    // Running number of a numbered list; restarts after any other block.
     let n = 0;
     for (const b of bs) {
       const pad = "  ".repeat(depth);
@@ -96,12 +111,13 @@ export function richToMarkdown(value: string | null | undefined): string {
   return out.join("\n");
 }
 
+// Calls `f` on every block of a stored value, nested ones included (nothing for plain text).
 function eachBlock(value: string | null | undefined, f: (b: RichBlock) => void) {
   const walk = (bs: RichBlock[]) => bs.forEach((b) => (f(b), b.children?.length && walk(b.children)));
   walk(parseBlocks(value) ?? []);
 }
 
-/** Attachment ids of the files placed in a stored value. */
+/** Attachment ids of the files placed in a stored value. Used by: components/Attachments (marks files "in the text"). */
 export function richFileIds(value: string | null | undefined): number[] {
   const ids: number[] = [];
   eachBlock(value, (b) => {
@@ -111,7 +127,7 @@ export function richFileIds(value: string | null | undefined): number[] {
   return ids;
 }
 
-/** AI notes (meeting ids) placed in a stored value with the "/" menu. */
+/** AI notes (meeting ids) placed in a stored value with the "/" menu. Used by: features/work/WorkItem. */
 export function richNoteIds(value: string | null | undefined): number[] {
   const ids: number[] = [];
   eachBlock(value, (b) => {
@@ -120,7 +136,7 @@ export function richNoteIds(value: string | null | undefined): number[] {
   return ids;
 }
 
-/** The editor block that shows an attachment. */
+/** The editor block that shows an attachment (image/video/audio by MIME type, else a file). Used by: components/RichEditor. */
 export function fileBlock(a: { id: number; name: string; mime: string | null }) {
   const m = a.mime ?? "";
   const type = m.startsWith("image/") ? "image" : m.startsWith("video/") ? "video" : m.startsWith("audio/") ? "audio" : "file";
@@ -134,6 +150,7 @@ type Inserter = (a: { id: number; name: string; mime: string | null }) => void;
 const inserters = new Map<string, Inserter[]>();
 const ownerKey = (table: string, id: number) => `${table}:${id}`;
 
+/** An open editor offers to take files for record table:id; returns the unregister function. Used by: components/RichEditor. */
 export function registerInserter(table: string, id: number, f: Inserter) {
   const k = ownerKey(table, id);
   inserters.set(k, [...(inserters.get(k) ?? []).filter((x) => x !== f), f]);
@@ -142,6 +159,7 @@ export function registerInserter(table: string, id: number, f: Inserter) {
   };
 }
 
+/** Puts attachment `a` into the editor open on table:id; false when none is open. Used by: components/Attachments. */
 export function insertIntoText(table: string, id: number, a: { id: number; name: string; mime: string | null }) {
   const list = inserters.get(ownerKey(table, id)) ?? [];
   const f = list[list.length - 1];
@@ -167,7 +185,8 @@ function markdownToBlocks(md: string): RichBlock[] {
 /**
  * `base` with `addition` after it. Both may be blocks or text; once either is
  * blocks the result is blocks (the text side converted), so nothing turns
- * into a JSON string inside plain text.
+ * into a JSON string inside plain text. An empty paragraph separates the two.
+ * Used by: features/work/AiNote (adds an AI summary to a note).
  */
 export function appendRich(base: string | null | undefined, addition: string): string {
   if (!(base ?? "").trim()) return addition;

@@ -9,12 +9,21 @@ import { mmdd as md } from "../../../lib/date";
 import { F, ids, Note, pick, useOpts } from "./shared";
 import type { ConfigProps, ViewProps, WidgetDef } from "./types";
 
-/** 목표: 고른 카테고리·상태의 목표 목록. */
+/**
+ * 목표: 고른 카테고리·상태의 목표 목록.
+ * Goals widget: goals filtered by category / status (settings `cat`, `status`:
+ * lists of option ids, empty = all) in the chosen sort (`sort`, the same
+ * choices as the goals page). Each row opens that goal (link.goal).
+ * Used by: widgets/index.ts.
+ */
 
 // ---------- 목표 ----------
+/** The filtered, sorted goals with their end date and status chip. */
 function GoalsView({ cfg }: ViewProps) {
   const cat = useOpts("goal.category");
   const status = useOpts("goal.status");
+  // Only ids that still exist: a deleted category or status must not leave a
+  // filter that matches nothing. The filters wait for the option sets (ready).
   const lCat = live(ids(cfg.cat), cat.rows);
   const lStatus = live(ids(cfg.status), status.rows);
   const filters: Filter[] = [
@@ -37,6 +46,7 @@ function GoalsView({ cfg }: ViewProps) {
     </>
   );
 }
+/** Settings: category / status filters and the sort order. */
 function GoalsConfig({ cfg, set }: ConfigProps) {
   const cat = useOptions("goal.category");
   const status = useOptions("goal.status");

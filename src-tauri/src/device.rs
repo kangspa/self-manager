@@ -1,5 +1,21 @@
 //! Per-device settings that must never travel with the DB backup
 //! (tokens, API keys, sync bookkeeping). Stored as `device.json`.
+//!
+//! Flow: `Device::load` reads the file once at startup into memory; every
+//! change goes through `Device::update(|cfg| ...)`, which edits the in-memory
+//! copy under a lock and immediately rewrites the file. `Device::get` hands
+//! out a copy (a snapshot), so callers never hold the lock while they work.
+//! Profile switches (`profiles.rs`) call `switch_to` to point at another
+//! profile's `device.json`.
+//!
+//! Used by: google.rs (tokens, session), sync.rs (Drive ids, sync points),
+//! calendar.rs, stt.rs / llm.rs / chat.rs (AI model settings), attachments.rs,
+//! profiles.rs, lib.rs (`AppState.device`).
+//!
+//! Rust notes: `#[serde(default)]` means a missing JSON key gets the
+//! `Default` value instead of failing, so older files keep loading after new
+//! fields are added. `Mutex<T>` is a lock that owns the value it protects;
+//! `.lock()` returns a guard that unlocks when it goes out of scope.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -8,6 +24,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 
+/// The Google sign-in state of this profile: OAuth client, tokens, and who is
+/// signed in. Read and written by `google.rs`.
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 pub struct GoogleConfig {
@@ -15,8 +33,10 @@ pub struct GoogleConfig {
     /// Android client registered with the APK signing SHA-1).
     pub client_id: String,
     pub client_secret: String,
+    /// Desktop only: long-lived token used to get new access tokens.
     pub refresh_token: Option<String>,
     pub access_token: Option<String>,
+    /// When `access_token` expires (unix seconds).
     pub expires_at: i64,
     pub email: Option<String>,
     /// The account's profile picture (shown in the account menu).
@@ -36,6 +56,9 @@ pub struct LlmConfig {
     pub model: String,
 }
 
+/// Speech-to-text (whisper.cpp) settings. `threads` is shared with the
+/// summary model. No `#[derive(Default)]` here: the default is written by hand
+/// below because it depends on the CPU core count.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct SttConfig {
@@ -64,6 +87,8 @@ impl SttConfig {
     }
 }
 
+/// Everything stored in one profile's `device.json`. All timestamps are
+/// unix milliseconds unless noted.
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 pub struct DeviceConfig {
@@ -73,6 +98,7 @@ pub struct DeviceConfig {
     pub drive_folder_id: Option<String>,
     /// SelfManager/files: attachment bytes, one Drive file per sha256.
     pub drive_files_folder_id: Option<String>,
+    /// The Drive backup file (`selfmanager-backup.db`).
     pub drive_file_id: Option<String>,
     /// Bumped whenever the Drive state above is reset for another account.
     /// Work that started before (a status check, a file sync) records what it
@@ -89,6 +115,7 @@ pub struct DeviceConfig {
     pub manual_local_modified: Option<i64>,
     pub llm: LlmConfig,
     pub stt: SttConfig,
+    /// When the Google Calendar sync last finished (see calendar.rs).
     pub gcal_last_sync: Option<i64>,
 }
 
@@ -100,6 +127,8 @@ pub struct Device {
     pub cfg: Mutex<DeviceConfig>,
 }
 
+/// Reads `device.json`; a missing or unreadable file yields the defaults
+/// (first run, or a new profile) instead of an error.
 fn read_config(path: &PathBuf) -> DeviceConfig {
     std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
@@ -113,6 +142,7 @@ fn write_config(path: &PathBuf, cfg: &DeviceConfig) -> Result<()> {
 }
 
 impl Device {
+    /// Opens the settings file at `path` (defaults if it does not exist yet).
     pub fn load(path: PathBuf) -> Self {
         let cfg = read_config(&path);
         Device { path: Mutex::new(path), cfg: Mutex::new(cfg) }
@@ -131,10 +161,15 @@ impl Device {
         Ok(())
     }
 
+    /// A copy of the current settings. Later changes do not affect the copy;
+    /// call `get` again for fresh values.
     pub fn get(&self) -> DeviceConfig {
         self.cfg.lock().map(|c| c.clone()).unwrap_or_default()
     }
 
+    /// Changes the settings with the closure `f` and saves the file right
+    /// away; returns the new settings. The lock is held for the whole edit, so
+    /// two updates never interleave. Keep `f` quick (no network, no waiting).
     pub fn update(&self, f: impl FnOnce(&mut DeviceConfig)) -> Result<DeviceConfig> {
         let mut guard = self.cfg.lock().map_err(|_| Error::msg("config lock poisoned"))?;
         f(&mut guard);

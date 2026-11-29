@@ -4,10 +4,22 @@ import { Modal } from "../../components/ui";
 import { Cfg, WidgetDef } from "./widgets";
 import { Layout, MAX_CELLS, minGrid, Widget } from "./layout";
 
+/**
+ * The two dialogs of the home screen: a widget's settings (설정값 변경) and the
+ * grid size (격자). Both edit a local copy and hand it back only on "저장".
+ *
+ * Used by: features/home/Home.tsx.
+ */
+
+/**
+ * Settings dialog of one widget. It shows the widget kind's own `Config`
+ * component with a draft of `w.cfg`; `onSave(cfg)` gets the whole new settings.
+ */
 export function ConfigModal({ w, def, onSave, onClose }: { w: Widget; def: WidgetDef; onSave: (cfg: Cfg) => void; onClose: () => void }) {
   const [draft, setDraftState] = useState<Cfg>(w.cfg);
   // Saved from the ref: a pick made right before "저장" is never lost to a render not yet done.
   const cur = useRef(draft);
+  // Config components pass only the keys they change; they are merged in.
   const setDraft = (p: Cfg) => {
     cur.current = { ...cur.current, ...p };
     setDraftState(cur.current);
@@ -30,10 +42,15 @@ export function ConfigModal({ w, def, onSave, onClose }: { w: Widget; def: Widge
   );
 }
 
+/**
+ * Grid size dialog: columns and rows, each between what the placed widgets
+ * need (minGrid) and MAX_CELLS. "기본 배치로" calls `onReset` (Home asks first).
+ */
 export function GridModal({ layout, onSave, onReset, onClose }: { layout: Layout; onSave: (cols: number, rows: number) => void; onReset: () => void; onClose: () => void }) {
   const [cols, setCols] = useState(layout.cols);
   const [rows, setRows] = useState(layout.rows);
   const min = minGrid(layout);
+  // One "label  −  n  +" row.
   const Step = ({ label, v, set, lo }: { label: string; v: number; set: (n: number) => void; lo: number }) => (
     <div className="row">
       <span style={{ width: 92 }}>{label}</span>

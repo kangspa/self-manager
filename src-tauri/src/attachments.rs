@@ -7,6 +7,21 @@
 //!
 //! Whether a file syncs: `sync_mode` 'on' / 'off' per attachment, or 'auto' =
 //! size <= the shared limit (`app_settings.sync_max_mb`).
+//!
+//! Main flows:
+//! - Adding from the UI: `att_begin` -> `begin` (temp file in the cache's
+//!   `uploads/`), `att_chunk` -> `chunk` (append + hash as bytes arrive),
+//!   `att_finish` -> `finish` (move into `files/<sha256>` and insert the row).
+//! - Adding from Rust: the meeting commands in lib.rs hand a finished WAV to
+//!   `adopt_file`.
+//! - Drive sync: `sync_files` (after a DB sync in sync.rs, or `files_sync`)
+//!   compares the wanted hashes with Drive's list and moves only the
+//!   differences; the REST calls live in google.rs.
+//! - Cleanup: `gc_local` deletes store files no row references.
+//!
+//! The store and its rows belong to the active profile (`profile_dir`; only
+//! the upload temp folder is shared), so the profile switch logic
+//! (profiles.rs, lib.rs) checks `Uploads::busy` and `FileSync::busy` first.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -23,30 +38,42 @@ use crate::db::{self, new_id, now_ms, query_json};
 use crate::error::{Error, Result};
 use crate::AppState;
 
+/// Sync size limit used when `app_settings.sync_max_mb` is not set.
 pub const DEFAULT_LIMIT_MB: f64 = 10.0;
 
+/// The active profile's content store: `<profile>/files`.
 pub fn files_dir(app: &AppHandle) -> PathBuf {
     app.state::<AppState>().profile_dir().join("files")
 }
 
+/// Temp folder for chunked uploads (in the cache dir, wiped at startup by
+/// `clear_stale_uploads`).
 fn uploads_dir(app: &AppHandle) -> PathBuf {
     app.state::<AppState>().cache_dir.join("uploads")
 }
 
+/// Where the content with this hash lives (whether or not it exists here).
+/// Used by: lib.rs (`att_export`, `att_open`).
 pub fn local_path(app: &AppHandle, sha: &str) -> PathBuf {
     files_dir(app).join(sha)
 }
 
+/// A 64-character hex string, i.e. a well-formed sha256 name. Guards against
+/// rows or files whose name could be a path.
 fn valid_sha(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// The sync size limit in bytes, from `app_settings.sync_max_mb`. That table
+/// is part of the synced DB, so all devices share the limit.
 pub fn limit_bytes(app: &AppHandle) -> Result<u64> {
     let v: Option<String> = app.state::<AppState>().db.with(|c| Ok(c.query_row("SELECT value FROM app_settings WHERE key='sync_max_mb'", [], |r| r.get(0)).optional()?))?;
     let mb = v.and_then(|s| s.parse::<f64>().ok()).unwrap_or(DEFAULT_LIMIT_MB).max(0.0);
     Ok((mb * 1024.0 * 1024.0) as u64)
 }
 
+/// Whether a file syncs: the per-file `sync_mode` wins ("on"/"off");
+/// anything else ("auto") means "if it is within the size limit".
 pub fn effective_sync(mode: &str, size: u64, limit: u64) -> bool {
     match mode {
         "on" => true,
@@ -70,8 +97,10 @@ impl Uploads {
     }
 }
 
+/// Upload bookkeeping, one instance in `AppState.uploads` (lib.rs).
 #[derive(Default)]
 pub struct Uploads {
+    /// Uploads receiving chunks, by the token `begin` handed out.
     open: Mutex<HashMap<String, PendingUpload>>,
     /// Uploads past their last chunk whose file and record are being stored.
     finishing: std::sync::atomic::AtomicUsize,
@@ -80,6 +109,8 @@ pub struct Uploads {
     store_lock: Mutex<()>,
 }
 
+/// One upload in progress: its temp file, the record it will attach to, and
+/// a running sha256 / size so `finish` does not have to re-read the file.
 struct PendingUpload {
     path: PathBuf,
     owner_table: String,
@@ -90,6 +121,9 @@ struct PendingUpload {
     size: u64,
 }
 
+/// Starts an upload for a record (`owner_table` must be a known table) and
+/// returns the token later chunks must carry. The name is cut to 200
+/// characters. Called by the `att_begin` command.
 pub fn begin(app: &AppHandle, owner_table: &str, owner_id: i64, name: &str, mime: Option<String>) -> Result<String> {
     crate::schema::table(owner_table).ok_or_else(|| Error::msg("알 수 없는 문서 종류"))?;
     let dir = uploads_dir(app);
@@ -104,6 +138,8 @@ pub fn begin(app: &AppHandle, owner_table: &str, owner_id: i64, name: &str, mime
     Ok(token)
 }
 
+/// Appends the next piece of an upload to its temp file and to the hash.
+/// Chunks must arrive in order (the UI sends them one after another).
 pub fn chunk(app: &AppHandle, token: &str, bytes: &[u8]) -> Result<()> {
     let state = app.state::<AppState>();
     let mut map = state.uploads.open.lock().unwrap();
@@ -115,6 +151,9 @@ pub fn chunk(app: &AppHandle, token: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Completes an upload: moves the temp file into the store under its hash
+/// and inserts the `attachments` row; returns that row. Fails with
+/// `NO_OWNER` if the record was deleted meanwhile.
 pub fn finish(app: &AppHandle, token: &str) -> Result<Value> {
     let st = app.state::<AppState>();
     let up = {
@@ -124,6 +163,9 @@ pub fn finish(app: &AppHandle, token: &str) -> Result<Value> {
         st.uploads.finishing.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         up
     };
+    // A guard object: Rust runs `drop` when `_done` goes out of scope, on
+    // success and on every early `?` return alike (like a C++ destructor, or
+    // Python's `finally`), so the counter always comes back down.
     struct Done<'a>(&'a std::sync::atomic::AtomicUsize);
     impl Drop for Done<'_> {
         fn drop(&mut self) {
@@ -142,6 +184,7 @@ pub fn clear_stale_uploads(app: &AppHandle) {
     let _ = std::fs::remove_dir_all(uploads_dir(app));
 }
 
+/// Abandons an upload and deletes its temp file (no-op for unknown tokens).
 pub fn cancel(app: &AppHandle, token: &str) {
     if let Some(up) = app.state::<AppState>().uploads.open.lock().unwrap().remove(token) {
         let _ = std::fs::remove_file(up.path);
@@ -149,6 +192,8 @@ pub fn cancel(app: &AppHandle, token: &str) {
 }
 
 /// Moves `src` into the content store (or drops it if that content exists).
+/// Falls back to copy + delete when a rename is not possible (e.g. the temp
+/// file is on another drive). Callers hold `store_lock`.
 fn store(app: &AppHandle, src: &Path, sha: &str) -> Result<()> {
     let dest = local_path(app, sha);
     std::fs::create_dir_all(dest.parent().unwrap())?;
@@ -161,6 +206,7 @@ fn store(app: &AppHandle, src: &Path, sha: &str) -> Result<()> {
     Ok(())
 }
 
+/// (sha256 hex, size in bytes) of a file, read in 1 MB blocks.
 fn hash_file(path: &Path) -> Result<(String, u64)> {
     let mut f = std::fs::File::open(path)?;
     let mut h = Sha256::new();
@@ -183,6 +229,9 @@ fn hash_file(path: &Path) -> Result<(String, u64)> {
 /// stored file is then simply left for gc_local.
 pub const NO_OWNER: &str = "첨부할 기록이 이미 지워져 첨부하지 않았습니다";
 
+/// Errors with `NO_OWNER` unless the owning record exists. The table name
+/// is checked against the schema whitelist before it goes into the SQL
+/// (attachments cannot own attachments).
 fn ensure_owner(tx: &rusqlite::Transaction, owner_table: &str, owner_id: i64) -> Result<()> {
     let t = crate::schema::table(owner_table).filter(|t| t.name != "attachments").ok_or_else(|| Error::msg(format!("unknown table {owner_table}")))?;
     let found = tx.query_row(&format!("SELECT 1 FROM {} WHERE id=?1", t.name), [owner_id], |_| Ok(())).optional()?.is_some();
@@ -192,6 +241,8 @@ fn ensure_owner(tx: &rusqlite::Transaction, owner_table: &str, owner_id: i64) ->
     Ok(())
 }
 
+/// Inserts the `attachments` row (sync mode "auto") in one transaction with
+/// the owner check; returns the saved row.
 fn insert_row(app: &AppHandle, owner_table: &str, owner_id: i64, role: Option<&str>, name: &str, mime: Option<&str>, size: u64, sha: &str) -> Result<Value> {
     let state = app.state::<AppState>();
     let mut row = serde_json::Map::new();
@@ -216,6 +267,9 @@ fn insert_row(app: &AppHandle, owner_table: &str, owner_id: i64, role: Option<&s
 
 /// Takes ownership of a finished file (meeting recording / imported audio) and
 /// attaches it with `role`, replacing any previous attachment with that role.
+/// `src` is moved into the store (it no longer exists afterwards). Then runs
+/// `gc_local`, which deletes the replaced recording's file if nothing else
+/// uses it. Used by: lib.rs (`meeting_rec_stop`, `meeting_import`).
 pub fn adopt_file(app: &AppHandle, src: &Path, owner_table: &str, owner_id: i64, role: &str, name: &str, mime: &str) -> Result<Value> {
     let (sha, size) = hash_file(src)?;
     let v = {
@@ -229,6 +283,8 @@ pub fn adopt_file(app: &AppHandle, src: &Path, owner_table: &str, owner_id: i64,
 }
 
 /// Local file of the attachment with `role` on a record, if this device has it.
+/// None also when the row exists but the file was not synced here.
+/// Used by: lib.rs (meeting status, `meeting_transcribe`).
 pub fn role_file(app: &AppHandle, owner_table: &str, owner_id: i64, role: &str) -> Result<Option<PathBuf>> {
     let sha: Option<String> = app.state::<AppState>().db.with(|c| {
         Ok(c.query_row("SELECT sha256 FROM attachments WHERE owner_table=?1 AND owner_id=?2 AND role=?3 ORDER BY id DESC LIMIT 1", params![owner_table, owner_id, role], |r| r.get(0)).optional()?)
@@ -240,25 +296,35 @@ pub fn role_file(app: &AppHandle, owner_table: &str, owner_id: i64, role: &str) 
 
 /// Drive's file names (hashes) as of the last file sync, cached per device so
 /// views can show "동기화됨 / 업로드 대기" without a network call.
+/// Used by: google.rs (removes it when the Drive state is reset).
 pub fn remote_cache_path(app: &AppHandle) -> PathBuf {
     app.state::<AppState>().profile_dir().join("remote_files.json")
 }
 
+/// The cached set of hashes on Drive; empty if there is no cache yet.
 pub fn remote_cache(app: &AppHandle) -> HashSet<String> {
     std::fs::read_to_string(remote_cache_path(app)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
+/// An attachment row plus its state on this device, for the UI.
+/// `#[serde(flatten)]` puts the row's columns at the top level of the JSON
+/// next to the extra fields.
 #[derive(Serialize)]
 pub struct AttachmentView {
     #[serde(flatten)]
     pub row: Value,
+    /// The file is in this device's store.
     pub local: bool,
+    /// Its local path, when `local`.
     pub path: Option<String>,
+    /// It is meant to sync (see `effective_sync`).
     pub sync: bool,
+    /// Drive had it at the last file sync (cached, no network call).
     pub on_drive: bool,
     pub downloading: bool,
 }
 
+/// The attachments of one record, oldest first (`att_list` command).
 pub fn list(app: &AppHandle, owner_table: &str, owner_id: i64) -> Result<Vec<AttachmentView>> {
     let rows = app.state::<AppState>().db.with(|c| {
         query_json(c, "SELECT * FROM attachments WHERE owner_table=?1 AND owner_id=?2 ORDER BY created_at, id", &[owner_table.to_string().into(), owner_id.into()])
@@ -278,7 +344,8 @@ pub fn list(app: &AppHandle, owner_table: &str, owner_id: i64) -> Result<Vec<Att
         .collect())
 }
 
-/// Totals for the settings screen.
+/// Totals for the settings screen. Counted per distinct content (hash), so
+/// the same file attached twice counts once.
 pub fn summary(app: &AppHandle) -> Result<Value> {
     let rows = app.state::<AppState>().db.with(|c| query_json(c, "SELECT sha256, size, sync_mode FROM attachments", &[]))?;
     let limit = limit_bytes(app)?;
@@ -305,6 +372,7 @@ pub fn summary(app: &AppHandle) -> Result<Value> {
     Ok(json!({ "files": n, "synced": synced, "synced_bytes": synced_bytes, "local_only": local_only, "not_here": missing, "limit_mb": limit as f64 / 1024.0 / 1024.0 }))
 }
 
+/// Saves the shared sync size limit (0 to 100000 MB) in `app_settings`.
 pub fn set_limit_mb(app: &AppHandle, mb: f64) -> Result<()> {
     if !(0.0..=100_000.0).contains(&mb) {
         return Err(Error::msg("0 ~ 100000 MB 사이로 입력하세요"));
@@ -319,6 +387,8 @@ pub fn set_limit_mb(app: &AppHandle, mb: f64) -> Result<()> {
 }
 
 /// Deletes content-store files no attachment row references (any more).
+/// Returns how many were removed. Run after deletes, loads/merges, file
+/// syncs and at startup (lib.rs, `adopt_file`, `sync_files_with`).
 pub fn gc_local(app: &AppHandle) -> Result<usize> {
     let st = app.state::<AppState>();
     // The rows and the files must be the same profile's, or this deletes files
@@ -346,11 +416,14 @@ pub fn gc_local(app: &AppHandle) -> Result<usize> {
 
 // ---------------- Drive file sync ----------------
 
+/// Drive file sync state, one instance in `AppState.file_sync` (lib.rs).
+/// `pass` is a tokio (async) mutex: waiting for it does not block a thread.
 #[derive(Default)]
 pub struct FileSync {
     /// Passes run one after another: a request that arrives during a pass waits
     /// and then runs its own full pass, so no change is ever skipped.
     pass: tokio::sync::Mutex<()>,
+    /// Hashes being downloaded right now (shown as "downloading" in `list`).
     pub downloading: Mutex<HashSet<String>>,
 }
 
@@ -361,9 +434,6 @@ impl FileSync {
     }
 }
 
-/// Brings Drive's file store in line with the (already merged) DB:
-/// upload synced files Drive lacks, download synced files this device lacks,
-/// delete Drive files nothing wants synced any more. Only differences move.
 /// sha256 -> (size, a name) of every content some attachment wants synced.
 fn wanted_files(app: &AppHandle) -> Result<HashMap<String, (u64, String)>> {
     let limit = limit_bytes(app)?;
@@ -379,12 +449,18 @@ fn wanted_files(app: &AppHandle) -> Result<HashMap<String, (u64, String)>> {
     Ok(wanted)
 }
 
+/// Brings Drive's file store in line with the (already merged) DB:
+/// upload synced files Drive lacks, download synced files this device lacks,
+/// delete Drive files nothing wants synced any more. Only differences move.
+/// Full pass (uploads, downloads, prune), waiting for a pass already running.
+/// Used by: sync.rs (after a DB sync), lib.rs (`files_sync`).
 pub async fn sync_files(app: &AppHandle) -> Result<Value> {
     sync_files_with(app, true, true).await
 }
 
 /// Only pushes this device's new files, without waiting for a pass already
 /// running (Android going to background: the app keeps running).
+/// Used by: sync.rs.
 #[cfg_attr(desktop, allow(dead_code))]
 pub async fn upload_files(app: &AppHandle) -> Result<Value> {
     sync_files_with(app, false, false).await
@@ -393,10 +469,16 @@ pub async fn upload_files(app: &AppHandle) -> Result<Value> {
 /// Only pushes this device's new files, after a pass already running (its
 /// uploads must not be cut off): leaving a profile or closing the app, where
 /// downloads would only make the wait longer (they happen next time).
+/// Used by: lib.rs (`backup_before_leaving`, window close).
 pub async fn upload_files_before_exit(app: &AppHandle) -> Result<Value> {
     sync_files_with(app, false, true).await
 }
 
+/// The shared body of the three entry points above.
+/// `downloads`: also fetch missing files and prune Drive (else upload only).
+/// `wait`: wait for a running pass; otherwise return `{"skipped": "busy"}`.
+/// Returns `{uploaded, downloaded, removed_from_drive, failed}` and emits
+/// "files-progress" per file and "files-synced" at the end.
 async fn sync_files_with(app: &AppHandle, downloads: bool, wait: bool) -> Result<Value> {
     use tauri::Emitter;
     let state = app.state::<AppState>();
@@ -416,6 +498,8 @@ async fn sync_files_with(app: &AppHandle, downloads: bool, wait: bool) -> Result
     // Everything this pass learns about Drive belongs to the account it started
     // with; after a switch it neither prunes nor records anything.
     let epoch = state.device.get().drive_epoch;
+    // Inner async block so the cleanup after it (gc, "files-synced") runs
+    // whether the body succeeds or returns early with `?`.
     let result = async {
         // A file syncs if *any* attachment using that content wants it.
         let wanted = wanted_files(app)?;

@@ -3,7 +3,14 @@ import { api, ProfileList } from "../../lib/api";
 import { addProfile, profileLabel, switchProfile } from "../../lib/profiles";
 import { confirmDialog, toast } from "../../components/ui";
 
-/** Every account on this device: switch, add, or delete one that is not in use. */
+// The 계정 (accounts) card of the 백업·동기화 settings tab. A profile is one
+// Google account with its own records, attachments and Drive backup on this
+// device. Shown by: SyncSection.
+
+/**
+ * Every account on this device: switch, add, or delete one that is not in use.
+ * The active account and the default one cannot be deleted from here.
+ */
 export default function ProfilesCard() {
   const [list, setList] = useState<ProfileList | null>(null);
   const [busy, setBusy] = useState(false);
@@ -12,6 +19,10 @@ export default function ProfilesCard() {
     load();
   }, []);
 
+  // Run one account action with the buttons disabled. `reloads`: the action
+  // reloads the whole screen (switch / add, see lib/profiles.ts), so the
+  // buttons stay disabled until then;
+  // otherwise the list is re-read and the buttons come back.
   const go = async (fn: () => Promise<unknown>, reloads: boolean) => {
     setBusy(true);
     try {

@@ -12,8 +12,23 @@ import { toast, Empty, OptionChip, SearchBox, Seg, useDebounced } from "../../co
 import { BASIS_LABEL, BasisToggle, paidDay, useBasis, useLedgerOptions } from "./ledgerShared";
 import { ExpenseEditor } from "./ExpenseEditor";
 
+/**
+ * 가계부 > "지출 내역" tab: the expense list (rendered by Ledger.tsx).
+ *
+ * Flow: the range (month / last N months / custom), the location/item/status
+ * filters, the day basis (purchase / withdrawal / delivery) and the sort order
+ * become one `filters` array -> useRows reads up to LIST_CAP rows for the table,
+ * and useStats counts and sums *all* matching rows in Rust, so the totals stay
+ * exact even when the list is capped. A text search ignores the date range and
+ * searches every period. Clicking a row (or "+ 지출 추가", or a link
+ * "#/ledger/list?edit=<id>") opens ExpenseEditor.
+ *
+ * Remembered: range, filters, basis and order are synced preferences
+ * (lib/uiPrefs); the month being browsed lives only for this session.
+ */
 
 type Order = "desc" | "asc";
+/** Sort direction by the basis day, a synced preference; anything unknown reads as newest first. */
 function useOrder() {
   const [v, setV] = usePref("ledger.order");
   return [(v === "asc" ? "asc" : "desc") as Order, (x: Order) => setV(x)] as const;
@@ -27,12 +42,17 @@ function useOrder() {
 type Range = { mode: "month" } | { mode: "last"; months: number } | { mode: "custom"; from: string | null; to: string | null };
 const LAST = [1, 3, 6, 12] as const;
 const day = (v: unknown) => (typeof v === "string" && isDay(v) ? v : null);
+/**
+ * Validates the stored/synced `ledger.range` value (it may come from another
+ * device or an older version): anything malformed falls back to "month".
+ */
 function readRange(v: unknown): Range {
   const r = v as Partial<{ mode: string; months: number; from: unknown; to: unknown }> | null;
   if (r?.mode === "last" && LAST.includes(r.months as (typeof LAST)[number])) return { mode: "last", months: r.months! };
   if (r?.mode === "custom") return { mode: "custom", from: day(r.from), to: day(r.to) };
   return { mode: "month" };
 }
+/** The month browsed in "월별" mode ("YYYY-MM"); kept in session storage, so it survives tab switches but not a restart. */
 function useMonth() {
   const [m, setM] = useState(() => readStore("session", "ledger.month") || ym(new Date()));
   const set = (v: string) => {
@@ -47,6 +67,7 @@ const LIST_CAP = 5000;
 
 const md = mmdd;
 
+/** The expense list screen. No props; all state comes from preferences, the address and the database. */
 export default function Expenses() {
   const [month, setMonth] = useMonth();
   const [range, setRange] = usePrefJson("ledger.range", readRange);
@@ -72,9 +93,12 @@ export default function Expenses() {
   // null = open on that side.
   const [from, to]: readonly [string | null, string | null] =
     range.mode === "month" ? monthRange(new Date(`${month}-01T00:00`)) : range.mode === "last" ? [monthsAgo(range.months), today()] : [range.from, range.to];
+  // Rebuilt on every render; useRows/useStats compare it by value, not identity.
   const filters: Filter[] = [];
+  // A search looks through every period, so the date bounds are dropped.
   if (!search) {
     if (from) filters.push({ col, op: ">=", value: from });
+    // Day columns may hold "YYYY-MM-DD HH:MM"; "< day 99" keeps the whole end day.
     if (to) filters.push({ col, op: "<", value: `${to} 99` });
     // An open range on the delivery day still means "has a delivery day".
     if (!from && !to && basis === "delivery") filters.push({ col, op: "notnull" });
@@ -104,6 +128,7 @@ export default function Expenses() {
   const edge = (v: string | null | undefined, open: string) => (cur?.ok ? v ?? open : "…");
   const shown = search ? "전체 기간 검색" : `${from ?? edge(cur?.ok ? cur.first : null, "처음")} ~ ${to ?? edge(cur?.ok ? cur.last : null, "마지막")}`;
   const count = cur?.ok ? cur.count : null;
+  /** Moves the browsed month by `n` (‹ = -1, › = +1). */
   const shift = (n: number) => {
     const d = new Date(`${month}-01T00:00`);
     d.setMonth(d.getMonth() + n);
@@ -113,6 +138,7 @@ export default function Expenses() {
   return (
     <div>
       <div className="row" style={{ marginBottom: 12 }}>
+        {/* Range picker; switching to "기간 지정" starts from the range shown now. */}
         <div className="seg" title="조회 기간">
           <button className={range.mode === "month" ? "on" : ""} onClick={() => setRange({ mode: "month" })}>월별</button>
           {LAST.map((n) => (
@@ -169,6 +195,7 @@ export default function Expenses() {
           )}
         </span>
       </div>
+      {/* More rows matched than LIST_CAP: say the list is cut but the totals are not. */}
       {count !== null && count > rows.length && rows.length > 0 && (
         <div className="notice" style={{ marginBottom: 10 }}>
           목록은 정렬 순서대로 앞의 {rows.length.toLocaleString("ko-KR")}건만 보입니다. 건수와 합계는 전체 {count.toLocaleString("ko-KR")}건 기준입니다. 기간이나 필터를 좁히면 모두 볼 수 있습니다.
@@ -214,6 +241,7 @@ export default function Expenses() {
           </table>
         </div>
       )}
+      {/* `key` makes React build a fresh dialog per expense instead of reusing the old form state. */}
       {edit && <ExpenseEditor key={edit.id ?? "new"} row={edit} onClose={() => setEdit(null)} />}
     </div>
   );

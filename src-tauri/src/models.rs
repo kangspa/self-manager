@@ -2,6 +2,18 @@
 //! Speech models (whisper.cpp ggml .bin) live in models/stt, summary models
 //! (llama.cpp .gguf) in models/llm. Nothing is bundled with the app, so a user
 //! who never records meetings never spends the disk space.
+//!
+//! The folder is `<app data>/models`, shared by all profiles (not per
+//! profile). The UI's AI model screen calls the commands in lib.rs:
+//! `models_list` -> `list`, `model_download` -> `download`, `model_cancel` ->
+//! `cancel_download`, `model_delete` -> `delete`, `model_import` -> `import`;
+//! `device_settings` shows `total_size` and `total_ram`.
+//! `path_of` is how stt/llm callers (lib.rs meeting commands, chat.rs) find
+//! the chosen model file.
+//!
+//! Downloads write to `<file>.part` and rename to the final name only when
+//! complete; a later download of the same file resumes with an HTTP Range
+//! request.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,6 +27,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::error::{Error, Result};
 use crate::AppState;
 
+/// Which engine a model is for: speech recognition (whisper) or language
+/// model (llama). Sent as "stt" / "llm" in JSON.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize, Serialize, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -23,12 +37,14 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Subfolder name under `models/`.
     fn dir(self) -> &'static str {
         match self {
             Kind::Stt => "stt",
             Kind::Llm => "llm",
         }
     }
+    /// Whether `name` has the right extension for this kind (case-insensitive).
     fn ext_ok(self, name: &str) -> bool {
         let n = name.to_ascii_lowercase();
         match self {
@@ -38,6 +54,8 @@ impl Kind {
     }
 }
 
+/// A model offered in the catalog. `size` is the expected download size in
+/// bytes (shown before download; the installed file's real size wins).
 pub struct Preset {
     pub kind: Kind,
     pub file: &'static str,
@@ -47,6 +65,7 @@ pub struct Preset {
     pub size: u64,
 }
 
+/// The built-in catalog shown on the AI model screen.
 pub const PRESETS: &[Preset] = &[
     Preset { kind: Kind::Stt, file: "ggml-base.bin", label: "Whisper base", note: "가장 빠름, 정확도 낮음", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin", size: 147_951_465 },
     Preset { kind: Kind::Stt, file: "ggml-small.bin", label: "Whisper small", note: "폰 권장", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin", size: 487_601_967 },
@@ -57,17 +76,25 @@ pub const PRESETS: &[Preset] = &[
     Preset { kind: Kind::Llm, file: "gemma-4-E4B-it-Q4_K_M.gguf", label: "Gemma 4 E4B", note: "PC 권장 · 요약 품질 가장 좋음", url: "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf", size: 4_977_171_584 },
 ];
 
+/// Downloads in progress (in `AppState.downloads`): file name -> cancel
+/// flag. Being in the map also means "downloading", which blocks a second
+/// download of the same file. `Arc` is a shared, reference-counted pointer,
+/// so the map and the running download hold the same flag.
 #[derive(Default)]
 pub struct Downloads {
     cancel: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 
+/// `<app data>/models/stt` or `.../llm`.
 pub fn dir(app: &AppHandle, kind: Kind) -> PathBuf {
     app.state::<AppState>().data_dir.join("models").join(kind.dir())
 }
 
 /// Path of an installed model file, or None. Also finds files from the
 /// pre-0.2 layout (models/ggml-*.bin).
+/// Names with path separators are refused so a stored setting cannot point
+/// outside the model folder. Used by: lib.rs (meeting_transcribe,
+/// meeting_summarize), chat.rs.
 pub fn path_of(app: &AppHandle, kind: Kind, file: &str) -> Option<PathBuf> {
     if file.is_empty() || file.contains(['/', '\\']) {
         return None;
@@ -80,6 +107,8 @@ pub fn path_of(app: &AppHandle, kind: Kind, file: &str) -> Option<PathBuf> {
     (kind == Kind::Stt && legacy.exists()).then_some(legacy)
 }
 
+/// One row of the AI model screen (sent as JSON by `models_list`).
+/// `preset`: from the catalog (false = a file the user added).
 #[derive(Serialize)]
 pub struct ModelInfo {
     pub kind: Kind,
@@ -132,7 +161,10 @@ pub fn total_ram() -> u64 {
         .unwrap_or(0)
 }
 
+/// The catalog with each preset's install/download state, followed by any
+/// other model files found in the folders.
 pub fn list(app: &AppHandle) -> Vec<ModelInfo> {
+    // Names of the files downloading right now.
     let dl = app.state::<AppState>().downloads.cancel.lock().unwrap().keys().cloned().collect::<Vec<_>>();
     let mut out = Vec::new();
     for kind in [Kind::Stt, Kind::Llm] {
@@ -179,11 +211,17 @@ pub fn list(app: &AppHandle) -> Vec<ModelInfo> {
     out
 }
 
+/// Last path segment of a URL, without the query string:
+/// "https://h/a/b.gguf?x=1" -> "b.gguf".
 fn file_from_url(url: &str) -> String {
     url.split('?').next().unwrap_or(url).rsplit('/').next().unwrap_or("").to_string()
 }
 
 /// Downloads `url` into the model folder, resuming a previous partial download.
+/// Pass either `file` (a preset name) or `url` (an https link to a .gguf /
+/// .bin; the file name is taken from the URL). Returns the file name.
+/// Emits "model-progress" (`{file, got, total}`) about every 4 MB. A cancel or
+/// a dropped connection keeps the `.part` file for resuming.
 pub async fn download(app: &AppHandle, kind: Kind, file: Option<String>, url: Option<String>) -> Result<String> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
@@ -213,6 +251,8 @@ pub async fn download(app: &AppHandle, kind: Kind, file: Option<String>, url: Op
         }
         map.insert(file.clone(), cancel.clone());
     }
+    // The body runs as an inner async block so that, however it ends (`?`
+    // errors included), the entry is removed from the map below.
     let result = async {
         let d = dir(app, kind);
         tokio::fs::create_dir_all(&d).await?;
@@ -224,6 +264,8 @@ pub async fn download(app: &AppHandle, kind: Kind, file: Option<String>, url: Op
             req = req.header("Range", format!("bytes={have}-"));
         }
         let resp = req.send().await?.error_for_status()?;
+        // 206 Partial Content: the server honoured the Range header, so append.
+        // A plain 200 means it sent the whole file: start the .part over.
         let resumed = resp.status().as_u16() == 206;
         let total = resp.content_length().map(|l| if resumed { l + have } else { l }).unwrap_or(0);
         let mut f = if resumed { tokio::fs::OpenOptions::new().append(true).open(&part).await? } else { tokio::fs::File::create(&part).await? };
@@ -256,6 +298,8 @@ pub async fn download(app: &AppHandle, kind: Kind, file: Option<String>, url: Op
     result
 }
 
+/// Asks a running download to stop (it checks the flag between chunks).
+/// No-op if the file is not downloading.
 pub fn cancel_download(app: &AppHandle, file: &str) {
     if let Some(c) = app.state::<AppState>().downloads.cancel.lock().unwrap().get(file) {
         c.store(true, Ordering::SeqCst);
@@ -279,6 +323,7 @@ pub fn delete(app: &AppHandle, kind: Kind, file: &str) -> Result<()> {
 }
 
 /// Copies a model file the user already has (PC) into the model folder.
+/// Returns the file name; a file of the same name is overwritten.
 pub fn import(app: &AppHandle, kind: Kind, src: &Path) -> Result<String> {
     let name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     if !kind.ext_ok(&name) {
@@ -290,6 +335,8 @@ pub fn import(app: &AppHandle, kind: Kind, src: &Path) -> Result<String> {
     Ok(name)
 }
 
+/// Disk space used by everything under `models/` (bytes, recursive,
+/// `.part` files included).
 pub fn total_size(app: &AppHandle) -> u64 {
     fn walk(p: &Path) -> u64 {
         std::fs::read_dir(p).map(|rd| rd.flatten().map(|e| if e.path().is_dir() { walk(&e.path()) } else { e.metadata().map(|m| m.len()).unwrap_or(0) }).sum()).unwrap_or(0)

@@ -9,6 +9,25 @@ import { won } from "../../lib/date";
 import { ExpenseEditor } from "./ExpenseEditor";
 import { useLedgerOptions } from "./ledgerShared";
 
+/**
+ * 가계부 > "알림함" tab: payment notifications captured on the Android phone
+ * (and synced to other devices), waiting to become expenses.
+ *
+ * Flow: the phone stores notifications from the apps chosen in 설정 › 알림
+ * 가계부 in the `notif_inbox` table with status pending -> this screen lists
+ * them per status tab (확인 필요 / 등록함 / 무시함) and asks Rust
+ * (api.notifSuggest) what each pending one reads as under its app's parsing
+ * rule -> "지출로 등록" opens ExpenseEditor pre-filled; pressing 추가 there
+ * calls api.notifRegister, which creates the expense and marks the
+ * notification parsed in one step. "무시"/"되돌리기" just flip the status.
+ * Android-only extras: permission check, "지금 가져오기", and TestModal.
+ */
+
+/**
+ * "문구로 추가": types a notification by hand (pick the app, title, text) and
+ * feeds it through the same ingest path as a real one, to test parsing rules
+ * or record a notification pasted from elsewhere. Android only.
+ */
 function TestModal({ apps, onClose }: { apps: Row[]; onClose: () => void }) {
   const [pkg, setPkg] = useState(apps[0]?.package ?? "");
   const [title, setTitle] = useState("");
@@ -37,10 +56,13 @@ function TestModal({ apps, onClose }: { apps: Row[]; onClose: () => void }) {
   );
 }
 
+/** The notification inbox screen. No props. */
 export default function Inbox() {
   const [tab, setTab] = useChoice("ledger.inbox.tab", ["pending", "parsed", "ignored"] as const, "pending");
+  // The open editor: the expense draft (or the registered expense) and the notification it came from.
   const [edit, setEdit] = useState<{ row: Partial<Row>; inbox: Row } | null>(null);
   const [test, setTest] = useState(false);
+  // Android notification-access permission: null = unknown / not Android.
   const [access, setAccess] = useState<boolean | null>(null);
   const o = useLedgerOptions();
   const apps = useRows("notif_apps", { order: [["label", "asc"]] });
@@ -50,6 +72,7 @@ export default function Inbox() {
   const [guess, setGuess] = useState<Record<number, Parsed | null>>({});
   useEffect(() => {
     if (tab !== "pending" || !rows.length) return;
+    // `live` drops a late answer after the list changed (the cleanup below sets it false).
     let live = true;
     api
       .notifSuggest(rows.map((n) => ({ package: n.package, title: n.title ?? "", text: n.text ?? "", posted_at: n.posted_at })))
@@ -77,6 +100,7 @@ export default function Inbox() {
     if (fresh?.status !== "pending") return toast(fresh ? "이미 처리된 알림입니다" : "알림함에서 지워진 알림입니다", "error");
     const app = apps.rows.find((a) => a.package === n.package);
     const g = guess[n.id];
+    // Fallback purchase day: the local day the notification arrived (posted_at is epoch ms).
     const d = new Date(n.posted_at);
     const p = (x: number) => String(x).padStart(2, "0");
     const day = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;

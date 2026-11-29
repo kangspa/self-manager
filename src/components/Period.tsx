@@ -5,12 +5,24 @@ import { usePref } from "../lib/uiPrefs";
 import { readStore, writeStore } from "../lib/storage";
 import { Seg } from "./ui";
 
+/*
+ * The day / week / month browsing shared by the calendar, diary, timetable
+ * and work pages: a state hook (usePeriod), its header bar (PeriodNav), and
+ * the two layouts (MonthGrid, WeekColumns). The page supplies what goes in
+ * each day cell through a `render(day)` callback.
+ * Used by: features/calendar, features/diary, features/timetable, features/work.
+ */
+
 /**
  * Day / week / month view state for a page. The chosen mode is remembered per
  * page (and shared by the profile's devices); the date being viewed survives
  * navigating away and back in a session.
+ * `key` names the page ("view-<key>" preference, "anchor-<key>" session value).
+ * Returns the mode, the `anchor` day being viewed, their setters, and `range`
+ * = [first, last] day of the period shown (for the page's DB query).
  */
 export function usePeriod(key: string, def: ViewMode = "day") {
+  // Only subscribes: `range` below depends on the week start, so re-render when it changes.
   useWeekStart();
   const [saved, saveMode] = usePref(`view-${key}`);
   const mode: ViewMode = saved === "day" || saved === "week" || saved === "month" ? saved : def;
@@ -27,8 +39,10 @@ export function usePeriod(key: string, def: ViewMode = "day") {
   };
   return { mode, setMode, anchor, setAnchor, openDay, range: periodRange(mode, anchor) };
 }
+/** What usePeriod returns (the type is derived from the function itself). */
 export type Period = ReturnType<typeof usePeriod>;
 
+/** The header bar: 일/주/월 switch, previous / label / next, "오늘" (today), and optional `extra` at the right. */
 export function PeriodNav({ p, extra }: { p: Period; extra?: ReactNode }) {
   return (
     <div className="period-nav">
@@ -50,12 +64,17 @@ export function PeriodNav({ p, extra }: { p: Period; extra?: ReactNode }) {
 }
 
 
+// CSS class that colours Sundays and Saturdays.
 const dayClass = (d: string) => {
   const w = parseYmd(d).getDay();
   return w === 0 ? "sun" : w === 6 ? "sat" : "";
 };
 
-/** Month calendar (always 6 weeks so the height never jumps). */
+/**
+ * Month calendar (always 6 weeks so the height never jumps).
+ * `onPick(day)` on click, `onDouble(day)` on double-click; `render(day)` fills
+ * a cell. Days of the neighbouring months get the "other" class (dimmed).
+ */
 export function MonthGrid({ anchor, selected, onPick, onDouble, render }: { anchor: string; selected?: string; onPick: (d: string) => void; onDouble?: (d: string) => void; render: (d: string) => ReactNode }) {
   useWeekStart();
   const month = parseYmd(anchor).getMonth();
@@ -73,7 +92,11 @@ export function MonthGrid({ anchor, selected, onPick, onDouble, render }: { anch
   );
 }
 
-/** Seven day columns (one column on phones); each day's content comes from `render`. */
+/**
+ * Seven day columns (one column on phones); each day's content comes from `render`.
+ * Clicking a day's title calls `onPick(day)`; `action(day)` adds a control
+ * beside the title (e.g. a "+" button).
+ */
 export function WeekColumns({ days, onPick, render, action }: { days: string[]; onPick: (d: string) => void; render: (d: string) => ReactNode; action?: (d: string) => ReactNode }) {
   const t = today();
   return (

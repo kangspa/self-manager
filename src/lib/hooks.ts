@@ -2,13 +2,39 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { db, onChange, Query, Row, Table } from "./api";
 import { toast } from "../components/ui";
 
-/** Rows of one table, reloaded whenever that table is written anywhere in the app. */
+/*
+ * Data hooks shared by all pages: reading rows that stay fresh by themselves,
+ * and saving edits a moment after the user stops typing.
+ *
+ *   useRows / useLoad / useStats  read, and re-read when lib/api announces a
+ *                                 change to a table they depend on
+ *   useOptionSet / useOptions     the user-editable choice lists (option_items)
+ *   useAutosave                   edit buffer + debounced save + flush on leave
+ *   useMediaQuery                 a CSS media query as a live boolean
+ *
+ * Read errors show as a toast instead of throwing, so a page still renders.
+ */
+
+/**
+ * Rows of one table, reloaded whenever that table is written anywhere in the app.
+ * `extraTables`: also reload when these change (e.g. rows that show data joined
+ * from another table). Returns:
+ *   rows     the latest result ([] until the first load)
+ *   setRows  replace them locally (optimistic update before a save lands)
+ *   loading  true until the first load finished
+ *   reload   re-read now
+ *   fresh    false while a changed `query` is still loading (rows are the old query's)
+ * The query is compared by its JSON text, so passing a new but equal object
+ * each render does not trigger a reload.
+ */
 export function useRows<T extends Row = Row>(table: Table, query?: Query, extraTables: Table[] = []) {
   const [rows, setRows] = useState<T[]>([]);
   const [loading, setLoading] = useState(true);
   const key = JSON.stringify(query ?? {});
   // Which query the rows came from: `fresh` is false while another one loads.
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  // Numbers each request: only the newest one may store its result, so a slow
+  // older answer can never overwrite a newer one.
   const seq = useRef(0);
   const reload = useCallback(async () => {
     const my = ++seq.current;
@@ -25,6 +51,8 @@ export function useRows<T extends Row = Row>(table: Table, query?: Query, extraT
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [table, key]);
+  // Load now, then on every matching change; the returned unsubscribe runs when
+  // the query changes (new `reload`) or the component goes away.
   useEffect(() => {
     reload();
     const watch = new Set<string>([table, ...extraTables, "*"]);
@@ -34,7 +62,12 @@ export function useRows<T extends Row = Row>(table: Table, query?: Query, extraT
   return { rows, setRows, loading, reload, fresh: loadedKey === key };
 }
 
-/** Any async loader that should rerun when the given tables change. */
+/**
+ * Any async loader that should rerun when the given tables change (for api.*
+ * calls that are not a plain table list, e.g. a dashboard). `fn` reruns when
+ * `deps` change (like useEffect's list) or one of `tables` is written.
+ * `data` is null until the first result. Same newest-request-wins rule as useRows.
+ */
 export function useLoad<T>(fn: () => Promise<T>, deps: unknown[], tables: Table[]) {
   const [data, setData] = useState<T | null>(null);
   const seq = useRef(0);
@@ -63,6 +96,8 @@ export function useLoad<T>(fn: () => Promise<T>, deps: unknown[], tables: Table[
  * the previous ones); `ok: false` when they could not be.
  */
 export function useStats(table: Table, query: Query, sum: string, span: string) {
+  // `tick` counts writes to the table; it is part of `key`, so a result is only
+  // shown if it was computed after the latest write.
   const [tick, setTick] = useState(0);
   useEffect(() => onChange((t) => (t === table || t === "*") && setTick((n) => n + 1)), [table]);
   const key = JSON.stringify([table, query, sum, span, tick]);
@@ -74,6 +109,7 @@ export function useStats(table: Table, query: Query, sum: string, span: string) 
   return data && data.key === key ? data : null;
 }
 
+/** One choice in a user-editable list; `set_key` names the list it belongs to. */
 export type OptionItem = Row & { set_key: string; label: string; color: string | null; sort: number; archived: number };
 
 /**
@@ -102,6 +138,7 @@ export async function flushAllSaves() {
   await Promise.all([...flushers].map((f) => Promise.resolve(f()).catch(() => undefined)));
 }
 
+// A plain object of fields (a row being edited), as opposed to text or a list.
 const isFields = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /**
@@ -114,6 +151,11 @@ const isFields = (v: unknown): v is Record<string, unknown> => typeof v === "obj
  * not edited keep the new content instead of being overwritten with what was
  * on screen. (Callers like the diary store the whole set as one JSON value, so
  * they must never get just the edited part.)
+ *
+ * Usage: `const [draft, setDraft, flush] = useAutosave(row, (v) => db.upsert(...))`.
+ * Show and edit `draft`; `setDraft` works like a useState setter and (re)starts
+ * the `delay` ms timer; `flush()` saves at once (e.g. before closing a dialog).
+ * Values are compared by JSON text, so `value` may be a new object every render.
  */
 export function useAutosave<T>(value: T, save: (v: T) => Promise<unknown> | void, delay = 500) {
   const [draft, setDraft] = useState<T>(value);
@@ -122,6 +164,8 @@ export function useAutosave<T>(value: T, save: (v: T) => Promise<unknown> | void
   // The outside value the edits started from, and the newest outside value.
   const base = useRef(value);
   const outside = useRef(value);
+  // Always the caller's newest `save`, so the stable `flush` below never calls
+  // an old one that captured stale variables.
   const saveRef = useRef(save);
   saveRef.current = save;
   const timer = useRef<number | undefined>(undefined);
@@ -189,6 +233,7 @@ export function useAutosave<T>(value: T, save: (v: T) => Promise<unknown> | void
     [delay, flush],
   );
 
+  // Register for flushAllSaves; on unmount, save what is still pending.
   useEffect(() => {
     flushers.add(flush);
     return () => {
@@ -199,6 +244,7 @@ export function useAutosave<T>(value: T, save: (v: T) => Promise<unknown> | void
   return [draft, update, flush] as const;
 }
 
+/** Whether CSS media query `q` matches now (e.g. "(max-width: 720px)"); re-renders when it flips. */
 export function useMediaQuery(q: string) {
   const [m, setM] = useState(() => window.matchMedia(q).matches);
   useEffect(() => {

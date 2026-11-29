@@ -6,20 +6,37 @@ import { MonthGrid, PeriodNav, usePeriod } from "../../components/Period";
 import { confirmDialog, Empty, Field, Modal, PageHeader, toast } from "../../components/ui";
 import { bookingAt, rangeText, runsOf, Slot, slotsOf, toHm, toMin, TtConfig, unitLabel, UNITS, useTimetableConfig } from "./slots";
 
+/**
+ * 타임테이블 page (route /timetable): book fixed time slots per day (e.g.
+ * lessons), each booking with a memo. The slot model lives in slots.ts.
+ *
+ * Views (usePeriod, components/Period):
+ *   day   -> DayView: every slot; pick free ones -> BookingModal (new); click a booking -> BookingModal (edit)
+ *   week  -> WeekGrid: a slot x day grid of booked/free; a click opens that day
+ *   month -> MonthGrid: free slot count per day ("빈 N타임" / "마감")
+ * "⚙ 설정" -> SetupModal (slot length, day start/end), synced via app_settings.
+ * Saving checks for overlaps against the database, not the possibly stale list.
+ */
+
 /** A new booking (chosen slot runs of a day) or an existing one being edited. */
 type Draft = { kind: "new"; date: string; runs: Slot[] } | { kind: "edit"; row: Row };
 
+/** An end time for display: "24:00" reads as "자정" (midnight). */
 const endLabel = (t: string) => (t === "24:00" ? "자정" : t);
 
+/** The timetable page. No props; holds the period, the config and the open dialog. */
 export default function Timetable() {
   const p = usePeriod("timetable", "day");
   const { config, save } = useTimetableConfig();
   const [setup, setSetup] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);
+  // Month view: the whole 6-week grid (42 days), so the edge days get counts too.
   const grid = monthGrid(p.anchor);
   const [from, to] = p.mode === "month" ? [grid[0], grid[41]] : p.range;
   const { rows } = useRows("bookings", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"], ["start_time", "asc"]], limit: 5000 });
+  // useMemo = recompute only when the listed values change (config is a new object each render).
   const slots = useMemo(() => slotsOf(config), [config.unit, config.start, config.end]);
+  // Bookings grouped by day: { "YYYY-MM-DD": [rows...] }.
   const byDay = useMemo(() => {
     const m: Record<string, Row[]> = {};
     for (const r of rows) (m[r.date] ??= []).push(r);
@@ -66,6 +83,7 @@ export default function Timetable() {
 
 /** One day: every slot with its booking memo; free slots can be picked (several at once). */
 function DayView({ day, slots, list, onNew, onOpen }: { day: string; slots: Slot[]; list: Row[]; onNew: (runs: Slot[]) => void; onOpen: (r: Row) => void }) {
+  // Picked free slots, by start minute; cleared when the day changes.
   const [sel, setSel] = useState<number[]>([]);
   useEffect(() => setSel([]), [day]);
   // A slot that got booked meanwhile (another device, a sync) leaves the selection.
@@ -82,6 +100,7 @@ function DayView({ day, slots, list, onNew, onOpen }: { day: string; slots: Slot
   const toggle = (s: number) => setSel((v) => (v.includes(s) ? v.filter((x) => x !== s) : [...v, s]));
   const free = slots.filter((s) => !bookingAt(list, s)).length;
   // Bookings no slot shows (the hours or the unit changed since): listed apart, never hidden.
+  // firstSlot: booking id -> start of the first slot it touches.
   const firstSlot = new Map<number, number>();
   for (const b of list) {
     const s = slots.find((x) => bookingAt([b], x));
@@ -89,6 +108,7 @@ function DayView({ day, slots, list, onNew, onOpen }: { day: string; slots: Slot
   }
   const outside = list.filter((b) => !firstSlot.has(b.id));
   const runs = runsOf(sel, slots);
+  // This early return is placed after all hooks above, as React requires.
   if (!slots.length) return <Empty>설정에서 시작·종료 시각을 정해 주세요</Empty>;
   return (
     <div>
@@ -145,6 +165,7 @@ function DayView({ day, slots, list, onNew, onOpen }: { day: string; slots: Slot
           ))}
         </div>
       )}
+      {/* Bottom bar while slots are picked: the merged ranges, clear, and "예약 추가". */}
       {sel.length > 0 && (
         <div className="tt-bar">
           <span className="ellipsis grow">
@@ -158,7 +179,7 @@ function DayView({ day, slots, list, onNew, onOpen }: { day: string; slots: Slot
   );
 }
 
-/** A week: booked and free slots only. */
+/** A week: booked and free slots only (no memos); clicking a column or cell opens that day. */
 function WeekGrid({ days, slots, byDay, onPick }: { days: string[]; slots: Slot[]; byDay: Record<string, Row[]>; onPick: (d: string) => void }) {
   const t = today();
   if (!slots.length) return <Empty>설정에서 시작·종료 시각을 정해 주세요</Empty>;
@@ -198,6 +219,11 @@ function WeekGrid({ days, slots, byDay, onPick }: { days: string[]; slots: Slot[
   );
 }
 
+/**
+ * "타임테이블 설정": slot length and the day's start/end, with a live slot count.
+ * Existing bookings are not changed; ones that no longer line up show in
+ * DayView's "설정한 시간 밖의 예약" box.
+ */
 function SetupModal({ config, onSave, onClose }: { config: TtConfig; onSave: (c: TtConfig) => Promise<unknown>; onClose: () => void }) {
   const [unit, setUnit] = useState(config.unit);
   const [start, setStart] = useState(config.start);
@@ -206,6 +232,7 @@ function SetupModal({ config, onSave, onClose }: { config: TtConfig; onSave: (c:
   const endN = end === "00:00" ? "24:00" : end;
   const ok = !!start && !!end && toMin(start) < toMin(endN);
   const count = ok ? slotsOf({ unit, start, end: endN }).length : 0;
+  // Keep a saved unit that is not in UNITS (e.g. set on another version) selectable.
   const units = UNITS.includes(unit) ? UNITS : [...UNITS, unit].sort((a, b) => a - b);
   return (
     <Modal
@@ -241,17 +268,27 @@ function SetupModal({ config, onSave, onClose }: { config: TtConfig; onSave: (c:
   );
 }
 
-/** Overlap with another booking of that day (the list is read fresh, so other devices' bookings count). */
+/**
+ * Overlap with another booking of that day (the list is read fresh, so other devices' bookings count).
+ * Returns the first clashing booking, or undefined. `except` = the booking being edited.
+ */
 async function clash(date: string, ranges: Slot[], except?: number) {
   const others = (await db.list("bookings", { filters: [{ col: "date", op: "=", value: date }], limit: 1000 })).filter((b) => b.id !== except);
   return others.find((b) => ranges.some((r) => toMin(b.start_time) < r.end && toMin(b.end_time) > r.start));
 }
 
+/**
+ * Add or edit a booking. New: the picked runs are fixed (shown, not editable)
+ * and each run is saved as its own row with the same memo, in one db.bulk call.
+ * Edit: date, start and end can be changed. Both refuse to save over another
+ * booking (see clash).
+ */
 function BookingModal({ draft, onClose }: { draft: Draft; onClose: () => void }) {
   const row = draft.kind === "edit" ? draft.row : null;
   const [memo, setMemo] = useState<string>(row?.memo ?? "");
   const [date, setDate] = useState<string>(row?.date ?? (draft.kind === "new" ? draft.date : today()));
   const [start, setStart] = useState<string>(row?.start_time ?? "");
+  // Same midnight rule as SetupModal: the time input shows "24:00" as "00:00".
   const [end, setEnd] = useState<string>(row?.end_time === "24:00" ? "00:00" : row?.end_time ?? "");
   const [busy, setBusy] = useState(false);
   const endN = end === "00:00" ? "24:00" : end;

@@ -7,7 +7,12 @@ const RichEditor = lazy(() => import("./RichEditor"));
 
 export type { RichOwner };
 
-/** Notion-style text field (see RichEditor). */
+/**
+ * Notion-style text field (see RichEditor). This thin wrapper is what pages
+ * import: it shows the stored value as plain text until the editor's code has
+ * loaded, then swaps in the real editor with the same props.
+ * Used by: most editors in features/ (memos, tasks, diary, goals, work, ledger, ...).
+ */
 export function RichText(props: {
   value: string;
   onChange: (v: string) => void;

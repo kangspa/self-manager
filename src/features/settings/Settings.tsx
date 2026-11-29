@@ -10,17 +10,26 @@ import NotifSection from "./NotifSection";
 import { DailySection, DiarySection } from "./TemplateSections";
 import AiSection from "./AiSection";
 
+// The 설정 (settings) page, route /settings: a tab bar over the sections,
+// each in its own file in this folder. The open tab is mirrored in the
+// address hash (/settings#ai), so other pages can link to one section
+// (e.g. the chat page's "설정 › AI 모델" link).
+// Opened by: app/App (lazy route).
+
+/** Tab ids; each is also the hash that opens it. */
 type T = "general" | "sync" | "options" | "notif" | "diary" | "daily" | "ai";
 // Payment notifications can only be read on the phone: the PC has no such
 // setting, and its ledger shows what the phone recorded (synced).
 const ANDROID = isAndroid;
 const TABS: [T, string][] = ([["general", "일반"], ["sync", "백업·동기화"], ["options", "선택값 관리"], ["notif", "알림 가계부"], ["diary", "일기 템플릿"], ["daily", "일일 관리 항목"], ["ai", "AI 모델"]] as [T, string][]).filter(([k]) => ANDROID || k !== "notif");
 
+/** The settings page: header, tabs, and the selected section (only that one is mounted). */
 export default function Settings() {
   const loc = useLocation();
   const nav = useNavigate();
   const fromHash = loc.hash.replace("#", "") as T;
-  // A link to a section (#sync, ...) opens it; otherwise the section last open.
+  // A link to a section (#sync, ...) opens it; otherwise the section last open
+  // (useChoice: a synced preference limited to the listed values).
   const [tab, setTab] = useChoice<T>("settings.tab", TABS.map(([k]) => k), "general");
   useEffect(() => {
     if (TABS.some(([k]) => k === fromHash) && fromHash !== tab) setTab(fromHash);

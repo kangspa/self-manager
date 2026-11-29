@@ -2,10 +2,23 @@ import { cancel, isPermissionGranted, requestPermission, Schedule, sendNotificat
 import type { Row } from "../../lib/api";
 import { isAndroid } from "../../lib/platform";
 
+/**
+ * Event reminders on Android, through Tauri's notification plugin. On desktop
+ * both functions do nothing: the Rust side fires reminders itself while the
+ * app runs. The OS notification id is the event id, so re-scheduling an event
+ * replaces its earlier reminder.
+ *
+ * Used by: features/calendar/Calendar (after saving and before deleting an
+ * event). Events changed elsewhere (e.g. a Google Calendar sync) are not
+ * rescheduled here.
+ */
 
 /**
  * Android: hand the reminder to the OS so it fires even when the app is closed.
  * Desktop reminders are fired by the Rust loop while the app is running.
+ * `ev` is the saved events row: clears any old reminder, then schedules one
+ * `remind_minutes` before the start (all-day events count from 09:00), unless
+ * that moment has passed or notification permission is refused. Never throws.
  */
 export async function scheduleReminder(ev: Row) {
   if (!isAndroid) return;
@@ -24,6 +37,7 @@ export async function scheduleReminder(ev: Row) {
   }
 }
 
+/** Android: drops the scheduled reminder of event `id` (if any). Never throws. */
 export async function cancelReminder(id: number) {
   if (!isAndroid) return;
   try {

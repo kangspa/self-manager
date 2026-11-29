@@ -17,6 +17,16 @@ import { readStore, storeKeys, writeStore } from "./storage";
  *
  * Only a value the user picks is shared; a device's existing choices stay as
  * they are until changed (or until another device's choice arrives).
+ *
+ * Flow:
+ *   start-up   main.tsx calls startPrefSync(): learn the profile, then pull()
+ *   read       getPref / usePref read the local copy (instant, no await)
+ *   pick       setPref writes the local copy, marks it unsent, send() writes the DB row
+ *   other side a sync changes app_settings -> pull() copies newer rows to the
+ *              local copy and emit()s, so usePref components re-render
+ *
+ * Pages normally use the hooks at the bottom (usePref, useChoice, usePrefJson,
+ * useIdList); getPref/setPref/onPref are for code outside React (lib/theme).
  */
 const PREFIX = "ui:";
 const LAST_PROFILE = "ui.profile";
@@ -35,7 +45,9 @@ let ready = false;
 // Picks made before the profile was confirmed: written to it once it is.
 const early = new Map<string, string>();
 
+// The localStorage key of a preference for the current profile.
 const nsKey = (key: string) => `${profile}|${key}`;
+// This device's value of a preference (null = never set).
 function local(key: string): string | null {
   if (early.has(key)) return early.get(key)!;
   // Before any profile was ever seen, the older per-device copy shows.
@@ -49,6 +61,7 @@ export function nextProfile(id: string) {
 }
 
 // ---- unsent picks, kept per profile ----
+// Stored as a JSON list under "<profile>|ui.unsent"; unreadable = none.
 function unsent(): Set<string> {
   try {
     const v = JSON.parse(raw(nsKey("ui.unsent")) ?? "[]");
@@ -77,6 +90,7 @@ function claimOlderCopies() {
   setRaw(MIGRATED, "1");
 }
 
+/** The current value of a preference (null = never set). Used by: lib/theme, features/chat, features/memos/MemoEditor. */
 export const getPref = local;
 
 // Database writes: one at a time per key, always the value now on screen.
@@ -86,6 +100,11 @@ const running = new Map<string, Promise<void>>();
 let seq = 0;
 const touchedAt = new Map<string, number>();
 
+/**
+ * Writes the preference's current value to its app_settings row, in the
+ * background. If a write for the key is already running it does nothing: that
+ * loop re-reads the value after each write and writes again if it changed.
+ */
 function send(key: string) {
   if (!ready || running.has(key)) return;
   const job = (async () => {
@@ -110,6 +129,11 @@ function send(key: string) {
   running.set(key, job);
 }
 
+/**
+ * The user picked `v` for `key`: show it at once (local copy + listeners) and
+ * share it (DB write). Before the profile is known the pick waits in `early`.
+ * Used by: lib/theme, usePref below, features (chat, home widgets, memos, work).
+ */
 export function setPref(key: string, v: string) {
   touchedAt.set(key, ++seq);
   if (!ready) {
@@ -132,6 +156,7 @@ export async function flushPrefs() {
 /** Applies the profile's shared preferences to this device; resends unsent picks. */
 async function pull() {
   if (!ready) return;
+  // Keys picked or written after this point are newer than what we read: skip them.
   const start = ++seq;
   let rows;
   try {
@@ -151,7 +176,10 @@ async function pull() {
   mine.forEach(send);
 }
 
-/** Confirms this screen's profile, then pulls now and after every sync or settings change. */
+/**
+ * Confirms this screen's profile, then pulls now and after every sync or settings change.
+ * Called once by main.tsx; returns the unsubscribe of the change listener.
+ */
 export function startPrefSync() {
   void (async () => {
     let p: string;
@@ -171,6 +199,7 @@ export function startPrefSync() {
       setRaw(nsKey(k), v);
       markUnsent(k, true);
     }
+    // Another profile than guessed: every value on screen may be wrong, so wake all.
     if (changed) emit("*");
     else picks.forEach(([k]) => emit(k));
     await pull();
@@ -180,6 +209,7 @@ export function startPrefSync() {
   });
 }
 
+/** Calls `f(key)` when a preference changes here or arrives from another device ("*" = all); returns the unsubscribe. */
 export function onPref(f: (key: string) => void) {
   listeners.add(f);
   return () => {
@@ -187,7 +217,10 @@ export function onPref(f: (key: string) => void) {
   };
 }
 
-/** A shared preference as React state; follows changes from other devices. */
+/**
+ * A shared preference as React state; follows changes from other devices.
+ * Returns [value or null, setter] like useState. The variants below parse it.
+ */
 export function usePref(key: string): [string | null, (v: string) => void] {
   const [v, setV] = useState(() => local(key));
   useEffect(() => {
@@ -201,13 +234,16 @@ export function usePref(key: string): [string | null, (v: string) => void] {
   return [v, set];
 }
 
-/** A shared preference that is one of `allowed` (anything else reads as `def`). */
+/** A shared preference that is one of `allowed` (anything else reads as `def`), e.g. a tab or sort name. */
 export function useChoice<T extends string>(key: string, allowed: readonly T[], def: T): [T, (v: T) => void] {
   const [v, set] = usePref(key);
   return [(allowed as readonly string[]).includes(v ?? "") ? (v as T) : def, set];
 }
 
-/** A shared preference holding JSON; `read` turns whatever is stored (or null) into a valid value. */
+/**
+ * A shared preference holding JSON; `read` turns whatever is stored (or null) into a valid value.
+ * `read` must cope with anything (old formats, another app version's data).
+ */
 export function usePrefJson<T>(key: string, read: (v: unknown) => T): [T, (v: T) => void] {
   const [v, set] = usePref(key);
   let parsed: unknown = null;

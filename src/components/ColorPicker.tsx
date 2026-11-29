@@ -1,8 +1,18 @@
 import { useEffect, useRef, useState, type PointerEvent as RPointerEvent, type RefObject } from "react";
 
+/*
+ * A free colour picker (wheel + brightness bar + swatches + hex box) for
+ * daily-management items. Internally the colour is kept as HSV (hue,
+ * saturation, value/brightness), which maps directly onto the wheel and bar;
+ * the outside world only sees "#rrggbb" strings.
+ * Used by: features/settings/TemplateSections.
+ */
+
 // ---- colour maths (HSV <-> hex) ----
+// h in degrees 0-360, s and v in 0-1.
 type Hsv = { h: number; s: number; v: number };
 
+// Standard HSV -> RGB formula, written compactly; returns "#rrggbb".
 function hsvToHex({ h, s, v }: Hsv) {
   const f = (n: number) => {
     const k = (n + h / 60) % 6;
@@ -11,6 +21,7 @@ function hsvToHex({ h, s, v }: Hsv) {
   return `#${[f(5), f(3), f(1)].map((x) => Math.round(x * 255).toString(16).padStart(2, "0")).join("")}`;
 }
 
+// "#rgb" / "#rrggbb" (the # optional) -> HSV; null when not a hex colour.
 function hexToHsv(hex: string): Hsv | null {
   const m = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(hex.trim());
   if (!m) return null;
@@ -22,6 +33,7 @@ function hexToHsv(hex: string): Hsv | null {
   return { h: (h * 60 + 360) % 360, s: max ? d / max : 0, v: max };
 }
 
+/** Typed text -> canonical "#rrggbb" (lower case, 6 digits), or null if it is not a colour. */
 export const normalizeHex = (s: string) => {
   const hsv = hexToHsv(s);
   return hsv ? hsvToHex(hsv) : null;
@@ -48,6 +60,7 @@ export function ColorPicker({ value, onChange }: { value: string | null; onChang
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value]);
 
+  // A new colour from the wheel or bar: show it and report it as hex.
   const commit = (n: Hsv) => {
     setHsv(n);
     const hex = hsvToHex(n);
@@ -55,6 +68,9 @@ export function ColorPicker({ value, onChange }: { value: string | null; onChang
     onChange(hex);
   };
 
+  // Builds a pointer-down handler that calls `at` with the pointer position on
+  // press and on every move until release. Pointer capture keeps the moves
+  // coming to this element even when the finger/mouse leaves it.
   const drag = (ref: RefObject<HTMLDivElement | null>, at: (x: number, y: number, r: DOMRect) => void) => (e: RPointerEvent) => {
     const el = ref.current;
     if (!el) return;
@@ -81,6 +97,8 @@ export function ColorPicker({ value, onChange }: { value: string | null; onChang
   });
   const onBar = drag(bar, (_x, y, r) => commit({ ...hsv, v: 1 - Math.min(1, Math.max(0, (y - r.top) / r.height)) }));
 
+  // Knob position on the wheel (polar -> %), and the full-brightness colour
+  // used as the top of the brightness bar.
   const knobAngle = (hsv.h * Math.PI) / 180;
   const pure = hsvToHex({ ...hsv, v: 1 });
   return (

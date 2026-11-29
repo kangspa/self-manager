@@ -4,14 +4,22 @@ import { mmdd as md } from "../../../lib/date";
 import { F, labelOf, Note, pick, Seg } from "./shared";
 import type { ConfigProps, ViewProps, WidgetDef } from "./types";
 
-/** 일정: 오늘(또는 며칠 안)의 일정. */
+/**
+ * 일정: 오늘(또는 며칠 안)의 일정.
+ * Calendar widget: the events starting today or within the next 3 / 7 days
+ * (setting `days`). A tap opens the calendar page.
+ * Used by: widgets/index.ts.
+ */
 
 // ---------- 일정 ----------
+// The `days` choices: [value, button label].
 const EVENT_DAYS = [[1, "오늘"], [3, "3일"], [7, "7일"]] as const;
+/** Events from today 00:00 up to (not including) `days` days later, earliest first. */
 function EventsView({ cfg }: ViewProps) {
   const days = pick(cfg.days, EVENT_DAYS, 1);
   const t = today();
   const { rows, fresh } = useRows("events", { filters: [{ col: "start_at", op: ">=", value: t }, { col: "start_at", op: "<", value: addDays(t, days) }], order: [["start_at", "asc"]], limit: 200 });
+  // Nothing until the rows for these settings arrived (no flash of old rows).
   if (!fresh) return null;
   if (!rows.length) return <Note>일정 없음</Note>;
   return (

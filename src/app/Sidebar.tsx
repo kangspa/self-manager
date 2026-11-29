@@ -7,6 +7,11 @@ import { orderNav, useHiddenNav, useNavOrder } from "./navPrefs";
 /**
  * The menu column on the left (on phones: a drawer opened with ☰).
  * `onNavigate` closes the drawer after a menu is picked.
+ * `open`: the drawer is slid in (adds the "open" CSS class; phone width only).
+ * NavLink is a link that knows whether its address is the current one
+ * (`isActive`), used to highlight the current menu. `end` on "/" stops home
+ * from counting as active on every page.
+ * Used by: app/App.
  */
 export function Sidebar({ open, onNavigate }: { open: boolean; onNavigate: () => void }) {
   // Menus hidden or reordered in 설정 › 일반 (hidden pages stay reachable by link).

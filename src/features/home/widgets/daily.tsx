@@ -9,7 +9,13 @@ import { PresetIcon } from "../../../components/EmojiPicker";
 import { DayModal, toggleCheck } from "../../daily/DayModal";
 import type { ViewProps, WidgetDef } from "./types";
 
-/** 일일 관리 (이번 주): 요일별로 한 것·할 것, 바로 체크·기록. */
+/**
+ * 일일 관리 (이번 주): 요일별로 한 것·할 것, 바로 체크·기록.
+ * Daily-routine widget: one column per day of this week. Each day lists the
+ * items planned for it or already logged (faded = not done yet). Opening the
+ * page switches it to week view first (onOpen).
+ * Used by: widgets/index.ts.
+ */
 
 // ---------- 일일 관리 (이번 주) ----------
 // A day opens the same record dialog as the 일일 관리 page (check, memo, free
@@ -18,10 +24,14 @@ function DailyWeekView({ w, h }: ViewProps) {
   useWeekStart(); // follows the week start setting
   const t = today();
   const [from, to] = weekRange(t);
+  // The items (presets) and, per day, which are planned and what was logged:
+  // the same data the 일일 관리 page loads (api.dailyView is computed in Rust).
   const presets = useRows("daily_presets", { filters: [{ col: "archived", op: "=", value: 0 }], order: [["sort", "asc"], ["id", "asc"]] }).rows;
   const { data } = useLoad(() => api.dailyView(from, to), [from, to], ["daily_logs", "daily_rules", "daily_presets"]);
   const [open, setOpen] = useState<string | null>(null);
+  // Big enough (8+ cells) for labelled, clickable chips; smaller shows color dots.
   const roomy = w * h >= 8;
+  // A day the data has nothing for (or before it loaded).
   const empty = { planned: [] as number[], logs: [] as Row[] };
   return (
     <div className="w-week">
@@ -29,6 +39,9 @@ function DailyWeekView({ w, h }: ViewProps) {
         const day = data?.[d] ?? empty;
         const done = new Set(day.logs.map((l) => l.preset_id));
         const shown = presets.filter((p) => day.planned.includes(p.id) || done.has(p.id));
+        // Each day is a <button>, so the widget frame leaves its clicks alone
+        // (no page change) and it opens the day dialog instead. The chips inside
+        // are <span role="button">: HTML does not allow a button in a button.
         return (
           <button key={d} type="button" className={`w-day ${d === t ? "today" : ""}`} onClick={() => setOpen(d)} title={`${fmtDate(d)} 기록하기`}>
             <span className="w-day-head">{WEEKDAYS[parseYmd(d).getDay()]} {Number(d.slice(8))}</span>
@@ -43,6 +56,7 @@ function DailyWeekView({ w, h }: ViewProps) {
                     title={p.kind === "memo" ? `${p.label} 메모 쓰기` : done.has(p.id) ? `${p.label} 체크 해제` : `${p.label} 체크`}
                     onClick={(e) => {
                       if (p.kind === "memo") return; // the day dialog opens for the memo
+                      // Keep the click from reaching the day button (which opens the dialog).
                       e.stopPropagation();
                       void run(() => toggleCheck(d, p.id, day.logs));
                     }}

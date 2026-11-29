@@ -5,6 +5,13 @@ import { api, notifyChange, ProfileInfo, ProfileList } from "../lib/api";
 import { addProfile, profileLabel, switchProfile } from "../lib/profiles";
 import { confirmDialog, toast } from "../components/ui";
 
+/*
+ * The account (profile) button at the bottom of the sidebar and its pop-up
+ * menu. Switching or adding an account reloads the whole screen
+ * (lib/profiles); logging in or out only refreshes what is shown.
+ * Used by: app/Sidebar.
+ */
+
 /** Google picture when the account has one, else its initial. */
 function Avatar({ p, small }: { p?: ProfileInfo; small?: boolean }) {
   const [broken, setBroken] = useState(false);
@@ -35,6 +42,8 @@ export default function ProfileSwitcher({ onNavigate }: { onNavigate?: () => voi
       off.then((f) => f());
     };
   }, []);
+  // While the menu is open: refresh the list, and close it on a press anywhere
+  // outside the menu (`box`).
   useEffect(() => {
     if (!open) return;
     load();
@@ -45,6 +54,8 @@ export default function ProfileSwitcher({ onNavigate }: { onNavigate?: () => voi
 
   const current = list?.profiles.find((p) => p.active);
   const others = list?.profiles.filter((p) => !p.active) ?? [];
+  // Runs a menu action with the buttons disabled. `reloads`: the action ends in
+  // a page reload (switch/add), so there is nothing to refresh or re-enable.
   const go = async (fn: () => Promise<unknown>, reloads: boolean) => {
     setBusy(true);
     try {
@@ -63,6 +74,7 @@ export default function ProfileSwitcher({ onNavigate }: { onNavigate?: () => voi
 
   return (
     <div className="profile" ref={box}>
+      {/* The menu opens above the button: other accounts, add, log in/out, settings. */}
       {open && (
         <div className="profile-menu" role="menu">
           {others.map((p) => (

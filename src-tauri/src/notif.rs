@@ -1,5 +1,17 @@
 //! Turns payment/shopping app notifications into ledger rows.
 //! Parsing lives in Rust (not Kotlin) so rules can be tested on desktop too.
+//!
+//! Flow: on Android the Kotlin listener queues notifications from watched
+//! apps; lib.rs (`notif_sync`) drains that queue via mobile.rs and calls
+//! `ingest`, which stores each one in `notif_inbox` as "pending" (or
+//! "ignored" if the app's rule filters it out). Nothing becomes an expense
+//! automatically: the UI asks `suggest` what a notification reads as, the
+//! user edits/confirms it, and `register` writes the expense and marks the
+//! inbox row "parsed". `preview` lets the rule editor test a rule on sample
+//! text.
+//!
+//! Commands in lib.rs: `notif_preview`, `notif_ingest`, `notif_suggest`,
+//! `notif_register`, `notif_sync`.
 
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use regex::Regex;
@@ -28,6 +40,7 @@ pub struct Rule {
     pub name_source: String,
 }
 
+/// What one notification reads as. `purchased_at` is "YYYY-MM-DD".
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Parsed {
     pub name: String,
@@ -37,6 +50,7 @@ pub struct Parsed {
     pub cancel: bool,
 }
 
+/// One captured notification as sent by the Kotlin listener (or the UI).
 #[derive(Deserialize, Clone)]
 pub struct RawNotification {
     pub package: String,
@@ -48,19 +62,28 @@ pub struct RawNotification {
     pub posted_at: i64,
 }
 
+/// Compiles a built-in regex once and reuses it. `OnceLock` is a
+/// thread-safe "initialize on first use" slot (like a function-level
+/// `static` in C++); each caller passes its own `static` slot.
+/// `unwrap` is safe because the patterns are fixed and tested.
 fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pat).unwrap())
 }
 
+/// "12,300" -> 12300: keeps only the digits; None for zero or no digits.
 fn to_amount(s: &str) -> Option<i64> {
     let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
     digits.parse().ok().filter(|v: &i64| *v > 0)
 }
 
+/// "a, b,,c" -> "a", "b", "c" (trimmed, empties dropped).
 fn split_keywords(s: &str) -> impl Iterator<Item = &str> {
     s.split(',').map(str::trim).filter(|k| !k.is_empty())
 }
 
+/// Picks the purchase amount among all won amounts in the text. Each amount
+/// is judged by the ~12 characters before it: balance/limit words drop it,
+/// payment words make it preferred. Among equals the first one wins.
 fn find_amount(text: &str) -> Option<i64> {
     static AMT: OnceLock<Regex> = OnceLock::new();
     // "12,300원", "₩12,300", "12,300 KRW"
@@ -69,6 +92,8 @@ fn find_amount(text: &str) -> Option<i64> {
     for c in amt.captures_iter(text) {
         let m = c.get(0).unwrap();
         let Some(v) = c.get(1).or(c.get(2)).and_then(|g| to_amount(g.as_str())) else { continue };
+        // Last 12 characters (not bytes: Korean is multi-byte in UTF-8)
+        // before the match.
         let before: String = text[..m.start()].chars().rev().take(12).collect::<Vec<_>>().into_iter().rev().collect();
         // Balance / limit / accumulated figures are never the purchase amount.
         if ["잔액", "누적", "한도", "잔여", "포인트"].iter().any(|k| before.contains(k)) {
@@ -83,6 +108,8 @@ fn find_amount(text: &str) -> Option<i64> {
 }
 
 /// "11/11 13:20", "11.11 13:20", "11월 11일 13:20"
+/// Returns the first date-time found (year taken from `posted`) and the byte
+/// offset where the match ends, so the caller can read the merchant after it.
 fn find_datetime(text: &str, posted: chrono::DateTime<Local>) -> Option<(chrono::NaiveDateTime, usize)> {
     static DT: OnceLock<Regex> = OnceLock::new();
     let dt = re(&DT, r"(\d{1,2})\s?[/.월]\s?(\d{1,2})\s?일?\s+(\d{1,2}):(\d{2})");
@@ -97,6 +124,9 @@ fn find_datetime(text: &str, posted: chrono::DateTime<Local>) -> Option<(chrono:
     Some((ndt, c.get(0)?.end()))
 }
 
+/// Turns a raw text fragment into an expense name: cuts everything from the
+/// first balance/installment word or won amount onward, strips separators,
+/// and keeps at most 60 characters.
 fn clean_name(s: &str) -> String {
     static CUT: OnceLock<Regex> = OnceLock::new();
     let cut = re(&CUT, r"(누적|잔액|한도|일시불|할부|\d{1,3}(?:,\d{3})+원|\d+원).*$");
@@ -112,11 +142,17 @@ fn skipped(rule: &Rule, full: &str) -> bool {
     (!rule.include.trim().is_empty() && !split_keywords(&rule.include).any(|k| full.contains(k))) || split_keywords(&rule.exclude).any(|k| full.contains(k))
 }
 
+/// True for cancellation / refund wording ("승인취소", "취소 완료", "환불").
 fn is_cancel(full: &str) -> bool {
     static C: OnceLock<Regex> = OnceLock::new();
     re(&C, r"(승인|결제|주문|구매)\s?취소|취소\s?(완료|승인|처리|되었)|환불").is_match(full)
 }
 
+/// Reads one notification under `rule`. None when the rule skips it or no
+/// amount is found (the `?` after the amount block returns None early).
+/// The date falls back to the posting day; the name comes from the rule's
+/// `name_source`, or by default from the line after the timestamp, then the
+/// title, then the text, then "알림 결제".
 pub fn parse(rule: &Rule, title: &str, text: &str, posted_at_ms: i64) -> Option<Parsed> {
     let full = format!("{title}\n{text}");
     if skipped(rule, &full) {
@@ -124,6 +160,7 @@ pub fn parse(rule: &Rule, title: &str, text: &str, posted_at_ms: i64) -> Option<
     }
     let posted = Local.timestamp_millis_opt(posted_at_ms).single().unwrap_or_else(Local::now);
 
+    // A user regex that fails to compile simply finds nothing.
     let amount = if rule.amount_regex.trim().is_empty() {
         find_amount(&full)
     } else {
@@ -149,6 +186,8 @@ pub fn parse(rule: &Rule, title: &str, text: &str, posted_at_ms: i64) -> Option<
     Some(Parsed { name: if name.is_empty() { "알림 결제".into() } else { name }, amount, purchased_at, cancel: is_cancel(&full) })
 }
 
+/// The app's (enabled flag, rule) from `notif_apps`; None if the app is not
+/// registered there. A missing or broken `rule_json` gives the default rule.
 fn rule_of(conn: &Connection, package: &str) -> Result<Option<(i64, Rule)>> {
     let app: Option<(i64, Option<String>)> = conn
         .query_row("SELECT enabled, rule_json FROM notif_apps WHERE package=?1", [package], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -159,6 +198,8 @@ fn rule_of(conn: &Connection, package: &str) -> Result<Option<(i64, Rule)>> {
 /// Stores notifications in the inbox. Nothing becomes an expense until the
 /// user checks it there: "지출로 등록" opens the expense editor filled with what
 /// [`suggest`] read. Returns how many now wait in "확인 필요".
+/// Notifications from unknown or disabled apps are dropped. Runs inside the
+/// caller's write transaction (`tx`).
 pub fn ingest(tx: &Connection, items: &[RawNotification]) -> Result<usize> {
     let mut waiting = 0;
     for n in items {
@@ -166,7 +207,8 @@ pub fn ingest(tx: &Connection, items: &[RawNotification]) -> Result<usize> {
         if enabled == 0 {
             continue;
         }
-        // Apps re-post the same notification when it updates; keep one copy.
+        // Apps re-post the same notification when it updates; keep one copy
+        // (same app, title and text within 2 minutes).
         let dup: Option<i64> = tx
             .query_row(
                 "SELECT id FROM notif_inbox WHERE package=?1 AND text=?2 AND title=?3 AND ABS(posted_at-?4) < 120000 LIMIT 1",
@@ -195,6 +237,8 @@ pub fn ingest(tx: &Connection, items: &[RawNotification]) -> Result<usize> {
 /// Adds the expense the user confirmed for an inbox notification and moves the
 /// notification to 등록함, in one step. A notification already registered (a
 /// second press, or another device that synced first) adds nothing.
+/// Returns the saved expense row. Any `id` in `expense` is dropped so a new
+/// row is always created.
 pub fn register(tx: &Connection, inbox_id: i64, expense: &Map<String, Value>) -> Result<Value> {
     let status: Option<String> = tx.query_row("SELECT status FROM notif_inbox WHERE id=?1", [inbox_id], |r| r.get::<_, Option<String>>(0)).optional()?.flatten();
     match status.as_deref() {
@@ -220,6 +264,8 @@ pub fn suggest(conn: &Connection, items: &[RawNotification]) -> Result<Vec<Optio
     items.iter().map(|n| Ok(rule_of(conn, &n.package)?.and_then(|(_, rule)| parse(&rule, &n.title, &n.text, n.posted_at)))).collect()
 }
 
+/// For the rule editor (`notif_preview`): parses sample text with a rule
+/// that has not been saved yet. An invalid rule object counts as the default.
 pub fn preview(rule: &Value, title: &str, text: &str) -> Option<Parsed> {
     let rule: Rule = serde_json::from_value(rule.clone()).unwrap_or_default();
     parse(&rule, title, text, Local::now().timestamp_millis())

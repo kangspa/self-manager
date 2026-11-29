@@ -2,7 +2,13 @@ import { useState } from "react";
 import { OptionItem } from "../lib/hooks";
 import { Chip } from "./ui";
 
-/** Several options of one set at once; none picked = no filter. */
+/**
+ * A filter button that picks several options of one set at once; none picked = no filter.
+ * `value` holds the picked option ids and `onChange` gets the new list (the
+ * caller stores it, usually with useIdList). Archived options only show while
+ * picked. The pop-up closes when the transparent backdrop behind it is clicked.
+ * Used by: features/goals/Goals, features/ledger/Expenses, home widgets (goals, ledger).
+ */
 export function MultiFilter({ options, value, onChange, label }: { options: OptionItem[]; value: number[]; onChange: (v: number[]) => void; label: string }) {
   const [open, setOpen] = useState(false);
   const picked = options.filter((o) => value.includes(o.id));

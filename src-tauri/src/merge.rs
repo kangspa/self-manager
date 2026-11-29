@@ -8,6 +8,19 @@
 //! Deletions are changes too (row in base, missing on one side).
 //! Unique natural keys (one diary entry per date, ...) are checked afterwards;
 //! two different rows claiming the same key also count as a conflict.
+//!
+//! Flow of [`merge_files`] (called by sync.rs `reconcile_once` when both this
+//! device and Drive changed since the last sync):
+//! 1. Open the three copies (migrating them to the current schema) and load
+//!    every table of `schema::TABLES` into memory, keyed by row id. Row ids are
+//!    unique across devices (`db::new_id`), so the same id means the same row.
+//! 2. Smooth over copies from older app versions (expense days, withdrawal
+//!    days, timetable bookings) so what they can't hold never reads as an edit.
+//! 3. [`merge_table`] decides each row, then `dedupe` enforces unique keys.
+//! 4. If there are conflicts and the user has not picked a side yet, stop and
+//!    report them (nothing written); sync.rs then asks the user.
+//! 5. Otherwise write the result into `out` (a copy of `local`), repair it,
+//!    and stamp it past both sides so sync sees it as the newest state.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -19,6 +32,8 @@ use crate::db::{self, open_conn, touch};
 use crate::error::Result;
 use crate::schema::TABLES;
 
+/// Which side wins a conflict, as the user chose it in the sync dialog
+/// ("local" / "remote" in JSON). Used by: sync.rs, the `sync_now` command.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Prefer {
@@ -26,6 +41,8 @@ pub enum Prefer {
     Remote,
 }
 
+/// What a merge did: rows in conflict, and rows taken from each side (a row
+/// with non-conflicting edits on both sides counts for both).
 #[derive(Debug, Default, serde::Serialize)]
 pub struct Report {
     pub conflicts: usize,
@@ -35,13 +52,18 @@ pub struct Report {
     pub applied: bool,
 }
 
+/// One row's values, in the order of `Table::cols`.
 type Row = Vec<Value>;
 
+/// A whole table in memory: column names, and rows by id (a HashMap is a dict).
 struct Table {
     cols: Vec<String>,
     rows: HashMap<i64, Row>,
 }
 
+/// Reads all of `table`. With `cols`, rows are laid out in those columns (a
+/// column the file lacks reads as NULL), so base, local and remote rows line
+/// up index by index; without it, the file's own columns are used.
 fn load(conn: &Connection, table: &str, cols: Option<&[String]>) -> Result<Table> {
     let mut stmt = conn.prepare(&format!("SELECT * FROM {table}"))?;
     let names: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
@@ -99,12 +121,15 @@ fn unique_keys(table: &str) -> &'static [&'static str] {
     }
 }
 
+/// A merged row, with where it came from (`dedupe` uses that to keep the
+/// preferred side's row).
 struct Merged {
     row: Row,
     in_local: bool,
     in_remote: bool,
 }
 
+/// An `updated_at` value as a number (0 when NULL or not an integer).
 fn as_ms(v: &Value) -> i64 {
     match v {
         Value::Integer(i) => *i,
@@ -113,6 +138,17 @@ fn as_ms(v: &Value) -> i64 {
 }
 
 /// Merges one table. Returns merged rows and the number of conflicting rows.
+///
+/// For every id found in any of the three copies (`None` = row absent there):
+/// - local == remote: take it (newer `updated_at` if both exist);
+/// - local == base: only remote changed it -> remote (also a remote delete);
+/// - remote == base: only local changed it -> local;
+/// - else both changed: column by column, the same rule; a column changed
+///   differently on both sides is a conflict and takes the `prefer` side.
+///   Deleted on one side and edited on the other is a whole-row conflict.
+/// `updated_at` is never compared (only bookkeeping); the later one is kept.
+/// Conflicts are always resolved here (by `prefer`); the caller decides
+/// whether to write the result.
 fn merge_table(cols: &[String], b: &Table, l: &Table, r: &Table, prefer: Prefer, rep: &mut Report) -> (Vec<Merged>, usize) {
     let upd = cols.iter().position(|c| c == "updated_at");
     let same = |x: &Row, y: &Row| x.iter().zip(y).enumerate().all(|(i, (a, b))| Some(i) == upd || a == b);
@@ -185,6 +221,10 @@ fn merge_table(cols: &[String], b: &Table, l: &Table, r: &Table, prefer: Prefer,
 }
 
 /// Keeps one row per natural key. Returns the number of key collisions.
+/// Two devices can each create, say, the diary entry of the same date with
+/// different ids; the merge would hold both and break the UNIQUE constraint.
+/// Of each such group the row present on the preferred side (then the newest)
+/// stays.
 fn dedupe(table: &str, cols: &[String], rows: &mut Vec<Merged>, prefer: Prefer) -> usize {
     let keys = unique_keys(table);
     if keys.is_empty() {
@@ -218,6 +258,9 @@ fn dedupe(table: &str, cols: &[String], rows: &mut Vec<Merged>, prefer: Prefer) 
     collisions
 }
 
+/// Google Calendar event ids deleted here but not yet on Google (a JSON list in
+/// `meta`, written by calendar.rs `add_tombstone`). Both sides' lists are
+/// united in the result, so a delete made on either device still reaches Google.
 fn tombstones(conn: &Connection) -> Vec<String> {
     conn.query_row("SELECT value FROM meta WHERE key='gcal_tombstones'", [], |r| r.get::<_, String>(0)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
@@ -225,6 +268,9 @@ fn tombstones(conn: &Connection) -> Vec<String> {
 /// Merges `local` and `remote` (given `base`) into `out`.
 /// All inputs are throwaway copies; they are migrated to the current schema in place.
 /// With conflicts and `prefer == None`, nothing is written and `applied == false`.
+/// `base` is None when this device has never synced (no `base.db`): every row
+/// then counts as added on its side, and differing rows are conflicts.
+/// Used by: sync.rs (`reconcile_once`).
 pub fn merge_files(base: Option<&Path>, local: &Path, remote: &Path, out: &Path, prefer: Option<Prefer>) -> Result<Report> {
     // Read before opening migrates it: an app that old uploads its DB without
     // the withdrawal day, so its empty ones say nothing.
@@ -242,6 +288,7 @@ pub fn merge_files(base: Option<&Path>, local: &Path, remote: &Path, out: &Path,
                 !matches!((seen, since), (Some(s), Some(b)) if s >= b)
             }
         };
+    // Opening migrates each copy, so all three have this version's tables.
     let lc = open_conn(local)?;
     let rc = open_conn(remote)?;
     let remote_lm: i64 = rc
@@ -256,6 +303,7 @@ pub fn merge_files(base: Option<&Path>, local: &Path, remote: &Path, out: &Path,
     let mut rep = Report::default();
     let mut merged: Vec<(&str, Vec<String>, Vec<Merged>)> = Vec::new();
     let mut conflicts = 0;
+    // Local's columns are the layout all three copies are read in.
     for t in TABLES {
         let mut l = load(&lc, t.name, None)?;
         let mut r = load(&rc, t.name, Some(&l.cols))?;
@@ -271,6 +319,7 @@ pub fn merge_files(base: Option<&Path>, local: &Path, remote: &Path, out: &Path,
                 keep_paid_from(&b, &l, &mut r);
             }
         }
+        // Remote's bookings say nothing (see above): read them as unchanged.
         if t.name == "bookings" && remote_bookings_as_base {
             r = Table { cols: l.cols.clone(), rows: b.rows.clone() };
         }
@@ -279,13 +328,17 @@ pub fn merge_files(base: Option<&Path>, local: &Path, remote: &Path, out: &Path,
         merged.push((t.name, l.cols, rows));
     }
     rep.conflicts = conflicts;
+    // The user has to choose a side first: report only (`applied` stays false).
     if conflicts > 0 && prefer.is_none() {
         return Ok(rep);
     }
     let mut stones: BTreeSet<String> = tombstones(&lc).into_iter().collect();
     stones.extend(tombstones(&rc));
+    // Close the input files (Rust closes a connection when it is dropped).
     drop((lc, rc, bc));
 
+    // Write the result: start from a copy of local (its schema and `meta`),
+    // then replace every table's rows with the merged rows, in one transaction.
     std::fs::copy(local, out)?;
     let mut oc = open_conn(out)?;
     let tx = oc.transaction()?;

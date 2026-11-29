@@ -1,9 +1,14 @@
 import { useLocation, useNavigate } from "react-router-dom";
 import { fmtClock, useRecordings } from "./recordings";
 
+// The floating "녹음 중" (recording) button shown on every page while a
+// meeting recording runs (state from recordings.ts).
+
 /**
  * A meeting recording keeps going while you use other pages: this floating
  * button shows it (time, paused) on every page and opens its AI note.
+ * With several recordings it shows the first and counts the rest; it hides on
+ * that note's own page, where the note shows its own controls.
  * Shown by: app/App.
  */
 export function RecordingPill() {

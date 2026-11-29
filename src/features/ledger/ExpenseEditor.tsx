@@ -7,6 +7,19 @@ import { confirmDialog, toast, Field, Modal, OptionSelect } from "../../componen
 import { RichText } from "../../components/RichText";
 import { paidDay, useLedgerOptions } from "./ledgerShared";
 
+/**
+ * The expense dialog (지출 추가 / 지출 상세): name, amount, purchase and
+ * withdrawal days, location/item/status, expected delivery, URL, rich memo,
+ * attachments and, for imported ones, the original notification text.
+ *
+ * Two modes:
+ * - Existing expense: every edit autosaves (useAutosave); closing flushes the
+ *   pending save. The footer can delete it.
+ * - New expense (no id): nothing is written until "추가"; closing discards it.
+ *
+ * Used by: Expenses (list rows, "+ 지출 추가", link.expense) and Inbox (turn a
+ * payment notification into an expense).
+ */
 /** Full editor for one expense. `row` without id = new expense. */
 /**
  * `create` replaces the plain insert of a new expense (the inbox adds it and
@@ -15,6 +28,7 @@ import { paidDay, useLedgerOptions } from "./ledgerShared";
 export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onClose: () => void; create?: (r: Record<string, unknown>) => Promise<Row> }) {
   const o = useLedgerOptions();
   const isNew = !row.id;
+  // d = the form's working copy; edits autosave only for an existing row.
   const [d, setD, flush] = useAutosave<Partial<Row>>(row, async (v) => {
     if (!isNew) await db.upsert("expenses", { ...v, id: row.id });
   });
@@ -22,6 +36,7 @@ export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onC
   // A second press while the first add is still saving must not add it again.
   const saving = useRef(false);
   const [busy, setBusy] = useState(false);
+  /** "추가"/"완료" (and closing an existing one): insert the new row, or flush the autosave; then close. */
   const save = async () => {
     if (isNew) {
       if (saving.current) return;
@@ -97,6 +112,7 @@ export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onC
       <Field label="메모">
         <RichText value={d.memo ?? ""} onChange={(v) => set("memo", v)} placeholder="구매 이유, 옵션, 교환/환불 메모 등 자유롭게" owner={row.id ? { table: "expenses", id: row.id } : undefined} />
       </Field>
+      {/* Attachments need a saved row to hang on, so only for an existing expense. */}
       {!isNew && <LooseFiles ownerTable="expenses" ownerId={row.id} texts={[d.memo]} />}
       {d.raw_text && (
         <details>

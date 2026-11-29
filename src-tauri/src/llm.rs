@@ -4,6 +4,20 @@
 //!
 //! Long meetings are summarized map-reduce style: windows that fit the model's
 //! context are noted first, then the notes are merged (repeatedly if needed).
+//!
+//! Two users:
+//! - `summarize` (called by the `meeting_summarize` command in lib.rs on a
+//!   worker thread) turns transcript `Segment`s from stt.rs into a Markdown
+//!   meeting record.
+//! - chat.rs drives `Engine` / `Run` directly for the chatbot (streaming,
+//!   tool calls) and uses `visible` to clean what it shows.
+//!
+//! Without the `ai` Cargo feature the `engine` module is not compiled and
+//! `summarize` is a stub that returns an error.
+//!
+//! Rust notes: `Run<'a>` borrows the `Engine` (`'a` is a lifetime: the
+//! compiler guarantees the run never outlives the loaded model). `AtomicBool`
+//! is a thread-safe flag another thread sets to request cancel.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,13 +28,16 @@ use tauri::{AppHandle, Emitter};
 use crate::error::{Error, Result};
 use crate::stt::Segment;
 
+/// System prompt for every summarization call.
 const SYSTEM: &str = "당신은 회의록 작성 도우미입니다. 음성 인식으로 만든 회의 전사본을 받아 한국어로 정리합니다. \
 전사본에는 인식 오류가 있을 수 있으니 문맥으로 바로잡되, 전사본에 없는 내용은 지어내지 마세요. 발언자 구분 정보는 없습니다.";
 
+/// Output format appended to the final (single-window or merged) request.
 const FORMAT: &str = "다음 형식의 마크다운으로만 답하세요(머리말 없이):\n\
 ## 요약\n3~5문장\n\n## 주요 논의\n- 주제별 핵심 (관련 시각 [mm:ss] 포함)\n\n\
 ## 결정 사항\n- 결정된 내용 (없으면 '없음')\n\n## 할 일\n- [ ] 할 일 내용 (담당자/기한이 언급됐으면 괄호로)\n\n## 기타 메모\n- 미해결 질문, 다음 회의 안건 등";
 
+/// Seconds -> "mm:ss", or "h:mm:ss" from one hour on.
 fn ts(sec: f64) -> String {
     let s = sec.max(0.0) as u64;
     if s >= 3600 {
@@ -30,11 +47,14 @@ fn ts(sec: f64) -> String {
     }
 }
 
+/// One transcript line as the model sees it: "[mm:ss] text".
 fn line(s: &Segment) -> String {
     format!("[{}] {}", ts(s.start), s.text)
 }
 
 /// Removes reasoning blocks some models emit even when asked not to.
+/// Handles the `<think>` (Qwen etc.) and Gemma "thought channel" tags; an
+/// unclosed block (cut off by the token limit) drops everything after it.
 pub fn strip_thinking(s: &str) -> String {
     let mut out = s.to_string();
     for (open, close) in [("<think>", "</think>"), ("<|channel>thought", "<channel|>")] {
@@ -48,6 +68,8 @@ pub fn strip_thinking(s: &str) -> String {
     out.trim().to_string()
 }
 
+/// The llama.cpp wrapper (crate `llama_cpp_2`). Only compiled with the `ai`
+/// feature.
 #[cfg(feature = "ai")]
 mod engine {
     use super::*;
@@ -62,6 +84,8 @@ mod engine {
 
     static BACKEND: OnceLock<LlamaBackend> = OnceLock::new();
 
+    /// The process-wide llama.cpp backend, initialized on first use (llama.cpp
+    /// allows only one). Its log output is silenced.
     fn backend() -> Result<&'static LlamaBackend> {
         if let Some(b) = BACKEND.get() {
             return Ok(b);
@@ -71,6 +95,9 @@ mod engine {
         Ok(BACKEND.get_or_init(|| b))
     }
 
+    /// How a conversation is written into the prompt text. Gemma 4 and
+    /// ChatML (Qwen) are formatted by hand; `Native` uses the chat template
+    /// stored in the GGUF file.
     #[derive(Clone, Copy)]
     enum Style {
         Gemma4,
@@ -78,6 +105,8 @@ mod engine {
         Native,
     }
 
+    /// A loaded GGUF model (CPU only) plus its prompt style and context size.
+    /// Loading is the slow part; one engine serves many `run`s.
     pub struct Engine {
         model: LlamaModel,
         style: Style,
@@ -86,6 +115,8 @@ mod engine {
     }
 
     impl Engine {
+        /// Loads the model file and detects its prompt style from the
+        /// architecture name and the built-in chat template.
         pub fn load(path: &Path, threads: i32) -> Result<Self> {
             let be = backend()?;
             let params = LlamaModelParams::default().with_n_gpu_layers(0);
@@ -106,14 +137,17 @@ mod engine {
         }
 
         /// Token budget available for one window of transcript text.
+        /// About 2600 tokens are kept for the prompt and the answer.
         pub fn window_tokens(&self) -> usize {
             (self.n_ctx as usize).saturating_sub(2600).max(1200)
         }
 
+        /// Number of tokens `text` takes for this model.
         pub fn count(&self, text: &str) -> usize {
             self.model.vocab().tokenize(text.as_bytes(), false, false).len()
         }
 
+        /// Context size in tokens (prompt + answer must fit in it).
         pub fn n_ctx(&self) -> usize {
             self.n_ctx as usize
         }
@@ -162,6 +196,8 @@ mod engine {
 
         /// An inference context: feed text, sample text, repeat. What was fed
         /// and sampled stays in it, so a follow-up costs only the new text.
+        /// Sampling: repetition penalty, top-k 40, top-p 0.9, temperature 0.3,
+        /// fixed seed (low randomness suits summaries and tool calls).
         pub fn run(&self) -> Result<Run<'_>> {
             let cp = LlamaContextParams::default()
                 .with_n_ctx(NonZeroU32::new(self.n_ctx))
@@ -179,6 +215,9 @@ mod engine {
             Ok(Run { eng: self, ctx, batch: LlamaBatch::new(512, 1), pos: 0, sampler })
         }
 
+        /// One-shot request: a fresh context, one user message, the visible
+        /// answer (at most `max_new` tokens, capped at half the context).
+        /// Errors up front if the prompt would not fit. Used by `summarize`.
         pub fn generate(&self, system: &str, user: &str, max_new: usize, cancel: &AtomicBool) -> Result<String> {
             let prompt = self.chat_prompt(system, &[("user", user)])?;
             let n = self.count(&prompt);
@@ -196,6 +235,8 @@ mod engine {
         }
     }
 
+    /// One inference session (llama.cpp context + KV cache) on an `Engine`.
+    /// `pos` is the number of tokens already in the context.
     pub struct Run<'a> {
         eng: &'a Engine,
         ctx: llama_cpp_2::context::LlamaContext<'a>,
@@ -216,6 +257,9 @@ mod engine {
             self.pos = 0;
         }
 
+        /// Appends `text` to the context (runs the model over it, 512 tokens
+        /// per batch). Only the very first feed gets the BOS token. Errors if
+        /// the context would overflow (16 tokens are kept spare).
         pub fn feed(&mut self, text: &str, cancel: &AtomicBool) -> Result<()> {
             let tokens = self.eng.model.vocab().tokenize(text.as_bytes(), self.pos == 0, true);
             if tokens.is_empty() {
@@ -231,6 +275,8 @@ mod engine {
                 }
                 self.batch.clear();
                 for (i, t) in chunk.iter().enumerate() {
+                    // Logits are needed only for the very last token: that is
+                    // where sampling continues.
                     let last = done + i == tokens.len() - 1;
                     self.batch.add(*t, self.pos + i as i32, &[0], last).map_err(|e| Error::msg(e.to_string()))?;
                 }
@@ -256,6 +302,7 @@ mod engine {
                 }
                 let tok = self.sampler.sample(&self.ctx, self.batch.n_tokens() - 1);
                 self.sampler.accept(tok);
+                // End-of-generation token: the model finished its turn.
                 if vocab.is_eog(tok) {
                     break;
                 }
@@ -270,6 +317,7 @@ mod engine {
                     Err(e) => std::str::from_utf8(&out[..e.valid_up_to()]).unwrap_or(""),
                 };
                 on_text(valid);
+                // End-of-turn tags that arrive as plain text (with `special`).
                 if valid.contains("<turn|>") || valid.contains("<|im_end|>") || stops.iter().any(|s| valid.contains(s)) {
                     break;
                 }
@@ -282,21 +330,27 @@ mod engine {
 #[cfg(feature = "ai")]
 pub use engine::Engine;
 
-/// The error a cancelled run ends with.
+/// The error a cancelled run ends with (`Run::feed` / `Run::sample`).
 pub const CANCELLED: &str = "취소했습니다";
 
-/// Removes end-of-turn and other control tokens left in sampled text.
+/// Removes end-of-turn and other control tokens left in sampled text
+/// (`<|im_end|>`, `<|turn>`, `<turn|>`, ...). The regex is compiled on every
+/// call; cheap enough at this rate.
 pub fn clean_tokens(s: &str) -> String {
     let re = regex::Regex::new(r"<\|[A-Za-z_]+\|>|<\|[A-Za-z_]+>|<[A-Za-z_]+\|>").unwrap();
     re.replace_all(s, "").into_owned()
 }
 
 /// What the reader should see of sampled text: no reasoning, no control tokens.
+/// Used by: `Engine::generate`, chat.rs.
 pub fn visible(s: &str) -> String {
     clean_tokens(&strip_thinking(s))
 }
 
 /// Splits transcript lines into windows of at most `budget` tokens.
+/// Lines are never split, so a single line longer than `budget` becomes a
+/// window of its own. `count` is the tokenizer (a closure, so tests can fake
+/// it). Also used to group notes in the reduce step.
 fn windows_by(lines: &[String], budget: usize, count: impl Fn(&str) -> usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -317,6 +371,10 @@ fn windows_by(lines: &[String], budget: usize, count: impl Fn(&str) -> usize) ->
     out
 }
 
+/// Writes the Markdown meeting record for `segs`. Blocking (run on a worker
+/// thread). A transcript that fits one window is summarized in one call;
+/// otherwise map (notes per window) -> reduce (merge notes until they fit)
+/// -> final record. Emits "llm-progress" (`{id, done, total, stage}`).
 #[cfg(feature = "ai")]
 pub fn summarize(app: &AppHandle, meeting_id: i64, model: &Path, threads: i32, title: &str, segs: &[Segment], cancel: &AtomicBool) -> Result<String> {
     if segs.is_empty() {
@@ -348,6 +406,8 @@ pub fn summarize(app: &AppHandle, meeting_id: i64, model: &Path, threads: i32, t
     let mut round = notes;
     while round.iter().map(|n| eng.count(n)).sum::<usize>() > budget && round.len() > 1 {
         let groups = windows_by(&round, budget, |s| eng.count(s));
+        // No progress (every note is its own group): stop instead of looping
+        // forever; the final call then gets the notes as they are.
         if groups.len() >= round.len() {
             break;
         }
@@ -363,6 +423,7 @@ pub fn summarize(app: &AppHandle, meeting_id: i64, model: &Path, threads: i32, t
     eng.generate(SYSTEM, &user, 1800, cancel)
 }
 
+/// Stub for builds without the `ai` feature: same signature, always an error.
 #[cfg(not(feature = "ai"))]
 pub fn summarize(_: &AppHandle, _: i64, _: &Path, _: i32, _: &str, _: &[Segment], _: &AtomicBool) -> Result<String> {
     Err(Error::msg("이 빌드에는 온디바이스 AI(ai 기능)가 포함되지 않았습니다"))

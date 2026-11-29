@@ -1,7 +1,23 @@
 import { readStore, writeStore } from "./storage";
 
+/*
+ * Date helpers. Dates travel as local-time strings, never as Date objects:
+ *   'YYYY-MM-DD' (a day), 'YYYY-MM' (a month), 'YYYY-MM-DDTHH:MM' (a moment).
+ * Such strings sort and compare correctly with plain < and >, which the code
+ * relies on everywhere (e.g. `d <= b` in daysBetween, overlaps).
+ * Date objects appear only inside these helpers, built with parseYmd at local
+ * midnight so no timezone shift creeps in.
+ *
+ * Also holds the per-device "first day of the week" value (see lib/weekStart
+ * for the React side) and the day/week/month period math used by
+ * components/Period. Used by: nearly every page.
+ */
+
 const pad = (n: number) => String(n).padStart(2, "0");
 
+// Format a Date (local time): ymd 'YYYY-MM-DD', ym 'YYYY-MM', hm 'HH:MM'.
+// nowLocal is the <input type="datetime-local"> shape ('YYYY-MM-DDTHH:MM');
+// nowSpace the same with a space instead of 'T'.
 export const ymd = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 export const ym = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
 export const hm = (d: Date) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
@@ -9,17 +25,20 @@ export const today = () => ymd(new Date());
 export const nowLocal = () => `${ymd(new Date())}T${hm(new Date())}`;
 export const nowSpace = () => `${ymd(new Date())} ${hm(new Date())}`;
 
+/** 'YYYY-MM-DD...' (anything after the day is ignored) -> Date at local midnight. A bare 'YYYY-MM' gives day 1. */
 export function parseYmd(s: string): Date {
   const [y, m, d] = s.slice(0, 10).split("-").map(Number);
   return new Date(y, (m || 1) - 1, d || 1);
 }
 
+/** The day `n` days after `s` (n may be negative); months and years roll over. */
 export function addDays(s: string, n: number) {
   const d = parseYmd(s);
   d.setDate(d.getDate() + n);
   return ymd(d);
 }
 
+/** [first day, last day] of d's month (day 0 of next month = last day of this one). */
 export function monthRange(d: Date) {
   const a = new Date(d.getFullYear(), d.getMonth(), 1);
   const b = new Date(d.getFullYear(), d.getMonth() + 1, 0);
@@ -42,6 +61,7 @@ export function subscribeWeekStart(fn: () => void) {
     weekStartListeners.delete(fn);
   };
 }
+/** Sets the week start, wakes every subscriber and caches it on this device. Called by app/App. */
 export function setWeekStart(v: WeekStart) {
   if (v === weekStart) return;
   weekStart = v;
@@ -67,25 +87,30 @@ export function isoWeek(s: string) {
   return `${t.getUTCFullYear()}-W${pad(w)}`;
 }
 
+/** 'YYYY-MM-DD' -> quarter key, e.g. '2026-Q4'. */
 export const quarterKey = (s: string) => `${s.slice(0, 4)}-Q${Math.floor((Number(s.slice(5, 7)) - 1) / 3) + 1}`;
 
+/** Korean weekday names, indexed like Date.getDay() (0 = Sunday). */
 export const WEEKDAYS = ["일", "월", "화", "수", "목", "금", "토"];
 
 /** Weekday names in column order for the chosen week start. */
 export const weekHead = () => (weekStart === 1 ? [...WEEKDAYS.slice(1), WEEKDAYS[0]] : WEEKDAYS);
 
+/** 'YYYY-MM-DD' -> 'M/D (요일)'; "" for none. */
 export function fmtDate(s?: string | null) {
   if (!s) return "";
   const d = parseYmd(s);
   return `${d.getMonth() + 1}/${d.getDate()} (${WEEKDAYS[d.getDay()]})`;
 }
 
+/** Epoch milliseconds -> 'YYYY-MM-DD HH:MM:SS' local time; "없음" (none) for 0/null. */
 export function fmtTs(ms?: number | null) {
   if (!ms) return "없음";
   const d = new Date(ms);
   return `${ymd(d)} ${hm(d)}:${pad(d.getSeconds())}`;
 }
 
+/** Epoch milliseconds -> "방금" / "N분 전" / "N시간 전", or the date once a day old. */
 export function relTs(ms?: number | null) {
   if (!ms) return "";
   const diff = Date.now() - ms;
@@ -95,6 +120,7 @@ export function relTs(ms?: number | null) {
   return ymd(new Date(ms));
 }
 
+// Money as text: 12345.6 -> "12,346원".
 // `|| 0` turns -0 (an empty sum in Rust) into 0, so it never shows as "-0원".
 export const won = (n?: number | null) => `${(Math.round(n ?? 0) || 0).toLocaleString("ko-KR")}원`;
 
@@ -109,6 +135,7 @@ export function periodRange(mode: ViewMode, anchor: string): readonly [string, s
   return monthRange(parseYmd(anchor));
 }
 
+/** `anchor` moved by `n` periods (the "<" / ">" buttons). */
 export function shiftPeriod(mode: ViewMode, anchor: string, n: number) {
   if (mode === "day") return addDays(anchor, n);
   if (mode === "week") return addDays(anchor, 7 * n);
@@ -121,6 +148,7 @@ export function shiftPeriod(mode: ViewMode, anchor: string, n: number) {
   return ymd(d);
 }
 
+/** The title of the period shown, e.g. '2026년 11월' or '11/23 ~ 11/29'. */
 export function periodLabel(mode: ViewMode, anchor: string) {
   const d = parseYmd(anchor);
   if (mode === "day") return `${d.getFullYear()}년 ${d.getMonth() + 1}월 ${d.getDate()}일 (${WEEKDAYS[d.getDay()]})`;
@@ -137,7 +165,7 @@ export function daysBetween(a: string, b: string) {
   return out;
 }
 
-/** The 6-week grid that shows the month of `anchor`. */
+/** The 6-week grid that shows the month of `anchor`: 42 days, from the week start on or before the 1st. */
 export function monthGrid(anchor: string) {
   const [first] = monthRange(parseYmd(anchor));
   const start = weekRange(first)[0];
@@ -147,13 +175,13 @@ export function monthGrid(anchor: string) {
 /** Whether the date range [s, e] (e optional = single day) touches [a, b]. */
 export const overlaps = (s: string, e: string | null | undefined, a: string, b: string) => s.slice(0, 10) <= b && (e || s).slice(0, 10) >= a;
 
-/** Days from today to `s` (negative = past). */
 /** Whole days from `a` to `b` ('YYYY-MM-DD'; negative when b is earlier). */
 export const dayDiff = (a: string, b: string) => Math.round((parseYmd(b).getTime() - parseYmd(a).getTime()) / 86400000);
 
 /** 'YYYY-MM-DD...' -> 'MM/DD' (short dates in lists; "" for none). */
 export const mmdd = (s?: string | null) => (s ?? "").slice(5, 10).replace("-", "/");
 
+/** Days from today to `s` (negative = past); the same as dayDiff(today(), s). */
 export function daysUntil(s: string) {
   return Math.round((parseYmd(s).getTime() - parseYmd(today()).getTime()) / 86400000);
 }

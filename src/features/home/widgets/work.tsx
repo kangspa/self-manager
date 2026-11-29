@@ -6,18 +6,27 @@ import { mmdd as md } from "../../../lib/date";
 import { F, labelOf, Note, num, pick, Seg } from "./shared";
 import type { ConfigProps, ViewProps, WidgetDef } from "./types";
 
-/** 업무: 오늘부터 며칠 안의 업무 일정·기록. */
+/**
+ * 업무: 오늘부터 며칠 안의 업무 일정·기록.
+ * Work widget: work items (schedules and logs, not project phases) in the next
+ * 1 / 7 / 30 days, for one project or all (settings `days`, `project`). Each
+ * row opens the work page's date view on that day with the item unfolded
+ * (link.workDay); the widget itself opens the project, or the work page.
+ * Used by: widgets/index.ts.
+ */
 
 // ---------- 업무 ----------
 const WORK_DAYS = [[1, "오늘"], [7, "7일"], [30, "30일"]] as const;
 const WORK_ICON: Record<string, string> = { schedule: "🗓️", log: "📝" };
+/** Items running into or starting in [today, today + days - 1]; running ones first. */
 function WorkView({ cfg }: ViewProps) {
   const days = pick(cfg.days, WORK_DAYS, 7);
   const pid = num(cfg.project, 0);
   const from = today();
   const to = addDays(from, days - 1);
   const proj: Filter[] = pid ? [{ col: "project_id", op: "=", value: pid }] : [];
-  // Starting in the period, or started earlier and still running.
+  // Starting in the period, or started earlier and still running. Two queries,
+  // because the filter list can only AND conditions together.
   const starting = useRows("work_logs", { filters: [...proj, { col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"], ["id", "asc"]], limit: 300 });
   const running = useRows("work_logs", { filters: [...proj, { col: "date", op: "<", value: from }, { col: "end_date", op: ">=", value: from }], order: [["date", "asc"], ["id", "asc"]], limit: 300 });
   const projects = useRows("projects").rows;
@@ -28,6 +37,7 @@ function WorkView({ cfg }: ViewProps) {
   return (
     <>
       {items.map((i) => (
+        // A running item opens on today, where the date view shows it.
         <div key={i.id} className="w-row" tabIndex={0} data-go={link.workDay(i.date < from ? from : i.date, i.id)}>
           <span className="meta">{i.date < from ? "진행 중" : md(i.date)}</span>
           <span className="ellipsis grow">

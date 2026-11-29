@@ -11,9 +11,25 @@ import { fmtSize, LooseFiles, useAttachmentList } from "../../components/Attachm
 import { RichText } from "../../components/RichText";
 import { confirmDialog, Empty, run, toast } from "../../components/ui";
 
+// AI notes (table `meetings`): a meeting recording turned into minutes, all on
+// this device. Flow and the `status` column:
+//   record (recordings.ts) or import an audio file -> "recorded"
+//   -> ① 받아쓰기: api.meetingTranscribe (Rust, whisper) -> "transcribed",
+//      `transcript_json` = [{start, end, text}]
+//   -> ② AI 요약·정리: api.meetingSummarize (Rust, local LLM) -> "done",
+//      `summary_md` = the minutes (editable rich text).
+// Rust reports progress with "stt-progress" / "llm-progress" events.
+// The minutes' "할 일" (to-do) lines can be copied to the checklist, and the
+// summary into the work item that owns the note.
+// Used by: WorkItem (re-exports AiNote), ByDate, ByProject, SearchResults,
+// MeetingDetail, components/RichEditor (AiNoteById, a note block inside text).
+
+/** Korean label for each `status` value of a note. */
 export const MEETING_STATUS: Record<string, string> = { recording: "녹음 중", importing: "가져오는 중", recorded: "녹음 대기", transcribing: "받아쓰는 중", transcribed: "받아쓰기 완료", summarizing: "요약 중", done: "정리 완료", error: "오류" };
 
+/** One transcript segment: start/end in seconds and the spoken text. */
 type Seg = { start: number; end: number; text: string };
+/** States in which Rust is working on the note: recording and the two steps are disabled. */
 const BUSY = ["transcribing", "summarizing", "importing"];
 
 /** "- [ ] item" lines under the 할 일 heading of a summary. */
@@ -29,9 +45,15 @@ function actionItems(value: string) {
   return out;
 }
 
+// Keeps a click or key press inside the note's header row (title input,
+// buttons) from also reaching the row itself, which folds/unfolds the note.
 const stop = (e: React.SyntheticEvent) => e.stopPropagation();
 
-/** An AI note by id (the block placed in a text with "/"). */
+/**
+ * An AI note by id (the block placed in a text with "/"). Loads the row and
+ * reloads it whenever `meetings` changes; shows a placeholder while loading
+ * (`null`) or when the note was deleted (`undefined`).
+ */
 export function AiNoteById({ id, defaultOpen }: { id: number; defaultOpen?: boolean }) {
   const { data: m } = useLoad(async () => (await db.get("meetings", id)) ?? undefined, [id], ["meetings"]);
   if (m === null) return <div className="ai-note faint small">AI 노트 불러오는 중…</div>;
@@ -39,7 +61,11 @@ export function AiNoteById({ id, defaultOpen }: { id: number; defaultOpen?: bool
   return <AiNote m={m} defaultOpen={defaultOpen} />;
 }
 
-/** Record / pause / stop, usable while the note is folded. */
+/**
+ * Record / pause / stop, usable while the note is folded. Shows a "● 녹음"
+ * button when idle, or the running clock with pause and stop while this note
+ * records. Re-recording a note that has audio asks first (the old audio goes).
+ */
 function RecordControls({ m }: { m: Row }) {
   const rec = useRecording(m.id);
   const [busy, setBusy] = useState(false);
@@ -79,10 +105,13 @@ function RecordControls({ m }: { m: Row }) {
 /**
  * One AI note: a folded line (title, date, state, recording controls) that
  * opens in place into the minutes and the full transcript.
+ * `m` is the `meetings` row; the title autosaves as you type.
  */
 export function AiNote({ m, defaultOpen }: { m: Row; defaultOpen?: boolean }) {
   const [open, setOpen] = useState(!!defaultOpen);
   const [title, setTitle] = useAutosave(m.title ?? "", (v) => db.upsert("meetings", { id: m.id, title: v }));
+  // Folded preview: the first line of the minutes with headings and list
+  // markers ("- ", "- [ ] ") removed.
   const preview = richToMarkdown(m.summary_md).replace(/^#+\s.*$/gm, "").replace(/[-*]\s+(\[.\]\s+)?/g, "").split("\n").map((s: string) => s.trim()).filter(Boolean)[0];
   return (
     <div className={`ai-note ${open ? "open" : ""}`}>
@@ -100,17 +129,30 @@ export function AiNote({ m, defaultOpen }: { m: Row; defaultOpen?: boolean }) {
   );
 }
 
+/**
+ * The unfolded note: step buttons (transcribe, summarize, import audio), date,
+ * delete, progress bars, then two tabs: 회의록 (minutes, editable) and 전체 대화
+ * (audio player + transcript). Mounted only while the note is open, so the
+ * progress listeners below exist only then.
+ */
 function AiNoteBody({ m }: { m: Row }) {
   const mid = m.id;
+  // Open on the minutes if there are any, else on the transcript if there is one.
   const [tab, setTab] = useState<"minutes" | "transcript">(m.summary_md ? "minutes" : m.transcript_json ? "transcript" : "minutes");
+  // Transcription progress 0..1, and summary progress (chunks done / total, stage text).
   const [progress, setProgress] = useState<number | null>(null);
   const [llm, setLlm] = useState<{ done: number; total: number; stage: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [summary, setSummary] = useAutosave(m.summary_md ?? "", (v) => db.upsert("meetings", { id: mid, summary_md: v }));
+  // The work item this note belongs to (null for a project-level note).
   const { data: item } = useLoad(async () => (m.work_log_id ? db.get("work_logs", m.work_log_id) : null), [m.work_log_id], ["work_logs"]);
   const files = useAttachmentList("meetings", mid);
+  // The recording is stored as an attachment with role "audio"; its `local`
+  // flag is false when the file has not reached this device (sync).
   const audio = files.find((a) => a.role === "audio");
 
+  // Progress events from Rust carry the note id; keep only this note's. `listen`
+  // resolves to an "unlisten" function, called when the body closes.
   useEffect(() => {
     const a = listen<{ id: number; progress: number }>("stt-progress", (e) => e.payload.id === mid && setProgress(e.payload.progress));
     const b = listen<{ id: number; done: number; total: number; stage: string }>("llm-progress", (e) => e.payload.id === mid && setLlm(e.payload));
@@ -129,6 +171,8 @@ function AiNoteBody({ m }: { m: Row }) {
   const working = BUSY.includes(m.status);
   const items = actionItems(summary);
 
+  // Pick an audio file (mp4 too); Rust converts it into this note's recording
+  // (status "importing" meanwhile).
   const importFile = async () => {
     const path = await openDialog({ multiple: false, filters: [{ name: "오디오", extensions: ["mp3", "m4a", "aac", "wav", "flac", "ogg", "mp4"] }] });
     if (typeof path !== "string") return;
@@ -136,6 +180,7 @@ function AiNoteBody({ m }: { m: Row }) {
     await run(() => api.meetingImport(mid, path), "오디오를 가져왔습니다");
     setBusy(false);
   };
+  // Each "할 일" line of the minutes becomes a checklist task, in one write.
   const toTasks = async () => {
     await db.bulk(items.map((t) => ({ table: "tasks" as const, row: { title: t, note: `회의: ${m.title}` } })));
     toast(`체크리스트에 ${items.length}개를 추가했습니다`, "ok");
@@ -151,6 +196,7 @@ function AiNoteBody({ m }: { m: Row }) {
       toast("업무 기록으로 추가했습니다", "ok");
     }
   };
+  // Save a copy of the audio file (PC asks where; Android puts it in Download).
   const download = async () => {
     if (!audio) return;
     const at = await run(() => api.attExport(audio));

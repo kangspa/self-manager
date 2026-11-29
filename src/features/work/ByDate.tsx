@@ -7,25 +7,39 @@ import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/P
 import { addAiNote, addItem, AddMenu, AiNote, KIND, kindOf, WorkItem } from "./WorkItem";
 import { Capped, newest, NEWEST, LIMIT, uniq, useNotes, usePhases } from "./workData";
 
+// The "날짜별" (by date) view of the work page: a day / week / month period
+// (usePeriod, remembered per page) and the work items and AI notes in it.
+//   - Day: full WorkItem cards plus the day's AI notes not shown inside an item.
+//   - Week / month: compact chips per day; clicking one opens that day.
+// Phases span many days, so they appear once as a strip above the period.
+// Shown by: Work.
+
 /**
+ * The by-date view. `projects` is the full project list (colors, names, move select).
+ *
  * `focus`: an item a link asked for on a day (shown on that day even past the
  * list's cap). Leaving that day or the day view ends the request (`onLeave`):
  * coming back later never opens it again.
  */
 export function ByDate({ projects, focus, onLeave }: { projects: Row[]; focus: { id: number; date: string } | null; onLeave: () => void }) {
   const p = usePeriod("work", "day");
+  // The month view draws a 6x7 grid that includes days of the neighbouring
+  // months, so it loads from the grid's first cell to its last (index 41).
   const [from, to] = p.mode === "month" ? [monthGrid(p.anchor)[0], monthGrid(p.anchor)[41]] : p.range;
   // Rows of this period only: starting in it, or starting earlier and still running.
   const starting = useRows("work_logs", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: NEWEST, limit: LIMIT }).rows;
   const running = useRows("work_logs", { filters: [{ col: "date", op: "<", value: from }, { col: "end_date", op: ">=", value: from }], order: NEWEST, limit: LIMIT }).rows;
   // One cap for the whole period: the newest SHOW rows of both queries together.
   const { rows: capItems, capped } = newest(uniq(starting, running));
+  // The linked item counts only while its own day is shown in the day view.
   const wanted = focus && p.mode === "day" && p.anchor === focus.date ? focus.id : null;
   useEffect(() => {
     if (focus && !wanted) onLeave();
   }, [focus, wanted]);
+  // Load the linked item by id, so it shows even when the cap cut it off.
   const target = useRows("work_logs", { filters: [{ col: "id", op: "=", value: wanted ?? -1 }], limit: 1 }).rows;
   const items = wanted ? uniq(capItems, target.filter((t) => t.id === wanted)) : capItems;
+  // AI notes dated in the period (including those not attached to any item).
   const dated = useRows("meetings", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"], ["id", "asc"]], limit: 5000 }).rows;
   const notes = useNotes(items, dated);
   const allPhases = usePhases();
@@ -35,12 +49,15 @@ export function ByDate({ projects, focus, onLeave }: { projects: Row[]; focus: {
   const work = items.filter((i) => kindOf(i) !== "phase");
   const onDay = (d: string) => work.filter((i) => overlaps(i.date, i.end_date, d, d));
   const notesOn = (d: string) => notes.filter((n) => n.date === d);
+  // One item as a small calendar chip (week view); an item that started before
+  // the period opens the period's first day instead.
   const chip = (i: Row) => (
     <div key={i.id} className="cal-ev click" style={{ ["--c" as any]: projOf(i)?.color || undefined, whiteSpace: "normal" }} onClick={() => p.openDay(i.date < from ? from : i.date)}>
       {KIND[kindOf(i)].icon} {i.title || "제목 없음"}{projOf(i) ? <span className="faint"> · {projOf(i)!.name}</span> : null}
     </div>
   );
   const day = p.anchor;
+  // Notes inside an item shown today appear in that card; list only the rest.
   const shownIds = new Set(onDay(day).map((i) => i.id));
   const looseNotes = notesOn(day).filter((n) => !(n.work_log_id && shownIds.has(n.work_log_id)));
 

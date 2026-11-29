@@ -1,15 +1,38 @@
 //! Database schema, migrations and the column whitelist used by the generic CRUD
 //! commands. Every identifier that reaches SQL text must come from `TABLES`.
+//!
+//! Three parts:
+//! - `TABLES`: which tables and columns the frontend may read and write through
+//!   the generic `db_list / db_upsert / db_delete` commands. db.rs checks every
+//!   table/column name against it before putting it into SQL text (values are
+//!   always bound as `?` parameters), so no SQL injection through names.
+//! - `MIGRATIONS`: the schema history. `db::migrate` runs the ones a file has
+//!   not had yet; `PRAGMA user_version` (a number SQLite stores in the file)
+//!   counts how many ran. Only ever append; never edit an applied migration.
+//! - `SEED`: default options and templates of a brand-new database.
+//!
+//! The schema has no foreign keys on purpose: whole-file restores and merges
+//! write rows in any order. db.rs cascades deletes by hand instead.
+//!
+//! Used by: db.rs (whitelist, migrations, seed), merge.rs (table list, version
+//! checks), sync.rs (version checks), attachments.rs (owner table check).
+//!
+//! (`&'static str` below is a string literal compiled into the program, the
+//! Rust way of writing a constant table without allocating anything.)
 
+/// One table the generic CRUD commands may touch.
 pub struct TableDef {
     pub name: &'static str,
     /// Writable columns (excluding `id`, `created_at`, `updated_at`).
     pub cols: &'static [&'static str],
     /// Columns searched by the free-text `search` filter.
     pub search: &'static [&'static str],
+    /// Whether the table has a `created_at` column (filled in on insert).
     pub has_created: bool,
 }
 
+/// Every data table of the app (all but `meta`), in the order merges walk them. Adding a column to a
+/// table needs both a migration below and its name here, or upserts refuse it.
 pub const TABLES: &[TableDef] = &[
     TableDef { name: "option_items", cols: &["set_key", "label", "color", "sort", "archived"], search: &["label"], has_created: false },
     TableDef { name: "memos", cols: &["title", "body", "pinned", "color"], search: &["title", "body"], has_created: true },
@@ -66,18 +89,26 @@ pub const TABLES: &[TableDef] = &[
     TableDef { name: "bookings", cols: &["date", "start_time", "end_time", "memo"], search: &["memo"], has_created: true },
 ];
 
+/// The definition of table `name`, or `None` if it is not whitelisted.
+/// Used by: db.rs (`table_def`), attachments.rs (owner table checks).
 pub fn table(name: &str) -> Option<&'static TableDef> {
     TABLES.iter().find(|t| t.name == name)
 }
 
 /// First schema version with the expense withdrawal day (`paid_at`). A file of
 /// an older version was written by an app that drops that column.
+/// Used by: merge.rs (`merge_files`), sync.rs (`reconcile_once`).
 pub const EXPENSE_PAID_SINCE: i64 = 4;
 /// First schema version with timetable bookings.
+/// Used by: db.rs (`writer_knows_bookings`).
 pub const BOOKINGS_SINCE: i64 = 6;
 
 /// Ordered list of migrations; `PRAGMA user_version` stores how many were applied.
+/// Migration N (1-based) brings a file to version N; `r#"..."#` is a raw string
+/// literal (no escaping needed inside, like Python's r"""...""").
 pub const MIGRATIONS: &[&str] = &[
+    // 1: the initial schema. `meta` holds file-level values (last_modified,
+    // created_at, writer_lm, sync markers), not rows the UI edits.
     r#"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 
@@ -191,6 +222,7 @@ CREATE TABLE meetings (
 CREATE INDEX idx_meetings_date ON meetings(date);
 CREATE INDEX idx_meetings_work ON meetings(work_log_id);
 "#,
+    // 2: attachments and shared settings.
     r#"
 CREATE TABLE attachments (
   id INTEGER PRIMARY KEY, owner_table TEXT NOT NULL, owner_id INTEGER NOT NULL, role TEXT,
@@ -205,6 +237,7 @@ CREATE TABLE app_settings (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, val
 -- Fixed id so every device edits the same row and merges it column-wise.
 INSERT INTO app_settings(id, key, value, updated_at) VALUES (1, 'sync_max_mb', '10', 0);
 "#,
+    // 3: daily-item emoji; work items with phases and periods.
     r#"
 -- Daily items: an emoji, shown on its background colour when both are set.
 ALTER TABLE daily_presets ADD COLUMN emoji TEXT;
@@ -219,6 +252,7 @@ ALTER TABLE work_logs ADD COLUMN status TEXT;
 ALTER TABLE work_logs ADD COLUMN sort INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX idx_work_parent ON work_logs(parent_id);
 "#,
+    // 4 (EXPENSE_PAID_SINCE): the withdrawal day.
     r#"
 -- Expenses: the day it was bought and the day the money leaves (card bills,
 -- instalments, sponsorships), both kept as 'YYYY-MM-DD' only.
@@ -227,12 +261,14 @@ UPDATE expenses SET purchased_at = substr(purchased_at, 1, 10) WHERE length(purc
 UPDATE expenses SET paid_at = purchased_at;
 CREATE INDEX idx_expenses_paid ON expenses(paid_at);
 "#,
+    // 5: undo the withdrawal days that migration 4 filled in.
     r#"
 -- An empty withdrawal day means "not set apart: the purchase day". The days
 -- filled in by the previous step were never chosen by anyone: empty them, so
 -- moving the purchase day moves the withdrawal day too, without editing it.
 UPDATE expenses SET paid_at = NULL WHERE paid_at = purchased_at;
 "#,
+    // 6 (BOOKINGS_SINCE): the timetable.
     r#"
 -- Timetable bookings: one or more slots of a day with a memo (who, what).
 CREATE TABLE bookings (
@@ -243,7 +279,9 @@ CREATE INDEX idx_bookings_date ON bookings(date, start_time);
 "#,
 ];
 
-/// Default selectable values and templates inserted into a brand-new database.
+/// Default selectable values and templates inserted into a brand-new database
+/// (only when `user_version` was 0, see `db::migrate`). These rows get plain
+/// small ids, not `db::new_id` ones.
 pub const SEED: &str = r#"
 INSERT INTO option_items(set_key,label,color,sort) VALUES
  ('expense.status','결제완료','#4b8bf5',0),('expense.status','배송중','#f5a623',1),

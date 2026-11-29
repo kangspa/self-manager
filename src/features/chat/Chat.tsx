@@ -6,8 +6,20 @@ import { api, ChatMessage, ChatSession, ChatStream, ChatTool } from "../../lib/a
 import { getPref, onPref, setPref } from "../../lib/uiPrefs";
 import { confirmDialog, toast } from "../../components/ui";
 
+// The 챗봇 (chat) page, route /chat: ask questions about your own records,
+// answered by the on-device text model (Rust, src-tauri/src/chat.rs), which can
+// call tools (search the records, web search, read a page).
+// Flow: submit -> send() -> api.chatSend (one Rust call that returns when the
+// answer is finished) while Rust streams progress as "chat-stream" events
+// (text so far, tools used, status) into `live` below. When the call returns,
+// the saved messages are reloaded from Rust. Left: the list of conversations
+// (sessions); right: the messages, the live answer and the input box.
+// Opened by: app/App (lazy route).
+
 // The answer being made lives outside the page: it keeps going (and is shown
 // again) when the user leaves the page and comes back.
+// Module-level state + a subscriber set; the page reads it through
+// useSyncExternalStore (React's hook for state kept outside components).
 /** fresh: started as a new conversation (its id comes with the first event). */
 type Live = { session: number | null; fresh: boolean; question: string; text: string; tools: ChatTool[]; status: string | null };
 let live: Live | null = null;
@@ -21,6 +33,8 @@ const subscribe = (f: () => void) => {
   subs.add(f);
   return () => subs.delete(f);
 };
+// Registered once when this module first loads (it is never removed). Events
+// arriving when no answer is running are ignored.
 listen<ChatStream>("chat-stream", (e) => {
   if (live) setLive({ ...live, session: e.payload.session, text: e.payload.text, tools: e.payload.tools, status: e.payload.status });
 });
@@ -29,6 +43,12 @@ listen<ChatStream>("chat-stream", (e) => {
 const WEB_KEY = "chat.web";
 const loadWeb = () => getPref(WEB_KEY) !== "off";
 
+/**
+ * Ask `text` in conversation `session` (null = start a new one), with or
+ * without web tools. Sets `live` for the duration and clears it at the end.
+ * Returns the conversation id (on an error, the one the stream reported, if
+ * any) so the caller can switch to it; errors are shown as a toast.
+ */
 async function send(session: number | null, text: string, web: boolean): Promise<number | null> {
   setLive({ session, fresh: session === null, question: text, text: "", tools: [], status: "보내는 중" });
   try {
@@ -43,18 +63,31 @@ async function send(session: number | null, text: string, web: boolean): Promise
   }
 }
 
+/** Icon per tool name the model can call (names as in the Rust chat module). */
 const TOOL_ICON: Record<string, string> = { search_records: "🔎", web_search: "🌐", fetch_page: "📄" };
 
+/** Example questions shown on an empty conversation (click to send). */
 const EXAMPLES = ["이번 달 가계부 지출 합계 알려줘", "이번 주 일정 정리해줘", "최근 업무 기록 요약해줘", "아이작 게임 언제 얼마에 샀지?"];
 
-/** Answer text: the small markdown subset models write, links clickable. */
+/**
+ * Answer text: the small markdown subset models write, links clickable.
+ * Handled line by line: "# heading", "- item" / "1. item" (runs of them form
+ * one list), blank lines, paragraphs; inside a line **bold**, *italic*,
+ * [text](url) and bare URLs. Links open in the system browser, not the app.
+ * Builds React elements directly (no HTML string), so model text can never
+ * inject markup.
+ */
 function Answer({ text }: { text: string }) {
   const out: ReactNode[] = [];
   let list: ReactNode[] = [];
+  // Close the list being collected (if any) and add it to the output.
   const flush = () => {
     if (list.length) out.push(<ul key={`u${out.length}`}>{list}</ul>);
     list = [];
   };
+  // One line's inline formatting. Splitting with a capturing regex keeps the
+  // matched pieces (bold, italic, link, URL) in the result between plain text;
+  // a bare URL's trailing punctuation is left out of the link.
   const inline = (s: string, key: string): ReactNode[] =>
     s.split(/(\*\*[^*]+\*\*|\*[^*\s][^*]*\*|\[[^\]]+\]\(https?:\/\/[^)\s]+\)|https?:\/\/[^\s<>()]+[^\s<>().,!?])/g).map((p, i) => {
       const k = `${key}-${i}`;
@@ -89,6 +122,7 @@ function Answer({ text }: { text: string }) {
   return <div className="chat-md">{out}</div>;
 }
 
+/** Chips for the tools the model used for an answer (marked when one failed). */
 function Tools({ tools }: { tools: ChatTool[] }) {
   if (!tools.length) return null;
   return (
@@ -103,7 +137,7 @@ function Tools({ tools }: { tools: ChatTool[] }) {
   );
 }
 
-/** Pages the answer's web search found or read: links to check it against. */
+/** Pages the answer's web search found or read: links to check it against (first 5, duplicates dropped, labelled by host). */
 function Sources({ tools }: { tools: ChatTool[] }) {
   const links = tools.flatMap((t) => t.links ?? []).filter((l, i, all) => all.findIndex((x) => x.url === l.url) === i);
   if (!links.length) return null;
@@ -119,6 +153,11 @@ function Sources({ tools }: { tools: ChatTool[] }) {
   );
 }
 
+/**
+ * One conversation in the side list: click to open, ✎ to rename in place
+ * (Enter or leaving the box saves, Escape cancels), 🗑 to delete after asking.
+ * `onChanged` lets the page reload the list afterwards.
+ */
 function SessionItem({ s, on, onPick, onChanged }: { s: ChatSession; on: boolean; onPick: () => void; onChanged: () => void }) {
   const [edit, setEdit] = useState<string | null>(null);
   const save = async () => {
@@ -145,13 +184,21 @@ function SessionItem({ s, on, onPick, onChanged }: { s: ChatSession; on: boolean
   );
 }
 
+/**
+ * The chat page. `cur` is the answer in progress (from `live`), `sid` the
+ * conversation on screen (null = a new, not yet created one), `msgs` its saved
+ * messages. Only one answer runs at a time, in whichever conversation it was
+ * sent from; the page shows it live only when that conversation is on screen.
+ */
 export default function Chat() {
   const cur = useSyncExternalStore(subscribe, () => live);
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [sid, setSid] = useState<number | null>(null);
   const [msgs, setMsgs] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState("");
+  // Phone layout: whether the conversation list is slid open.
   const [listOpen, setListOpen] = useState(false);
+  // Whether the chosen text model is installed ("none" shows a notice; null = unknown).
   const [model, setModel] = useState<"ok" | "none" | null>(null);
   const [web, setWebState] = useState(loadWeb);
   // The button shows a state only once the app has taken it: "꺼짐" on
@@ -183,6 +230,8 @@ export default function Chat() {
   }, []);
   const logRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  // Changes each time an answer ends; the effects below list it as a
+  // dependency, so the sessions and messages are reloaded then.
   const done = useSyncExternalStore(subscribe, () => finished);
   // Bumps whenever the user picks a conversation (or a new one): an answer
   // that ends later moves the view only if the user is still where it was sent.
@@ -203,10 +252,12 @@ export default function Chat() {
   useEffect(() => {
     if (cur?.fresh && cur.session != null && sid === null && newFrom.current === view.current) setSid(cur.session);
   }, [cur?.session, sid]);
+  // Load the open conversation's messages (again after each answer).
   useEffect(() => {
     if (sid === null) return setMsgs([]);
     api.chatMessages(sid).then(setMsgs).catch(() => setMsgs([]));
   }, [sid, done]);
+  // Is the text model chosen in this device's settings downloaded?
   useEffect(() => {
     Promise.all([api.deviceSettings(), api.models()])
       .then(([d, ms]) => setModel(ms.some((m) => m.kind === "llm" && m.installed && m.file === d.llm.model) ? "ok" : "none"))
@@ -219,7 +270,11 @@ export default function Chat() {
   }, [msgs, cur?.text, cur?.tools.length, cur?.status]);
 
   const running = !!cur;
+  // Whether the running answer belongs to the conversation on screen (for a
+  // new conversation: not created yet, and sent from this same view).
   const mine = cur && (sid !== null ? cur.session === sid : cur.fresh && cur.session === null && newFrom.current === view.current);
+  // Send the input (or an example question). When it ends, switch to the
+  // conversation it went to, unless the user has opened another one meanwhile.
   const submit = async (text = draft) => {
     const t = text.trim();
     if (!t || running) return;
@@ -229,6 +284,8 @@ export default function Chat() {
     const s = await send(sid, t, web);
     if (s !== null && view.current === v) setSid(s);
   };
+  // Open a conversation (null = "+ 새 대화"), close the phone list, focus the
+  // input (after this render, hence setTimeout 0).
   const pick = (id: number | null) => {
     view.current++;
     setSid(id);
@@ -305,6 +362,7 @@ export default function Chat() {
           >
             🌐<span className="chat-web-label">{web ? "켜짐" : "꺼짐"}</span>
           </button>
+          {/* Enter sends only with a mouse/trackpad (desktop); on a touch screen it adds a line. `isComposing` skips the Enter that finishes a Korean IME syllable. */}
           <textarea
             ref={inputRef}
             rows={1}

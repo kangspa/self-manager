@@ -2,13 +2,32 @@ import { CSSProperties, lazy, ReactNode, Suspense, useEffect, useRef, useState }
 import { createPortal } from "react-dom";
 import type { OptionItem } from "../lib/hooks";
 
+/*
+ * Small building blocks shared by every page: toast messages, dialogs
+ * (Modal, confirmDialog), page header, tabs, toggle buttons (Seg), form field,
+ * chips, option-set selects, search box, and a few more.
+ *
+ * Toasts and the confirm dialog work like global functions (`toast("...")`,
+ * `await confirmDialog("...")`) callable from anywhere, even outside React.
+ * That works through a "host" component mounted once in app/App: when it
+ * mounts it replaces a module-level function (pushToast / confirmImpl) with
+ * one that sets its own state, so calling the function makes the host redraw.
+ */
+
 // ---------------- Toasts ----------------
 type ToastT = { id: number; text: string; kind: "info" | "error" | "ok" };
+// Replaced by <Toasts> when it mounts; until then toasts are dropped.
 let pushToast: (t: ToastT) => void = () => {};
 let toastSeq = 0;
+/**
+ * Shows a short message at the bottom of the screen (errors stay longer).
+ * A leading "Error: " (from String(e) of a thrown error) is removed.
+ * Used by: almost every page and lib/hooks.
+ */
 export function toast(text: string, kind: ToastT["kind"] = "info") {
   pushToast({ id: ++toastSeq, text: text.replace(/^Error: /, ""), kind });
 }
+/** The toast host (mounted once by app/App): at most 4 at a time; click one to dismiss it. */
 export function Toasts() {
   const [items, setItems] = useState<ToastT[]>([]);
   useEffect(() => {
@@ -28,7 +47,11 @@ export function Toasts() {
   );
 }
 
-/** Runs an async action, showing errors (and an optional success message) as toasts. */
+/**
+ * Runs an async action, showing errors (and an optional success message) as toasts.
+ * Resolves to the action's result, or undefined when it failed (never throws).
+ * Used by: components/Attachments, features (calendar, home widgets, ledger, settings, work/AiNote).
+ */
 export async function run<T>(fn: () => Promise<T>, ok?: string): Promise<T | undefined> {
   try {
     const r = await fn();
@@ -41,6 +64,12 @@ export async function run<T>(fn: () => Promise<T>, ok?: string): Promise<T | und
 }
 
 // ---------------- Modal / confirm ----------------
+/**
+ * A dialog over the page. Closes (calls `onClose`) on Esc, on ✕, or on a press
+ * on the dark backdrop outside it. `wide` = a wider box; `footer` = a button
+ * row at the bottom. createPortal draws it directly under <body>, so no
+ * parent's layout or overflow can clip it. Used by: most pages.
+ */
 export function Modal({ open, onClose, title, children, wide, footer }: { open: boolean; onClose: () => void; title?: ReactNode; children: ReactNode; wide?: boolean; footer?: ReactNode }) {
   useEffect(() => {
     if (!open) return;
@@ -64,8 +93,19 @@ export function Modal({ open, onClose, title, children, wide, footer }: { open: 
   );
 }
 
+// Replaced by <ConfirmHost> when it mounts; the browser's own confirm until then.
 let confirmImpl: (msg: string, danger?: boolean) => Promise<boolean> = async (m) => window.confirm(m);
+/**
+ * Asks a yes/no question; resolves true for 확인 (OK), false for 취소/close.
+ * `danger` paints the OK button red (deleting). Usage: `if (await confirmDialog("지울까요?", true)) ...`.
+ * Used by: most pages.
+ */
 export const confirmDialog = (msg: string, danger = false) => confirmImpl(msg, danger);
+/**
+ * The confirm dialog host (mounted once by app/App). It keeps the question and
+ * the Promise's `resolve` function in state; a button press calls resolve,
+ * which finishes the caller's `await confirmDialog(...)`.
+ */
 export function ConfirmHost() {
   const [st, setSt] = useState<{ msg: string; danger: boolean; resolve: (b: boolean) => void } | null>(null);
   useEffect(() => {
@@ -93,6 +133,7 @@ export function ConfirmHost() {
 }
 
 // ---------------- Layout bits ----------------
+/** A page's title row: icon + title (+ `sub` line below) on the left, `actions` (buttons) on the right. Used by: every menu page. */
 export function PageHeader({ title, icon, actions, sub }: { title: string; icon?: ReactNode; actions?: ReactNode; sub?: ReactNode }) {
   return (
     <div className="page-head">
@@ -108,6 +149,11 @@ export function PageHeader({ title, icon, actions, sub }: { title: string; icon?
   );
 }
 
+/**
+ * A tab bar; `items` = [key, label] pairs, `value` = the key shown.
+ * Only draws the bar: the caller shows the content for `value`.
+ * Used by: features (goals/GoalDetail, ledger, settings, tasks, work).
+ */
 export function Tabs<T extends string>({ value, onChange, items }: { value: T; onChange: (v: T) => void; items: [T, string][] }) {
   return (
     <div className="tabs" role="tablist">
@@ -143,6 +189,7 @@ export function Seg<T extends string | number>({ value, items, onChange, title, 
   );
 }
 
+/** A form row: label above the input (`children`), optional `hint` below. Clicking the label focuses the input. */
 export function Field({ label, children, hint }: { label: string; children: ReactNode; hint?: ReactNode }) {
   return (
     <label className="field">
@@ -153,10 +200,16 @@ export function Field({ label, children, hint }: { label: string; children: Reac
   );
 }
 
+/** The grey "nothing here" message of an empty list. */
 export function Empty({ children }: { children: ReactNode }) {
   return <div className="empty">{children}</div>;
 }
 
+/**
+ * A small coloured label (category, tag). The colour goes to CSS as the
+ * variable --c (grey when none); styles.css tints the chip from it.
+ * Used by: components/MultiFilter, OptionChip below, features (daily, goals, home widgets, work).
+ */
 export function Chip({ label, color, faded, onClick, icon }: { label: string; color?: string | null; faded?: boolean; onClick?: () => void; icon?: ReactNode }) {
   return (
     <span className={`chip ${faded ? "faded" : ""} ${onClick ? "clickable" : ""} ${icon ? "with-icon" : ""}`} style={{ ["--c" as any]: color || "#9b9b9b" }} onClick={onClick}>
@@ -166,12 +219,19 @@ export function Chip({ label, color, faded, onClick, icon }: { label: string; co
   );
 }
 
+// The option-set editor from the settings page, loaded only when first used.
+// (lazy() needs a default export, hence the `.then` that renames it.)
 const OptionManager = lazy(() => import("../features/settings/OptionsSection").then((m) => ({ default: m.OptionManager })));
+// Value of the extra "edit the list" entry at the end of the select.
 const MANAGE = "__manage";
 
 /**
  * Select bound to a user-configurable option set (see Settings > 선택값). Its
  * last entry edits the set right here.
+ * `value` / `onChange` use the option id (null = none). Archived options are
+ * hidden unless currently chosen. `setKey` is needed only when `options` may
+ * be empty (otherwise it is read from the first option).
+ * Used by: features (goals/GoalDetail, ledger ExpenseEditor/Subscriptions, settings/NotifSection).
  */
 export function OptionSelect({ options, value, onChange, placeholder = "선택 안 함", setKey }: { options: OptionItem[]; value: number | null | undefined; onChange: (v: number | null) => void; placeholder?: string; setKey?: string }) {
   const [manage, setManage] = useState(false);
@@ -204,12 +264,17 @@ export function OptionSelect({ options, value, onChange, placeholder = "선택 �
   );
 }
 
+/** The chip of option `id` from `options`; nothing when not found. Used by: features (goals, ledger, home widget goals). */
 export function OptionChip({ options, id }: { options: OptionItem[]; id: number | null | undefined }) {
   const o = options.find((x) => x.id === id);
   return o ? <Chip label={o.label} color={o.color} /> : null;
 }
 
-/** Textarea that grows with its content (Notion-like). */
+/**
+ * Textarea that grows with its content (Notion-like): after each change its
+ * height is reset, then set to the content's full height.
+ * (No caller in src/ at the moment.)
+ */
 export function AutoText({ value, onChange, placeholder, className, minRows = 3, autoFocus }: { value: string; onChange: (v: string) => void; placeholder?: string; className?: string; minRows?: number; autoFocus?: boolean }) {
   const ref = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
@@ -221,10 +286,15 @@ export function AutoText({ value, onChange, placeholder, className, minRows = 3,
   return <textarea ref={ref} className={`autotext ${className ?? ""}`} rows={minRows} value={value} placeholder={placeholder} autoFocus={autoFocus} onChange={(e) => onChange(e.target.value)} />;
 }
 
+/** The search input of a list page; pair it with useDebounced so each key press does not query. */
 export function SearchBox({ value, onChange, placeholder = "검색" }: { value: string; onChange: (v: string) => void; placeholder?: string }) {
   return <input className="search" type="search" value={value} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} />;
 }
 
+/**
+ * `v`, but only after it stopped changing for `ms` milliseconds (each change
+ * restarts the timer). Used with SearchBox by: features (diary, goals, ledger/Expenses, memos, tasks, work).
+ */
 export function useDebounced<T>(v: T, ms = 250) {
   const [d, setD] = useState(v);
   useEffect(() => {
@@ -234,10 +304,15 @@ export function useDebounced<T>(v: T, ms = 250) {
   return d;
 }
 
-/** Tiny markdown renderer for headings, bullets and checkboxes (meeting summaries). */
+/**
+ * Tiny markdown renderer for headings, bullets and checkboxes (meeting summaries).
+ * Supports only: "#" headings, "- " bullets, "- [ ]"/"- [x]" checkboxes and
+ * **bold**; everything else is a paragraph. (No caller in src/ at the moment.)
+ */
 export function Markdown({ text }: { text: string }) {
   const lines = text.split("\n");
   const out: ReactNode[] = [];
+  // Consecutive list lines collect here; flush() wraps them in one <ul>.
   let list: ReactNode[] = [];
   const flush = () => {
     if (list.length) out.push(<ul key={`u${out.length}`}>{list}</ul>);
@@ -270,6 +345,7 @@ export function Markdown({ text }: { text: string }) {
  * A settings card that shows only its title line until clicked, then opens the
  * fields below it full width (narrow screens never squeeze the inputs).
  * `head` must not contain buttons: the whole line is the toggle.
+ * The body is not drawn at all while folded. Used by: features/settings (OptionsSection, TemplateSections).
  */
 export function Fold({ head, children, defaultOpen = false, faded }: { head: ReactNode; children: ReactNode; defaultOpen?: boolean; faded?: boolean }) {
   const [open, setOpen] = useState(defaultOpen);

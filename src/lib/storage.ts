@@ -25,6 +25,7 @@ export function readStore(kind: StoreKind, key: string): string | null {
   }
 }
 
+/** Stores `value` under `key` (silently skipped when storage is unavailable). */
 export function writeStore(kind: StoreKind, key: string, value: string) {
   try {
     area(kind).setItem(key, value);
@@ -33,6 +34,7 @@ export function writeStore(kind: StoreKind, key: string, value: string) {
   }
 }
 
+/** Deletes `key` if present. */
 export function removeStore(kind: StoreKind, key: string) {
   try {
     area(kind).removeItem(key);

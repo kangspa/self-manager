@@ -2,6 +2,22 @@ import { invoke as coreInvoke, InvokeArgs, InvokeOptions } from "@tauri-apps/api
 import { writeStore } from "./storage";
 import { isAndroid } from "./platform";
 
+/*
+ * The one door from the screen to the Rust backend.
+ *
+ * Every Rust command (#[tauri::command] in src-tauri/src) is called through
+ * the private `invoke` below, which tags the call with this screen's profile.
+ * Two objects wrap the commands for the rest of the app:
+ *   - `db`:  generic row reads/writes on any table (list, get, upsert, ...).
+ *   - `api`: one named function per special-purpose command (sync, AI, files...).
+ * Every function that writes also calls `notifyChange(table)`, which tells all
+ * `useRows` hooks (lib/hooks) reading that table to re-read: this is how a save
+ * in one place refreshes every list on screen without a page reload.
+ *
+ * Used by: almost every page and lib/hooks; app/backendEvents fires
+ * notifyChange("*") when the whole DB was replaced by sync.
+ */
+
 // The profile this screen shows, learned once when the screen loads and sent
 // with every call; the backend requires it and refuses calls of a screen whose
 // profile was switched away (see crate::hold). Fixed for the life of the
@@ -11,6 +27,13 @@ const screenProfile: Promise<string> = coreInvoke<{ active: string }>("profile_l
 export const currentProfile = () => screenProfile;
 const SCREEN_STALE = "다른 계정으로 바뀌어 이 화면의 요청은 처리하지 않았습니다.";
 
+/**
+ * Calls Rust command `cmd` with `args` and resolves to its return value
+ * (like an RPC; a Rust `Err` becomes a rejected Promise, i.e. a thrown error
+ * after `await`). Adds `profileToken` to plain-object args. If the backend
+ * answers with SCREEN_STALE (the user switched account in another window),
+ * the whole screen reloads on the new account.
+ */
 async function invoke<T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions): Promise<T> {
   const plain = args === undefined || (typeof args === "object" && !ArrayBuffer.isView(args) && !(args instanceof ArrayBuffer) && !Array.isArray(args));
   // Binary chunks (recording, upload) go as they are; those commands take no profile.
@@ -27,8 +50,14 @@ async function invoke<T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions
   });
 }
 
+/** One DB row as a loose dictionary (column name -> value); every table has an `id`. */
 export type Row = Record<string, any> & { id: number };
 
+/**
+ * A list query, turned into SQL by Rust (db_list): `filters` are ANDed
+ * WHERE conditions, `search` is a text search, `order` is ORDER BY pairs.
+ * Op "null"/"notnull" need no value; "in" takes an array.
+ */
 export type Filter = { col: string; op: "=" | "!=" | "<" | "<=" | ">" | ">=" | "like" | "null" | "notnull" | "in"; value?: unknown };
 export type Query = {
   filters?: Filter[];
@@ -38,16 +67,25 @@ export type Query = {
   offset?: number;
 };
 
+/** The tables the generic `db.*` calls may touch (Rust checks the same list). */
 export type Table =
   | "option_items" | "memos" | "tasks" | "expenses" | "subscriptions" | "notif_apps" | "notif_inbox"
   | "goals" | "goal_notes" | "diary_templates" | "diary_entries" | "daily_presets" | "daily_rules"
   | "daily_logs" | "events" | "projects" | "work_logs" | "meetings" | "attachments" | "app_settings" | "bookings";
 
 // ---- change bus: every write notifies hooks that read the same table ----
+// (EventTarget is the browser's built-in publish/subscribe object.)
 const bus = new EventTarget();
+/** Announces that `table` changed; "*" means every table (whole DB replaced). */
 export function notifyChange(table: Table | "*") {
   bus.dispatchEvent(new CustomEvent("change", { detail: table }));
 }
+/**
+ * Subscribes `fn` to change announcements; returns the unsubscribe function
+ * (handy as a useEffect cleanup). Used by: lib/hooks, lib/uiPrefs,
+ * components/Attachments, components/RichEditor, features/settings
+ * (FileSyncCard, SyncSection).
+ */
 export function onChange(fn: (table: string) => void) {
   const h = (e: Event) => fn((e as CustomEvent).detail);
   bus.addEventListener("change", h);
@@ -63,12 +101,19 @@ function toB64(bytes: Uint8Array) {
 }
 const binaryBody = (bytes: Uint8Array): any => (isAndroid ? { b64: toB64(bytes) } : bytes);
 
+/**
+ * Generic table access. `<T extends Row = Row>` lets a caller name the row
+ * shape it expects (a type hint only; nothing is checked at run time).
+ * Writes (upsert/remove/bulk) announce the change; reads do not.
+ */
 export const db = {
+  /** Rows of `table` matching `query` (see Query). */
   list: <T extends Row = Row>(table: Table, query?: Query) => invoke<T[]>("db_list", { table, query }),
   /** Count, sum of `sum` and first/last `span` day over every row the query matches (lists stop at 5000). */
   stats: (table: Table, query: Query, sum: string, span: string) =>
     invoke<{ count: number; sum: number; first: string | null; last: string | null }>("db_stats", { table, query, sum, span }),
   get: <T extends Row = Row>(table: Table, id: number) => invoke<T | null>("db_get", { table, id }),
+  /** Insert (no `id`) or update (with `id`, only the given columns); returns the saved row (null if it was deleted meanwhile). */
   async upsert<T extends Row = Row>(table: Table, row: Partial<T> & Record<string, unknown>): Promise<T> {
     const r = await invoke<T>("db_upsert", { table, row });
     notifyChange(table);
@@ -78,6 +123,7 @@ export const db = {
     await invoke("db_delete", { table, id });
     notifyChange(table);
   },
+  /** Several upserts (`row`) and deletes (`delete: id`) in one transaction; all or nothing. */
   async bulk(ops: { table: Table; row?: Record<string, unknown>; delete?: number }[]) {
     const r = await invoke<Row[]>("db_bulk", { ops });
     new Set(ops.map((o) => o.table)).forEach((t) => notifyChange(t));
@@ -145,6 +191,10 @@ export type ChatMessage = { id: number; role: "user" | "assistant"; content: str
 /** Progress of the answer being made (the `chat-stream` event). */
 export type ChatStream = { session: number; text: string; tools: ChatTool[]; status: string | null };
 
+/**
+ * Named wrappers for the special-purpose Rust commands (one line each, named
+ * after the command). Those that change rows also announce the tables they touch.
+ */
 export const api = {
   /** Move a work item with its sub-items and AI notes to another project (one transaction). */
   async workMove(id: number, projectId: number | null) {
@@ -256,8 +306,11 @@ export const api = {
   models: () => invoke<ModelInfo[]>("models_list"),
   chatSessions: () => invoke<ChatSession[]>("chat_sessions"),
   chatMessages: (session: number) => invoke<ChatMessage[]>("chat_messages", { session }),
-  /** Waits for the whole answer; progress comes as `chat-stream` events. */
-  /** `web`: the chatbot may search and read the internet for this answer. */
+  /**
+   * Waits for the whole answer; progress comes as `chat-stream` events.
+   * `session` null starts a new conversation.
+   * `web`: the chatbot may search and read the internet for this answer.
+   */
   chatSend: (session: number | null, text: string, web: boolean) => invoke<{ session: number; message: ChatMessage }>("chat_send", { session, text, web }),
   chatCancel: () => invoke("chat_cancel"),
   /** The 🌐 switch; takes effect at once, also for the answer being made. */

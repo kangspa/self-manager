@@ -10,12 +10,25 @@ import { mmdd as md } from "../../../lib/date";
 import { F, ids, labelOf, Note, pick, Seg, useOpts } from "./shared";
 import type { ConfigProps, ViewProps, WidgetDef } from "./types";
 
-/** 가계부: 지출 내역, 대시보드, 정기 결제, 알림함. */
+/**
+ * 가계부: 지출 내역, 대시보드, 정기 결제, 알림함.
+ * Four ledger widgets, each opening its tab of the ledger page:
+ *   expenses   - expenses in a period with filters, sort and a total
+ *   ledgerDash - the period's total, daily average and share per item
+ *   subs       - subscription payments due in the next 7 / 14 / 30 days
+ *   inbox      - payment notifications (phone) still waiting to be checked
+ * Used by: widgets/index.ts.
+ */
 
 // ---------- 지출 내역 ----------
 const EX_RANGES = [["month", "이번 달"], ["1", "최근 1개월"], ["3", "최근 3개월"], ["6", "최근 6개월"], ["12", "최근 1년"], ["all", "전체 기간"]] as const;
 const BASES = [["purchase", "구매일"], ["paid", "출금일"], ["delivery", "배송일"]] as const;
 const ORDERS = [["desc", "최신순"], ["asc", "오래된순"]] as const;
+/**
+ * The 50 first expenses for the settings (period, which date counts, sort,
+ * filters), with count and sum over all matching ones (not just the 50).
+ * Each row opens that expense (link.expense).
+ */
 function ExpensesView({ cfg }: ViewProps) {
   const loc = useOpts("expense.location");
   const item = useOpts("expense.item");
@@ -23,12 +36,18 @@ function ExpensesView({ cfg }: ViewProps) {
   const basis: Basis = pick(cfg.basis, BASES, "purchase");
   const range = pick(cfg.range, EX_RANGES, "month");
   const order = pick(cfg.order, ORDERS, "desc");
+  // The date column the period applies to (purchase, payment or delivery date).
   const col = basisCol(basis);
+  // [from, to] are whole days, both included; null = no bound.
   const [from, to] = range === "month" ? monthRange(new Date()) : range === "all" ? [null, null] : [monthsAgo(Number(range)), today()];
   const filters: Filter[] = [];
   if (from) filters.push({ col, op: ">=", value: from });
+  // The column may hold "YYYY-MM-DD HH:MM": "<day> 99" sorts after any time
+  // of that day, so the last day is included whole.
   if (to) filters.push({ col, op: "<", value: `${to} 99` });
+  // "All time" by delivery date: only expenses that have one.
   if (!from && !to && basis === "delivery") filters.push({ col, op: "notnull" });
+  // The three option filters (place, item, status), deleted options dropped.
   ([["location_id", "loc", loc.rows], ["item_id", "item", item.rows], ["status_id", "status", status.rows]] as const).forEach(([c, k, opts]) => {
     const l = live(ids(cfg[k]), opts);
     if (l.length) filters.push({ col: c, op: "in", value: l });
@@ -36,6 +55,7 @@ function ExpensesView({ cfg }: ViewProps) {
   const ready = loc.ready && item.ready && status.ready;
   const { rows, fresh } = useRows("expenses", { filters, order: [[col, order], ["id", order]], limit: 50 });
   const st = useStats("expenses", { filters }, "amount", col);
+  // The date shown on a row: the chosen basis (payment falls back to purchase).
   const day = (r: Row) => (basis === "paid" ? r.paid_at || r.purchased_at : basis === "delivery" ? r.expected_delivery : r.purchased_at) ?? "";
   if (!ready || !fresh) return null;
   return (
@@ -52,6 +72,7 @@ function ExpensesView({ cfg }: ViewProps) {
     </>
   );
 }
+/** Settings: period, date basis, sort and the three option filters. */
 function ExpensesConfig({ cfg, set }: ConfigProps) {
   const loc = useOptions("expense.location");
   const item = useOptions("expense.item");
@@ -78,14 +99,22 @@ function ExpensesConfig({ cfg, set }: ConfigProps) {
 
 // ---------- 가계부 대시보드 ----------
 const DASH_BASES = [["purchase", "구매일"], ["paid", "출금일"]] as const;
+/**
+ * The dashboard's headline numbers for a period (computed in Rust), with as
+ * many item bars as the widget's height leaves room for.
+ */
 function DashView({ cfg, h }: ViewProps) {
   const p: DashPeriod = pick(cfg.period, DASH_PERIODS, "month");
   const byPaid = cfg.basis === "paid";
   const [from, to] = dashRange(p);
+  // The result is tagged with the settings it was loaded for: useLoad keeps the
+  // previous result while a new one loads, and old figures must not show
+  // under a new period.
   const key = `${from}|${to}|${byPaid}`;
   const { data } = useLoad(() => api.expenseDashboard(from, to, byPaid).then((d) => ({ key, d })), [key], ["expenses", "subscriptions", "option_items"]);
   const d = data?.key === key ? data.d : null;
   if (!d) return <Note>불러오는 중…</Note>;
+  // Daily average over the days so far (a current period has not ended yet).
   const end = to < today() ? to : today();
   const days = Math.max(1, Math.round((parseYmd(end).getTime() - parseYmd(from).getTime()) / 86400000) + 1);
   const items = (d.by_item as { label: string | null; color: string | null; total: number }[]).slice(0, Math.max(0, h * 2 - 1));
@@ -103,6 +132,7 @@ function DashView({ cfg, h }: ViewProps) {
     </>
   );
 }
+/** Settings: period and date basis (purchase or payment date). */
 function DashConfig({ cfg, set }: ConfigProps) {
   return (
     <div className="stack">
@@ -114,6 +144,11 @@ function DashConfig({ cfg, set }: ConfigProps) {
 
 // ---------- 정기 결제 ----------
 const SUB_DAYS = [[7, "7일"], [14, "14일"], [30, "30일"]] as const;
+/**
+ * Upcoming subscription payments (the schedule is computed in Rust,
+ * api.subscriptionSchedule) with their count and total. Tagged with its key
+ * like DashView.
+ */
 function SubsView({ cfg }: ViewProps) {
   const days = pick(cfg.days, SUB_DAYS, 7);
   const t = today();
@@ -139,7 +174,9 @@ const SubsConfig = ({ cfg, set }: ConfigProps) => (
 );
 
 // ---------- 알림함 ----------
+// At most this many are loaded; the count then reads "100건 이상".
 const INBOX_MAX = 100;
+/** Pending payment notifications, newest first, with the app they came from. */
 function InboxView() {
   const { rows, loading } = useRows("notif_inbox", { filters: [{ col: "status", op: "=", value: "pending" }], order: [["posted_at", "desc"], ["id", "desc"]], limit: INBOX_MAX });
   const apps = useRows("notif_apps").rows;

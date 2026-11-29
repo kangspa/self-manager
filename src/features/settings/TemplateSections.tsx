@@ -8,8 +8,24 @@ import { ColorPicker } from "../../components/ColorPicker";
 import { DiaryField, parseFields } from "../diary/Diary";
 import { COLORS } from "../../lib/colors";
 
+// Two settings tabs that edit "templates" used by other pages:
+//   - DiarySection (일기 템플릿): diary templates (`diary_templates`), each a
+//     list of fields (name + type) stored as JSON in fields_json; read by
+//     features/diary/Diary (parseFields).
+//   - DailySection (일일 관리 항목): the items of the daily tracker
+//     (`daily_presets`) with an icon, color, kind (check / memo) and an
+//     optional "must do on" rule (`daily_rules`).
+// Shown by: Settings.
+
+/** Field types a diary template can use, with their Korean labels. */
 const TYPES: [DiaryField["type"], string][] = [["text", "한 줄 글"], ["longtext", "긴 글"], ["rating", "별점 (1~5)"], ["number", "숫자"], ["checkbox", "체크"], ["select", "선택지"]];
 
+/**
+ * One diary template as a foldable card: rename, make default, delete, and
+ * edit its fields (label, type, choices for "select", order). Unlike most of
+ * the app this does not autosave: edits stay local until 저장 appears and is
+ * pressed (`dirty`). Fields left without a label are dropped on save.
+ */
 function TemplateEditor({ t }: { t: Row }) {
   const [name, setName] = useState(t.name);
   const [fields, setFields] = useState<DiaryField[]>(parseFields(t));
@@ -22,6 +38,7 @@ function TemplateEditor({ t }: { t: Row }) {
     await db.upsert("diary_templates", { id: t.id, name, fields_json: JSON.stringify(fields.filter((f) => f.label.trim())) });
     setDirty(false);
   };
+  // Swap field i with its neighbour (d = -1 up, +1 down).
   const move = (i: number, d: number) => {
     const j = i + d;
     if (j < 0 || j >= fields.length) return;
@@ -33,6 +50,7 @@ function TemplateEditor({ t }: { t: Row }) {
     <Fold head={<><b>{t.name || "이름 없는 템플릿"}</b> {t.is_default ? <span className="badge ok">기본</span> : null} <span className="faint small">항목 {fields.length}개</span></>}>
       <div className="row" style={{ marginBottom: 8 }}>
         <input className="grow" style={{ fontWeight: 650 }} value={name} onChange={(e) => { setName(e.target.value); setDirty(true); }} />
+        {/* "기본으로" (make default) rewrites is_default on every template in one write, so exactly one is default. */}
         {t.is_default ? <span className="badge ok">기본</span> : <button className="btn sm" onClick={async () => { const all = await db.list("diary_templates"); await db.bulk(all.map((x) => ({ table: "diary_templates" as const, row: { id: x.id, is_default: x.id === t.id ? 1 : 0 } }))); }}>기본으로</button>}
         <button className="icon-btn" aria-label="삭제" onClick={async () => (await confirmDialog(`'${t.name}' 템플릿을 삭제할까요? 이미 쓴 일기 내용은 남습니다.`, true)) && db.remove("diary_templates", t.id)}>✕</button>
       </div>
@@ -49,6 +67,7 @@ function TemplateEditor({ t }: { t: Row }) {
         </div>
       ))}
       <div className="row">
+        {/* A new field gets a unique key from the current time; diary entries store answers under that key, so renaming a field keeps them. */}
         <button className="btn sm" onClick={() => upd([...fields, { key: `f${Date.now().toString(36)}`, label: "", type: "text" }])}>+ 항목</button>
         <span className="spacer" />
         {dirty && <button className="btn sm primary" onClick={save}>저장</button>}
@@ -57,8 +76,14 @@ function TemplateEditor({ t }: { t: Row }) {
   );
 }
 
+/**
+ * The 일기 템플릿 tab: every diary template, and "+ 템플릿 추가" (the first
+ * template made becomes the default).
+ */
 export function DiarySection() {
   const { rows } = useRows("diary_templates", { order: [["sort", "asc"], ["id", "asc"]] });
+  // The key includes updated_at: when a template is saved (here or synced in),
+  // React builds a fresh editor, dropping its local copy for the new data.
   return (
     <div>
       <p className="muted" style={{ marginTop: 0 }}>일기에 쓸 항목을 원하는 대로 구성하세요. 날마다 다른 템플릿을 골라 쓸 수도 있습니다.</p>
@@ -70,6 +95,11 @@ export function DiarySection() {
 
 // ---------------- Daily presets & recurrence ----------------
 
+/**
+ * A daily item's "must do on" rule (a `daily_rules` row; "" = none). Its
+ * `value`: weekday = "0,1,..." (indexes into WEEKDAYS), monthday = "1,15",
+ * date = "YYYY-MM-DD,..."; daily has none.
+ */
 type RuleType = "" | "daily" | "weekday" | "monthday" | "date";
 
 /** Emoji + background colour of a daily item. Without an emoji the colour is a dot, as before. */
@@ -95,6 +125,12 @@ function IconModal({ p, onClose }: { p: Row; onClose: () => void }) {
   );
 }
 
+/**
+ * One daily item as a foldable card: icon and color, label (saved on leaving
+ * the box), kind, order, hide/show, delete, and its "must do on" rule.
+ * `rules` = this item's daily_rules rows; `list`/`i` = all items and its place.
+ * Changes are written straight to the database.
+ */
 function PresetRow({ p, rules, i, list }: { p: Row; rules: Row[]; i: number; list: Row[] }) {
   const [label, setLabel] = useState(p.label);
   const [iconOpen, setIconOpen] = useState(false);
@@ -102,12 +138,14 @@ function PresetRow({ p, rules, i, list }: { p: Row; rules: Row[]; i: number; lis
   const type = (rule?.rule_type ?? "") as RuleType;
   const value: string = rule?.value ?? "";
   const setRule = async (t: RuleType, v: string) => {
-    // One recurrence rule per preset in this UI.
+    // One recurrence rule per preset in this UI: delete the old rows and add
+    // the new one (if any) in a single write.
     const ops: Parameters<typeof db.bulk>[0] = rules.map((r) => ({ table: "daily_rules" as const, delete: r.id }));
     if (t) ops.push({ table: "daily_rules", row: { preset_id: p.id, rule_type: t, value: v } });
     await db.bulk(ops);
   };
   const days = new Set(type === "weekday" ? value.split(",").filter(Boolean) : []);
+  // Swap with the neighbour and rewrite every item's `sort` as 0, 1, 2...
   const move = async (d: number) => {
     const j = i + d;
     if (j < 0 || j >= list.length) return;
@@ -158,6 +196,10 @@ function PresetRow({ p, rules, i, list }: { p: Row; rules: Row[]; i: number; lis
   );
 }
 
+/**
+ * The 일일 관리 항목 tab: add an item (Enter adds, except mid-IME) and edit the
+ * existing ones. New items are check-type and take the next color in turn.
+ */
 export function DailySection() {
   const presets = useRows("daily_presets", { order: [["sort", "asc"], ["id", "asc"]] });
   const rules = useRows("daily_rules");

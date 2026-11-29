@@ -4,13 +4,22 @@ import { orderNav, useHiddenNav, useNavOrder } from "../../app/navPrefs";
 import { NAV } from "../../app/nav";
 import { setTheme, Theme, useThemeSetting } from "../../lib/theme";
 
+// The 일반 (general) settings tab: theme, first day of the week, and the
+// sidebar menu (hide items, change their order). Each setting is a synced
+// preference handled by its lib/app module; this file only draws the controls.
+// Shown by: Settings.
+
+/** Theme, week start and sidebar-menu cards; every change is saved at once. */
 export default function GeneralSection() {
   const { saved, save } = useWeekStartSetting();
+  // Nothing saved yet: show the default the app is using.
   const value = saved ?? getWeekStart();
   const opts: [WeekStart, string][] = [[0, "일요일"], [1, "월요일"]];
   const { hidden, save: saveHidden } = useHiddenNav();
   const [order, setOrder] = useNavOrder();
+  // The menu in its current order (`order` = saved paths; empty = default order).
   const nav = orderNav(NAV, order);
+  // Swap entry i with its neighbour (d = -1 up, +1 down) and save the full order.
   const move = (i: number, d: number) => {
     const next = nav.map(([to]) => to);
     [next[i], next[i + d]] = [next[i + d], next[i]];

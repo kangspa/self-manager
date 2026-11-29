@@ -8,8 +8,21 @@ import { ByProject } from "./ByProject";
 import { ByDate } from "./ByDate";
 import { SearchResults } from "./SearchResults";
 
+// The 업무 관리 (work) page, route /work. Two views over the same data:
+//   - ByProject: pick a project on the left, see its phases / schedules /
+//     logs / AI notes on the right.
+//   - ByDate: day / week / month calendar of work items and AI notes.
+// Typing in the search box replaces whichever view with SearchResults.
+// Home widgets and other links open a specific day / item / project through
+// the URL query (see lib/links.ts), handled by useLinkQuery below.
+// Opened by: app/App (lazy-loaded route).
+
 type View = "project" | "date";
 
+/**
+ * The work page shell: header + search box, the view tabs (remembered as the
+ * synced "work-view" preference), and the chosen view below.
+ */
 export default function Work() {
   const [savedView, saveView] = usePref("work-view");
   const view = (savedView as View) || "project";
@@ -24,12 +37,18 @@ export default function Work() {
   };
   // A home widget links to a day (link.workDay: "?date=", optionally "&item=")
   // or to a project (link.workProject: "?project=").
+  // `jump` is used as ByDate's React `key`: bumping it throws the old ByDate
+  // away and mounts a fresh one, so it re-reads the stored anchor day.
   const [jump, setJump] = useState(0);
+  // The item a link asked to open (id + its day); ByDate unfolds and scrolls to it.
   const [focus, setFocus] = useState<{ id: number; date: string } | null>(null);
   // A search replaces the date view: the link's request ends there too.
   useEffect(() => {
     if (search) setFocus(null);
   }, [search]);
+  // Runs when the address becomes /work?...; `qs` is the parsed query string.
+  // Returning false means "nothing to handle" (the query is left alone);
+  // otherwise the query is removed so a re-render never repeats the jump.
   useLinkQuery("/work", (qs) => {
     const d = qs.get("date");
     const pr = Number(qs.get("project"));

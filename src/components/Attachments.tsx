@@ -4,8 +4,23 @@ import { api, Attachment, db, onChange, Table } from "../lib/api";
 import { insertIntoText, richFileIds } from "../lib/rich";
 import { confirmDialog, Modal, run, toast } from "./ui";
 
+/*
+ * Files attached to a record (memo, diary day, expense, ...), stored and
+ * synced by Rust (src-tauri/src, the attachments table + files on disk).
+ * Files normally live inside the rich text (components/RichEditor); this file
+ * provides:
+ *   AttachmentEditor  dialog to rename / delete / choose Drive sync of one file
+ *   LooseFiles        the files of a record that are NOT placed in its text
+ *   Attachments       a plain attachment list with an upload button
+ *   fmtSize, useAttachmentList  small helpers for other screens
+ * A file's own bytes may be missing on this device (`local` false): then only
+ * its name and sync state show.
+ */
+
+/** Bytes as "1.2GB" / "3.4MB" / "56KB" (at least 1KB). Used by: components/RichEditor, features/settings/FileSyncCard, features/work/AiNote. */
 export const fmtSize = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)}MB` : `${Math.max(1, Math.round(n / 1e3))}KB`);
 
+// How a file is previewed, from its MIME type (or a .pdf name).
 const kindOf = (a: Attachment) => {
   const m = a.mime ?? "";
   if (m.startsWith("image/")) return "image";
@@ -16,7 +31,10 @@ const kindOf = (a: Attachment) => {
 };
 const ICON: Record<string, string> = { image: "🖼️", video: "🎞️", audio: "🎙️", pdf: "📄", file: "📎" };
 
-/** One-line sync state, phrased from this device's point of view. */
+/**
+ * One-line sync state, phrased from this device's point of view.
+ * `tone` picks the colour (CSS class sync-ok / sync-warn / sync-muted).
+ */
 export function syncLabel(a: Attachment): { text: string; tone: "ok" | "warn" | "muted" } {
   if (a.downloading) return { text: "받는 중…", tone: "muted" };
   if (!a.sync) return a.local ? { text: "동기화 안 함 · 이 기기에만", tone: "muted" } : { text: "동기화되지 않음 · 다른 기기에만 있음", tone: "warn" };
@@ -26,6 +44,8 @@ export function syncLabel(a: Attachment): { text: string; tone: "ok" | "warn" | 
   return { text: "다른 기기에서 아직 올라오지 않음", tone: "warn" };
 }
 
+// The attachments of record ownerTable:ownerId, re-read when any attachment
+// changes. No record yet (ownerId empty) = no files.
 function useAttachments(ownerTable: Table, ownerId: number | null | undefined) {
   const [items, setItems] = useState<Attachment[]>([]);
   const load = useCallback(async () => {
@@ -43,7 +63,12 @@ function useAttachments(ownerTable: Table, ownerId: number | null | undefined) {
   return { items, reload: load };
 }
 
-/** Long press (touch) or right click (mouse) opens the per-file editor. */
+/**
+ * Long press (touch) or right click (mouse) opens the per-file editor.
+ * Returns event handlers to spread onto an element (`{...press}`). Holding
+ * 500 ms fires `open`; moving the finger cancels (it is a scroll). After a
+ * long press the touch-end is swallowed so it does not also count as a tap.
+ */
 function usePressMenu(open: () => void) {
   const timer = useRef<number | undefined>(undefined);
   const fired = useRef(false);
@@ -68,6 +93,12 @@ function usePressMenu(open: () => void) {
   };
 }
 
+/**
+ * Dialog for one file: rename, open, delete, and its Drive sync mode
+ * (auto = sync only if not bigger than `limitMb`, on, off). The sync mode is
+ * saved at once; the name only on 완료 (done).
+ * Used by: this file, components/RichEditor (files inside the text).
+ */
 export function AttachmentEditor({ a, limitMb, onClose }: { a: Attachment; limitMb: number; onClose: () => void }) {
   const [name, setName] = useState(a.name);
   const autoSyncs = a.size <= limitMb * 1024 * 1024;
@@ -113,9 +144,15 @@ export function AttachmentEditor({ a, limitMb, onClose }: { a: Attachment; limit
   );
 }
 
+/**
+ * One file tile: preview (image / video / audio player) when the file is on
+ * this device, name, size and sync state. `onPlace` adds a "본문에 넣기"
+ * (put into the text) button. Clicking an image opens it large.
+ */
 function Item({ a, onEdit, onPlace }: { a: Attachment; onEdit: () => void; onPlace?: () => void }) {
   const press = usePressMenu(onEdit);
   const k = kindOf(a);
+  // convertFileSrc turns a local file path into a URL the WebView may load.
   const src = a.local && a.path ? convertFileSrc(a.path) : null;
   const label = syncLabel(a);
   const [big, setBig] = useState(false);
@@ -145,13 +182,18 @@ function Item({ a, onEdit, onPlace }: { a: Attachment; onEdit: () => void; onPla
 /**
  * Attachments of one record. `ensureOwner` lets a record that does not exist
  * yet (e.g. today's empty diary) be created on the first file.
+ * `hideRoles`: leave out files with these roles (e.g. "audio" recordings
+ * shown elsewhere). Uploads run one file at a time with a progress line.
+ * (No page uses it at the moment; files go into the text instead.)
  */
 export function Attachments({ ownerTable, ownerId, ensureOwner, title = "첨부 파일", hideRoles = [] }: { ownerTable: Table; ownerId: number | null | undefined; ensureOwner?: () => Promise<number>; title?: string; hideRoles?: string[] }) {
   const { items } = useAttachments(ownerTable, ownerId);
   const [edit, setEdit] = useState<number | null>(null);
   const [limit, setLimit] = useState(10);
   const [progress, setProgress] = useState<string | null>(null);
+  // The hidden <input type="file">; the "+ 파일" button clicks it to open the file chooser.
   const input = useRef<HTMLInputElement>(null);
+  // The sync size limit (MB) shown in the editor; re-read when the file count changes.
   useEffect(() => {
     api.attSummary().then((s) => setLimit(s.limit_mb)).catch(() => {});
   }, [items.length]);
@@ -166,6 +208,7 @@ export function Attachments({ ownerTable, ownerId, ensureOwner, title = "첨부 
       await run(() => api.attUpload(ownerTable, id!, f, (p) => setProgress(`${f.name} ${Math.round(p * 100)}%`)));
     }
     setProgress(null);
+    // Clear the chooser so picking the same file again still fires onChange.
     if (input.current) input.current.value = "";
   };
 
@@ -190,6 +233,10 @@ export function Attachments({ ownerTable, ownerId, ensureOwner, title = "첨부 
  * Files of a record that aren't placed in its text: attached before files went
  * into the text, or left when their line was deleted. Nothing is lost; each
  * can be put into the text. Hidden when there are none.
+ * `texts`: every rich-text field of the record (a file placed in any of them
+ * counts as placed). "본문에 넣기" hands the file to the editor open on this
+ * record (lib/rich insertIntoText).
+ * Used by: the editors in features (diary, goals, ledger, memos, tasks, work).
  */
 export function LooseFiles({ ownerTable, ownerId, texts, hideRoles = ["audio"] }: { ownerTable: Table; ownerId: number | null | undefined; texts: (string | null | undefined)[]; hideRoles?: string[] }) {
   const { items } = useAttachments(ownerTable, ownerId);
@@ -201,6 +248,8 @@ export function LooseFiles({ ownerTable, ownerId, texts, hideRoles = ["audio"] }
   const used = new Set(texts.flatMap((t) => richFileIds(t)));
   const loose = items.filter((a) => !used.has(a.id) && !(a.role && hideRoles.includes(a.role)));
   const current = items.find((a) => a.id === edit);
+  // Nothing loose: draw nothing, but keep an open editor alive (e.g. the file
+  // just got placed into the text while its dialog was open).
   if (!loose.length) return current ? <AttachmentEditor a={current} limitMb={limit} onClose={() => setEdit(null)} /> : null;
   const place = (a: Attachment) => {
     if (!ownerId || !insertIntoText(ownerTable, ownerId, a)) toast("넣을 글이 열려 있지 않습니다");
@@ -217,6 +266,7 @@ export function LooseFiles({ ownerTable, ownerId, texts, hideRoles = ["audio"] }
   );
 }
 
+/** The attachments of one record, kept fresh. Used by: features/work/AiNote. */
 export function useAttachmentList(ownerTable: Table, ownerId: number | null | undefined) {
   return useAttachments(ownerTable, ownerId).items;
 }

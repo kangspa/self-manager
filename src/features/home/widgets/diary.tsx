@@ -4,9 +4,15 @@ import { link } from "../../../lib/links";
 import { diaryPreview as previewOf } from "../../diary/preview";
 import type { WidgetDef } from "./types";
 
-/** 일기: 오늘 일기 쓰기와 최근 일기. */
+/**
+ * 일기: 오늘 일기 쓰기와 최근 일기.
+ * Diary widget: a first row for today (its preview, or "오늘 일기 쓰기"), then
+ * the latest entries. Every row opens that day in the diary (link.diaryDay).
+ * Used by: widgets/index.ts.
+ */
 
 // ---------- 일기 ----------
+/** Today's row and up to 14 earlier entries (future-dated ones are left out). */
 function DiaryView() {
   const t = today();
   const { rows, loading } = useRows("diary_entries", { filters: [{ col: "date", op: "<=", value: t }], order: [["date", "desc"]], limit: 15 });

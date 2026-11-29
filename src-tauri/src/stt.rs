@@ -1,6 +1,23 @@
 #![cfg_attr(not(feature = "ai"), allow(unused))]
 //! Meeting audio: recording sink, file import (decode + resample to 16 kHz mono),
 //! whisper.cpp model management and transcription.
+//!
+//! Flow, driven by the meeting commands in lib.rs:
+//! - Live recording: `meeting_rec_start` -> `Recorder::start` opens a WAV
+//!   file; the webview streams raw PCM chunks through `meeting_rec_append` ->
+//!   `Recorder::append`; `meeting_rec_stop` -> `Recorder::stop` finalizes it.
+//! - Import: `meeting_import` -> `import_audio` decodes any audio file
+//!   (symphonia), mixes it to mono and resamples to 16 kHz WAV.
+//! - Transcription: `meeting_transcribe` -> `transcribe` runs whisper.cpp
+//!   (crate `whisper-lite`) on the WAV in 10-minute chunks, emitting
+//!   "stt-progress" events. Its `Segment`s also feed llm.rs (summaries).
+//!
+//! All audio here is 16 kHz, mono, 16-bit, the format whisper expects. The
+//! model files themselves are listed/downloaded by models.rs.
+//!
+//! The `ai` Cargo feature gates the on-device AI. Without it, `transcribe`
+//! is a stub that returns an error, and the `allow(unused)` at the top
+//! silences warnings about helpers only that version would use.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -15,16 +32,20 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::error::{Error, Result};
 use crate::AppState;
 
+/// Sample rate of every WAV this module writes and of whisper's input.
 pub const SAMPLE_RATE: u32 = 16_000;
 
 /// Open recordings by meeting id, each with the token handed out at start.
 /// Chunks must bring that token: a meeting id alone could match a meeting of
 /// another profile (or an older recording), and chunks would land in it.
+/// One instance lives in `AppState.recorder` (lib.rs); the `Mutex` lets
+/// several commands use it from different threads.
 #[derive(Default)]
 pub struct Recorder {
     writers: Mutex<HashMap<i64, Open>>,
 }
 
+/// One recording in progress: its token, file and open WAV writer.
 struct Open {
     token: String,
     path: PathBuf,
@@ -41,12 +62,15 @@ pub struct Stopped {
     pub path: PathBuf,
 }
 
+/// 16 kHz, mono, 16-bit integer PCM (`hound` is the WAV library).
 fn wav_spec() -> hound::WavSpec {
     hound::WavSpec { channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int }
 }
 
 /// A file of its own for one recording or import of a meeting, so two of them
 /// (a recording being saved while an import starts, say) never share a file.
+/// `<profile>/audio/meeting-<id>-<random hex>.wav`. Used by the
+/// `meeting_rec_start` and `meeting_import` commands.
 pub fn staged_path(app: &AppHandle, meeting_id: i64) -> PathBuf {
     app.state::<AppState>().profile_dir().join("audio").join(format!("meeting-{meeting_id}-{:016x}.wav", rand::random::<u64>()))
 }
@@ -57,11 +81,15 @@ pub fn audio_path(app: &AppHandle, meeting_id: i64) -> PathBuf {
 }
 
 impl Recorder {
+    /// Whether this meeting is recording now. If the lock is poisoned (a
+    /// thread panicked while holding it) it answers true, the safe side:
+    /// callers then refuse to touch the meeting.
     pub fn is_recording(&self, meeting_id: i64) -> bool {
         self.writers.lock().map(|w| w.contains_key(&meeting_id)).unwrap_or(true)
     }
 
     /// A recording is open (its file and row belong to the active profile).
+    /// Checked before a profile switch (profiles.rs, lib.rs).
     pub fn busy(&self) -> bool {
         self.writers.lock().map(|w| !w.is_empty()).unwrap_or(true)
     }
@@ -82,6 +110,8 @@ impl Recorder {
     }
 
     /// `pcm` is little-endian i16 mono at 16 kHz, streamed from the webview.
+    /// Refused when no recording is open for the meeting or `token` is not
+    /// the one `start` returned.
     pub fn append(&self, meeting_id: i64, token: &str, pcm: &[u8]) -> Result<()> {
         let mut map = self.writers.lock().unwrap();
         let open = map.get_mut(&meeting_id).ok_or_else(|| Error::msg("녹음이 시작되지 않았습니다"))?;
@@ -95,7 +125,8 @@ impl Recorder {
         Ok(())
     }
 
-    /// Finalizes the WAV header.
+    /// Finalizes the WAV header and closes the recording. The length comes
+    /// from the sample count (mono, so samples = frames).
     pub fn stop(&self, meeting_id: i64) -> Result<Stopped> {
         let open = self.writers.lock().unwrap().remove(&meeting_id).ok_or_else(|| Error::msg("녹음 중이 아닙니다"))?;
         let samples = open.writer.len();
@@ -105,6 +136,10 @@ impl Recorder {
 }
 
 /// Decodes any supported audio file (mp3, m4a/aac, wav, flac, ogg) to 16 kHz mono WAV.
+/// Returns the length in seconds. Steps: probe the container (the file
+/// extension is a hint), take the default track, then for each packet:
+/// decode -> average the channels to mono -> resample -> write i16 samples.
+/// Packets that fail to decode are skipped rather than failing the import.
 pub fn import_audio(src: &Path, dest: &Path) -> Result<f64> {
     use symphonia::core::audio::SampleBuffer;
     use symphonia::core::codecs::DecoderOptions;
@@ -133,6 +168,8 @@ pub fn import_audio(src: &Path, dest: &Path) -> Result<f64> {
     let mut resampler = LinearResampler::new(src_rate, SAMPLE_RATE);
     let mut written: u64 = 0;
     loop {
+        // symphonia signals the end of the stream as an "unexpected EOF"
+        // I/O error (or ResetRequired for a changed stream); both end the loop.
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
@@ -163,9 +200,14 @@ pub fn import_audio(src: &Path, dest: &Path) -> Result<f64> {
 
 /// Streaming linear-interpolation resampler. Good enough for speech
 /// recognition, which only needs content below 8 kHz.
+/// "Streaming" means it is fed one decoded packet at a time and carries
+/// its position and the last sample over to the next call.
 struct LinearResampler {
+    /// Input samples advanced per output sample (e.g. 48000/16000 = 3.0).
     step: f64,
+    /// Read position for the next output, relative to the next input block.
     pos: f64,
+    /// Last sample of the previous block, to interpolate across the boundary.
     prev: f32,
 }
 
@@ -197,6 +239,8 @@ impl LinearResampler {
 
 // ---------------- Transcription ----------------
 
+/// One transcribed piece of speech; `start`/`end` are seconds from the start
+/// of the recording. Sent to the UI as JSON and used by llm.rs.
 #[derive(Serialize, Clone)]
 pub struct Segment {
     pub start: f64,
@@ -204,6 +248,9 @@ pub struct Segment {
     pub text: String,
 }
 
+/// Loads a 16 kHz mono WAV as f32 samples in -1.0..1.0 (whisper's input).
+/// Other formats are refused; recordings and imports are always written in
+/// this format.
 fn read_wav_16k(path: &Path) -> Result<Vec<f32>> {
     let mut r = hound::WavReader::open(path).map_err(|e| Error::msg(e.to_string()))?;
     let spec = r.spec();
@@ -217,6 +264,12 @@ fn read_wav_16k(path: &Path) -> Result<Vec<f32>> {
 /// us report progress (and honour cancel) between chunks.
 const CHUNK_SEC: usize = 600;
 
+/// Transcribes the WAV with the whisper model at `model`. Blocking and slow:
+/// the caller runs it on a worker thread. Splits the audio into `CHUNK_SEC`
+/// chunks, emits "stt-progress" (`{id, progress: 0..1}`) to the UI, shifts
+/// each chunk's segment times by the chunk offset, and drops empty segments.
+/// Setting `cancel` (an atomic flag, safe to flip from another thread) stops
+/// it with a "cancelled" error.
 #[cfg(feature = "ai")]
 pub fn transcribe(app: &AppHandle, meeting_id: i64, wav: &Path, model: &Path, language: &str, threads: i32, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<Segment>> {
     let samples = read_wav_16k(wav)?;
@@ -226,6 +279,8 @@ pub fn transcribe(app: &AppHandle, meeting_id: i64, wav: &Path, model: &Path, la
     let mut out = Vec::new();
     for (ci, part) in samples.chunks(chunk).enumerate() {
         let offset = (ci * CHUNK_SEC) as f64;
+        // The progress closure is `move` (it owns what it uses), so it gets
+        // its own clone of the app handle.
         let app2 = app.clone();
         let segs = w
             .transcribe(part, language, threads, cancel, move |p| {
@@ -238,6 +293,7 @@ pub fn transcribe(app: &AppHandle, meeting_id: i64, wav: &Path, model: &Path, la
     Ok(out)
 }
 
+/// Stub for builds without the `ai` feature: same signature, always an error.
 #[cfg(not(feature = "ai"))]
 pub fn transcribe(_: &AppHandle, _: i64, _: &Path, _: &Path, _: &str, _: i32, _: &std::sync::atomic::AtomicBool) -> Result<Vec<Segment>> {
     Err(Error::msg("이 빌드에는 온디바이스 AI(ai 기능)가 포함되지 않았습니다"))

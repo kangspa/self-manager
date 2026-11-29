@@ -3,7 +3,21 @@
 //!
 //! Sync bookkeeping per row: `gcal_updated` holds the local `updated_at` value at
 //! the moment the row last matched Google. `updated_at != gcal_updated` means
-//! the user edited it locally since.
+//! the user edited it locally since. `gcal_etag` is Google's version tag of the
+//! event; a different etag from Google means it changed there.
+//!
+//! Main flow (`sync`, run by the `gcal_sync` command in lib.rs):
+//! 1. Delete on Google the events deleted locally (ids queued as "tombstones"
+//!    in `meta` by `add_tombstone`, called from the `event_delete` command).
+//! 2. Push rows that are new or edited locally.
+//! 3. Pull Google's events in a window (90 days back, 365 ahead) and apply
+//!    the ones changed there, unless the local row has unsynced edits (the
+//!    local edit wins and is pushed next time).
+//!
+//! Time formats: local rows store "YYYY-MM-DDTHH:MM" in local time (or
+//! "YYYY-MM-DD" for all-day); Google uses RFC 3339 with an offset.
+//!
+//! The REST calls live in google.rs (`calendar_put/list/delete`).
 
 use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, TimeZone};
 use rusqlite::params;
@@ -15,13 +29,21 @@ use crate::error::Result;
 use crate::google;
 use crate::AppState;
 
+/// `meta` key holding a JSON array of Google event ids still to delete there.
 const TOMBSTONES: &str = "gcal_tombstones";
 
+/// "2024-05-01T09:30" (or with a space) in local time -> RFC 3339 with the
+/// local offset. None if unparsable, or if the local time is ambiguous or does
+/// not exist (daylight-saving switch).
 fn local_to_rfc3339(s: &str) -> Option<String> {
     let ndt = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M")).ok()?;
     Local.from_local_datetime(&ndt).single().map(|d| d.to_rfc3339())
 }
 
+/// Converts a local `events` row (as JSON) to a Google Calendar event body.
+/// A missing end falls back to the start; a timed event whose end is before
+/// its start gets a one-hour duration. `remind_minutes` becomes a single popup
+/// reminder; none means "use the calendar's default reminders".
 fn to_google(ev: &Value) -> Value {
     let all_day = ev["all_day"].as_i64() == Some(1);
     let start = ev["start_at"].as_str().unwrap_or("");
@@ -49,6 +71,9 @@ fn to_google(ev: &Value) -> Value {
 }
 
 /// (start_at, end_at, all_day) in local format from a Google event.
+/// The reverse of `to_google`: all-day end dates go back from exclusive to
+/// inclusive, timed events are shifted to local time. None when the event has
+/// no usable start (the `?` operator returns None early).
 fn from_google(g: &Value) -> Option<(String, String, i64)> {
     if let Some(d) = g["start"]["date"].as_str() {
         let end = g["end"]["date"].as_str().and_then(|e| NaiveDate::parse_from_str(e, "%Y-%m-%d").ok()).map(|e| (e - Duration::days(1)).format("%Y-%m-%d").to_string()).unwrap_or(d.to_string());
@@ -60,6 +85,8 @@ fn from_google(g: &Value) -> Option<(String, String, i64)> {
     Some((s, e, 0))
 }
 
+/// Queues a Google event id for deletion on the next `sync`. Called by the
+/// `event_delete` command (lib.rs) after the local row is gone.
 pub fn add_tombstone(app: &AppHandle, gcal_id: &str) -> Result<()> {
     let state = app.state::<AppState>();
     let mut list: Vec<String> = state.db.meta_get(TOMBSTONES)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
@@ -71,6 +98,7 @@ pub fn add_tombstone(app: &AppHandle, gcal_id: &str) -> Result<()> {
     })
 }
 
+/// Counts returned to the UI after a sync.
 #[derive(serde::Serialize, Default)]
 pub struct SyncReport {
     pub pushed: usize,
@@ -78,6 +106,9 @@ pub struct SyncReport {
     pub deleted: usize,
 }
 
+/// Runs the three sync steps described in the module header. Any network
+/// error stops the sync (`?` returns the error to the caller); what already
+/// finished stays done and the rest is retried on the next run.
 pub async fn sync(app: &AppHandle) -> Result<SyncReport> {
     let state = app.state::<AppState>();
     // Bound to the active profile: no switch while this runs (see profiles.rs).
@@ -97,7 +128,8 @@ pub async fn sync(app: &AppHandle) -> Result<SyncReport> {
         })?;
     }
 
-    // 2. Push new / locally edited events.
+    // 2. Push new / locally edited events. After each push, `gcal_updated` is
+    // set to the row's `updated_at`, marking it as matching Google again.
     let dirty = state.db.with(|c| query_json(c, "SELECT * FROM events WHERE gcal_id IS NULL OR gcal_updated IS NULL OR CAST(gcal_updated AS INTEGER) != updated_at", &[]))?;
     for ev in dirty {
         let body = to_google(&ev);
@@ -113,7 +145,8 @@ pub async fn sync(app: &AppHandle) -> Result<SyncReport> {
         rep.pushed += 1;
     }
 
-    // 3. Pull remote changes (3 months back, 12 months ahead).
+    // 3. Pull remote changes (3 months back, 12 months ahead). All applied in
+    // one DB transaction.
     let now = Local::now();
     let items = google::calendar_list(app, &(now - Duration::days(90)).to_rfc3339(), &(now + Duration::days(365)).to_rfc3339()).await?;
     let n = state.db.write(|tx| {
@@ -135,6 +168,8 @@ pub async fn sync(app: &AppHandle) -> Result<SyncReport> {
             let etag = g["etag"].as_str();
             match local {
                 Some((id, letag, updated, synced)) => {
+                    // Overwrite only if the row has no unsynced local edits
+                    // and Google's version actually changed.
                     let locally_clean = synced.and_then(|s| s.parse::<i64>().ok()) == Some(updated);
                     if locally_clean && letag.as_deref() != etag {
                         let ts = now_ms();
@@ -163,6 +198,11 @@ pub async fn sync(app: &AppHandle) -> Result<SyncReport> {
 }
 
 /// Desktop only: fires reminder notifications while the app is running.
+/// A background task (started once from lib.rs at startup) wakes every 30 s,
+/// reads events with a reminder, and shows a notification once the reminder
+/// time has passed by less than 5 minutes. All-day events count as starting at
+/// 09:00. `fired` remembers "id@time" keys so each reminder shows only once
+/// per app run.
 #[cfg(desktop)]
 pub fn spawn_reminder_loop(app: AppHandle) {
     use std::collections::HashSet;

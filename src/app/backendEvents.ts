@@ -8,9 +8,14 @@ import { toast } from "../components/ui";
  * data replaced by a sync, background jobs finished, sync errors. Each one
  * refreshes the affected screens (notifyChange) and/or shows a toast.
  * Started once by: app/App.
+ *
+ * Each event name below is emitted by Rust (`app.emit("<name>", payload)` in
+ * src-tauri/src); grep that name there to find who sends it.
  */
 export function useBackendEvents() {
   useEffect(() => {
+    // listen() resolves to its unsubscribe function; collected so the cleanup
+    // below can unsubscribe all of them.
     const offs: Promise<() => void>[] = [];
     // The live DB content was replaced (manual / Drive load, merge): every view
     // re-reads its data in place instead of reloading the page, so whatever is

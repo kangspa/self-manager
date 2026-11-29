@@ -10,6 +10,22 @@
 //! carries that stamp as an appProperty. Comparing those stamps with the one
 //! recorded at the last sync tells which side changed, like git:
 //! one side changed -> fast-forward; both changed -> three-way merge.
+//!
+//! Entry points (all called from lib.rs):
+//! - [`status`]: what the sync screen shows (`sync_status` command).
+//! - [`manual_save`] / [`load_manual`]: the local "수동 저장/불러오기" buttons.
+//! - [`drive_load`]: "드라이브 백업 불러오기", a forced overwrite from Drive.
+//! - [`reconcile`]: the real sync (buttons, `files_sync`); [`auto_load`] on
+//!   start/resume and [`auto_backup`] / [`backup_db`] on close/background call it.
+//!
+//! The stamp recorded at the last sync is `device.synced_local_modified`
+//! (device.json of the profile); `base.db` is the file content at that moment.
+//! Drive I/O is in google.rs, the merge itself in merge.rs, the file swap in
+//! db.rs (`Db::replace_*`).
+//!
+//! Rust notes: `async fn` + `.await` work like Python's asyncio (the function
+//! pauses at `.await` while network I/O runs). `let _x = lock` keeps a lock
+//! held until `_x` goes out of scope at the end of the function.
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -20,13 +36,17 @@ use crate::google::{self, DriveFile};
 use crate::merge::{merge_files, Prefer};
 use crate::AppState;
 
+/// What the sync settings screen shows (`sync_status` command). Times are ms.
 #[derive(Serialize)]
 pub struct SyncStatus {
+    /// The live DB's `last_modified` (the auto-save time).
     pub auto_saved_at: i64,
     pub manual_saved_at: Option<i64>,
     pub manual_local_modified: Option<i64>,
+    /// The Drive backup, when asked for (`with_drive`) and found.
     pub drive: Option<DriveFile>,
     pub drive_error: Option<String>,
+    /// The live stamp at the last successful sync (None: never synced).
     pub synced_local_modified: Option<i64>,
     pub last_backup_at: Option<i64>,
     pub last_load_at: Option<i64>,
@@ -41,11 +61,18 @@ pub struct SyncStatus {
     pub unsynced: bool,
 }
 
+/// A usable Google login: authorized, and (on desktop) with a refresh token.
+/// Android asks the system's Google authorization for tokens when needed
+/// (mobile.rs), so it keeps no refresh token.
+/// Used by: lib.rs (auto settings, backup on switch/close), google.rs.
 pub fn logged_in(app: &AppHandle) -> bool {
     let g = app.state::<AppState>().device.get().google;
     g.authorized && (g.refresh_token.is_some() || cfg!(mobile))
 }
 
+/// Builds the [`SyncStatus`]. `with_drive` also asks Drive for the backup's
+/// metadata (a network call); a Drive error is reported in the status, not
+/// returned as an error.
 pub async fn status(app: &AppHandle, with_drive: bool) -> Result<SyncStatus> {
     let state = app.state::<AppState>();
     // Bound to the active profile: no switch while this runs (see profiles.rs).
@@ -87,6 +114,9 @@ pub async fn status(app: &AppHandle, with_drive: bool) -> Result<SyncStatus> {
     })
 }
 
+/// "수동 저장": copies the live DB to `manual.db` (via a temp file and rename, so
+/// a crash never leaves half a file). Returns the save time. Not a sync: Drive
+/// and the sync stamps are untouched.
 pub fn manual_save(app: &AppHandle) -> Result<i64> {
     let state = app.state::<AppState>();
     // Bound to the active profile: no switch while this runs (see profiles.rs).
@@ -104,6 +134,9 @@ pub fn manual_save(app: &AppHandle) -> Result<i64> {
     Ok(now)
 }
 
+/// "수동 저장 불러오기": replaces the live DB with `manual.db`. The replaced
+/// content is kept as `live.db.before-load`; the screens reload on the
+/// `db-replaced` event.
 pub fn load_manual(app: &AppHandle) -> Result<()> {
     let state = app.state::<AppState>();
     // Bound to the active profile: no switch while this runs (see profiles.rs).
@@ -118,11 +151,14 @@ pub fn load_manual(app: &AppHandle) -> Result<()> {
     Ok(())
 }
 
+/// The merge base of the active profile: the content live and Drive last agreed on.
 fn base_path(app: &AppHandle) -> std::path::PathBuf {
     app.state::<AppState>().profile_dir().join("base.db")
 }
 
 /// Uploads the live DB as-is and records it as the new merge base.
+/// The uploaded snapshot itself becomes `base.db`, and its stamp the new
+/// `synced_local_modified`.
 async fn upload_live(app: &AppHandle) -> Result<DriveFile> {
     let state = app.state::<AppState>();
     let tmp = state.cache_dir.join("upload.db");
@@ -148,6 +184,8 @@ async fn upload_live(app: &AppHandle) -> Result<DriveFile> {
     Ok(f)
 }
 
+/// Downloads the Drive backup to a temp file (`download.db` in the cache) and
+/// checks it is a valid DB; returns its path. The caller removes the file.
 async fn download_remote(app: &AppHandle, f: &DriveFile) -> Result<std::path::PathBuf> {
     let state = app.state::<AppState>();
     let bytes = google::download_backup(app, &f.id).await?;
@@ -160,14 +198,7 @@ async fn download_remote(app: &AppHandle, f: &DriveFile) -> Result<std::path::Pa
     Ok(tmp)
 }
 
-/// Makes `file` the live DB.
-/// - `expected_lm`: swap only if the live DB is still at this stamp (None = force,
-///   for the explicit "불러오기" button). Returns false when the user edited meanwhile.
-/// - `base_src` / `synced`: the state now known to be identical to Drive. After a
-///   merge that is the *remote* file, not the merged one, until the merged result
-///   is uploaded; otherwise a failed upload would make the next sync think only
-///   Drive changed and overwrite the merged local changes.
-/// What to record as the stamp both sides agree on after a swap.
+/// What to record as the stamp both sides agree on after a swap (see `adopt`).
 enum SyncPoint {
     /// The swapped-in file *is* Drive's content (download): use its own stamp.
     Swapped,
@@ -176,6 +207,15 @@ enum SyncPoint {
     Drive(Option<i64>),
 }
 
+/// Makes `file` the live DB.
+/// - `expected_lm`: swap only if the live DB is still at this stamp (None = force,
+///   for the explicit "불러오기" button). Returns false when the user edited meanwhile.
+/// - `base_src` / `synced`: the state now known to be identical to Drive. After a
+///   merge that is the *remote* file, not the merged one, until the merged result
+///   is uploaded; otherwise a failed upload would make the next sync think only
+///   Drive changed and overwrite the merged local changes.
+/// - `why`: sent with the `db-replaced` event ("drive", "merge"), so the
+///   frontend knows to reload.
 fn adopt(app: &AppHandle, file: &std::path::Path, why: &str, expected_lm: Option<i64>, base_src: &std::path::Path, synced: SyncPoint) -> Result<bool> {
     let state = app.state::<AppState>();
     // The agreed state is the file as received. Opening it may still repair it
@@ -220,6 +260,7 @@ pub async fn drive_load(app: &AppHandle) -> Result<()> {
     r.map(|_| ())
 }
 
+/// Why a sync runs, which limits what it may do.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// Start / resume (auto-load): bring remote changes in.
@@ -230,6 +271,9 @@ pub enum Mode {
     Full,
 }
 
+/// The result of a sync, sent to the frontend as `{ "kind": "uploaded", ... }`
+/// (`#[serde(tag = "kind")]` puts the variant name in a `kind` field). A Rust
+/// enum variant can carry its own fields, like `Merged { ... }` below.
 #[derive(Serialize, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Outcome {
@@ -243,6 +287,7 @@ pub enum Outcome {
     NeedsChoice { local_saved_at: i64, drive_saved_at: Option<i64>, conflicts: usize },
 }
 
+/// When the Drive file was last modified (Drive's own clock), in ms.
 fn drive_saved_ms(f: &DriveFile) -> Option<i64> {
     f.modified_time.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|d| d.timestamp_millis())
 }
@@ -250,6 +295,12 @@ fn drive_saved_ms(f: &DriveFile) -> Option<i64> {
 /// Decides from the saved timestamps what to do:
 /// only one side changed since the last sync -> download or upload;
 /// both changed -> three-way merge; real conflicts -> ask (or skip when not interactive).
+/// - `interactive`: on a conflict, emit `sync-conflict` and return
+///   `NeedsChoice` so the UI asks; otherwise return `Nothing` quietly.
+/// - `prefer`: the side the user picked for a conflict (then it is resolved).
+/// After a DB sync (not in Backup mode) the attachments follow in the background.
+/// Used by: lib.rs commands (`sync_now`, `sync_drive_backup`, `files_sync`),
+/// `auto_load`, `auto_backup`, `backup_db`.
 pub async fn reconcile(app: &AppHandle, mode: Mode, interactive: bool, prefer: Option<Prefer>) -> Result<Outcome> {
     // Overlapping syncs would share upload/merge temp files; run them in turn
     // (the second one then simply sees the first one's result).
@@ -277,6 +328,9 @@ pub async fn reconcile(app: &AppHandle, mode: Mode, interactive: bool, prefer: O
     Err(Error::msg("편집 중이라 동기화를 마치지 못했습니다. 잠시 후 다시 시도하세요"))
 }
 
+/// One sync attempt. `Ok(None)` = the user edited during it, try again.
+/// Decision table on (local changed, Drive changed):
+/// (no, no) nothing; (yes, no) upload; (no, yes) download; (yes, yes) merge.
 async fn reconcile_once(app: &AppHandle, mode: Mode, interactive: bool, prefer: Option<Prefer>) -> Result<Option<Outcome>> {
     let state = app.state::<AppState>();
     if !logged_in(app) {
@@ -302,6 +356,7 @@ async fn reconcile_once(app: &AppHandle, mode: Mode, interactive: bool, prefer: 
     // "nothing changed since the last sync on either side" skips work. Anything
     // ambiguous goes through the merge below, which is harmless when both sides
     // really are the same.
+    // `remote.local_modified` is the stamp the uploader stored on the Drive file.
     let remote_changed = remote.local_modified.is_none() || remote.local_modified != synced;
 
     // A copy last written by an older app lacks what it can't hold (withdrawal
@@ -348,6 +403,8 @@ async fn reconcile_once(app: &AppHandle, mode: Mode, interactive: bool, prefer: 
             Ok(r?.then_some(Outcome::Downloaded))
         }
         (true, true) => {
+            // Both changed: merge throwaway copies in the cache folder (the
+            // merge migrates its inputs in place), then swap the result in.
             let remote_file = match fetched {
                 Some(p) => p,
                 None => download_remote(app, &remote).await?,
@@ -415,6 +472,7 @@ pub async fn auto_backup(app: &AppHandle) -> Result<bool> {
 
 /// The DB part of an automatic backup; true when its files may be pushed next
 /// (no conflict waiting, Drive not newer).
+/// Used by: lib.rs (window close, `backup_before_leaving` on a profile switch).
 pub async fn backup_db(app: &AppHandle) -> Result<bool> {
     let cfg = app.state::<AppState>().device.get();
     if !cfg.auto_backup || !logged_in(app) {
@@ -423,11 +481,15 @@ pub async fn backup_db(app: &AppHandle) -> Result<bool> {
     Ok(files_may_follow(&reconcile(app, Mode::Backup, false, None).await?))
 }
 
+/// Whether attachments may be uploaded after this outcome: not while a
+/// conflict waits or Drive holds newer data (the file list might be stale).
 fn files_may_follow(o: &Outcome) -> bool {
     !matches!(o, Outcome::NeedsChoice { .. } | Outcome::RemoteNewer)
 }
 
 /// Called on start (both platforms) and on resume (Android).
+/// Also after a profile switch (lib.rs `spawn_auto_load`). Does nothing unless
+/// auto-load is on and the profile is logged in.
 pub async fn auto_load(app: &AppHandle) -> Result<()> {
     let cfg = app.state::<AppState>().device.get();
     if !cfg.auto_load || !logged_in(app) {

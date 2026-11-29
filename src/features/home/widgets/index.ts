@@ -11,6 +11,14 @@ import { workWidgets } from "./work";
 export type { Cfg, ConfigProps, ViewProps, WidgetDef } from "./types";
 
 /**
+ * The widget registry: the one place the home screen looks up widget kinds.
+ * Each feature's widget file exports its own list; they are joined here.
+ *
+ * Used by: features/home/Home.tsx (DEFS, defOf), WidgetFrame.tsx and
+ * HomeDialogs.tsx (types).
+ */
+
+/**
  * Every kind of home widget, in the order the "위젯 추가" dialog lists them.
  * To add a widget: write its View (and Config) in the file of its menu,
  * add a WidgetDef to that file's list, and it appears here.

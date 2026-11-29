@@ -4,9 +4,30 @@ import { useOptions, useRows } from "../../lib/hooks";
 import { won } from "../../lib/date";
 import { Empty, Field, Modal, OptionSelect, toast } from "../../components/ui";
 
+// The 알림 가계부 (notification ledger) settings tab, Android only: pick which
+// phone apps (card, bank, payment) have their notifications read. Rust and
+// the Android side parse each notification into a ledger inbox entry
+// (`notif_inbox`); the user confirms it in the ledger's 알림함 (inbox).
+// Per app (`notif_apps` row): display name, the 결제 위치 (payment place) to
+// fill in, and an optional parsing rule (keywords, regexes), testable in RuleEditor.
+// `api.native(...)` calls the Android plugin (app list, notification access).
+// Shown by: Settings (its tab is hidden on PC).
+
+/**
+ * An app's parsing rule, stored as JSON in notif_apps.rule_json (read by Rust):
+ * comma-separated include/exclude keywords, regexes for the amount and the
+ * expense name, and where the name comes from ("auto" | "title" | "text" | "regex").
+ */
 type Rule = { include?: string; exclude?: string; amount_regex?: string; name_regex?: string; name_source?: string };
+/** An app installed on the phone (from the Android plugin); `icon` is an image URL. */
 type App = { package: string; label: string; icon?: string };
 
+/**
+ * The rule dialog of one watched app (`app` = its notif_apps row). Edits are
+ * local until 저장 (save). The test box runs the unsaved rule in Rust
+ * (api.notifPreview) on a typed or recent notification and shows what would be
+ * recorded: `res` undefined = not tested yet, null = ignored.
+ */
 function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
   const locs = useOptions("expense.location");
   const [rule, setRule] = useState<Rule>(() => { try { return JSON.parse(app.rule_json ?? "{}"); } catch { return {}; } });
@@ -15,6 +36,7 @@ function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
   const [title, setTitle] = useState("");
   const [text, setText] = useState("");
   const [res, setRes] = useState<Parsed | null | undefined>(undefined);
+  // The app's last 5 notifications, offered as one-click test input.
   const recent = useRows("notif_inbox", { filters: [{ col: "package", op: "=", value: app.package }], order: [["posted_at", "desc"]], limit: 5 });
   const set = (k: keyof Rule, v: string) => setRule((r) => ({ ...r, [k]: v }));
   const test = async () => setRes(await api.notifPreview(rule, title, text));
@@ -65,6 +87,8 @@ function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
  * Android only (the PC has no notifications to read). The phone's apps as a
  * checklist: ticking one starts reading its notifications, with a payment
  * place named after it; unticking stops (its rules are kept for next time).
+ * Top: the apps being read; below: every installed app, searchable, with
+ * apps that posted notifications lately first.
  */
 export default function NotifSection() {
   const apps = useRows("notif_apps", { order: [["label", "asc"]] });
@@ -72,7 +96,9 @@ export default function NotifSection() {
   const [edit, setEdit] = useState<Row | null>(null);
   const [installed, setInstalled] = useState<App[] | null>(null);
   const [filter, setFilter] = useState("");
+  // Whether Android granted notification access (null = not known yet).
   const [access, setAccess] = useState<boolean | null>(null);
+  // The package being switched on/off (its checkbox is disabled meanwhile).
   const [busy, setBusy] = useState<string | null>(null);
 
   const checkAccess = () => api.native<{ granted: boolean }>("notificationAccess").then((r) => setAccess(r.granted)).catch(() => {});
@@ -97,6 +123,9 @@ export default function NotifSection() {
   }, []);
 
   const rowOf = (pkg: string) => apps.rows.find((x) => x.package === pkg);
+  // Start/stop reading an app. The first time, its notif_apps row is created
+  // (with an empty rule). Then api.notifSync hands the new watched-app list to
+  // the Android listener and imports what it has queued.
   const toggle = async (a: App, on: boolean) => {
     setBusy(a.package);
     try {
@@ -182,6 +211,7 @@ export default function NotifSection() {
   );
 }
 
+/** An app's icon, or an empty square of the same size. */
 function AppIcon({ src }: { src?: string }) {
   return src ? <img className="app-icon" src={src} alt="" /> : <span className="app-icon blank" />;
 }

@@ -9,25 +9,48 @@ import FileSyncCard from "./FileSyncCard";
 import ProfilesCard from "./ProfilesCard";
 import { LOGIN_NEW_PROFILE } from "../../lib/profiles";
 
+// The 백업·동기화 (backup & sync) settings tab. Top to bottom:
+//   - 저장 상태: when the live DB, the manual save on this device and the
+//     Google Drive backup were saved, and whose content is newer.
+//   - Save buttons (manual save, Drive backup, sync now) and load buttons
+//     (overwrite the current data with the manual save or the Drive backup).
+//   - FileSyncCard (attachments), auto backup / auto load switches,
+//     ProfilesCard (accounts), and Google login / logout.
+// All the work is done in Rust (api.syncStatus, api.driveBackup, api.syncNow,
+// ...); a sync that needs the user to choose a side returns "needs_choice"
+// (no toast then): the choice dialog is app/SyncConflict. Shown by: Settings.
+
+/** A badge comparing a saved copy's content time `a` with the current data's `b` (same / newer / older). */
 function Same({ a, b }: { a?: number | null; b?: number | null }) {
   if (!a || !b) return null;
   return a === b ? <span className="badge ok">현재 화면과 같음</span> : a > b ? <span className="badge warn">현재보다 최신 내용</span> : <span className="badge">현재보다 이전 내용</span>;
 }
 
+/**
+ * The backup & sync tab. `st` = the sync status from Rust (times, login,
+ * Drive info), `dev` = device settings (platform, data folder, Google client).
+ */
 export default function SyncSection() {
   const [st, setSt] = useState<SyncStatus | null>(null);
   const [dev, setDev] = useState<DeviceSettings | null>(null);
+  // The key of the action running ("manual", "drive-up", "login", ...); buttons are disabled meanwhile.
   const [busy, setBusy] = useState<string | null>(null);
 
   // Requests finish out of order (a Drive query is slow, the others are not),
   // so each part of the screen takes only its newest answer: the status from
   // the newest request, the Drive info from the newest Drive query - and Drive
   // info only from the same login as the status shown.
+  // Each request gets a number from `issued`; the *Shown refs hold the number
+  // of the newest answer used for each part, so an older answer arriving
+  // later is ignored for that part.
   const cur = useRef<SyncStatus | null>(null);
   const issued = useRef(0);
   const shown = useRef(0);
   const driveShown = useRef(0);
   const devShown = useRef(0);
+  // Merge answer number `n` into the screen: its status if it is the newest,
+  // its Drive part if it is the newest Drive query of the same login session
+  // (otherwise the Drive part already shown is kept, or cleared on another login).
   const show = useCallback((n: number, s: SyncStatus, withDrive: boolean) => {
     const p = cur.current;
     let next = s;
@@ -39,6 +62,7 @@ export default function SyncSection() {
     cur.current = next;
     setSt(next);
   }, []);
+  // Re-read status and device settings; `withDrive` also asks Google Drive (slow, needs network).
   const load = useCallback(async (withDrive: boolean) => {
     const n = ++issued.current;
     const [s, d] = await Promise.all([api.syncStatus(withDrive).catch((e) => (toast(String(e), "error"), null)), api.deviceSettings()]);
@@ -66,6 +90,8 @@ export default function SyncSection() {
     };
   }, [load, show]);
 
+  // Run one button's action (`run` toasts `ok` or the error), then reload;
+  // Drive and login actions re-query Drive too.
   const act = async (key: string, fn: () => Promise<unknown>, ok: string) => {
     setBusy(key);
     await run(fn, ok);

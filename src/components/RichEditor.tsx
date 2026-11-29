@@ -11,6 +11,25 @@ import { useDarkTheme } from "../lib/theme";
 import { AttachmentEditor, fmtSize } from "./Attachments";
 import { toast } from "./ui";
 
+/*
+ * The rich-text editor itself, built on the BlockNote library (a Notion-like
+ * block editor). Pages never import this file directly: they use
+ * components/RichText, which loads it lazily (it is big).
+ *
+ * Flow:
+ *   open   the stored string -> blocks (lib/rich parseBlocks; old markdown is
+ *          converted on screen but not saved until the user edits)
+ *   edit   every change -> emit() -> onChange(JSON string, or "" when empty);
+ *          the caller saves it (usually through useAutosave)
+ *   files  dropped/pasted/toolbar files are uploaded as attachments of `owner`
+ *          and stored in the text as "sm-att://<id>"; resolveFileUrl maps that
+ *          id to this device's local copy when shown
+ *   outside change  a new `value` from sync replaces the content, unless the
+ *          user is typing in this editor right now
+ * Extra block type: "aiNote" (an AI meeting note shown inside the text).
+ */
+
+/** The record a text belongs to: files placed in it become that record's attachments. */
 export type RichOwner = { table: Table; id: number };
 
 type Props = {
@@ -43,10 +62,12 @@ const AiNoteBlock = createReactBlockSpec(
     ),
   },
 );
+// The block types this editor knows: BlockNote's own plus "aiNote".
 const schema = BlockNoteSchema.create({ blockSpecs: { ...defaultBlockSpecs, aiNote: AiNoteBlock() } });
 
 type Blocks = ReturnType<typeof parseBlocks>;
 type Doc = { type: string; content?: unknown; children?: unknown[] }[];
+// A new editor always holds one empty paragraph: that counts as "no text" (stored as "").
 const isEmptyDoc = (blocks: Doc) =>
   blocks.length === 0 || (blocks.length === 1 && blocks[0].type === "paragraph" && (!Array.isArray(blocks[0].content) || blocks[0].content.length === 0) && !(blocks[0].children?.length));
 
@@ -57,7 +78,11 @@ function syncNote(a: Attachment): string | null {
   return null;
 }
 
-/** Files that don't sync get a small grey note on the block (selectors by attachment id). */
+/**
+ * Files that don't sync get a small grey note on the block (selectors by attachment id).
+ * Returns CSS text for a <style> tag: BlockNote draws the blocks itself, so
+ * the note is added by CSS (::after) matched on each block's data-url.
+ */
 function syncStyles(files: Attachment[]) {
   const marked = files.map((a) => [a, syncNote(a)] as const).filter(([, n]) => n);
   if (!marked.length) return "";
@@ -69,6 +94,8 @@ function syncStyles(files: Attachment[]) {
   ].join("\n");
 }
 
+// Toolbar choices. Colours: [BlockNote's colour name (stored), label, CSS colour shown].
+// Block types: [BlockNote type, label, props (heading level)].
 const TEXT_COLORS: [string, string, string][] = [
   ["default", "기본", "var(--text)"], ["gray", "회색", "#9b9a97"], ["brown", "갈색", "#64473a"], ["red", "빨강", "#e03e3e"], ["orange", "주황", "#d9730d"],
   ["yellow", "노랑", "#dfab01"], ["green", "초록", "#4d6461"], ["blue", "파랑", "#0b6e99"], ["purple", "보라", "#6940a5"], ["pink", "분홍", "#ad1a72"],
@@ -87,9 +114,12 @@ const BLOCK_TYPES: [string, string, Record<string, unknown>?][] = [
  * "[] " checkbox, "> " toggle, '" ' quote, "```" code, "/" for every block, and
  * files or images dropped/pasted right where they go in the text. Stores the
  * blocks as JSON; older plain text / markdown is read as markdown.
+ * Used by: components/RichText (lazy-loaded).
  */
 export default function RichEditor({ value, onChange, owner, ensureOwner, onAiNote, toolbar, placeholder, editable = true, autoFocus }: Props) {
   const dark = useDarkTheme();
+  // Refs mirror the newest props/state for callbacks that the editor keeps
+  // from its first render (uploadFile, resolveFileUrl) and would otherwise see stale values.
   const ownerRef = useRef(owner);
   ownerRef.current = owner;
   const ensureRef = useRef(ensureOwner);
@@ -97,6 +127,7 @@ export default function RichEditor({ value, onChange, owner, ensureOwner, onAiNo
   const [files, setFiles] = useState<Attachment[]>([]);
   const filesRef = useRef(files);
   filesRef.current = files;
+  // The Drive sync size limit (MB); bigger files stay on this device.
   const limit = useRef(10);
 
   // The record's files: where each one is on this device, and whether it syncs.
@@ -109,6 +140,8 @@ export default function RichEditor({ value, onChange, owner, ensureOwner, onAiNo
     return onDbChange((t) => (t === "attachments" || t === "*") && load());
   }, [ownerKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Uploads one file as an attachment of the owner (creating the owner first
+  // if needed). Errors are shown and re-thrown, so BlockNote drops the block.
   const upload = async (file: File) => {
     let o = ownerRef.current;
     if (!o && ensureRef.current) o = await ensureRef.current();
@@ -129,7 +162,10 @@ export default function RichEditor({ value, onChange, owner, ensureOwner, onAiNo
     }
   };
 
+  // The content at first open only (empty deps): later values arrive through
+  // the "change from outside" effect below.
   const initial = useMemo(() => parseBlocks(value), []); // eslint-disable-line react-hooks/exhaustive-deps
+  // Created once per mounted editor; the options are read only at creation.
   const editor = useCreateBlockNote({
     schema,
     initialContent: initial && initial.length ? (initial as never) : undefined,
@@ -155,10 +191,13 @@ export default function RichEditor({ value, onChange, owner, ensureOwner, onAiNo
     if (cur.type === "paragraph" && Array.isArray(cur.content) && cur.content.length === 0) editor.updateBlock(cur as never, block);
     else editor.insertBlocks([block], cur as never, "after");
   };
+  // Let LooseFiles' "본문에 넣기" reach this editor (see lib/rich registerInserter).
   useEffect(() => (owner ? registerInserter(owner.table, owner.id, placeFile) : undefined), [ownerKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Content put in by code (conversion, a change from outside) is not an edit:
   // it must not be saved back, or opening a note would rewrite it.
+  // `quiet` > 0 while such content goes in; it drops again in a microtask,
+  // i.e. after the change notification this replacement causes.
   const quiet = useRef(0);
   const replace = (blocks: unknown) => {
     quiet.current++;
@@ -171,6 +210,8 @@ export default function RichEditor({ value, onChange, owner, ensureOwner, onAiNo
 
   // Plain text / markdown from before the editor: shown converted; stored as
   // blocks only once the user edits it.
+  // `lastEmitted`: the value this editor last reported (or received), so its
+  // own change coming back as `value` is not mistaken for an outside change.
   const lastEmitted = useRef(value);
   useEffect(() => {
     if (!initial && value.trim()) {
@@ -187,6 +228,7 @@ export default function RichEditor({ value, onChange, owner, ensureOwner, onAiNo
     replace(blocks ?? (value.trim() ? editor.tryParseMarkdownToBlocks(value) : []));
   }, [value, editor]);
 
+  // BlockNote's change callback: report the new content, unless it was put in by code.
   const emit = () => {
     if (quiet.current > 0) return;
     const doc = editor.document as unknown as Doc;
@@ -203,6 +245,7 @@ export default function RichEditor({ value, onChange, owner, ensureOwner, onAiNo
     if (e.key !== " " || e.nativeEvent.isComposing) return;
     const block = editor.getTextCursorPosition().block as unknown as { type: string; content?: { type: string; text?: string }[] };
     if (block.type !== "paragraph" || !Array.isArray(block.content)) return;
+    // Non-text pieces become \u0000 so they can never match ">" or '"'.
     const text = block.content.map((c) => (c.type === "text" ? c.text ?? "" : "\u0000")).join("");
     const to = text === ">" ? "toggleListItem" : text === '"' ? "quote" : null;
     if (!to) return;
@@ -215,6 +258,7 @@ export default function RichEditor({ value, onChange, owner, ensureOwner, onAiNo
   // sync, delete), like the file cards.
   const [fileMenu, setFileMenu] = useState<number | null>(null);
   const pressTimer = useRef<number | undefined>(undefined);
+  // The attachment id of the file block under the event target, or null.
   const fileAt = (t: EventTarget | null) => {
     const el = (t as HTMLElement | null)?.closest?.(`[data-url^="${ATT_SCHEME}"]`);
     return el ? Number(el.getAttribute("data-url")!.slice(ATT_SCHEME.length)) : null;
@@ -239,6 +283,8 @@ export default function RichEditor({ value, onChange, owner, ensureOwner, onAiNo
   };
   const menuFile = files.find((f) => f.id === fileMenu);
 
+  // The "/" menu: BlockNote's default entries, plus "AI 노트" when the page
+  // offers one (work items), filtered by what was typed after "/".
   const slashItems = async (query: string) => {
     const items = getDefaultReactSlashMenuItems(editor);
     if (onAiNote) {
@@ -260,6 +306,7 @@ export default function RichEditor({ value, onChange, owner, ensureOwner, onAiNo
 
   return (
     <div className={`rich ${toolbar ? "rich-full" : ""}`} onKeyDownCapture={editable ? onKeyDownCapture : undefined} {...menuHandlers}>
+      {/* Per-file sync notes (see syncStyles). With the fixed toolbar, BlockNote's floating one is turned off. */}
       <style>{syncStyles(files)}</style>
       {toolbar && editable && <Toolbar editor={editor} upload={upload} place={placeFile} />}
       <BlockNoteView editor={editor} editable={editable} theme={dark ? "dark" : "light"} onChange={emit} slashMenu={false} formattingToolbar={!toolbar}>
@@ -274,7 +321,10 @@ type Ed = BlockNoteEditor<any, any, any>; // eslint-disable-line @typescript-esl
 
 /** The full-screen editor's fixed toolbar. Buttons keep the text's selection (mousedown is not let through). */
 function Toolbar({ editor, upload, place }: { editor: Ed; upload: (f: File) => Promise<Attachment>; place: (a: Attachment) => void }) {
+  // The editor is not React state, so re-render by hand (bump a counter) when
+  // its selection or content changes; the buttons then show the current styles.
   const [, force] = useState(0);
+  // Which colour pop-up is open (text / background), and the file being uploaded.
   const [pop, setPop] = useState<"text" | "bg" | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
@@ -288,6 +338,7 @@ function Toolbar({ editor, upload, place }: { editor: Ed; upload: (f: File) => P
   }, [editor]);
   const styles = editor.getActiveStyles() as Record<string, unknown>;
   const block = editor.getTextCursorPosition().block as unknown as { type: string; props?: { level?: number } };
+  // The BLOCK_TYPES entry of the block at the cursor (-1 = another kind, shown as "—").
   const typeIndex = BLOCK_TYPES.findIndex(([t, , p]) => t === block.type && (!p || p.level === block.props?.level));
   const keep = (e: React.MouseEvent) => e.preventDefault();
   const toggle = (s: string) => {
@@ -314,6 +365,7 @@ function Toolbar({ editor, upload, place }: { editor: Ed; upload: (f: File) => P
     if (input.current) input.current.value = "";
     editor.focus();
   };
+  // The colour name active at the cursor.
   const cur = (kind: "textColor" | "backgroundColor") => (styles[kind] as string) || "default";
   return (
     <div className="rich-toolbar" onMouseDown={keep}>

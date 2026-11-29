@@ -1,6 +1,34 @@
 //! Google OAuth + Drive (backup file) + Calendar REST calls.
 //! Desktop uses the loopback-redirect PKCE flow; Android asks the native
 //! plugin (Google Identity AuthorizationClient) for an access token.
+//!
+//! Sections:
+//! - Login / logout: `login_desktop`, `login_mobile`, `logout` (the
+//!   `google_login` / `google_logout` commands in lib.rs). A login starts a
+//!   new *session* (`GoogleConfig::session`); a login as a different account
+//!   also forgets the old account's Drive state (`start_session`).
+//! - Tokens: `access_token` returns a cached token or gets a new one
+//!   (desktop: refresh token; Android: silent re-authorization). Every REST
+//!   call below starts with it.
+//! - Drive backup (sync.rs): `find_backup`, `upload_backup`, `download_backup`.
+//! - Calendar (calendar.rs): `calendar_list`, `calendar_put`, `calendar_delete`.
+//! - Attachment files (attachments.rs): `list_files`, `upload_file`,
+//!   `download_file`, `delete_file`, under `SelfManager/files/<sha256>`.
+//!
+//! Two counters guard against stale work. Long-running work (a sync, a token
+//! refresh) may finish after the user logged out or switched accounts:
+//! - `session` changes on every login/logout/forced end; a refresh stores its
+//!   token only if the session is unchanged.
+//! - `drive_epoch` changes when the Drive state is reset for another
+//!   account; Drive work started earlier records nothing (`record_drive`) and
+//!   stops (`drive_state`, `session_at`) with `ACCOUNT_SWITCHED`.
+//! Such errors are `Error::Session`; `is_stale_session_error` tells callers
+//! when one is not worth showing.
+//!
+//! Rust notes: `#[cfg(desktop)]` / `#[cfg(mobile)]` compile a block only for
+//! that platform. `async fn` + `.await` is like Python's asyncio: the call
+//! yields while waiting on the network. `check(...).await?` turns a non-2xx
+//! response into an `Err` and returns it from the function (`?`).
 
 use base64::Engine;
 use rand::Rng;
@@ -12,11 +40,15 @@ use tauri::{AppHandle, Manager};
 use crate::error::{Error, Result};
 use crate::AppState;
 
+/// OAuth scopes, space-separated: only files this app created on Drive,
+/// calendar events, and the account's email / picture. Used by: mobile.rs.
 pub const SCOPES: &str = "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const BACKUP_NAME: &str = "selfmanager-backup.db";
 const FOLDER_NAME: &str = "SelfManager";
 
+/// The token endpoint's JSON reply. `expires_in` is in seconds;
+/// `refresh_token` comes only with the first (authorization-code) exchange.
 #[derive(Deserialize)]
 struct TokenResp {
     access_token: String,
@@ -42,10 +74,13 @@ pub fn client(g: &crate::device::GoogleConfig) -> crate::device::GoogleConfig {
     built_in(g)
 }
 
+/// Base64url without padding (the encoding PKCE requires).
 fn b64url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// Adds `client_secret` to a token-request form only if there is one.
+/// (`'a` ties the borrowed strings' lifetimes together; no copies are made.)
 fn with_secret<'a>(mut form: Vec<(&'a str, &'a str)>, secret: &'a str) -> Vec<(&'a str, &'a str)> {
     if !secret.trim().is_empty() {
         form.push(("client_secret", secret.trim()));
@@ -53,10 +88,15 @@ fn with_secret<'a>(mut form: Vec<(&'a str, &'a str)>, secret: &'a str) -> Vec<(&
     form
 }
 
+/// Unix time in seconds (token expiry is kept in seconds, unlike the
+/// millisecond `db::now_ms`).
 fn now_s() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+/// Passes a successful response through; otherwise an error with the status
+/// and the first 400 characters of the body. Callers match on the text
+/// "Google API 4..." to detect 4xx errors.
 async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
     if resp.status().is_success() {
         return Ok(resp);
@@ -68,6 +108,14 @@ async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
 
 // ---------------- Desktop OAuth ----------------
 
+/// Desktop login (OAuth "installed app" flow with PKCE):
+/// 1. Make a random `verifier` and send only its SHA-256 (`challenge`) to
+///    Google, plus a random `csrf` state.
+/// 2. Listen on a random localhost port and open the consent page in the
+///    browser; Google redirects back to `http://127.0.0.1:<port>?code=...`.
+/// 3. Exchange the code + verifier for tokens, fetch the email/picture, and
+///    store them as a new session.
+/// Returns the account's email (empty if it could not be read).
 #[cfg(desktop)]
 pub async fn login_desktop(app: &AppHandle) -> Result<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -95,6 +143,9 @@ pub async fn login_desktop(app: &AppHandle) -> Result<String> {
     tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| Error::msg(e.to_string()))?;
 
     // Wait (max 5 min) for the browser to hit the loopback redirect.
+    // A minimal HTTP server: read one request, parse the query string,
+    // answer with a small HTML page. The `??` below unwraps two layers: the
+    // timeout's result, then the login's own result.
     let code = tokio::time::timeout(std::time::Duration::from_secs(300), async {
         loop {
             let (mut sock, _) = listener.accept().await?;
@@ -257,6 +308,7 @@ fn session_ended(app: &AppHandle) {
 
 /// Drive access for one operation: a token and the Drive-state epoch it
 /// belongs to (see `DeviceConfig::drive_epoch`).
+/// Used by the backup calls; the file-sync calls use `session_at` instead.
 async fn drive_session(app: &AppHandle) -> Result<(String, u64)> {
     let epoch = app.state::<AppState>().device.get().drive_epoch;
     let token = access_token(app).await?;
@@ -276,9 +328,11 @@ async fn session_at(app: &AppHandle, epoch: u64) -> Result<String> {
     Ok(token)
 }
 
+/// Error text for Drive work that outlived its account (see the module header).
 pub const ACCOUNT_SWITCHED: &str = "구글 계정이 바뀌어 이전 계정의 작업을 중단했습니다";
 
 /// The device state, as long as it still belongs to `epoch`'s account.
+/// Also used as a plain check ("still the same account?") by attachments.rs.
 pub fn drive_state(app: &AppHandle, epoch: u64) -> Result<crate::device::DeviceConfig> {
     let cfg = app.state::<AppState>().device.get();
     if cfg.drive_epoch != epoch {
@@ -288,7 +342,8 @@ pub fn drive_state(app: &AppHandle, epoch: u64) -> Result<crate::device::DeviceC
 }
 
 /// Records Drive state found by work of `epoch`'s account, unless the account
-/// changed meanwhile.
+/// changed meanwhile. The check and the write happen under one config lock,
+/// so a reset cannot slip in between. Used by: attachments.rs.
 pub fn record_drive(app: &AppHandle, epoch: u64, f: impl FnOnce(&mut crate::device::DeviceConfig)) -> Result<()> {
     app.state::<AppState>().device.update(|d| {
         if d.drive_epoch == epoch {
@@ -298,9 +353,6 @@ pub fn record_drive(app: &AppHandle, epoch: u64, f: impl FnOnce(&mut crate::devi
     Ok(())
 }
 
-/// Google no longer accepts the stored refresh token (expired - 7 days while
-/// the OAuth app is in "Testing" - or revoked): end the session so the app
-/// shows "logged out" and asks for a new login instead of failing every sync.
 /// Android handed out a token for an account other than the signed-in one.
 #[cfg_attr(desktop, allow(dead_code))]
 pub const WRONG_ACCOUNT: &str = "폰에서 다른 구글 계정의 권한이 와서 사용하지 않았습니다. 설정 › 백업·동기화에서 다시 로그인해 주세요.";
@@ -315,6 +367,7 @@ fn same_session(d: &crate::device::DeviceConfig, g: &crate::device::GoogleConfig
 /// A token arrived for a session that ended or was replaced meanwhile.
 pub const SESSION_CHANGED: &str = "구글 로그인 상태가 바뀌어 이 작업을 중단했습니다. 다시 시도해 주세요.";
 
+/// The login can no longer be refreshed; the user has to sign in again.
 pub const LOGIN_EXPIRED: &str = "구글 로그인이 만료됐습니다. 설정 › 백업·동기화에서 다시 로그인해 주세요.";
 
 /// Google Play services reports a missing connection as status 7 (NETWORK_ERROR).
@@ -323,6 +376,11 @@ fn is_network_failure(msg: &str) -> bool {
     msg.contains("NETWORK_ERROR") || msg.trim_start().starts_with("7:") || msg.contains(": 7:")
 }
 
+/// Google no longer accepts the stored refresh token (expired - 7 days while
+/// the OAuth app is in "Testing" - or revoked): end the session so the app
+/// shows "logged out" and asks for a new login instead of failing every sync.
+/// Only HTTP 400 with `invalid_grant` counts; other errors (network, 5xx)
+/// keep the session.
 #[cfg_attr(mobile, allow(dead_code))]
 fn is_dead_grant(status: reqwest::StatusCode, body: &str) -> bool {
     status == reqwest::StatusCode::BAD_REQUEST && body.contains("invalid_grant")
@@ -371,6 +429,10 @@ pub async fn refresh_picture(app: &AppHandle) -> Result<bool> {
 
 /// Returns a valid access token, refreshing (desktop) or asking the native
 /// plugin (Android) when needed.
+/// `g` is a snapshot taken at the start; every write afterwards first checks
+/// that the stored session is still that one (a login, logout or other
+/// refresh may have happened during the network call). Only one of the two
+/// platform blocks below is compiled.
 pub async fn access_token(app: &AppHandle) -> Result<String> {
     let state = app.state::<AppState>();
     let g = client(&state.device.get().google);
@@ -415,6 +477,7 @@ pub async fn access_token(app: &AppHandle) -> Result<String> {
         let Some(account) = g.email.clone().filter(|e| !e.is_empty()) else {
             return end(LOGIN_EXPIRED.into());
         };
+        // Silent (non-interactive) authorization for the signed-in account.
         let r = match crate::mobile::google_authorize(app, false, Some(&account), false) {
             Ok(r) => r,
             Err(e) if e.to_string().contains(crate::mobile::NEEDS_CONSENT) => return end(LOGIN_EXPIRED.into()),
@@ -437,6 +500,8 @@ pub async fn access_token(app: &AppHandle) -> Result<String> {
             // never revive one that ended or was logged out meanwhile.
             if d.google.session == g.session && d.google.authorized && d.google.email == g.email {
                 d.google.access_token = Some(r.access_token.clone());
+                // Android does not report the lifetime; Google tokens last an
+                // hour, so treat it as valid for 50 minutes.
                 d.google.expires_at = now_s() + 50 * 60;
                 kept = true;
             }
@@ -501,6 +566,10 @@ pub async fn access_token(app: &AppHandle) -> Result<String> {
     }
 }
 
+/// Android login: the phone's account chooser and consent screen, then a new
+/// session like `login_desktop`. There is no refresh token on Android; later
+/// tokens come from silent re-authorization in `access_token`.
+/// Returns the account's email.
 #[cfg(mobile)]
 pub async fn login_mobile(app: &AppHandle) -> Result<String> {
     let state = app.state::<AppState>();
@@ -522,6 +591,11 @@ pub async fn login_mobile(app: &AppHandle) -> Result<String> {
     Ok(email.unwrap_or_default())
 }
 
+/// Revokes the token at Google (best effort, errors ignored) and clears the
+/// session (email included), the Drive file ids and auto backup/load.
+/// Because the email is cleared, the next login counts as a new account in
+/// `same_account`, and `start_session` then resets the sync point and
+/// `base.db` too.
 pub async fn logout(app: &AppHandle) -> Result<()> {
     let state = app.state::<AppState>();
     let g = state.device.get().google;
@@ -550,6 +624,9 @@ pub async fn logout(app: &AppHandle) -> Result<()> {
 
 // ---------------- Drive ----------------
 
+/// The Drive backup file's metadata. `size` is a string because the Drive
+/// API sends it that way. `device`: "android" or "desktop", whichever
+/// uploaded it.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DriveFile {
     pub id: String,
@@ -560,6 +637,7 @@ pub struct DriveFile {
     pub device: Option<String>,
 }
 
+/// Drive API file JSON -> `DriveFile` (missing fields become None / "").
 fn parse_drive_file(v: &Value) -> DriveFile {
     DriveFile {
         id: v["id"].as_str().unwrap_or("").to_string(),
@@ -573,6 +651,8 @@ fn parse_drive_file(v: &Value) -> DriveFile {
 /// drive.file scope only sees files this OAuth project created, so a name
 /// query finds exactly our backup (shared by the desktop and Android clients
 /// as long as both belong to the same Google Cloud project).
+/// Returns the newest match (None if there is no backup yet) and remembers
+/// its id. Used by: sync.rs, attachments.rs.
 pub async fn find_backup(app: &AppHandle) -> Result<Option<DriveFile>> {
     let state = app.state::<AppState>();
     let (token, epoch) = drive_session(app).await?;
@@ -596,6 +676,8 @@ pub async fn find_backup(app: &AppHandle) -> Result<Option<DriveFile>> {
     Ok(file)
 }
 
+/// Id of the `SelfManager` folder on Drive: the remembered id, else found
+/// by name, else created. The id is remembered for next time.
 async fn ensure_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<String> {
     let state = app.state::<AppState>();
     if let Some(id) = drive_state(app, epoch)?.drive_folder_id {
@@ -626,6 +708,10 @@ async fn ensure_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<Strin
 }
 
 /// Uploads the DB snapshot at `path` (streamed, resumable: no 5MB multipart limit).
+/// Overwrites the existing backup file if there is one (keeping its Drive
+/// id), else creates it in the `SelfManager` folder. `local_modified` is
+/// stored with it as an appProperty so other devices can compare versions
+/// without downloading.
 pub async fn upload_backup(app: &AppHandle, path: &std::path::Path, local_modified: i64) -> Result<DriveFile> {
     let (token, epoch) = drive_session(app).await?;
     let size = tokio::fs::metadata(path).await?.len();
@@ -644,6 +730,8 @@ pub async fn upload_backup(app: &AppHandle, path: &std::path::Path, local_modifi
         Err(Error::Msg(m)) if m == "drive-file-missing" => {
             // The file was deleted from Drive; forget the id and create a new one.
             record_drive(app, epoch, |d| d.drive_file_id = None)?;
+            // An async fn calling itself must box the future (its size would
+            // otherwise be infinite); `Box::pin` does that.
             return Box::pin(upload_backup(app, path, local_modified)).await;
         }
         r => r?,
@@ -653,6 +741,8 @@ pub async fn upload_backup(app: &AppHandle, path: &std::path::Path, local_modifi
     Ok(f)
 }
 
+/// The whole backup file's bytes, in memory (the DB is small; attachments
+/// use the streaming `download_file`).
 pub async fn download_backup(app: &AppHandle, id: &str) -> Result<Vec<u8>> {
     let state = app.state::<AppState>();
     let token = access_token(app).await?;
@@ -662,6 +752,9 @@ pub async fn download_backup(app: &AppHandle, id: &str) -> Result<Vec<u8>> {
 
 // ---------------- Calendar ----------------
 
+/// All primary-calendar events between the two RFC 3339 times, following
+/// page tokens. Recurring events come expanded into single instances, and
+/// deleted ones are included (status "cancelled") so the sync can delete them.
 pub async fn calendar_list(app: &AppHandle, time_min: &str, time_max: &str) -> Result<Vec<Value>> {
     let state = app.state::<AppState>();
     let token = access_token(app).await?;
@@ -702,6 +795,7 @@ pub async fn calendar_put(app: &AppHandle, gcal_id: Option<&str>, body: &Value) 
     Ok(check(req.bearer_auth(&token).json(body).send().await?).await?.json().await?)
 }
 
+/// Deletes a primary-calendar event; one already gone counts as success.
 pub async fn calendar_delete(app: &AppHandle, gcal_id: &str) -> Result<()> {
     let state = app.state::<AppState>();
     let token = access_token(app).await?;
@@ -716,6 +810,8 @@ pub async fn calendar_delete(app: &AppHandle, gcal_id: &str) -> Result<()> {
 
 // ---------------- Attachment files (SelfManager/files/<sha256>) ----------------
 
+/// Id of `SelfManager/files` (remembered, found, or created), like
+/// `ensure_folder` one level down.
 async fn ensure_files_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<String> {
     let state = app.state::<AppState>();
     if let Some(id) = drive_state(app, epoch)?.drive_files_folder_id {
@@ -775,6 +871,11 @@ pub async fn list_files(app: &AppHandle, epoch: u64) -> Result<std::collections:
 
 /// Streams a file to Drive through a resumable session (no size limit, never
 /// held in memory). `existing` = Drive id to overwrite, else a new file.
+/// Two requests: the first sends the metadata and gets an upload URL (the
+/// `location` header); the second streams the bytes there in 1 MB pieces.
+/// Returns the Drive file JSON. Fails with the special message
+/// "drive-file-missing" when `existing` no longer exists (handled by
+/// `upload_backup`).
 pub async fn resumable_upload(app: &AppHandle, token: &str, path: &std::path::Path, size: u64, meta: Value, existing: Option<&str>) -> Result<Value> {
     use futures_util::stream;
     use tokio::io::AsyncReadExt;
@@ -792,6 +893,8 @@ pub async fn resumable_upload(app: &AppHandle, token: &str, path: &std::path::Pa
     let init = check(init).await?;
     let session = init.headers().get("location").and_then(|v| v.to_str().ok()).ok_or_else(|| Error::msg("업로드 세션을 열지 못했습니다"))?.to_string();
     let file = tokio::fs::File::open(path).await?;
+    // `unfold` builds a lazy stream (like a Python generator): each step
+    // reads the next 1 MB and passes the file on to the following step.
     let body = stream::unfold(file, |mut f| async move {
         let mut buf = vec![0u8; 1 << 20];
         match f.read(&mut buf).await {
@@ -814,6 +917,8 @@ pub async fn resumable_upload(app: &AppHandle, token: &str, path: &std::path::Pa
     Ok(check(resp).await?.json().await?)
 }
 
+/// Uploads one attachment as `SelfManager/files/<sha>`. Refused if the
+/// account changed since `epoch`.
 pub async fn upload_file(app: &AppHandle, epoch: u64, sha: &str, path: &std::path::Path, size: u64) -> Result<()> {
     let token = session_at(app, epoch).await?;
     let folder = ensure_files_folder(app, &token, epoch).await?;
@@ -822,6 +927,7 @@ pub async fn upload_file(app: &AppHandle, epoch: u64, sha: &str, path: &std::pat
 }
 
 /// Downloads to `<dest>.part`, checks the hash, then moves into place.
+/// `id` is the Drive file id; `sha` the expected content hash (= its name).
 pub async fn download_file(app: &AppHandle, epoch: u64, id: &str, dest: &std::path::Path, sha: &str) -> Result<()> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
@@ -848,6 +954,7 @@ pub async fn download_file(app: &AppHandle, epoch: u64, id: &str, dest: &std::pa
     Ok(())
 }
 
+/// Deletes one attachment file on Drive; already gone (404) counts as success.
 pub async fn delete_file(app: &AppHandle, epoch: u64, id: &str) -> Result<()> {
     let state = app.state::<AppState>();
     let token = session_at(app, epoch).await?;
