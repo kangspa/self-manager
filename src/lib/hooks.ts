@@ -95,21 +95,33 @@ export function useLoad<T>(fn: () => Promise<T>, deps: unknown[], tables: Table[
  * the figures for this exact query and the current data are computed (never
  * the previous ones); `ok: false` when they could not be.
  */
+// The settings saves still running, per key (see useSettingRow).
+const settingSaves = new Map<string, Promise<unknown>>();
+
 /**
  * One app_settings row by its key: a setting shared by the profile's devices
  * (week start, hidden menus, timetable hours). `value` is its text (null when
  * missing or still loading); `save(text)` updates the row or creates it.
- * Before creating, it looks the key up again: the row may already exist
- * without this screen having read it yet (another device's, just synced, or
- * a save a moment ago), and the key is UNIQUE.
+ * Saves of one key run one after another, and each looks the row up right
+ * before writing: the key is UNIQUE, so two quick first saves must not both
+ * try to create it (the second finds the row the first made). The newest
+ * save is written last, so it is the one kept.
  * Used by: lib/weekStart, app/navPrefs (hidden menus), features/timetable/slots.
  */
 export function useSettingRow(key: string) {
   const { rows, loading } = useRows("app_settings", { filters: [{ col: "key", op: "=", value: key }] });
   const row = rows[0];
-  const save = async (value: string) => {
-    const cur = row ?? (await db.list("app_settings", { filters: [{ col: "key", op: "=", value: key }], limit: 1 }))[0];
-    return db.upsert("app_settings", cur ? { id: cur.id, value } : { key, value });
+  const save = (value: string) => {
+    const write = async () => {
+      const cur = (await db.list("app_settings", { filters: [{ col: "key", op: "=", value: key }], limit: 1 }))[0];
+      return db.upsert("app_settings", cur ? { id: cur.id, value } : { key, value });
+    };
+    // Wait for this key's previous save (even a failed one), then write.
+    const next = (settingSaves.get(key) ?? Promise.resolve()).catch(() => undefined).then(write);
+    settingSaves.set(key, next);
+    const forget = () => settingSaves.get(key) === next && settingSaves.delete(key);
+    next.then(forget, forget);
+    return next;
   };
   return { value: typeof row?.value === "string" ? (row.value as string) : null, loading, save };
 }
