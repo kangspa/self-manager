@@ -28,6 +28,7 @@ export function profileLabel(p: ProfileInfo) {
 export async function switchProfile(id: string) {
   await flushAllSaves();
   await flushPrefs();
+  await flushAllSaves(); // anything saved while the preferences were written
   await api.profileSwitch(id);
   nextProfile(id); // the reloaded screen opens on that profile's choices
   location.hash = "#/";
@@ -38,6 +39,7 @@ export async function switchProfile(id: string) {
 export async function addProfile() {
   await flushAllSaves();
   await flushPrefs();
+  await flushAllSaves(); // anything saved while the preferences were written
   nextProfile(await api.profileAdd());
   writeStore("session", LOGIN_NEW_PROFILE, "1"); // SyncSection starts the login
   location.hash = "#/settings#sync";

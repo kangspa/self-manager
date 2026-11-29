@@ -166,20 +166,27 @@ export function useOptions(setKey: string) {
   return useOptionSet(setKey).rows;
 }
 
-// Every mounted autosave, so pending edits can be written before the data
-// underneath goes away (a profile switch).
-const flushers = new Set<() => Promise<unknown> | void>();
+// Every mounted autosave (`flush` writes its pending edit now, `dirty` = an
+// edit not written yet), and every autosave write still running, so nothing
+// is left behind when the data underneath goes away (a profile switch).
+const autosaves = new Set<{ flush: () => Promise<unknown> | void; dirty: () => boolean }>();
+const autosaveWrites = new Set<Promise<unknown>>();
 
 /**
- * Writes every pending autosave now and waits until they are stored, and
- * waits for the settings saves still queued (useSettingRow): after a profile
- * switch they would be refused, and the last choice lost.
+ * Writes every pending autosave now, and waits until nothing is left to save:
+ * no autosave edit unwritten, no autosave write running, no settings save
+ * queued (useSettingRow). After a profile switch these would be refused, and
+ * the last edits lost. Something saved while it waits (typing on, a setting
+ * changed again) is waited for too.
  * Used by: lib/profiles (before switching or adding a profile).
  */
 export async function flushAllSaves() {
-  await Promise.all([...flushers].map((f) => Promise.resolve(f()).catch(() => undefined)));
-  // Each key's entry is the last save of its queue, so it finishes after the earlier ones.
-  await Promise.allSettled([...settingSaves.values()]);
+  for (;;) {
+    await Promise.all([...autosaves].map((a) => Promise.resolve(a.flush()).catch(() => undefined)));
+    if (autosaveWrites.size) await Promise.allSettled([...autosaveWrites]);
+    else if (settingSaves.size) await Promise.allSettled([...settingSaves.values()]);
+    else if (![...autosaves].some((a) => a.dirty())) return;
+  }
 }
 
 // A plain object of fields (a row being edited), as opposed to text or a list.
@@ -260,7 +267,11 @@ export function useAutosave<T>(value: T, save: (v: T) => Promise<unknown> | void
     // still build on it.
     base.current = after;
     outside.current = after;
-    return Promise.resolve(saveRef.current(after)).catch((e) => toast(String(e), "error"));
+    const write = Promise.resolve(saveRef.current(after)).catch((e) => toast(String(e), "error"));
+    // Known to flushAllSaves until it has finished.
+    autosaveWrites.add(write);
+    write.finally(() => autosaveWrites.delete(write));
+    return write;
   }, []);
 
   const update = useCallback(
@@ -279,9 +290,10 @@ export function useAutosave<T>(value: T, save: (v: T) => Promise<unknown> | void
 
   // Register for flushAllSaves; on unmount, save what is still pending.
   useEffect(() => {
-    flushers.add(flush);
+    const entry = { flush, dirty: () => dirty.current };
+    autosaves.add(entry);
     return () => {
-      flushers.delete(flush);
+      autosaves.delete(entry);
       flush();
     };
   }, [flush]);
