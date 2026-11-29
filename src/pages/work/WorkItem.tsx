@@ -106,17 +106,11 @@ function DateRange({ item, single }: { item: Row; single: boolean }) {
   );
 }
 
-// An item a link asked to show (a home widget): opened and scrolled to when it appears.
-let wanted: number | null = null;
-export const showWorkItem = (id: number) => {
-  wanted = id;
-};
-
 /**
  * A work item card. Phases list their children (and can add more inside);
  * every item can hold AI notes. `projects`/`phases` feed the move selects.
  */
-export function WorkItem({ item, projects, phases, notes, children, showProject, openByDefault, nested }: {
+export function WorkItem({ item, projects, phases, notes, children, showProject, openByDefault, nested, focus }: {
   item: Row;
   projects: Row[];
   phases: Row[];
@@ -126,16 +120,18 @@ export function WorkItem({ item, projects, phases, notes, children, showProject,
   openByDefault?: boolean;
   /** Set on children: they never render children of their own (the tree is two levels). */
   nested?: boolean;
+  /** The item a link opened (a home widget): shown open and scrolled to. */
+  focus?: boolean;
 }) {
   const kind = kindOf(item);
-  const [open, setOpen] = useState(!!openByDefault || !item.title || wanted === item.id);
+  const [open, setOpen] = useState(!!openByDefault || !item.title || !!focus);
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (wanted !== item.id) return;
-    wanted = null;
+    if (!focus) return;
+    setOpen(true);
     box.current?.scrollIntoView({ block: "center" });
     box.current?.classList.add("flash");
-  }, []);
+  }, [focus]);
   const [d, setD] = useAutosave({ title: item.title ?? "", body: item.body ?? "", tags: item.tags ?? "" }, (v) => db.upsert("work_logs", { id: item.id, ...v }));
   const projPhases = phases.filter((p) => p.project_id === item.project_id && p.id !== item.id);
   const project = projects.find((p) => p.id === item.project_id);

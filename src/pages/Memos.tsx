@@ -90,28 +90,17 @@ export default function Memos() {
   const [quick, setQuick] = useState("");
   const [openId, setOpenId] = useState<number | null>(null);
   const search = useDebounced(q);
-  const { rows, fresh } = useRows("memos", { search, order: [["pinned", "desc"], ["updated_at", "desc"]], limit: 1000 });
-  // A memo opened by a link may be past the listed ones: read it on its own.
-  const [linked, setLinked] = useState<Row | null>(null);
-  const open = rows.find((r) => r.id === openId) ?? (linked?.id === openId ? linked : undefined);
+  const { rows } = useRows("memos", { search, order: [["pinned", "desc"], ["updated_at", "desc"]], limit: 1000 });
+  // The open memo is read by its id, so a memo past the listed ones (a link)
+  // opens too and shows every save, whether or not the list loaded.
+  const one = useRows("memos", { filters: [{ col: "id", op: "=", value: openId ?? -1 }], limit: 1 });
+  const open = (one.fresh ? one.rows[0] : undefined) ?? rows.find((r) => r.id === openId);
   useEffect(() => {
-    if (!openId || !fresh || rows.some((r) => r.id === openId) || linked?.id === openId) return;
-    let live = true;
-    db.get("memos", openId).then(
-      (m) => {
-        if (!live) return;
-        if (m) setLinked(m);
-        else {
-          toast("메모를 찾을 수 없습니다 (지워졌을 수 있습니다)", "error");
-          setOpenId(null);
-        }
-      },
-      (e) => live && toast(String(e), "error"),
-    );
-    return () => {
-      live = false;
-    };
-  }, [openId, fresh, rows]);
+    if (openId && one.fresh && !one.rows.length) {
+      toast("메모를 찾을 수 없습니다 (지워졌을 수 있습니다)", "error");
+      setOpenId(null);
+    }
+  }, [openId, one.fresh, one.rows]);
   // "#/memos?open=<id>" (a home widget) opens that memo.
   const loc = useLocation();
   const go = useNavigate();
