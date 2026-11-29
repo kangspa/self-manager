@@ -1,4 +1,4 @@
-import { PointerEvent as RPointerEvent, useRef, useState } from "react";
+import { KeyboardEvent as RKeyboardEvent, PointerEvent as RPointerEvent, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import { usePrefJson } from "../lib/uiPrefs";
@@ -15,11 +15,11 @@ const HOW = isAndroid ? "누르면 그 메뉴로 이동 · 길게 누르면 설�
 type Drag = { id: string; mode: "move" | "resize"; sx: number; sy: number; cw: number; ch: number; start: Widget; cur: Widget };
 
 /**
- * One widget. A tap / left click opens its page (or the row's own link); a
- * long press (touch) or right click opens its menu. While it is being resized
- * it only drags.
+ * One widget. A tap / left click (or Enter) opens its page (or the row's own
+ * link); a long press (touch), right click or the menu key (Shift+F10) opens
+ * its menu. While it is being resized it only drags (or moves with the arrow keys).
  */
-function Frame({ w, def, editing, bad, onOpen, onMenu, onDrag }: {
+function Frame({ w, def, editing, bad, onOpen, onMenu, onDrag, onKey }: {
   w: Widget;
   def: WidgetDef | undefined;
   editing: boolean;
@@ -27,18 +27,20 @@ function Frame({ w, def, editing, bad, onOpen, onMenu, onDrag }: {
   onOpen: (target: HTMLElement) => void;
   onMenu: (x: number, y: number) => void;
   onDrag: (e: RPointerEvent, mode: "move" | "resize") => void;
+  onKey: (e: RKeyboardEvent<HTMLDivElement>) => void;
 }) {
   const timer = useRef<number | undefined>(undefined);
   const start = useRef<{ x: number; y: number } | null>(null);
   // A long press may also bring a contextmenu event (and a click): one menu
-  // per press, and no navigation. Right clicks always open it.
+  // per press, and no navigation. A mouse right click always opens it.
   const press = useRef(0);
   const opened = useRef(-1);
-  const touchAt = useRef(0);
+  const holding = useRef(false);
   const menuAt = useRef(0);
   const cancel = () => {
     window.clearTimeout(timer.current);
     start.current = null;
+    holding.current = false;
   };
   const menu = (x: number, y: number, fromPress: boolean) => {
     if (fromPress) {
@@ -53,6 +55,10 @@ function Frame({ w, def, editing, bad, onOpen, onMenu, onDrag }: {
     <div
       className={`widget ${editing ? "editing" : ""} ${bad ? "bad" : ""}`}
       style={{ gridColumn: `${w.x + 1} / span ${w.w}`, gridRow: `${w.y + 1} / span ${w.h}` }}
+      tabIndex={0}
+      role="button"
+      data-wid={w.id}
+      aria-label={`${def?.label ?? "알 수 없는"} 위젯${editing ? " (방향키로 옮기기, Shift+방향키로 크기 변경, Enter로 완료)" : ""}`}
       onPointerDown={(e) => {
         if (editing) {
           if (e.pointerType !== "mouse" || e.button === 0) onDrag(e, (e.target as HTMLElement).closest(".widget-handle") ? "resize" : "move");
@@ -60,7 +66,7 @@ function Frame({ w, def, editing, bad, onOpen, onMenu, onDrag }: {
         }
         if (e.pointerType === "mouse") return;
         press.current++;
-        touchAt.current = Date.now();
+        holding.current = true;
         const x = e.clientX;
         const y = e.clientY;
         start.current = { x, y };
@@ -79,9 +85,16 @@ function Frame({ w, def, editing, bad, onOpen, onMenu, onDrag }: {
       onPointerCancel={cancel}
       onContextMenu={(e) => {
         e.preventDefault();
+        // From the press being held (touch / pen), or a mouse or the keyboard menu key.
+        const pt = (e.nativeEvent as PointerEvent).pointerType;
+        const fromPress = pt ? pt === "touch" || pt === "pen" : holding.current;
         cancel();
-        if (!editing) menu(e.clientX, e.clientY, Date.now() - touchAt.current < 1500);
+        if (editing) return;
+        const r = e.currentTarget.getBoundingClientRect();
+        const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+        menu(inside ? e.clientX : r.left + 16, inside ? e.clientY : r.top + 16, fromPress);
       }}
+      onKeyDown={onKey}
       onClick={(e) => {
         if (editing || Date.now() - menuAt.current < 800) return;
         const t = e.target as HTMLElement;
@@ -241,20 +254,63 @@ export default function Home() {
       dragRef.current = { ...c, cur };
       setDrag(dragRef.current);
     };
-    const up = () => {
+    const end = (commit: boolean) => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
-      window.removeEventListener("pointercancel", up);
+      window.removeEventListener("pointercancel", abort);
       const c = dragRef.current;
       dragRef.current = null;
       setDrag(null);
+      // Interrupted (the system took the touch): nothing was dropped, nothing changes.
+      if (!commit) return;
       const L = latest.current;
       // Dropped on another widget or off the grid: it goes back where it was.
       if (c && L.widgets.some((x) => x.id === c.id) && fits(c.cur, L.widgets, L.cols, L.rows)) patch(c.id, { x: c.cur.x, y: c.cur.y, w: c.cur.w, h: c.cur.h });
     };
+    const up = () => end(true);
+    const abort = () => end(false);
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
-    window.addEventListener("pointercancel", up);
+    window.addEventListener("pointercancel", abort);
+  };
+
+  // Keyboard: Enter opens, the menu key opens the menu; while resizing the
+  // arrows move it and Shift+arrows resize it.
+  const onKey = (e: RKeyboardEvent<HTMLDivElement>, w: Widget) => {
+    const t = e.target as HTMLElement;
+    if (editId === w.id) {
+      const dir: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+      const d = dir[e.key];
+      if (d) {
+        e.preventDefault();
+        const L = latest.current;
+        const cur = L.widgets.find((x) => x.id === w.id);
+        if (!cur) return;
+        const c = e.shiftKey ? { ...cur, w: cur.w + d[0], h: cur.h + d[1] } : { ...cur, x: cur.x + d[0], y: cur.y + d[1] };
+        if (fits(c, L.widgets, L.cols, L.rows)) patch(w.id, { x: c.x, y: c.y, w: c.w, h: c.h });
+      } else if (e.key === "Enter" || e.key === "Escape") {
+        e.preventDefault();
+        setEditId(null);
+      }
+      return;
+    }
+    // Typing in the widget's own fields stays theirs.
+    if (t !== e.currentTarget && !t.matches("[data-go]")) return;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      if (editId) setEditId(null);
+      else open(w, t);
+    }
+  };
+  // The widget being resized takes the keyboard; closing the menu gives it back.
+  const focusWidget = (id: string | null) => id && (document.querySelector(`[data-wid="${CSS.escape(id)}"]`) as HTMLElement | null)?.focus();
+  useEffect(() => {
+    if (editId) focusWidget(editId);
+  }, [editId]);
+  const closeMenu = (refocus: boolean) => {
+    const id = menu?.id ?? null;
+    setMenu(null);
+    if (refocus) focusWidget(id);
   };
 
   const editW = find(editId);
@@ -302,6 +358,7 @@ export default function Home() {
                 setMenu({ id: w.id, x, y });
               }}
               onDrag={(e, mode) => startDrag(e, w, mode)}
+              onKey={(e) => onKey(e, w)}
             />
           );
         })}
@@ -315,7 +372,7 @@ export default function Home() {
       {editW && (
         <div className="home-editbar">
           <b className="ellipsis">{defOf(editW.type)?.label ?? "위젯"} 크기 변경</b>
-          <span className="faint small">위젯을 끌어 옮기고, 오른쪽 아래 모서리를 끌어 크기를 바꿉니다</span>
+          <span className="faint small">위젯을 끌어 옮기고, 오른쪽 아래 모서리를 끌어 크기를 바꿉니다{isAndroid ? "" : " (키보드: 방향키로 옮기기, Shift+방향키로 크기)"}</span>
           <span className="row nowrap">
             가로
             <button className="btn sm" disabled={!can({ w: editW.w - 1 })} onClick={() => patch(editW.id, { w: editW.w - 1 })} aria-label="가로 줄이기">−</button>
@@ -337,11 +394,27 @@ export default function Home() {
         createPortal(
           <>
             {/* Closes on the next press, not on the release of the press that opened it. */}
-            <div className="ctx-back" onPointerDown={() => setMenu(null)} onContextMenu={(e) => { e.preventDefault(); setMenu(null); }} />
-            <div className="ctx-menu" style={{ left: Math.max(8, Math.min(menu.x, window.innerWidth - 188)), top: Math.max(8, Math.min(menu.y, window.innerHeight - 150)) }} onContextMenu={(e) => e.preventDefault()}>
-              {menuDef?.Config && <button onClick={() => { setCfgId(menuW.id); setMenu(null); }}>설정값 변경</button>}
-              <button onClick={() => { setEditId(menuW.id); setMenu(null); }}>크기 변경</button>
-              <button className="danger" onClick={() => { setMenu(null); void remove(menuW.id); }}>위젯 삭제</button>
+            <div className="ctx-back" onPointerDown={() => closeMenu(false)} onContextMenu={(e) => { e.preventDefault(); closeMenu(false); }} />
+            <div
+              className="ctx-menu"
+              role="menu"
+              style={{ left: Math.max(8, Math.min(menu.x, window.innerWidth - 188)), top: Math.max(8, Math.min(menu.y, window.innerHeight - 150)) }}
+              onContextMenu={(e) => e.preventDefault()}
+              onKeyDown={(e) => {
+                const items = [...e.currentTarget.querySelectorAll("button")];
+                const i = items.indexOf(document.activeElement as HTMLButtonElement);
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  closeMenu(true);
+                } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                  e.preventDefault();
+                  items[(i + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length]?.focus();
+                }
+              }}
+            >
+              {menuDef?.Config && <button role="menuitem" autoFocus onClick={() => { setCfgId(menuW.id); setMenu(null); }}>설정값 변경</button>}
+              <button role="menuitem" autoFocus={!menuDef?.Config} onClick={() => { setEditId(menuW.id); setMenu(null); }}>크기 변경</button>
+              <button role="menuitem" className="danger" onClick={() => { setMenu(null); void remove(menuW.id); }}>위젯 삭제</button>
             </div>
           </>,
           document.body,

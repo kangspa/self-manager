@@ -633,6 +633,9 @@ a.profile-item { text-decoration: none; }
 .widget.editing { outline: 2px solid var(--accent); outline-offset: -1px; cursor: move; touch-action: none; z-index: 2; box-shadow: var(--shadow); }
 .widget.editing .widget-body { pointer-events: none; }
 .widget.editing.bad { outline-color: var(--danger); }
+.widget:focus-visible, .w-row[data-go]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.work-item.flash { animation: work-flash 1.6s ease-out; }
+@keyframes work-flash { from { box-shadow: 0 0 0 3px var(--accent); } to { box-shadow: 0 0 0 3px transparent; } }
 .widget-handle { position: absolute; right: 0; bottom: 0; width: 28px; height: 28px; cursor: nwse-resize; touch-action: none; background: linear-gradient(135deg, transparent 55%, var(--accent) 55%); }
 .w-empty { color: var(--text-faint); font-size: 13px; padding: 2px 0; }
 .w-row { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 3px 0; font-size: 13.5px; }

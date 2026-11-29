@@ -6,7 +6,7 @@ import { useAutosave, useRows } from "../lib/hooks";
 import { getPref, setPref } from "../lib/uiPrefs";
 import { relTs } from "../lib/date";
 import { LooseFiles } from "../components/Attachments";
-import { confirmDialog, Empty, Modal, PageHeader, SearchBox, useDebounced } from "../components/ui";
+import { confirmDialog, Empty, Modal, PageHeader, SearchBox, toast, useDebounced } from "../components/ui";
 import { RichText } from "../components/RichText";
 
 export const COLORS = ["", "#f56c6c", "#f5a623", "#f2d024", "#3bb273", "#4b8bf5", "#b06cf5"];
@@ -90,8 +90,28 @@ export default function Memos() {
   const [quick, setQuick] = useState("");
   const [openId, setOpenId] = useState<number | null>(null);
   const search = useDebounced(q);
-  const { rows } = useRows("memos", { search, order: [["pinned", "desc"], ["updated_at", "desc"]], limit: 1000 });
-  const open = rows.find((r) => r.id === openId);
+  const { rows, fresh } = useRows("memos", { search, order: [["pinned", "desc"], ["updated_at", "desc"]], limit: 1000 });
+  // A memo opened by a link may be past the listed ones: read it on its own.
+  const [linked, setLinked] = useState<Row | null>(null);
+  const open = rows.find((r) => r.id === openId) ?? (linked?.id === openId ? linked : undefined);
+  useEffect(() => {
+    if (!openId || !fresh || rows.some((r) => r.id === openId) || linked?.id === openId) return;
+    let live = true;
+    db.get("memos", openId).then(
+      (m) => {
+        if (!live) return;
+        if (m) setLinked(m);
+        else {
+          toast("메모를 찾을 수 없습니다 (지워졌을 수 있습니다)", "error");
+          setOpenId(null);
+        }
+      },
+      (e) => live && toast(String(e), "error"),
+    );
+    return () => {
+      live = false;
+    };
+  }, [openId, fresh, rows]);
   // "#/memos?open=<id>" (a home widget) opens that memo.
   const loc = useLocation();
   const go = useNavigate();

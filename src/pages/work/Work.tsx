@@ -9,7 +9,7 @@ import { Chip, confirmDialog, Empty, Field, Modal, PageHeader, SearchBox, Tabs, 
 import { RichText } from "../../components/RichText";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
 import { COLORS } from "../Memos";
-import { addAiNote, addItem, AddMenu, AiNote, Kind, KIND, kindOf, STATUSES, WorkItem } from "./WorkItem";
+import { addAiNote, addItem, AddMenu, AiNote, Kind, KIND, kindOf, showWorkItem, STATUSES, WorkItem } from "./WorkItem";
 
 type View = "project" | "date";
 
@@ -295,7 +295,9 @@ export default function Work() {
     const qs = new URLSearchParams(loc.search);
     const d = qs.get("date");
     const pr = Number(qs.get("project"));
+    const item = Number(qs.get("item"));
     if (d && /^\d{4}-\d{2}-\d{2}$/.test(d)) {
+      if (item) showWorkItem(item);
       try {
         sessionStorage.setItem("anchor-work", d);
       } catch {

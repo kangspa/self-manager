@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { richNoteIds } from "../../lib/rich";
 import { api, db, Row } from "../../lib/api";
 import { useAutosave } from "../../lib/hooks";
@@ -106,6 +106,12 @@ function DateRange({ item, single }: { item: Row; single: boolean }) {
   );
 }
 
+// An item a link asked to show (a home widget): opened and scrolled to when it appears.
+let wanted: number | null = null;
+export const showWorkItem = (id: number) => {
+  wanted = id;
+};
+
 /**
  * A work item card. Phases list their children (and can add more inside);
  * every item can hold AI notes. `projects`/`phases` feed the move selects.
@@ -122,7 +128,14 @@ export function WorkItem({ item, projects, phases, notes, children, showProject,
   nested?: boolean;
 }) {
   const kind = kindOf(item);
-  const [open, setOpen] = useState(!!openByDefault || !item.title);
+  const [open, setOpen] = useState(!!openByDefault || !item.title || wanted === item.id);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (wanted !== item.id) return;
+    wanted = null;
+    box.current?.scrollIntoView({ block: "center" });
+    box.current?.classList.add("flash");
+  }, []);
   const [d, setD] = useAutosave({ title: item.title ?? "", body: item.body ?? "", tags: item.tags ?? "" }, (v) => db.upsert("work_logs", { id: item.id, ...v }));
   const projPhases = phases.filter((p) => p.project_id === item.project_id && p.id !== item.id);
   const project = projects.find((p) => p.id === item.project_id);
@@ -139,7 +152,7 @@ export function WorkItem({ item, projects, phases, notes, children, showProject,
   };
 
   return (
-    <div className={`work-item kind-${kind} ${open ? "open" : ""}`} style={{ ["--c" as any]: project?.color || "var(--line)" }}>
+    <div ref={box} className={`work-item kind-${kind} ${open ? "open" : ""}`} style={{ ["--c" as any]: project?.color || "var(--line)" }}>
       <div className="work-item-head">
         <button className="icon-btn" onClick={() => setOpen(!open)} aria-label={open ? "접기" : "펼치기"}>{open ? "▾" : "▸"}</button>
         <span title={KIND[kind].label}>{KIND[kind].icon}</span>

@@ -115,7 +115,7 @@ function RecentMemos() {
   return (
     <>
       {rows.map((m) => (
-        <div key={m.id} className="w-row" data-go={`/memos?open=${m.id}`}>
+        <div key={m.id} className="w-row" tabIndex={0} data-go={`/memos?open=${m.id}`}>
           <span className="ellipsis grow">{m.pinned ? "📌 " : ""}{memoTitle(m)}</span>
           <span className="meta">{relTs(m.updated_at)}</span>
         </div>
@@ -353,7 +353,7 @@ function GoalsView({ cfg }: ViewProps) {
   return (
     <>
       {list.map((g) => (
-        <div key={g.id} className="w-row" data-go={`/goals/${g.id}`}>
+        <div key={g.id} className="w-row" tabIndex={0} data-go={`/goals/${g.id}`}>
           <span className="ellipsis grow">{g.title || "제목 없음"}</span>
           {g.end_date && <span className="meta">~{md(g.end_date)}</span>}
           <OptionChip options={status.rows} id={g.status_id} />
@@ -402,7 +402,7 @@ function WorkView({ cfg }: ViewProps) {
   return (
     <>
       {items.map((i) => (
-        <div key={i.id} className="w-row" data-go={`/work?date=${i.date < from ? from : i.date}`}>
+        <div key={i.id} className="w-row" tabIndex={0} data-go={`/work?date=${i.date < from ? from : i.date}&item=${i.id}`}>
           <span className="meta">{i.date < from ? "진행 중" : md(i.date)}</span>
           <span className="ellipsis grow">
             {WORK_ICON[i.kind] ?? "📝"} {i.title || "제목 없음"}
@@ -478,7 +478,7 @@ function DiaryView() {
   const mine = rows.find((r) => r.date === t);
   return (
     <>
-      <div className="w-row" data-go={`/diary?date=${t}`}>
+      <div className="w-row" tabIndex={0} data-go={`/diary?date=${t}`}>
         {mine ? (
           <>
             <b>오늘</b>
@@ -489,7 +489,7 @@ function DiaryView() {
         )}
       </div>
       {rows.filter((r) => r.date !== t).map((r) => (
-        <div key={r.id} className="w-row" data-go={`/diary?date=${r.date}`}>
+        <div key={r.id} className="w-row" tabIndex={0} data-go={`/diary?date=${r.date}`}>
           <span className="meta">{fmtDate(r.date)}</span>
           <span className="ellipsis grow">{r.mood ? `${"★".repeat(r.mood)} ` : ""}{previewOf(r) || "내용 없음"}</span>
         </div>
