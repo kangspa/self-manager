@@ -85,7 +85,9 @@ export function Modal({ open, onClose, title, children, wide, footer }: { open: 
     const me = {};
     openModals.push(me);
     const h = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || openModals[openModals.length - 1] !== me) return;
+      // A held key repeats: only a fresh press closes, or one long press would
+      // close the dialog below as soon as the top one is gone.
+      if (e.key !== "Escape" || e.repeat || openModals[openModals.length - 1] !== me) return;
       close.current();
     };
     window.addEventListener("keydown", h);
