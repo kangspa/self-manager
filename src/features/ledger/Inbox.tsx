@@ -43,9 +43,10 @@ function TestModal({ apps, onClose }: { apps: Row[]; onClose: () => void }) {
   const [text, setText] = useState("");
   const samples = BANK_PRESETS[pkg]?.samples() ?? [];
   const add = async () => {
-    const waiting = await run(() => api.notifIngest([{ package: pkg, title, text, posted_at: Date.now() }]));
-    if (waiting === undefined) return;
-    toast(waiting > 0 ? "알림함의 확인 필요에 넣었습니다" : "결제로 읽히지 않아 무시함에 넣었습니다", "ok");
+    // Not stored (app turned off, same text already there): run() shows the reason and the dialog stays open.
+    const pending = await run(() => api.notifAddTyped({ package: pkg, title, text, posted_at: Date.now() }));
+    if (pending === undefined) return;
+    toast(pending ? "알림함의 확인 필요에 넣었습니다" : "결제로 읽히지 않아 무시함에 넣었습니다", "ok");
     onClose();
   };
   return (

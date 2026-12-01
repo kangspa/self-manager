@@ -239,11 +239,11 @@ export const api = {
     notifyChange("notif_inbox");
     return r;
   },
-  notifIngest: async (items: { package: string; title: string; text: string; posted_at: number }[]) => {
-    const n = await invoke<number>("notif_ingest", { items });
-    notifyChange("expenses");
+  /** "문구로 추가": true = waits in 확인 필요, false = went to 무시함; throws (with the reason) when not stored. */
+  notifAddTyped: async (item: { package: string; title: string; text: string; posted_at: number }) => {
+    const pending = await invoke<boolean>("notif_add_typed", { item });
     notifyChange("notif_inbox");
-    return n;
+    return pending;
   },
   notifSync: async () => {
     const n = await invoke<number>("notif_sync");

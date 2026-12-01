@@ -316,11 +316,12 @@ async fn notif_resort(state: State<'_, AppState>, profile_token: String) -> Resu
     state.db.write(|tx| notif::resort(tx))
 }
 
-/// Stores captured notifications in the inbox; returns how many were added.
+/// "문구로 추가": stores one typed notification; true = waits in "확인 필요",
+/// false = went to 무시함, an error when it was not stored.
 #[tauri::command]
-async fn notif_ingest(state: State<'_, AppState>, items: Vec<notif::RawNotification>, profile_token: String) -> Result<usize> {
+async fn notif_add_typed(state: State<'_, AppState>, item: notif::RawNotification, profile_token: String) -> Result<bool> {
     let _profile = hold(&state, Some(&profile_token))?;
-    state.db.write(|tx| notif::ingest(tx, &items))
+    state.db.write(|tx| notif::add_typed(tx, &item))
 }
 
 /// What the inbox notifications read as, to fill the expense editor.
@@ -1231,7 +1232,7 @@ pub fn run() {
             subscription_schedule,
             daily_view,
             notif_preview,
-            notif_ingest,
+            notif_add_typed,
             db_stats,
             notif_suggest,
             notif_register,

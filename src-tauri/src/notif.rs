@@ -16,7 +16,7 @@
 //! inbox row "parsed". `preview` lets the rule editor test a rule on sample
 //! text.
 //!
-//! Commands in lib.rs: `notif_preview`, `notif_ingest`, `notif_suggest`,
+//! Commands in lib.rs: `notif_preview`, `notif_add_typed`, `notif_suggest`,
 //! `notif_register`, `notif_sync`, `notif_resort`.
 
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
@@ -309,48 +309,76 @@ fn rule_of(conn: &Connection, package: &str) -> Result<Option<(i64, Rule)>> {
     Ok(app.map(|(enabled, j)| (enabled, j.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default())))
 }
 
-/// Stores notifications in the inbox. Nothing becomes an expense until the
-/// user checks it there: "지출로 등록" opens the expense editor filled with what
-/// [`suggest`] read. Returns how many now wait in "확인 필요".
-/// Notifications from unknown or disabled apps are dropped. Runs inside the
-/// caller's write transaction (`tx`).
+/// What [`store`] did with one notification.
+#[derive(Debug, PartialEq)]
+enum Stored {
+    /// Reads as a payment: waits in "확인 필요".
+    Pending,
+    /// Not a payment (an ad, a deposit, a notice, or the rule filters it): 무시함.
+    Ignored,
+    /// Not stored: the app is not read (unknown or turned off).
+    NotRead,
+    /// Not stored: the same notification is already in the inbox.
+    Duplicate,
+}
+
+/// Stores one notification under `app` (its enabled flag and rule).
+fn store(tx: &Connection, n: &RawNotification, app: Option<(i64, Rule)>) -> Result<Stored> {
+    let Some((enabled, rule)) = app else { return Ok(Stored::NotRead) };
+    if enabled == 0 {
+        return Ok(Stored::NotRead);
+    }
+    // Apps re-post the same notification when it updates; keep one copy
+    // (same app, title and text within 2 minutes).
+    let dup: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM notif_inbox WHERE package=?1 AND text=?2 AND title=?3 AND ABS(posted_at-?4) < 120000 LIMIT 1",
+            rusqlite::params![n.package, n.text, n.title, n.posted_at],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if dup.is_some() {
+        return Ok(Stored::Duplicate);
+    }
+    let skip = read(&n.package, &rule, &n.title, &n.text, n.posted_at).is_none();
+    let mut inbox = Map::new();
+    inbox.insert("package".into(), json!(n.package));
+    inbox.insert("title".into(), json!(n.title));
+    inbox.insert("text".into(), json!(n.text));
+    inbox.insert("posted_at".into(), json!(n.posted_at));
+    inbox.insert("status".into(), json!(if skip { "ignored" } else { "pending" }));
+    db::upsert(tx, "notif_inbox", &inbox)?;
+    Ok(if skip { Stored::Ignored } else { Stored::Pending })
+}
+
+/// Stores the listener's notifications in the inbox. Nothing becomes an
+/// expense until the user checks it there: "지출로 등록" opens the expense
+/// editor filled with what [`suggest`] read. Returns how many now wait in
+/// "확인 필요". Only apps selected in 설정 › 알림 가계부 (and turned on) are
+/// stored: an alert queued before its app was unselected is dropped.
+/// Runs inside the caller's write transaction (`tx`).
 pub fn ingest(tx: &Connection, items: &[RawNotification]) -> Result<usize> {
     let mut waiting = 0;
     for n in items {
-        // A bank with a built-in rule needs no notif_apps row: "문구로 추가" can
-        // record its text on a phone without that bank's app (the listener
-        // itself only forwards the apps being read).
-        let app = rule_of(tx, &n.package)?.or_else(|| bank_preset(&n.package).map(|_| (1, Rule::default())));
-        let Some((enabled, rule)) = app else { continue };
-        if enabled == 0 {
-            continue;
-        }
-        // Apps re-post the same notification when it updates; keep one copy
-        // (same app, title and text within 2 minutes).
-        let dup: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM notif_inbox WHERE package=?1 AND text=?2 AND title=?3 AND ABS(posted_at-?4) < 120000 LIMIT 1",
-                rusqlite::params![n.package, n.text, n.title, n.posted_at],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if dup.is_some() {
-            continue;
-        }
-        // Not a payment (an ad, a deposit, a notice, or the rule filters it): 무시함.
-        let skip = read(&n.package, &rule, &n.title, &n.text, n.posted_at).is_none();
-        let mut inbox = Map::new();
-        inbox.insert("package".into(), json!(n.package));
-        inbox.insert("title".into(), json!(n.title));
-        inbox.insert("text".into(), json!(n.text));
-        inbox.insert("posted_at".into(), json!(n.posted_at));
-        inbox.insert("status".into(), json!(if skip { "ignored" } else { "pending" }));
-        db::upsert(tx, "notif_inbox", &inbox)?;
-        if !skip {
+        if store(tx, n, rule_of(tx, &n.package)?)? == Stored::Pending {
             waiting += 1;
         }
     }
     Ok(waiting)
+}
+
+/// "문구로 추가": stores one notification the user typed in. Returns true when
+/// it waits in "확인 필요", false when it went to 무시함; an error (with the
+/// reason) when nothing was stored. A bank with a built-in rule needs no
+/// notif_apps row here, so its text can be tried on a phone without the app.
+pub fn add_typed(tx: &Connection, n: &RawNotification) -> Result<bool> {
+    let app = rule_of(tx, &n.package)?.or_else(|| bank_preset(&n.package).map(|_| (1, Rule::default())));
+    match store(tx, n, app)? {
+        Stored::Pending => Ok(true),
+        Stored::Ignored => Ok(false),
+        Stored::NotRead => Err(Error::msg("알림을 읽지 않는 앱입니다. 설정 › 알림 가계부에서 켜 주세요")),
+        Stored::Duplicate => Err(Error::msg("같은 알림이 이미 알림함에 있습니다")),
+    }
 }
 
 /// Adds the expense the user confirmed for an inbox notification and moves the
@@ -613,12 +641,19 @@ mod tests {
         let d = db::Db::open(dir.join("a.db")).unwrap();
         let out = RawNotification { package: WOORI.into(), title: "우리WON뱅킹 입출금알림".into(), text: "[출금] 가나상회 15,000원 1002-000-000***계좌 잔액 100,000원 12/01 15:05:00".into(), posted_at: ts("2026-12-01 15:05") };
         let dep = RawNotification { package: WOORI.into(), title: "우리WON뱅킹 입출금알림".into(), text: "[입금] 홍길동 10,000원 1002-000-000***계좌 12/01 15:06:00".into(), posted_at: ts("2026-12-01 15:06") };
-        assert_eq!(d.write(|tx| ingest(tx, &[out.clone(), dep])).unwrap(), 1);
-        let s = d.with(|c| suggest(c, &[out])).unwrap();
+        // The listener's queue is strict: a bank that is not selected is dropped.
+        assert_eq!(d.write(|tx| ingest(tx, &[out.clone(), dep.clone()])).unwrap(), 0);
+        assert!(d.write(|tx| add_typed(tx, &out)).unwrap());
+        assert!(!d.write(|tx| add_typed(tx, &dep)).unwrap());
+        let s = d.with(|c| suggest(c, &[out.clone()])).unwrap();
         assert_eq!(s[0].as_ref().map(|p| (p.name.as_str(), p.amount)), Some(("가나상회", 15000)));
-        // An app that is neither registered nor a known bank is still dropped.
+        // Not stored, and the user is told: a second copy, an unknown app, a turned-off bank.
+        assert!(d.write(|tx| add_typed(tx, &out)).is_err());
         let other = RawNotification { package: "com.unknown".into(), title: "결제".into(), text: "9,900원".into(), posted_at: 0 };
-        assert_eq!(d.write(|tx| ingest(tx, &[other])).unwrap(), 0);
+        assert!(d.write(|tx| add_typed(tx, &other)).is_err());
+        d.write(|tx| Ok(tx.execute("INSERT INTO notif_apps (package, label, enabled) VALUES (?1, '우리', 0)", [WOORI])?)).unwrap();
+        let later = RawNotification { posted_at: ts("2026-12-01 16:00"), ..out };
+        assert!(d.write(|tx| add_typed(tx, &later)).is_err());
         let n: i64 = d.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM notif_inbox", [], |r| r.get(0))?)).unwrap();
         assert_eq!(n, 2);
     }
