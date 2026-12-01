@@ -239,25 +239,32 @@ fn bank_preset(package: &str) -> Option<Reader> {
 
 /// 우리WON뱅킹 "입출금알림", text:
 /// "[출금] ㈜가나상회 15,000원 1002-000-000***계좌 잔액 100,000원 12/01 15:05:00"
-/// (the balance part can be missing). The payee is what comes between
+/// (the balance part can be missing, or come in parentheses:
+/// "(잔액 28,431원)"). The payee is what comes between
 /// "[출금]" and the amount; the date is the MM/DD at the end.
 /// Deposits read "[입금] …" and give None.
 fn woori(_title: &str, text: &str, posted: chrono::DateTime<Local>) -> Option<Parsed> {
     static W: OnceLock<Regex> = OnceLock::new();
-    let w = re(&W, r"^\s*\[출금\]\s*(.+?)\s+(\d{1,3}(?:,\d{3})+|\d+)원\s+\S*계좌(?:\s+잔액\s+[\d,]+원)?\s+(\d{1,2})/(\d{1,2})");
+    let w = re(&W, r"^\s*\[출금\]\s*(.+?)\s+(\d{1,3}(?:,\d{3})+|\d+)원\s+\S*계좌(?:\s*\(?\s*잔액\s+[\d,]+원\s*\)?)?\s+(\d{1,2})/(\d{1,2})");
     let c = w.captures(text.trim())?;
     let date = day_near(posted, c[3].parse().ok()?, c[4].parse().ok()?)?;
     Some(withdrawal(&c[1], to_amount(&c[2])?, date))
 }
 
 /// 카카오뱅크: title "출금 12,000원", text "입출금통장(1234) → 홍길동"
-/// (from → to). The payee is the part after "→"; the alert carries no date,
-/// so it is the posting day. Deposits ("입금 …") and ads ("(광고) …") give None.
+/// (from → to). Both are needed: the title says it is a withdrawal, the text
+/// who received it (the part after "→", the expense name). The alert carries
+/// no date, so it is the posting day. Deposits ("입금 …"), ads ("(광고) …")
+/// and a withdrawal title without "from → to" give None.
 fn kakaobank(title: &str, text: &str, posted: chrono::DateTime<Local>) -> Option<Parsed> {
     static K: OnceLock<Regex> = OnceLock::new();
     let k = re(&K, r"^\s*출금\s*(\d{1,3}(?:,\d{3})+|\d+)원");
     let c = k.captures(title)?;
-    let to = text.split('→').nth(1).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("카카오뱅크 출금");
+    let (from, to) = text.split_once('→')?;
+    let to = to.trim();
+    if from.trim().is_empty() || to.is_empty() {
+        return None;
+    }
     Some(withdrawal(to, to_amount(&c[1])?, posted.date_naive()))
 }
 
@@ -518,6 +525,9 @@ mod tests {
         assert_eq!((p.name.as_str(), p.amount, p.hint.is_some()), ("우리카드결제대금", 300000, true));
         let p = read(WOORI, &r, t, "[출금] 배달클럽_가게 4,000원 1002-000-000***계좌 잔액 250,000원 11/30 10:36:29", ts("2026-11-30 10:36")).unwrap();
         assert_eq!((p.name.as_str(), p.amount), ("배달클럽_가게", 4000));
+        // The balance in parentheses, and without a time.
+        let p = read(WOORI, &r, t, "[출금] 가나상회 15,000원 1-2-3계좌 (잔액 100,000원) 12/01", ts("2026-12-01 15:05")).unwrap();
+        assert_eq!((p.name.as_str(), p.amount, p.purchased_at.as_str()), ("가나상회", 15000, "2026-12-01"));
         // Deposits are not expenses.
         assert!(read(WOORI, &r, t, "[입금] 홍길동        12,000원 1002-000-000***계좌 잔액 50,000원 12/01 15:06:20", 0).is_none());
         assert!(read(WOORI, &r, t, "[입금] 체크할인캐시백 210원 1002-000-000***계좌 잔액 60,000원 12/01 10:25:09", 0).is_none());
@@ -532,6 +542,9 @@ mod tests {
         let p = read(KAKAO, &r, "출금 12,000원", "입출금통장(1234) → 홍길동", ts("2026-12-01 15:06")).unwrap();
         assert_eq!((p.name.as_str(), p.amount, p.purchased_at.as_str()), ("홍길동", 12000, "2026-12-01"));
         assert!(read(KAKAO, &r, "입금 10,000원", "김철수 → 입출금통장(1234)", 0).is_none());
+        // A withdrawal title alone (no "from → to") is not enough.
+        assert!(read(KAKAO, &r, "출금 12,000원", "", 0).is_none());
+        assert!(read(KAKAO, &r, "출금 12,000원", "자세히 보기", 0).is_none());
         assert!(read(KAKAO, &r, "(광고) 💡 최고 연 5% 적금 출시", "AI 목표적금으로 월 최대 100만원까지, 자유롭게 저축해 보세요.", 0).is_none());
         assert!(read(KAKAO, &r, "(광고) 수고했어 오늘도~🎵", "지친 홍길동님을 위한 소소한 퀴즈 혜택 도착!", 0).is_none());
     }

@@ -92,12 +92,23 @@ export default function Inbox() {
     api.notifResort().then((n) => n > 0 && toast(`결제가 아닌 알림(광고·입금·안내) ${n}건을 무시함으로 옮겼습니다`, "ok"), () => {});
   }, []);
 
-  // 무시함 > 전체 삭제: every ignored notification (not only the ones listed), in one write.
+  // 무시함 > 전체 삭제: every ignored notification (not only the ones listed).
+  // A list read stops at 5000 rows, so it deletes 5000 at a time until none is left.
   const clearIgnored = async () => {
-    const all = await db.list("notif_inbox", { filters: [{ col: "status", op: "=", value: "ignored" }], limit: 5000 });
-    if (!all.length) return;
-    if (!(await confirmDialog(`무시함의 알림 ${all.length}건을 모두 삭제할까요? 되돌릴 수 없습니다.`, true))) return;
-    await run(() => db.bulk(all.map((n) => ({ table: "notif_inbox" as const, delete: n.id }))), `알림 ${all.length}건을 삭제했습니다`);
+    const ignored = { filters: [{ col: "status", op: "=" as const, value: "ignored" }] };
+    const total = (await db.stats("notif_inbox", ignored, "id", "posted_at")).count;
+    if (!total) return;
+    if (!(await confirmDialog(`무시함의 알림 ${total.toLocaleString("ko-KR")}건을 모두 삭제할까요? 되돌릴 수 없습니다.`, true))) return;
+    await run(async () => {
+      let deleted = 0;
+      for (;;) {
+        const batch = await db.list("notif_inbox", { ...ignored, limit: 5000 });
+        if (!batch.length) break;
+        await db.bulk(batch.map((n) => ({ table: "notif_inbox" as const, delete: n.id })));
+        deleted += batch.length;
+      }
+      toast(`알림 ${deleted.toLocaleString("ko-KR")}건을 삭제했습니다`, "ok");
+    });
   };
 
   // Opens the same editor as "+ 지출 추가", filled with what was read; nothing
