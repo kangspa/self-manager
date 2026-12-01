@@ -1,4 +1,4 @@
-import { CSSProperties, KeyboardEvent as RKeyboardEvent, lazy, ReactNode, Suspense, useEffect, useState } from "react";
+import { CSSProperties, KeyboardEvent as RKeyboardEvent, lazy, ReactNode, Suspense, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { OptionItem } from "../lib/hooks";
 
@@ -64,19 +64,36 @@ export async function run<T>(fn: () => Promise<T>, ok?: string): Promise<T | und
 }
 
 // ---------------- Modal / confirm ----------------
+// The open dialogs, oldest first. Esc closes only the last one: a dialog
+// opened from another (e.g. "값 추가·수정…" over the expense editor) must not
+// take the one below, with its unsaved edits, down with it.
+const openModals: object[] = [];
+
 /**
- * A dialog over the page. Closes (calls `onClose`) on Esc, on ✕, or on a press
- * on the dark backdrop outside it. `wide` = a wider box; `footer` = a button
- * row at the bottom. createPortal draws it directly under <body>, so no
- * parent's layout or overflow can clip it. Used by: most pages.
+ * A dialog over the page. Closes (calls `onClose`) on Esc (the topmost dialog
+ * only), on ✕, or on a press on the dark backdrop outside it. `wide` = a wider
+ * box; `footer` = a button row at the bottom. createPortal draws it directly
+ * under <body>, so no parent's layout or overflow can clip it. Used by: most pages.
  */
 export function Modal({ open, onClose, title, children, wide, footer }: { open: boolean; onClose: () => void; title?: ReactNode; children: ReactNode; wide?: boolean; footer?: ReactNode }) {
+  // Latest onClose without re-registering (callers pass a new arrow each render,
+  // and re-registering would move this dialog to the top of the stack).
+  const close = useRef(onClose);
+  close.current = onClose;
   useEffect(() => {
     if (!open) return;
-    const h = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const me = {};
+    openModals.push(me);
+    const h = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || openModals[openModals.length - 1] !== me) return;
+      close.current();
+    };
     window.addEventListener("keydown", h);
-    return () => window.removeEventListener("keydown", h);
-  }, [open, onClose]);
+    return () => {
+      window.removeEventListener("keydown", h);
+      openModals.splice(openModals.indexOf(me), 1);
+    };
+  }, [open]);
   if (!open) return null;
   return createPortal(
     <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>

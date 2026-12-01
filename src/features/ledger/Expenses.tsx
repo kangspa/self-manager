@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { isDay, useLinkQuery } from "../../lib/links";
 import { readStore, writeStore } from "../../lib/storage";
-import { liveIds } from "../../lib/filters";
+import { firstLive, liveIds } from "../../lib/filters";
 import { db, Filter, Row } from "../../lib/api";
 import { useRows, useStats } from "../../lib/hooks";
 import { basisCol, monthsAgo } from "./ledgerMath";
@@ -148,7 +148,7 @@ export default function Expenses() {
         </div>
         <SearchBox value={q} onChange={setQ} placeholder="전체 기간 검색" />
         <span className="spacer" />
-        <button className="btn primary" onClick={() => setEdit({ purchased_at: today(), status_id: o.status[0]?.id ?? null })}>+ 지출 추가</button>
+        <button className="btn primary" onClick={() => setEdit({ purchased_at: today(), status_id: firstLive(o.status) })}>+ 지출 추가</button>
       </div>
       <div className="row" style={{ marginBottom: 12 }}>
         {range.mode === "month" && (

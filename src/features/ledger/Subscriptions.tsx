@@ -5,6 +5,7 @@ import { addDays, daysUntil, fmtDate, monthRange, today, WEEKDAYS, won } from ".
 import { confirmDialog, Empty, Field, Modal, OptionChip, OptionSelect, run } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { useLedgerOptions } from "./ledgerShared";
+import { firstLive } from "../../lib/filters";
 
 /**
  * 가계부 > "정기 결제" tab: recurring payments (subscriptions, phone bill, ...).
@@ -109,7 +110,7 @@ export default function Subscriptions() {
   /** Copies one scheduled payment `s` into the expense list, tagged with its subscription_id. */
   const record = (s: any) =>
     run(
-      () => db.upsert("expenses", { name: s.name, amount: s.amount, purchased_at: s.date, item_id: s.item_id, location_id: s.location_id, status_id: o.status[0]?.id ?? null, subscription_id: s.subscription_id, source: "subscription" }),
+      () => db.upsert("expenses", { name: s.name, amount: s.amount, purchased_at: s.date, item_id: s.item_id, location_id: s.location_id, status_id: firstLive(o.status), subscription_id: s.subscription_id, source: "subscription" }),
       "지출 내역에 기록했습니다",
     );
 

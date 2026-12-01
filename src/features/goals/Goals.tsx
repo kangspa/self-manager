@@ -6,7 +6,7 @@ import { today } from "../../lib/date";
 import { OptionSetsButton } from "../settings/OptionsSection";
 import { Chip, Empty, OptionChip, PageHeader, SearchBox, Seg, useDebounced } from "../../components/ui";
 import { MultiFilter } from "../../components/MultiFilter";
-import { liveIds } from "../../lib/filters";
+import { firstLive, liveIds } from "../../lib/filters";
 import { useChoice, useIdList } from "../../lib/uiPrefs";
 import { GOAL_ORDER, GoalSort as Sort, GOAL_SORTS as SORTS, sortGoals as sorted } from "./goalSort";
 
@@ -84,7 +84,7 @@ export default function Goals() {
 
   /** Creates an empty goal (in a board column's status, or the first status) and opens it. */
   const add = async (status_id?: number) => {
-    const r = await db.upsert("goals", { title: "", status_id: status_id ?? status[0]?.id ?? null, start_date: today() });
+    const r = await db.upsert("goals", { title: "", status_id: status_id ?? firstLive(status), start_date: today() });
     nav(`/goals/${r.id}`);
   };
 

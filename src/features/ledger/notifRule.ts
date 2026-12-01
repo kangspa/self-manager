@@ -1,5 +1,6 @@
 import type { Row } from "../../lib/api";
 import type { OptionItem } from "../../lib/hooks";
+import { firstLive } from "../../lib/filters";
 import { parseJson } from "../../lib/json";
 
 /*
@@ -37,14 +38,15 @@ const usable = (id: number | null | undefined, options: OptionItem[]) => (id != 
 
 /**
  * The 결제 위치 / 항목 / 상태 an expense from `app` starts with. `o` = the
- * ledger's option lists (useLedgerOptions). Without an app setting, 상태 is the
- * first status (as for "+ 지출 추가") and the others stay empty.
+ * ledger's option lists (useLedgerOptions). Without an app setting (or when
+ * its option was deleted or archived), 상태 is the first status in use (as for
+ * "+ 지출 추가") and the others stay empty.
  */
 export function startValues(app: Row | undefined, o: { loc: OptionItem[]; item: OptionItem[]; status: OptionItem[] }) {
   const rule = ruleOf(app);
   return {
     location_id: usable(app?.location_id, o.loc),
     item_id: usable(rule.item_id, o.item),
-    status_id: usable(rule.status_id, o.status) ?? o.status[0]?.id ?? null,
+    status_id: usable(rule.status_id, o.status) ?? firstLive(o.status),
   };
 }
