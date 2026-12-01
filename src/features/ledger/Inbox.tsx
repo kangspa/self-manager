@@ -4,7 +4,7 @@ import { useChoice } from "../../lib/uiPrefs";
 import { Link } from "react-router-dom";
 import { api, db, Parsed, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
-import { Empty, Field, Modal, run, Tabs, toast } from "../../components/ui";
+import { confirmDialog, Empty, Field, Modal, run, Tabs, toast } from "../../components/ui";
 import { mmdd, won, ymd } from "../../lib/date";
 import { ExpenseEditor } from "./ExpenseEditor";
 import { useLedgerOptions } from "./ledgerShared";
@@ -86,6 +86,19 @@ export default function Inbox() {
   useEffect(() => {
     if (isAndroid) api.native<{ granted: boolean }>("notificationAccess").then((r) => setAccess(r.granted)).catch(() => setAccess(null));
   }, [isAndroid]);
+  // Notifications stored before they were sorted on arrival: the ones that
+  // are not payments (ads, deposits, notices) move to 무시함, once per database.
+  useEffect(() => {
+    api.notifResort().then((n) => n > 0 && toast(`결제가 아닌 알림(광고·입금·안내) ${n}건을 무시함으로 옮겼습니다`, "ok"), () => {});
+  }, []);
+
+  // 무시함 > 전체 삭제: every ignored notification (not only the ones listed), in one write.
+  const clearIgnored = async () => {
+    const all = await db.list("notif_inbox", { filters: [{ col: "status", op: "=", value: "ignored" }], limit: 5000 });
+    if (!all.length) return;
+    if (!(await confirmDialog(`무시함의 알림 ${all.length}건을 모두 삭제할까요? 되돌릴 수 없습니다.`, true))) return;
+    await run(() => db.bulk(all.map((n) => ({ table: "notif_inbox" as const, delete: n.id }))), `알림 ${all.length}건을 삭제했습니다`);
+  };
 
   // Opens the same editor as "+ 지출 추가", filled with what was read; nothing
   // is saved until the user presses 추가 there.
@@ -137,6 +150,7 @@ export default function Inbox() {
       <div className="row" style={{ marginBottom: 8 }}>
         <Tabs value={tab} onChange={setTab} items={[["pending", "확인 필요"], ["parsed", "등록함"], ["ignored", "무시함"]]} />
         <span className="spacer" />
+        {tab === "ignored" && rows.length > 0 && <button className="btn danger" onClick={clearIgnored}>전체 삭제</button>}
         {isAndroid && <button className="btn" onClick={() => run(async () => { const n = await api.notifSync(); return n; }, "알림을 가져왔습니다")}>지금 가져오기</button>}
         {isAndroid && <button className="btn" onClick={() => setTest(true)} disabled={!apps.rows.length}>문구로 추가</button>}
       </div>
@@ -157,6 +171,7 @@ export default function Inbox() {
                         <span className="muted">읽은 값 </span>
                         <b>{won(guess[n.id]!.amount)}</b> · {guess[n.id]!.name} · {mmdd(guess[n.id]!.purchased_at)}
                         {guess[n.id]!.cancel && <b style={{ color: "var(--danger)" }}> · 취소·환불 알림일 수 있어요</b>}
+                        {guess[n.id]!.hint && <div className="faint small">⚠ {guess[n.id]!.hint}</div>}
                       </>
                     ) : (
                       <span className="faint">금액을 읽지 못했습니다. 등록할 때 직접 입력하세요</span>

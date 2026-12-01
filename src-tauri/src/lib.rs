@@ -302,9 +302,18 @@ async fn daily_view(state: State<'_, AppState>, from: String, to: String, profil
 // Android payment notifications become expense suggestions (see notif.rs).
 
 /// How a parsing rule reads a sample notification (rule editor preview).
+/// `package` lets a bank app's built-in rule apply when `rule` is empty.
 #[tauri::command]
-fn notif_preview(rule: Value, title: String, text: String) -> Option<notif::Parsed> {
-    notif::preview(&rule, &title, &text)
+fn notif_preview(rule: Value, title: String, text: String, package: Option<String>) -> Option<notif::Parsed> {
+    notif::preview(&rule, &title, &text, package.as_deref())
+}
+
+/// Once per database: moves stored notifications that are not payments
+/// (ads, deposits, notices) to 무시함; returns how many moved (see notif::resort).
+#[tauri::command]
+async fn notif_resort(state: State<'_, AppState>, profile_token: String) -> Result<usize> {
+    let _profile = hold(&state, Some(&profile_token))?;
+    state.db.write(|tx| notif::resort(tx))
 }
 
 /// Stores captured notifications in the inbox; returns how many were added.
@@ -1226,6 +1235,7 @@ pub fn run() {
             db_stats,
             notif_suggest,
             notif_register,
+            notif_resort,
             notif_sync,
             native_call,
             sync_status,

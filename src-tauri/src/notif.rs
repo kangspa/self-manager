@@ -3,15 +3,21 @@
 //!
 //! Flow: on Android the Kotlin listener queues notifications from watched
 //! apps; lib.rs (`notif_sync`) drains that queue via mobile.rs and calls
-//! `ingest`, which stores each one in `notif_inbox` as "pending" (or
-//! "ignored" if the app's rule filters it out). Nothing becomes an expense
+//! `ingest`, which stores each one in `notif_inbox` as "pending" when it reads
+//! as a payment, else "ignored" (an ad, a deposit, a notice: no amount, or
+//! filtered out by the app's rule).
+//!
+//! How a notification is read (`read`): the app's own rule when the user
+//! wrote one; else, for a bank app with a known alert shape (`bank_preset`:
+//! 우리WON뱅킹, 카카오뱅크), only its withdrawal ("출금") alerts; else the
+//! general Korean heuristics of `parse` (card approvals, shopping orders). Nothing becomes an expense
 //! automatically: the UI asks `suggest` what a notification reads as, the
 //! user edits/confirms it, and `register` writes the expense and marks the
 //! inbox row "parsed". `preview` lets the rule editor test a rule on sample
 //! text.
 //!
 //! Commands in lib.rs: `notif_preview`, `notif_ingest`, `notif_suggest`,
-//! `notif_register`, `notif_sync`.
+//! `notif_register`, `notif_sync`, `notif_resort`.
 
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use regex::Regex;
@@ -40,6 +46,15 @@ pub struct Rule {
     pub name_source: String,
 }
 
+impl Rule {
+    /// The user filled in something (a keyword, a regex, a name source other
+    /// than automatic): then this rule is used instead of a bank preset.
+    pub fn is_custom(&self) -> bool {
+        [&self.include, &self.exclude, &self.amount_regex, &self.name_regex].iter().any(|s| !s.trim().is_empty())
+            || !matches!(self.name_source.trim(), "" | "auto")
+    }
+}
+
 /// What one notification reads as. `purchased_at` is "YYYY-MM-DD".
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Parsed {
@@ -48,6 +63,10 @@ pub struct Parsed {
     pub purchased_at: String,
     /// A cancellation or refund notice: worth a look before it becomes an expense.
     pub cancel: bool,
+    /// Something to check before adding it (e.g. a card bill paid from the
+    /// account, which may repeat card expenses already recorded).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 /// One captured notification as sent by the Kotlin listener (or the UI).
@@ -115,13 +134,19 @@ fn find_datetime(text: &str, posted: chrono::DateTime<Local>) -> Option<(chrono:
     let dt = re(&DT, r"(\d{1,2})\s?[/.월]\s?(\d{1,2})\s?일?\s+(\d{1,2}):(\d{2})");
     let c = dt.captures(text)?;
     let (mo, d, h, mi): (u32, u32, u32, u32) = (c[1].parse().ok()?, c[2].parse().ok()?, c[3].parse().ok()?, c[4].parse().ok()?);
-    // A December purchase notified in January belongs to the previous year.
+    let ndt = day_near(posted, mo, d)?.and_hms_opt(h, mi, 0)?;
+    Some((ndt, c.get(0)?.end()))
+}
+
+/// Month/day from a notification (no year) as a date near its posting day:
+/// a December purchase notified in January belongs to the previous year.
+/// Used by: `find_datetime`, `woori`.
+fn day_near(posted: chrono::DateTime<Local>, mo: u32, d: u32) -> Option<NaiveDate> {
     let mut year = posted.year();
     if mo > posted.month() + 1 {
         year -= 1;
     }
-    let ndt = NaiveDate::from_ymd_opt(year, mo, d)?.and_hms_opt(h, mi, 0)?;
-    Some((ndt, c.get(0)?.end()))
+    NaiveDate::from_ymd_opt(year, mo, d)
 }
 
 /// Turns a raw text fragment into an expense name: cuts everything from the
@@ -196,7 +221,76 @@ pub fn parse(rule: &Rule, title: &str, text: &str, posted_at_ms: i64) -> Option<
             })
         }
     };
-    Some(Parsed { name: if name.is_empty() { "알림 결제".into() } else { name }, amount, purchased_at, cancel: is_cancel(&full) })
+    Some(Parsed { name: if name.is_empty() { "알림 결제".into() } else { name }, amount, purchased_at, cancel: is_cancel(&full), hint: None })
+}
+
+/// A bank app whose alerts have one fixed shape, by Android package: its
+/// reader returns a withdrawal, or None for anything else (a deposit, an ad,
+/// a notice), which then goes to 무시함.
+/// Used by: `read`. (The settings screen lists the same apps: NotifSection.tsx BANK_PRESETS.)
+type Reader = fn(&str, &str, chrono::DateTime<Local>) -> Option<Parsed>;
+fn bank_preset(package: &str) -> Option<Reader> {
+    match package {
+        "com.wooribank.smart.npib" => Some(woori),
+        "com.kakaobank.channel" => Some(kakaobank),
+        _ => None,
+    }
+}
+
+/// 우리WON뱅킹 "입출금알림", text:
+/// "[출금] ㈜가나상회 15,000원 1002-000-000***계좌 잔액 100,000원 12/01 15:05:00"
+/// (the balance part can be missing). The payee is what comes between
+/// "[출금]" and the amount; the date is the MM/DD at the end.
+/// Deposits read "[입금] …" and give None.
+fn woori(_title: &str, text: &str, posted: chrono::DateTime<Local>) -> Option<Parsed> {
+    static W: OnceLock<Regex> = OnceLock::new();
+    let w = re(&W, r"^\s*\[출금\]\s*(.+?)\s+(\d{1,3}(?:,\d{3})+|\d+)원\s+\S*계좌(?:\s+잔액\s+[\d,]+원)?\s+(\d{1,2})/(\d{1,2})");
+    let c = w.captures(text.trim())?;
+    let date = day_near(posted, c[3].parse().ok()?, c[4].parse().ok()?)?;
+    Some(withdrawal(&c[1], to_amount(&c[2])?, date))
+}
+
+/// 카카오뱅크: title "출금 12,000원", text "입출금통장(1234) → 홍길동"
+/// (from → to). The payee is the part after "→"; the alert carries no date,
+/// so it is the posting day. Deposits ("입금 …") and ads ("(광고) …") give None.
+fn kakaobank(title: &str, text: &str, posted: chrono::DateTime<Local>) -> Option<Parsed> {
+    static K: OnceLock<Regex> = OnceLock::new();
+    let k = re(&K, r"^\s*출금\s*(\d{1,3}(?:,\d{3})+|\d+)원");
+    let c = k.captures(title)?;
+    let to = text.split('→').nth(1).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("카카오뱅크 출금");
+    Some(withdrawal(to, to_amount(&c[1])?, posted.date_naive()))
+}
+
+/// A bank withdrawal as an expense suggestion: the payee as the name (company
+/// markers like "㈜" / "주식회사" dropped, spaces collapsed, at most 60
+/// characters), with a hint when it is a card bill.
+/// Used by: `woori`, `kakaobank`.
+fn withdrawal(payee: &str, amount: i64, day: NaiveDate) -> Parsed {
+    static CORP: OnceLock<Regex> = OnceLock::new();
+    let corp = re(&CORP, r"㈜|\(주\)|주식회사");
+    let name: String = corp.replace_all(payee, " ").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+    let card_bill = ["카드결제대금", "카드대금", "카드결제"].iter().any(|k| name.contains(k));
+    Parsed {
+        name: if name.is_empty() { "출금".into() } else { name },
+        amount,
+        purchased_at: day.format("%Y-%m-%d").to_string(),
+        cancel: false,
+        hint: card_bill.then(|| "카드 대금 출금이에요. 카드로 쓴 지출을 따로 기록한다면 겹칠 수 있어요".to_string()),
+    }
+}
+
+/// What a notification from `package` reads as (None: not a payment, so it
+/// belongs in 무시함). The app's own rule wins when the user wrote one; else
+/// a bank preset; else the general heuristics (`parse`).
+/// Used by: `ingest`, `suggest`, `resort`, `preview`.
+fn read(package: &str, rule: &Rule, title: &str, text: &str, posted_at_ms: i64) -> Option<Parsed> {
+    if !rule.is_custom() {
+        if let Some(reader) = bank_preset(package) {
+            let posted = Local.timestamp_millis_opt(posted_at_ms).single().unwrap_or_else(Local::now);
+            return reader(title, text, posted);
+        }
+    }
+    parse(rule, title, text, posted_at_ms)
 }
 
 /// The app's (enabled flag, rule) from `notif_apps`; None if the app is not
@@ -232,7 +326,8 @@ pub fn ingest(tx: &Connection, items: &[RawNotification]) -> Result<usize> {
         if dup.is_some() {
             continue;
         }
-        let skip = skipped(&rule, &full_text(&n.title, &n.text));
+        // Not a payment (an ad, a deposit, a notice, or the rule filters it): 무시함.
+        let skip = read(&n.package, &rule, &n.title, &n.text, n.posted_at).is_none();
         let mut inbox = Map::new();
         inbox.insert("package".into(), json!(n.package));
         inbox.insert("title".into(), json!(n.title));
@@ -274,14 +369,43 @@ pub fn register(tx: &Connection, inbox_id: i64, expense: &Map<String, Value>) ->
 
 /// What each notification reads as under its app's rule (None: no amount found).
 pub fn suggest(conn: &Connection, items: &[RawNotification]) -> Result<Vec<Option<Parsed>>> {
-    items.iter().map(|n| Ok(rule_of(conn, &n.package)?.and_then(|(_, rule)| parse(&rule, &n.title, &n.text, n.posted_at)))).collect()
+    items.iter().map(|n| Ok(rule_of(conn, &n.package)?.and_then(|(_, rule)| read(&n.package, &rule, &n.title, &n.text, n.posted_at)))).collect()
+}
+
+/// Once per database: moves the "확인 필요" notifications that do not read as
+/// a payment (ads, deposits, notices stored before notifications were sorted
+/// on arrival) to 무시함. Only once, so one the user brings back with
+/// 되돌리기 stays where they put it. Returns how many moved.
+pub fn resort(tx: &Connection) -> Result<usize> {
+    const DONE: &str = "notif_sorted_v1";
+    if db::meta_value(tx, DONE)?.is_some() {
+        return Ok(0);
+    }
+    let rows: Vec<(i64, String, String, String, i64)> = tx
+        .prepare("SELECT id, package, COALESCE(title,''), COALESCE(text,''), COALESCE(posted_at,0) FROM notif_inbox WHERE status='pending'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut moved = 0;
+    for (id, package, title, text, posted) in rows {
+        let rule = rule_of(tx, &package)?.map(|(_, r)| r).unwrap_or_default();
+        if read(&package, &rule, &title, &text, posted).is_none() {
+            let mut n = Map::new();
+            n.insert("id".into(), json!(id));
+            n.insert("status".into(), json!("ignored"));
+            db::upsert(tx, "notif_inbox", &n)?;
+            moved += 1;
+        }
+    }
+    db::set_meta(tx, DONE, "1")?;
+    Ok(moved)
 }
 
 /// For the rule editor (`notif_preview`): parses sample text with a rule
 /// that has not been saved yet. An invalid rule object counts as the default.
-pub fn preview(rule: &Value, title: &str, text: &str) -> Option<Parsed> {
+/// With `package`, a bank preset applies as in `read` (when the rule is empty).
+pub fn preview(rule: &Value, title: &str, text: &str, package: Option<&str>) -> Option<Parsed> {
     let rule: Rule = serde_json::from_value(rule.clone()).unwrap_or_default();
-    parse(&rule, title, text, Local::now().timestamp_millis())
+    read(package.unwrap_or(""), &rule, title, text, Local::now().timestamp_millis())
 }
 
 #[cfg(test)]
@@ -376,6 +500,87 @@ mod tests {
         assert!(d.write(|tx| register(tx, ad, &e)).is_err());
         let (n, st): (i64, String) = d.with(|c| Ok(c.query_row("SELECT (SELECT COUNT(*) FROM expenses), status FROM notif_inbox WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?)).unwrap();
         assert_eq!((n, st.as_str()), (1, "parsed"));
+    }
+
+    const WOORI: &str = "com.wooribank.smart.npib";
+    const KAKAO: &str = "com.kakaobank.channel";
+
+    #[test]
+    fn woori_withdrawals_only() {
+        let r = Rule::default();
+        let t = "우리WON뱅킹 입출금알림";
+        let p = read(WOORI, &r, t, "[출금] ㈜가나상회 15,000원 1002-000-000***계좌 잔액 100,000원 12/01 15:05:00", ts("2026-12-01 15:05")).unwrap();
+        assert_eq!((p.name.as_str(), p.amount, p.purchased_at.as_str(), p.hint.is_none()), ("가나상회", 15000, "2026-12-01", true));
+        let p = read(WOORI, &r, t, "[출금] 주식회사 다라 2,500원 1002-000-000***계좌 잔액 200,000원 11/30 09:04:01", ts("2026-11-30 09:04")).unwrap();
+        assert_eq!((p.name.as_str(), p.amount, p.purchased_at.as_str()), ("다라", 2500, "2026-11-30"));
+        // No balance part; a card bill gets a hint.
+        let p = read(WOORI, &r, t, "[출금] 우리카드결제대금 300,000원 1002-000-000***계좌 12/01 03:08:55", ts("2026-12-01 08:06")).unwrap();
+        assert_eq!((p.name.as_str(), p.amount, p.hint.is_some()), ("우리카드결제대금", 300000, true));
+        let p = read(WOORI, &r, t, "[출금] 배달클럽_가게 4,000원 1002-000-000***계좌 잔액 250,000원 11/30 10:36:29", ts("2026-11-30 10:36")).unwrap();
+        assert_eq!((p.name.as_str(), p.amount), ("배달클럽_가게", 4000));
+        // Deposits are not expenses.
+        assert!(read(WOORI, &r, t, "[입금] 홍길동        12,000원 1002-000-000***계좌 잔액 50,000원 12/01 15:06:20", 0).is_none());
+        assert!(read(WOORI, &r, t, "[입금] 체크할인캐시백 210원 1002-000-000***계좌 잔액 60,000원 12/01 10:25:09", 0).is_none());
+        // A December withdrawal notified in January.
+        let p = read(WOORI, &r, t, "[출금] 영상구독서비스 9,900원 1002-000-000***계좌 12/31 23:59:00", ts("2027-01-01 00:01")).unwrap();
+        assert_eq!(p.purchased_at, "2026-12-31");
+    }
+
+    #[test]
+    fn kakaobank_withdrawals_only() {
+        let r = Rule::default();
+        let p = read(KAKAO, &r, "출금 12,000원", "입출금통장(1234) → 홍길동", ts("2026-12-01 15:06")).unwrap();
+        assert_eq!((p.name.as_str(), p.amount, p.purchased_at.as_str()), ("홍길동", 12000, "2026-12-01"));
+        assert!(read(KAKAO, &r, "입금 10,000원", "김철수 → 입출금통장(1234)", 0).is_none());
+        assert!(read(KAKAO, &r, "(광고) 💡 최고 연 5% 적금 출시", "AI 목표적금으로 월 최대 100만원까지, 자유롭게 저축해 보세요.", 0).is_none());
+        assert!(read(KAKAO, &r, "(광고) 수고했어 오늘도~🎵", "지친 홍길동님을 위한 소소한 퀴즈 혜택 도착!", 0).is_none());
+    }
+
+    #[test]
+    fn a_user_rule_replaces_the_preset() {
+        // With its own rule the bank app is read like any other app.
+        let r = Rule { include: "입금".into(), ..Default::default() };
+        let p = read(WOORI, &r, "우리WON뱅킹 입출금알림", "[입금] 체크할인캐시백 210원 1002-000-000***계좌 12/01 10:25:09", ts("2026-12-01 10:25")).unwrap();
+        assert_eq!(p.amount, 210);
+        // Other apps without an amount (a notice) read as nothing: 무시함.
+        assert!(read("com.kbstar.kbbank", &Rule::default(), "환율동향 안내", "홍*동님, [주간환율전망] 한국은행의 강한 성장 전망", 0).is_none());
+    }
+
+    #[test]
+    fn ingest_and_resort_sort_by_payment() {
+        let dir = db::test_dir("notif", "resort");
+        let d = db::Db::open(dir.join("a.db")).unwrap();
+        d.write(|tx| {
+            for p in [WOORI, KAKAO] {
+                let mut a = Map::new();
+                a.insert("package".into(), json!(p));
+                a.insert("enabled".into(), json!(1));
+                a.insert("rule_json".into(), json!("{}"));
+                db::upsert(tx, "notif_apps", &a)?;
+            }
+            // Stored before sorting on arrival: all pending.
+            for (p, title, text) in [(KAKAO, "(광고) 혜택", "퀴즈"), (WOORI, "우리WON뱅킹 입출금알림", "[입금] 홍길동 1,000원 1-2-3계좌 12/01 10:00:00"), (WOORI, "우리WON뱅킹 입출금알림", "[출금] 가게 5,000원 1-2-3계좌 12/01 11:00:00")] {
+                let mut n = Map::new();
+                n.insert("package".into(), json!(p));
+                n.insert("title".into(), json!(title));
+                n.insert("text".into(), json!(text));
+                n.insert("posted_at".into(), json!(ts("2026-12-01 11:00")));
+                n.insert("status".into(), json!("pending"));
+                db::upsert(tx, "notif_inbox", &n)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d.write(|tx| resort(tx)).unwrap(), 2);
+        // Only once: a notification brought back stays.
+        d.write(|tx| Ok(tx.execute("UPDATE notif_inbox SET status='pending'", [])?)).unwrap();
+        assert_eq!(d.write(|tx| resort(tx)).unwrap(), 0);
+        // New arrivals are sorted when they come in.
+        let ad = RawNotification { package: KAKAO.into(), title: "(광고) 적금".into(), text: "연 5%".into(), posted_at: ts("2026-12-01 12:00") };
+        let out = RawNotification { package: KAKAO.into(), title: "출금 3,000원".into(), text: "입출금통장(1234) → 편의점".into(), posted_at: ts("2026-12-01 12:01") };
+        assert_eq!(d.write(|tx| ingest(tx, &[ad, out])).unwrap(), 1);
+        let ignored: i64 = d.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM notif_inbox WHERE status='ignored'", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(ignored, 1);
     }
 
     #[test]

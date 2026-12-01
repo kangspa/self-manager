@@ -19,6 +19,15 @@ import { Empty, Field, Modal, OptionSelect, toast } from "../../components/ui";
  * expense name, and where the name comes from ("auto" | "title" | "text" | "regex").
  */
 type Rule = { include?: string; exclude?: string; amount_regex?: string; name_regex?: string; name_source?: string };
+
+/**
+ * Bank apps with a built-in rule that reads only withdrawal ("출금") alerts
+ * (deposits, ads and notices go to 무시함). Must match notif.rs `bank_preset`.
+ */
+const BANK_PRESETS: Record<string, string> = {
+  "com.wooribank.smart.npib": "우리WON뱅킹: '[출금] 받는 곳 금액원 … 날짜' 알림만 읽습니다 (받는 곳 → 지출명).",
+  "com.kakaobank.channel": "카카오뱅크: 제목이 '출금 금액원'인 알림만 읽습니다 (받는 사람 → 지출명, 알림이 온 날).",
+};
 /** An app installed on the phone (from the Android plugin); `icon` is an image URL. */
 type App = { package: string; label: string; icon?: string };
 
@@ -39,13 +48,15 @@ function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
   // The app's last 5 notifications, offered as one-click test input.
   const recent = useRows("notif_inbox", { filters: [{ col: "package", op: "=", value: app.package }], order: [["posted_at", "desc"]], limit: 5 });
   const set = (k: keyof Rule, v: string) => setRule((r) => ({ ...r, [k]: v }));
-  const test = async () => setRes(await api.notifPreview(rule, title, text));
+  const test = async () => setRes(await api.notifPreview(rule, title, text, app.package));
+  const preset = BANK_PRESETS[app.package];
   const save = async () => {
     await db.upsert("notif_apps", { id: app.id, label, location_id: loc, rule_json: JSON.stringify(rule) });
     onClose();
   };
   return (
     <Modal open wide onClose={onClose} title={`${app.label || app.package} 파싱 규칙`} footer={<><button className="btn" onClick={onClose}>취소</button><button className="btn primary" onClick={save}>저장</button></>}>
+      {preset && <div className="notice" style={{ marginBottom: 10 }}>기본 규칙 · {preset} 아래 키워드·정규식을 채우면 기본 규칙 대신 그 규칙을 씁니다.</div>}
       <div className="grid2" style={{ gap: "0 12px" }}>
         <Field label="표시 이름"><input value={label} onChange={(e) => setLabel(e.target.value)} /></Field>
         <Field label="결제 위치 (자동 입력값)"><OptionSelect options={locs} value={loc} onChange={setLoc} /></Field>

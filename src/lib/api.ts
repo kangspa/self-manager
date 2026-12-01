@@ -200,7 +200,8 @@ export type Attachment = Row & {
   on_drive: boolean; downloading: boolean;
 };
 
-export type Parsed = { name: string; amount: number; purchased_at: string; cancel: boolean };
+/** What a notification reads as (notif.rs Parsed). `hint`: something to check before adding it. */
+export type Parsed = { name: string; amount: number; purchased_at: string; cancel: boolean; hint?: string };
 export type RawNotif = { package: string; title: string; text: string; posted_at: number };
 
 export type ChatSession = { id: number; title: string; created_at: number; updated_at: number };
@@ -223,7 +224,14 @@ export const api = {
   expenseDashboard: (from: string, to: string, byPaid = false) => invoke<any>("expense_dashboard", { from, to, byPaid }),
   subscriptionSchedule: (from: string, to: string) => invoke<any[]>("subscription_schedule", { from, to }),
   dailyView: (from: string, to: string) => invoke<Record<string, { planned: number[]; logs: Row[] }>>("daily_view", { from, to }),
-  notifPreview: (rule: unknown, title: string, text: string) => invoke<Parsed | null>("notif_preview", { rule, title, text }),
+  /** `pkg`: the app, so a bank app's built-in rule applies when `rule` is empty. */
+  notifPreview: (rule: unknown, title: string, text: string, pkg?: string) => invoke<Parsed | null>("notif_preview", { rule, title, text, package: pkg ?? null }),
+  /** Once per database: moves stored non-payments (ads, deposits, notices) to 무시함; returns how many. */
+  notifResort: async () => {
+    const n = await invoke<number>("notif_resort");
+    if (n) notifyChange("notif_inbox");
+    return n;
+  },
   notifSuggest: (items: RawNotif[]) => invoke<(Parsed | null)[]>("notif_suggest", { items }),
   notifRegister: async (inboxId: number, expense: Record<string, unknown>) => {
     const r = await invoke<Row>("notif_register", { inboxId, expense });
