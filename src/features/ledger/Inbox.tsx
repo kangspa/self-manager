@@ -9,6 +9,7 @@ import { mmdd, won, ymd } from "../../lib/date";
 import { ExpenseEditor } from "./ExpenseEditor";
 import { useLedgerOptions } from "./ledgerShared";
 import { BANK_PRESETS } from "./bankPresets";
+import { startValues } from "./notifRule";
 
 /**
  * 가계부 > "알림함" tab: payment notifications captured on the Android phone
@@ -156,10 +157,8 @@ export default function Inbox() {
         name: g?.name ?? n.title,
         amount: g?.amount ?? null,
         purchased_at: g?.purchased_at ?? day,
-        // A preset bank typed in without its app has no app row: use the
-        // 결제 위치 option named like the bank, if there is one.
-        location_id: app ? app.location_id ?? null : o.loc.find((l) => l.label === BANK_PRESETS[n.package]?.label)?.id ?? null,
-        status_id: o.status[0]?.id ?? null,
+        // 결제 위치 / 항목 / 상태 as set for this app in its rule dialog.
+        ...startValues(app, o),
         raw_text: `${n.title}\n${n.text}`,
         source: "notification",
       },

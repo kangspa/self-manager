@@ -1,26 +1,21 @@
 import { useEffect, useState } from "react";
 import { api, db, Parsed, Row } from "../../lib/api";
-import { useOptions, useRows } from "../../lib/hooks";
+import { useRows } from "../../lib/hooks";
 import { won } from "../../lib/date";
 import { Empty, Field, Modal, OptionSelect, toast } from "../../components/ui";
 import { BANK_PRESETS } from "../ledger/bankPresets";
+import { useLedgerOptions } from "../ledger/ledgerShared";
+import { NotifRule, ruleOf, startValues } from "../ledger/notifRule";
 
 // The 알림 가계부 (notification ledger) settings tab, Android only: pick which
 // phone apps (card, bank, payment) have their notifications read. Rust and
 // the Android side parse each notification into a ledger inbox entry
 // (`notif_inbox`); the user confirms it in the ledger's 알림함 (inbox).
-// Per app (`notif_apps` row): display name, the 결제 위치 (payment place) to
-// fill in, and an optional parsing rule (keywords, regexes), testable in RuleEditor.
+// Per app (`notif_apps` row): display name, the 결제 위치 / 항목 / 상태 an
+// expense from it starts with, and an optional parsing rule (keywords,
+// regexes), testable in RuleEditor.
 // `api.native(...)` calls the Android plugin (app list, notification access).
 // Shown by: Settings (its tab is hidden on PC).
-
-/**
- * An app's parsing rule, stored as JSON in notif_apps.rule_json (read by Rust):
- * comma-separated include/exclude keywords, regexes for the amount and the
- * expense name, and where the name comes from ("auto" | "title" | "text" | "regex").
- */
-type Rule = { include?: string; exclude?: string; amount_regex?: string; name_regex?: string; name_source?: string };
-
 
 /** An app installed on the phone (from the Android plugin); `icon` is an image URL. */
 type App = { package: string; label: string; icon?: string };
@@ -32,8 +27,8 @@ type App = { package: string; label: string; icon?: string };
  * recorded: `res` undefined = not tested yet, null = ignored.
  */
 function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
-  const locs = useOptions("expense.location");
-  const [rule, setRule] = useState<Rule>(() => { try { return JSON.parse(app.rule_json ?? "{}"); } catch { return {}; } });
+  const o = useLedgerOptions();
+  const [rule, setRule] = useState<NotifRule>(() => ruleOf(app));
   const [label, setLabel] = useState(app.label ?? "");
   const [loc, setLoc] = useState<number | null>(app.location_id);
   const [title, setTitle] = useState("");
@@ -41,7 +36,7 @@ function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
   const [res, setRes] = useState<Parsed | null | undefined>(undefined);
   // The app's last 5 notifications, offered as one-click test input.
   const recent = useRows("notif_inbox", { filters: [{ col: "package", op: "=", value: app.package }], order: [["posted_at", "desc"]], limit: 5 });
-  const set = (k: keyof Rule, v: string) => setRule((r) => ({ ...r, [k]: v }));
+  const set = <K extends keyof NotifRule>(k: K, v: NotifRule[K]) => setRule((r) => ({ ...r, [k]: v }));
   const test = async () => setRes(await api.notifPreview(rule, title, text, app.package));
   const bank = BANK_PRESETS[app.package];
   const preset = bank && `${bank.label}: ${bank.rule}`;
@@ -54,7 +49,15 @@ function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
       {preset && <div className="notice" style={{ marginBottom: 10 }}>기본 규칙 · {preset} 아래 키워드·정규식을 채우면 기본 규칙 대신 그 규칙을 씁니다.</div>}
       <div className="grid2" style={{ gap: "0 12px" }}>
         <Field label="표시 이름"><input value={label} onChange={(e) => setLabel(e.target.value)} /></Field>
-        <Field label="결제 위치 (자동 입력값)"><OptionSelect options={locs} value={loc} onChange={setLoc} /></Field>
+      </div>
+      <div className="section-title">자동 입력값 <span className="faint small">이 앱 알림을 지출로 등록할 때 처음부터 채워 둘 설정값</span></div>
+      <div className="grid2" style={{ gap: "0 12px" }}>
+        <Field label="결제 위치"><OptionSelect options={o.loc} value={loc} onChange={setLoc} setKey="expense.location" /></Field>
+        <Field label="항목"><OptionSelect options={o.item} value={rule.item_id ?? null} onChange={(v) => set("item_id", v)} setKey="expense.item" /></Field>
+        <Field label="상태" hint="선택 안 함이면 첫 번째 상태"><OptionSelect options={o.status} value={rule.status_id ?? null} onChange={(v) => set("status_id", v)} setKey="expense.status" /></Field>
+      </div>
+      <div className="section-title">파싱 규칙</div>
+      <div className="grid2" style={{ gap: "0 12px" }}>
         <Field label="포함 키워드" hint="쉼표로 구분. 비워 두면 모든 알림을 봅니다. 예: 결제,승인"><input value={rule.include ?? ""} onChange={(e) => set("include", e.target.value)} /></Field>
         <Field label="제외 키워드" hint="예: 광고,이벤트,취소"><input value={rule.exclude ?? ""} onChange={(e) => set("exclude", e.target.value)} /></Field>
         <Field label="지출명 가져오기">
@@ -98,7 +101,14 @@ function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
  */
 export default function NotifSection() {
   const apps = useRows("notif_apps", { order: [["label", "asc"]] });
-  const locs = useOptions("expense.location");
+  const o = useLedgerOptions();
+  const locs = o.loc;
+  // "결제 위치 · 항목 · 상태" an expense from the app starts with, for its list row.
+  const startText = (a: Row) => {
+    const v = startValues(a, o);
+    const name = (list: { id: number; label: string }[], id: number | null) => list.find((x) => x.id === id)?.label ?? "없음";
+    return `결제 위치 ${name(o.loc, v.location_id)} · 항목 ${name(o.item, v.item_id)} · 상태 ${name(o.status, v.status_id)}`;
+  };
   const [edit, setEdit] = useState<Row | null>(null);
   const [installed, setInstalled] = useState<App[] | null>(null);
   const [filter, setFilter] = useState("");
@@ -179,7 +189,7 @@ export default function NotifSection() {
                 <AppIcon src={icon(a.package)} />
                 <div className="grow" style={{ minWidth: 0 }}>
                   <b className="ellipsis">{a.label || a.package}</b>
-                  <div className="faint small ellipsis">결제 위치: {locs.find((l) => l.id === a.location_id)?.label ?? "없음"}</div>
+                  <div className="faint small ellipsis">{startText(a)}</div>
                 </div>
                 <button className="btn sm" onClick={() => setEdit(a)}>규칙·테스트</button>
                 <button className="icon-btn" aria-label="그만 읽기" title="그만 읽기" disabled={busy === a.package} onClick={() => toggle({ package: a.package, label: a.label }, false)}>✕</button>

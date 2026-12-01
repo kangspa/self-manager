@@ -30,7 +30,9 @@ use crate::db;
 use crate::error::{Error, Result};
 
 /// Per-app parsing rule (stored as JSON in `notif_apps.rule_json`). All fields
-/// optional; empty fields fall back to the built-in Korean heuristics.
+/// optional; empty fields fall back to the built-in Korean heuristics. The same
+/// JSON also holds the app's starting 항목 / 상태 (`item_id`, `status_id`, see
+/// src/features/ledger/notifRule.ts); they are not about reading, so not here.
 #[derive(Deserialize, Serialize, Default, Clone)]
 #[serde(default)]
 pub struct Rule {
@@ -656,6 +658,14 @@ mod tests {
         assert!(d.write(|tx| add_typed(tx, &later)).is_err());
         let n: i64 = d.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM notif_inbox", [], |r| r.get(0))?)).unwrap();
         assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn starting_values_in_rule_json_keep_the_rule() {
+        // rule_json also carries the app's starting 항목 / 상태; a parse error
+        // here would silently drop the user's keywords (rule_of falls back to default).
+        let r: Rule = serde_json::from_str(r#"{"include":"결제","item_id":3,"status_id":null}"#).unwrap();
+        assert_eq!(r.include, "결제");
     }
 
     #[test]
