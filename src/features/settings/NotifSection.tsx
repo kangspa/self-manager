@@ -50,11 +50,12 @@ function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
       <div className="grid2" style={{ gap: "0 12px" }}>
         <Field label="표시 이름"><input value={label} onChange={(e) => setLabel(e.target.value)} /></Field>
       </div>
-      <div className="section-title">자동 입력값 <span className="faint small">이 앱 알림을 지출로 등록할 때 처음부터 채워 둘 설정값</span></div>
+      <div className="section-title" style={{ marginBottom: 2 }}>자동 입력값</div>
+      <p className="faint small" style={{ marginTop: 0 }}>이 앱 알림을 지출로 등록할 때 처음부터 채워 둘 설정값입니다.</p>
       <div className="grid2" style={{ gap: "0 12px" }}>
         <Field label="결제 위치"><OptionSelect options={o.loc} value={loc} onChange={setLoc} setKey="expense.location" /></Field>
-        <Field label="항목"><OptionSelect options={o.item} value={rule.item_id ?? null} onChange={(v) => set("item_id", v)} setKey="expense.item" /></Field>
-        <Field label="상태" hint="선택 안 함이면 첫 번째 상태"><OptionSelect options={o.status} value={rule.status_id ?? null} onChange={(v) => set("status_id", v)} setKey="expense.status" /></Field>
+        <Field label="품목"><OptionSelect options={o.item} value={rule.item_id ?? null} onChange={(v) => set("item_id", v)} setKey="expense.item" /></Field>
+        <Field label="현재 상태" hint="선택 안 함이면 첫 번째 상태"><OptionSelect options={o.status} value={rule.status_id ?? null} onChange={(v) => set("status_id", v)} setKey="expense.status" /></Field>
       </div>
       <div className="section-title">파싱 규칙</div>
       <div className="grid2" style={{ gap: "0 12px" }}>
@@ -103,11 +104,11 @@ export default function NotifSection() {
   const apps = useRows("notif_apps", { order: [["label", "asc"]] });
   const o = useLedgerOptions();
   const locs = o.loc;
-  // "결제 위치 · 항목 · 상태" an expense from the app starts with, for its list row.
+  // "결제 위치 · 품목 · 상태" an expense from the app starts with, for its list row.
   const startText = (a: Row) => {
     const v = startValues(a, o);
     const name = (list: { id: number; label: string }[], id: number | null) => list.find((x) => x.id === id)?.label ?? "없음";
-    return `결제 위치 ${name(o.loc, v.location_id)} · 항목 ${name(o.item, v.item_id)} · 상태 ${name(o.status, v.status_id)}`;
+    return `결제 위치 ${name(o.loc, v.location_id)} · 품목 ${name(o.item, v.item_id)} · 상태 ${name(o.status, v.status_id)}`;
   };
   const [edit, setEdit] = useState<Row | null>(null);
   const [installed, setInstalled] = useState<App[] | null>(null);
@@ -189,7 +190,7 @@ export default function NotifSection() {
                 <AppIcon src={icon(a.package)} />
                 <div className="grow" style={{ minWidth: 0 }}>
                   <b className="ellipsis">{a.label || a.package}</b>
-                  <div className="faint small ellipsis">{startText(a)}</div>
+                  <div className="faint small">{startText(a)}</div>
                 </div>
                 <button className="btn sm" onClick={() => setEdit(a)}>규칙·테스트</button>
                 <button className="icon-btn" aria-label="그만 읽기" title="그만 읽기" disabled={busy === a.package} onClick={() => toggle({ package: a.package, label: a.label }, false)}>✕</button>
