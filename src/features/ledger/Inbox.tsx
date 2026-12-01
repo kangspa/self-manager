@@ -8,6 +8,7 @@ import { confirmDialog, Empty, Field, Modal, run, Tabs, toast } from "../../comp
 import { mmdd, won, ymd } from "../../lib/date";
 import { ExpenseEditor } from "./ExpenseEditor";
 import { useLedgerOptions } from "./ledgerShared";
+import { BANK_PRESETS } from "./bankPresets";
 
 /**
  * 가계부 > "알림함" tab: payment notifications captured on the Android phone
@@ -27,11 +28,26 @@ import { useLedgerOptions } from "./ledgerShared";
  * "문구로 추가": types a notification by hand (pick the app, title, text) and
  * feeds it through the same ingest path as a real one, to test parsing rules
  * or record a notification pasted from elsewhere. Android only.
+ * The banks with a built-in rule (bankPresets) can be picked even when the app
+ * is not on this phone, and offer example texts in their exact format.
  */
 function TestModal({ apps, onClose }: { apps: Row[]; onClose: () => void }) {
-  const [pkg, setPkg] = useState(apps[0]?.package ?? "");
+  const choices: [string, string][] = [
+    ...apps.map((a): [string, string] => [a.package, a.label || a.package]),
+    ...Object.entries(BANK_PRESETS)
+      .filter(([p]) => !apps.some((a) => a.package === p))
+      .map(([p, b]): [string, string] => [p, `${b.label} (기본 규칙)`]),
+  ];
+  const [pkg, setPkg] = useState(choices[0]?.[0] ?? "");
   const [title, setTitle] = useState("");
   const [text, setText] = useState("");
+  const samples = BANK_PRESETS[pkg]?.samples() ?? [];
+  const add = async () => {
+    const waiting = await run(() => api.notifIngest([{ package: pkg, title, text, posted_at: Date.now() }]));
+    if (waiting === undefined) return;
+    toast(waiting > 0 ? "알림함의 확인 필요에 넣었습니다" : "결제로 읽히지 않아 무시함에 넣었습니다", "ok");
+    onClose();
+  };
   return (
     <Modal
       open
@@ -40,16 +56,22 @@ function TestModal({ apps, onClose }: { apps: Row[]; onClose: () => void }) {
       footer={
         <>
           <button className="btn" onClick={onClose}>취소</button>
-          <button className="btn primary" onClick={async () => { await run(async () => { const n = await api.notifIngest([{ package: pkg, title, text, posted_at: Date.now() }]); return n; }, "알림함의 확인 필요에 넣었습니다"); onClose(); }} disabled={!pkg}>추가</button>
+          <button className="btn primary" onClick={add} disabled={!pkg}>추가</button>
         </>
       }
     >
       <p className="muted small" style={{ marginTop: 0 }}>PC에서 파싱 규칙을 확인하거나, 받은 알림 문구를 붙여넣어 기록할 때 씁니다.</p>
       <Field label="앱">
         <select value={pkg} onChange={(e) => setPkg(e.target.value)}>
-          {apps.map((a) => <option key={a.id} value={a.package}>{a.label || a.package}</option>)}
+          {choices.map(([p, label]) => <option key={p} value={p}>{label}</option>)}
         </select>
       </Field>
+      {samples.length > 0 && (
+        <div className="row" style={{ marginBottom: 10 }}>
+          <span className="faint small">예시 문구:</span>
+          {samples.map(([name, t, x]) => <button key={name} className="btn sm" onClick={() => { setTitle(t); setText(x); }}>{name}</button>)}
+        </div>
+      )}
       <Field label="알림 제목"><input value={title} onChange={(e) => setTitle(e.target.value)} /></Field>
       <Field label="알림 내용"><textarea rows={4} value={text} onChange={(e) => setText(e.target.value)} /></Field>
     </Modal>
@@ -67,7 +89,7 @@ export default function Inbox() {
   const o = useLedgerOptions();
   const apps = useRows("notif_apps", { order: [["label", "asc"]] });
   const { rows } = useRows("notif_inbox", { filters: [{ col: "status", op: "=", value: tab }], order: [["posted_at", "desc"]], limit: 300 });
-  const appLabel = (p: string) => apps.rows.find((a) => a.package === p)?.label || p;
+  const appLabel = (p: string) => apps.rows.find((a) => a.package === p)?.label || BANK_PRESETS[p]?.label || p;
   // What each waiting notification reads as, under its app's rule.
   const [guess, setGuess] = useState<Record<number, Parsed | null>>({});
   useEffect(() => {
@@ -133,7 +155,9 @@ export default function Inbox() {
         name: g?.name ?? n.title,
         amount: g?.amount ?? null,
         purchased_at: g?.purchased_at ?? day,
-        location_id: app?.location_id ?? null,
+        // A preset bank typed in without its app has no app row: use the
+        // 결제 위치 option named like the bank, if there is one.
+        location_id: app ? app.location_id ?? null : o.loc.find((l) => l.label === BANK_PRESETS[n.package]?.label)?.id ?? null,
         status_id: o.status[0]?.id ?? null,
         raw_text: `${n.title}\n${n.text}`,
         source: "notification",
@@ -163,7 +187,7 @@ export default function Inbox() {
         <span className="spacer" />
         {tab === "ignored" && rows.length > 0 && <button className="btn danger" onClick={clearIgnored}>전체 삭제</button>}
         {isAndroid && <button className="btn" onClick={() => run(async () => { const n = await api.notifSync(); return n; }, "알림을 가져왔습니다")}>지금 가져오기</button>}
-        {isAndroid && <button className="btn" onClick={() => setTest(true)} disabled={!apps.rows.length}>문구로 추가</button>}
+        {isAndroid && <button className="btn" onClick={() => setTest(true)}>문구로 추가</button>}
       </div>
       {rows.length === 0 ? (
         <Empty>{apps.rows.length ? "알림이 없습니다" : isAndroid ? "먼저 설정 › 알림 가계부에서 앱을 고르세요" : "휴대폰에서 알림을 읽을 앱을 고르면 여기에 보입니다"}</Empty>

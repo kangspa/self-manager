@@ -3,6 +3,7 @@ import { api, db, Parsed, Row } from "../../lib/api";
 import { useOptions, useRows } from "../../lib/hooks";
 import { won } from "../../lib/date";
 import { Empty, Field, Modal, OptionSelect, toast } from "../../components/ui";
+import { BANK_PRESETS } from "../ledger/bankPresets";
 
 // The 알림 가계부 (notification ledger) settings tab, Android only: pick which
 // phone apps (card, bank, payment) have their notifications read. Rust and
@@ -20,14 +21,7 @@ import { Empty, Field, Modal, OptionSelect, toast } from "../../components/ui";
  */
 type Rule = { include?: string; exclude?: string; amount_regex?: string; name_regex?: string; name_source?: string };
 
-/**
- * Bank apps with a built-in rule that reads only withdrawal ("출금") alerts
- * (deposits, ads and notices go to 무시함). Must match notif.rs `bank_preset`.
- */
-const BANK_PRESETS: Record<string, string> = {
-  "com.wooribank.smart.npib": "우리WON뱅킹: '[출금] 받는 곳 금액원 … 날짜' 알림만 읽습니다 (받는 곳 → 지출명).",
-  "com.kakaobank.channel": "카카오뱅크: 제목이 '출금 금액원'인 알림만 읽습니다 (받는 사람 → 지출명, 알림이 온 날).",
-};
+
 /** An app installed on the phone (from the Android plugin); `icon` is an image URL. */
 type App = { package: string; label: string; icon?: string };
 
@@ -49,7 +43,8 @@ function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
   const recent = useRows("notif_inbox", { filters: [{ col: "package", op: "=", value: app.package }], order: [["posted_at", "desc"]], limit: 5 });
   const set = (k: keyof Rule, v: string) => setRule((r) => ({ ...r, [k]: v }));
   const test = async () => setRes(await api.notifPreview(rule, title, text, app.package));
-  const preset = BANK_PRESETS[app.package];
+  const bank = BANK_PRESETS[app.package];
+  const preset = bank && `${bank.label}: ${bank.rule}`;
   const save = async () => {
     await db.upsert("notif_apps", { id: app.id, label, location_id: loc, rule_json: JSON.stringify(rule) });
     onClose();

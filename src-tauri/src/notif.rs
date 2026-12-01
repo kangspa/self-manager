@@ -317,7 +317,11 @@ fn rule_of(conn: &Connection, package: &str) -> Result<Option<(i64, Rule)>> {
 pub fn ingest(tx: &Connection, items: &[RawNotification]) -> Result<usize> {
     let mut waiting = 0;
     for n in items {
-        let Some((enabled, rule)) = rule_of(tx, &n.package)? else { continue };
+        // A bank with a built-in rule needs no notif_apps row: "문구로 추가" can
+        // record its text on a phone without that bank's app (the listener
+        // itself only forwards the apps being read).
+        let app = rule_of(tx, &n.package)?.or_else(|| bank_preset(&n.package).map(|_| (1, Rule::default())));
+        let Some((enabled, rule)) = app else { continue };
         if enabled == 0 {
             continue;
         }
@@ -376,7 +380,13 @@ pub fn register(tx: &Connection, inbox_id: i64, expense: &Map<String, Value>) ->
 
 /// What each notification reads as under its app's rule (None: no amount found).
 pub fn suggest(conn: &Connection, items: &[RawNotification]) -> Result<Vec<Option<Parsed>>> {
-    items.iter().map(|n| Ok(rule_of(conn, &n.package)?.and_then(|(_, rule)| read(&n.package, &rule, &n.title, &n.text, n.posted_at)))).collect()
+    items
+        .iter()
+        .map(|n| {
+            let rule = rule_of(conn, &n.package)?.map(|(_, r)| r).or_else(|| bank_preset(&n.package).map(|_| Rule::default()));
+            Ok(rule.and_then(|rule| read(&n.package, &rule, &n.title, &n.text, n.posted_at)))
+        })
+        .collect()
 }
 
 /// Once per database: moves the "확인 필요" notifications that do not read as
@@ -594,6 +604,23 @@ mod tests {
         assert_eq!(d.write(|tx| ingest(tx, &[ad, out])).unwrap(), 1);
         let ignored: i64 = d.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM notif_inbox WHERE status='ignored'", [], |r| r.get(0))?)).unwrap();
         assert_eq!(ignored, 1);
+    }
+
+    #[test]
+    fn a_bank_without_its_app_can_be_typed_in() {
+        // No notif_apps row (the bank's app is not on the phone): its built-in rule still reads it.
+        let dir = db::test_dir("notif", "typed");
+        let d = db::Db::open(dir.join("a.db")).unwrap();
+        let out = RawNotification { package: WOORI.into(), title: "우리WON뱅킹 입출금알림".into(), text: "[출금] 가나상회 15,000원 1002-000-000***계좌 잔액 100,000원 12/01 15:05:00".into(), posted_at: ts("2026-12-01 15:05") };
+        let dep = RawNotification { package: WOORI.into(), title: "우리WON뱅킹 입출금알림".into(), text: "[입금] 홍길동 10,000원 1002-000-000***계좌 12/01 15:06:00".into(), posted_at: ts("2026-12-01 15:06") };
+        assert_eq!(d.write(|tx| ingest(tx, &[out.clone(), dep])).unwrap(), 1);
+        let s = d.with(|c| suggest(c, &[out])).unwrap();
+        assert_eq!(s[0].as_ref().map(|p| (p.name.as_str(), p.amount)), Some(("가나상회", 15000)));
+        // An app that is neither registered nor a known bank is still dropped.
+        let other = RawNotification { package: "com.unknown".into(), title: "결제".into(), text: "9,900원".into(), posted_at: 0 };
+        assert_eq!(d.write(|tx| ingest(tx, &[other])).unwrap(), 0);
+        let n: i64 = d.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM notif_inbox", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(n, 2);
     }
 
     #[test]
