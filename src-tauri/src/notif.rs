@@ -178,12 +178,10 @@ fn clean_name(s: &str) -> String {
     s.trim().trim_matches(|c: char| c == '-' || c == '|' || c == ':' || c == ',').trim().chars().take(60).collect()
 }
 
-/// What a rule reads a notification as: the title as the first line, then
-/// the text. A line break inside the title becomes a space, so the first
-/// line is always the whole title and everything after it the text (the
-/// bank presets rely on that). Used by: `parse`.
+/// What a rule reads a notification as: title and text on two lines.
+/// Used by: `parse`.
 fn full_text(title: &str, text: &str) -> String {
-    format!("{}\n{text}", title.replace(['\r', '\n'], " "))
+    format!("{title}\n{text}")
 }
 
 /// A rule's own regex, as written (no flags added: see `Rule`). None when it
@@ -317,16 +315,16 @@ pub fn preset_rule(package: &str) -> Option<Rule> {
         // after the account.
         "com.wooribank.smart.npib" => {
             let shape = |payee: &str, amount: &str, md: &str| {
-                // `[^\S\n]` = a space that is not a line break: the alert is one line.
-                format!(r"\A[^\n]*\n\s*\[출금\][^\S\n]*{payee}[^\S\n]+{amount}원[^\S\n]+\S*계좌(?:[^\S\n]*\(?[^\S\n]*잔액[^\S\n]+[\d,]+원[^\S\n]*\)?)?[^\S\n]+{md}")
+                // `[^\S\r\n]` = a space that is not a line break (\r or \n): the alert is one line.
+                format!(r"\A[^\n]*\n\s*\[출금\][^\S\r\n]*{payee}[^\S\r\n]+{amount}원[^\S\r\n]+\S*계좌(?:[^\S\r\n]*\(?[^\S\r\n]*잔액[^\S\r\n]+[\d,]+원[^\S\r\n]*\)?)?[^\S\r\n]+{md}")
             };
             let (amt, md) = (r"(?:\d{1,3}(?:,\d{3})+|\d+)", r"\d{1,2}/\d{1,2}");
             Some(r(
-                &shape(".+?", amt, md),
-                &shape(".+?", r"(\d{1,3}(?:,\d{3})+|\d+)", md),
-                &shape("(.+?)", amt, md),
+                &shape(r"[^\r\n]+?", amt, md),
+                &shape(r"[^\r\n]+?", r"(\d{1,3}(?:,\d{3})+|\d+)", md),
+                &shape(r"([^\r\n]+?)", amt, md),
                 "auto",
-                &shape(".+?", amt, r"(\d{1,2})/(\d{1,2})"),
+                &shape(r"[^\r\n]+?", amt, r"(\d{1,2})/(\d{1,2})"),
             ))
         }
         // 카카오뱅크: title "출금 12,000원", text "입출금통장(1234) → 홍길동"
@@ -335,8 +333,8 @@ pub fn preset_rule(package: &str) -> Option<Rule> {
         // say 출금, and both sides of the text's arrow must be there. No date
         // in the alert: the day it arrived.
         "com.kakaobank.channel" => Some(r(
-            r"\A[^\S\n]*출금[^\S\n]*(?:\d{1,3}(?:,\d{3})+|\d+)원[^\n]*\n[^→]*\S[^→]*→\s*\S",
-            r"\A[^\S\n]*출금[^\S\n]*(\d{1,3}(?:,\d{3})+|\d+)원",
+            r"\A[^\S\r\n]*출금[^\S\r\n]*(?:\d{1,3}(?:,\d{3})+|\d+)원[^\n]*\n[^→]*\S[^→]*→\s*\S",
+            r"\A[^\S\r\n]*출금[^\S\r\n]*(\d{1,3}(?:,\d{3})+|\d+)원",
             r"\A[^\n]*\n[^→]*→\s*((?s:.+?))\s*\z",
             "posted",
             "",
@@ -348,10 +346,15 @@ pub fn preset_rule(package: &str) -> Option<Rule> {
 /// What a notification from `package` reads as (None: not a payment, so it
 /// belongs in 무시함). The app's own rule wins when the user wrote one; else
 /// a bank preset; else the general heuristics (`parse`).
+/// For a preset, a line break inside the title becomes a space: its regexes
+/// take the first line as the whole title and the rest as the text. (A
+/// user's rule gets the title as it came, as in earlier versions.)
 /// Used by: `ingest`, `suggest`, `resort`, `preview`.
 fn read(package: &str, rule: &Rule, title: &str, text: &str, posted_at_ms: i64) -> Option<Parsed> {
-    let preset = (!rule.is_custom()).then(|| preset_rule(package)).flatten();
-    parse(preset.as_ref().unwrap_or(rule), title, text, posted_at_ms)
+    match (!rule.is_custom()).then(|| preset_rule(package)).flatten() {
+        Some(preset) => parse(&preset, &title.replace(['\r', '\n'], " "), text, posted_at_ms),
+        None => parse(rule, title, text, posted_at_ms),
+    }
 }
 
 /// The app's (enabled flag, rule) from `notif_apps`; None if the app is not
@@ -680,6 +683,8 @@ mod tests {
         assert_eq!(p.purchased_at, "2026-12-01");
         // The date must be on the alert's own line.
         assert!(read(WOORI, &Rule::default(), t, "[출금] A 1,000원 1계좌\n12/01", 0).is_none());
+        assert!(read(WOORI, &Rule::default(), t, "[출금] A 1,000원 1계좌\r12/01", 0).is_none());
+        assert!(read(WOORI, &Rule::default(), t, "[출금] A\r1,000원 1계좌 12/01", 0).is_none());
     }
 
     #[test]
@@ -691,6 +696,9 @@ mod tests {
         assert_eq!(parse(&r, "출금 10,000원", "", 0).unwrap().amount, 10000);
         let m = Rule { amount_regex: r"(?m)^출금 ([\d,]+)원".into(), ..Default::default() };
         assert_eq!(parse(&m, "입금 알림", "출금 10,000원", 0).unwrap().amount, 10000);
+        // A title with a line break reaches a user's rule as it came.
+        let two = Rule { match_regex: r"\ACard\nAlert\n".into(), ..Default::default() };
+        assert_eq!(read(KAKAO, &two, "Card\nAlert", "승인 5,000원", 0).unwrap().amount, 5000);
     }
 
     #[test]
