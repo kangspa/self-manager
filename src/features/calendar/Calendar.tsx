@@ -7,7 +7,7 @@ import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/P
 import { scheduleReminder, cancelReminder } from "./reminders";
 import { confirmDialog, Empty, Field, Modal, PageHeader, run, toast } from "../../components/ui";
 import { RichText } from "../../components/RichText";
-import { COLORS } from "../../lib/colors";
+import { ColorField } from "../../components/ColorField";
 
 /**
  * 일정 page (route /calendar): events in a day, week or month view.
@@ -81,9 +81,11 @@ function EventEditor({ ev, onClose }: { ev: Partial<Row>; onClose: () => void })
         </Field>
         <Field label="장소"><input value={d.location ?? ""} onChange={(e) => set("location", e.target.value)} /></Field>
       </div>
-      <Field label="색">
-        <div className="colors">{COLORS.map((c) => <span key={c} className={`color-dot ${(d.color ?? "") === c ? "on" : ""}`} style={{ background: c || "var(--accent)" }} onClick={() => set("color", c || null)} />)}</div>
-      </Field>
+      {/* Not a <Field> (a <label>): a press on its caption would press the first colour. */}
+      <div className="field">
+        <span className="field-label">색</span>
+        <ColorField value={d.color} onChange={(c) => set("color", c)} none="var(--accent)" />
+      </div>
       <Field label="설명"><RichText value={d.description ?? ""} onChange={(v) => set("description", v)} owner={ev.id ? { table: "events", id: ev.id } : undefined} /></Field>
       {ev.gcal_id && <div className="faint small">구글 캘린더와 연결된 일정</div>}
     </Modal>

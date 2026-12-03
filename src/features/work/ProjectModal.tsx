@@ -2,7 +2,7 @@ import { useState } from "react";
 import { db, Row } from "../../lib/api";
 import { confirmDialog, Field, Modal } from "../../components/ui";
 import { RichText } from "../../components/RichText";
-import { COLORS } from "../../lib/colors";
+import { ColorField } from "../../components/ColorField";
 import { STATUSES } from "./WorkItem";
 
 // The dialog that creates or edits a project (name, overall dates, status,
@@ -38,7 +38,11 @@ export function ProjectModal({ p, onClose }: { p: Partial<Row>; onClose: () => v
         </select>
       </Field>
       <Field label="설명"><RichText value={d.description ?? ""} onChange={(v) => setD({ ...d, description: v })} owner={p.id ? { table: "projects", id: p.id } : undefined} /></Field>
-      <Field label="색"><div className="colors">{COLORS.map((c) => <span key={c} className={`color-dot ${(d.color ?? "") === c ? "on" : ""}`} style={{ background: c || "var(--bg-hover)" }} onClick={() => setD({ ...d, color: c || null })} />)}</div></Field>
+      {/* Not a <Field> (a <label>): a press on its caption would press the first colour. */}
+      <div className="field">
+        <span className="field-label">색</span>
+        <ColorField value={d.color} onChange={(c) => setD({ ...d, color: c })} none="var(--bg-hover)" />
+      </div>
       <label className="row"><input type="checkbox" checked={!!d.archived} onChange={(e) => setD({ ...d, archived: e.target.checked ? 1 : 0 })} /> 보관 (목록에서 숨김)</label>
     </Modal>
   );

@@ -8,16 +8,18 @@
 //! filtered out by the app's rule).
 //!
 //! How a notification is read (`read`): the app's own rule when the user
-//! wrote one; else, for a bank app with a known alert shape (`bank_preset`:
-//! 우리WON뱅킹, 카카오뱅크), only its withdrawal ("출금") alerts; else the
-//! general Korean heuristics of `parse` (card approvals, shopping orders). Nothing becomes an expense
-//! automatically: the UI asks `suggest` what a notification reads as, the
-//! user edits/confirms it, and `register` writes the expense and marks the
-//! inbox row "parsed". `preview` lets the rule editor test a rule on sample
-//! text.
+//! wrote one; else, for a bank app with a known alert shape (`preset_rule`:
+//! 우리WON뱅킹, 카카오뱅크), its built-in rule, which reads only withdrawal
+//! ("출금") alerts; else the general Korean heuristics of `parse` (card
+//! approvals, shopping orders). Built-in rules are ordinary `Rule`s, so the
+//! rule editor shows them and the user can copy and change one. Nothing
+//! becomes an expense automatically: the UI asks `suggest` what a
+//! notification reads as, the user edits/confirms it, and `register` writes
+//! the expense and marks the inbox row "parsed". `preview` lets the rule
+//! editor test a rule on sample text.
 //!
-//! Commands in lib.rs: `notif_preview`, `notif_add_typed`, `notif_suggest`,
-//! `notif_register`, `notif_sync`, `notif_resort`.
+//! Commands in lib.rs: `notif_preview`, `notif_preset`, `notif_add_typed`,
+//! `notif_suggest`, `notif_register`, `notif_sync`, `notif_resort`.
 
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use regex::Regex;
@@ -31,11 +33,16 @@ use crate::error::{Error, Result};
 
 /// Per-app parsing rule (stored as JSON in `notif_apps.rule_json`). All fields
 /// optional; empty fields fall back to the built-in Korean heuristics. The same
-/// JSON also holds the app's starting 항목 / 상태 (`item_id`, `status_id`, see
+/// JSON also holds the app's starting 품목 / 상태 (`item_id`, `status_id`, see
 /// src/features/ledger/notifRule.ts); they are not about reading, so not here.
-#[derive(Deserialize, Serialize, Default, Clone)]
+///
+/// Every regex runs on the title and the text as two lines ("title\ntext"), in
+/// multi-line mode: `^` and `$` are the start and end of a line.
+#[derive(Deserialize, Serialize, Default, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Rule {
+    /// Regex the notification must match, else it goes to 무시함.
+    pub match_regex: String,
     /// Comma-separated keywords; when set, a notification must contain one.
     pub include: String,
     /// Comma-separated keywords; a notification containing one is ignored.
@@ -46,14 +53,20 @@ pub struct Rule {
     pub name_regex: String,
     /// "auto" | "title" | "text" | "regex"
     pub name_source: String,
+    /// "auto" (a date in the text, else the day it arrived) | "posted" (the day it arrived).
+    pub date_source: String,
+    /// Regex whose capture groups 1 and 2 are the month and the day; empty =
+    /// find "11/28 13:20"-style dates automatically.
+    pub date_regex: String,
 }
 
 impl Rule {
-    /// The user filled in something (a keyword, a regex, a name source other
-    /// than automatic): then this rule is used instead of a bank preset.
+    /// The user filled in something (a condition, a regex, a source other than
+    /// automatic): then this rule is used instead of a bank preset.
     pub fn is_custom(&self) -> bool {
-        [&self.include, &self.exclude, &self.amount_regex, &self.name_regex].iter().any(|s| !s.trim().is_empty())
+        [&self.match_regex, &self.include, &self.exclude, &self.amount_regex, &self.name_regex, &self.date_regex].iter().any(|s| !s.trim().is_empty())
             || !matches!(self.name_source.trim(), "" | "auto")
+            || !matches!(self.date_source.trim(), "" | "auto")
     }
 }
 
@@ -142,7 +155,7 @@ fn find_datetime(text: &str, posted: chrono::DateTime<Local>) -> Option<(chrono:
 
 /// Month/day from a notification (no year) as a date near its posting day:
 /// a December purchase notified in January belongs to the previous year.
-/// Used by: `find_datetime`, `woori`.
+/// Used by: `find_datetime`, `parse` (a rule's `date_regex`).
 fn day_near(posted: chrono::DateTime<Local>, mo: u32, d: u32) -> Option<NaiveDate> {
     let mut year = posted.year();
     if mo > posted.month() + 1 {
@@ -169,18 +182,37 @@ fn full_text(title: &str, text: &str) -> String {
     format!("{title}\n{text}")
 }
 
+/// A rule's own regex, in multi-line mode (`^` / `$` per line). None when it
+/// does not compile. Used by: `user_capture`, `skipped`, `parse`, `rule_errors`.
+fn user_re(pattern: &str) -> Option<Regex> {
+    Regex::new(&format!("(?m){pattern}")).ok()
+}
+
 /// What a rule's own regex picks out of `hay`: its first capture group, else
 /// the whole match. A regex that fails to compile simply finds nothing.
 /// Used by: `parse` (`amount_regex`, `name_regex`).
 fn user_capture<'h>(pattern: &str, hay: &'h str) -> Option<&'h str> {
-    let c = Regex::new(pattern).ok()?.captures(hay)?;
+    let c = user_re(pattern)?.captures(hay)?;
     c.get(1).or(c.get(0)).map(|m| m.as_str())
 }
 
 /// The app's rule says this notification is not about a payment (an ad, a
-/// delivery update, ...): it goes straight to "무시함".
+/// delivery update, ...): it goes straight to "무시함". A required regex that
+/// does not compile lets nothing through (the rule editor reports it).
 fn skipped(rule: &Rule, full: &str) -> bool {
-    (!rule.include.trim().is_empty() && !split_keywords(&rule.include).any(|k| full.contains(k))) || split_keywords(&rule.exclude).any(|k| full.contains(k))
+    (!rule.match_regex.trim().is_empty() && !user_re(&rule.match_regex).is_some_and(|r| r.is_match(full)))
+        || (!rule.include.trim().is_empty() && !split_keywords(&rule.include).any(|k| full.contains(k)))
+        || split_keywords(&rule.exclude).any(|k| full.contains(k))
+}
+
+/// The rule's regex fields that do not compile, by field name, for the rule
+/// editor. Used by: `preview`.
+pub fn rule_errors(rule: &Rule) -> Vec<&'static str> {
+    [("match_regex", &rule.match_regex), ("amount_regex", &rule.amount_regex), ("name_regex", &rule.name_regex), ("date_regex", &rule.date_regex)]
+        .into_iter()
+        .filter(|(_, p)| !p.trim().is_empty() && user_re(p).is_none())
+        .map(|(k, _)| k)
+        .collect()
 }
 
 /// True for cancellation / refund wording ("승인취소", "취소 완료", "환불").
@@ -207,8 +239,21 @@ pub fn parse(rule: &Rule, title: &str, text: &str, posted_at_ms: i64) -> Option<
         user_capture(&rule.amount_regex, &full).and_then(to_amount)
     }?;
 
-    let dt = find_datetime(&full, posted);
-    let purchased_at = dt.map(|(d, _)| d.format("%Y-%m-%d").to_string()).unwrap_or_else(|| posted.format("%Y-%m-%d").to_string());
+    // The date: the rule's own month/day regex, else an "11/28 13:20"-style
+    // date in the text, else (or with date_source "posted") the day it arrived.
+    let by_posted = rule.date_source == "posted";
+    let dt = if by_posted || !rule.date_regex.trim().is_empty() { None } else { find_datetime(&full, posted) };
+    let day = if by_posted {
+        None
+    } else if rule.date_regex.trim().is_empty() {
+        dt.map(|(d, _)| d.date())
+    } else {
+        user_re(&rule.date_regex).and_then(|r| {
+            let c = r.captures(&full)?;
+            day_near(posted, c.get(1)?.as_str().parse().ok()?, c.get(2)?.as_str().parse().ok()?)
+        })
+    };
+    let purchased_at = day.unwrap_or_else(|| posted.date_naive()).format("%Y-%m-%d").to_string();
 
     let name = match rule.name_source.as_str() {
         "title" => clean_name(title),
@@ -223,68 +268,59 @@ pub fn parse(rule: &Rule, title: &str, text: &str, posted_at_ms: i64) -> Option<
             })
         }
     };
-    Some(Parsed { name: if name.is_empty() { "알림 결제".into() } else { name }, amount, purchased_at, cancel: is_cancel(&full), hint: None })
-}
-
-/// A bank app whose alerts have one fixed shape, by Android package: its
-/// reader returns a withdrawal, or None for anything else (a deposit, an ad,
-/// a notice), which then goes to 무시함.
-/// Used by: `read`. (The settings screen lists the same apps: NotifSection.tsx BANK_PRESETS.)
-type Reader = fn(&str, &str, chrono::DateTime<Local>) -> Option<Parsed>;
-fn bank_preset(package: &str) -> Option<Reader> {
-    match package {
-        "com.wooribank.smart.npib" => Some(woori),
-        "com.kakaobank.channel" => Some(kakaobank),
-        _ => None,
-    }
-}
-
-/// 우리WON뱅킹 "입출금알림", text:
-/// "[출금] ㈜가나상회 15,000원 1002-000-000***계좌 잔액 100,000원 12/01 15:05:00"
-/// (the balance part can be missing, or come in parentheses:
-/// "(잔액 28,431원)"). The payee is what comes between
-/// "[출금]" and the amount; the date is the MM/DD at the end.
-/// Deposits read "[입금] …" and give None.
-fn woori(_title: &str, text: &str, posted: chrono::DateTime<Local>) -> Option<Parsed> {
-    static W: OnceLock<Regex> = OnceLock::new();
-    let w = re(&W, r"^\s*\[출금\]\s*(.+?)\s+(\d{1,3}(?:,\d{3})+|\d+)원\s+\S*계좌(?:\s*\(?\s*잔액\s+[\d,]+원\s*\)?)?\s+(\d{1,2})/(\d{1,2})");
-    let c = w.captures(text.trim())?;
-    let date = day_near(posted, c[3].parse().ok()?, c[4].parse().ok()?)?;
-    Some(withdrawal(&c[1], to_amount(&c[2])?, date))
-}
-
-/// 카카오뱅크: title "출금 12,000원", text "입출금통장(1234) → 홍길동"
-/// (from → to). Both are needed: the title says it is a withdrawal, the text
-/// who received it (the part after "→", the expense name). The alert carries
-/// no date, so it is the posting day. Deposits ("입금 …"), ads ("(광고) …")
-/// and a withdrawal title without "from → to" give None.
-fn kakaobank(title: &str, text: &str, posted: chrono::DateTime<Local>) -> Option<Parsed> {
-    static K: OnceLock<Regex> = OnceLock::new();
-    let k = re(&K, r"^\s*출금\s*(\d{1,3}(?:,\d{3})+|\d+)원");
-    let c = k.captures(title)?;
-    let (from, to) = text.split_once('→')?;
-    let to = to.trim();
-    if from.trim().is_empty() || to.is_empty() {
-        return None;
-    }
-    Some(withdrawal(to, to_amount(&c[1])?, posted.date_naive()))
-}
-
-/// A bank withdrawal as an expense suggestion: the payee as the name (company
-/// markers like "㈜" / "주식회사" dropped, spaces collapsed, at most 60
-/// characters), with a hint when it is a card bill.
-/// Used by: `woori`, `kakaobank`.
-fn withdrawal(payee: &str, amount: i64, day: NaiveDate) -> Parsed {
+    // Company markers ("㈜", "주식회사") dropped and spaces collapsed.
     static CORP: OnceLock<Regex> = OnceLock::new();
-    let corp = re(&CORP, r"㈜|\(주\)|주식회사");
-    let name: String = corp.replace_all(payee, " ").split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+    let name: String = re(&CORP, r"㈜|\(주\)|주식회사").replace_all(&name, " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    // A card bill paid from the account may repeat card expenses already recorded.
     let card_bill = ["카드결제대금", "카드대금", "카드결제"].iter().any(|k| name.contains(k));
-    Parsed {
-        name: if name.is_empty() { "출금".into() } else { name },
+    Some(Parsed {
+        name: if name.is_empty() { "알림 결제".into() } else { name },
         amount,
-        purchased_at: day.format("%Y-%m-%d").to_string(),
-        cancel: false,
+        purchased_at,
+        cancel: is_cancel(&full),
         hint: card_bill.then(|| "카드 대금 출금이에요. 카드로 쓴 지출을 따로 기록한다면 겹칠 수 있어요".to_string()),
+    })
+}
+
+/// The built-in rule of a bank app whose alerts have one known shape, by
+/// Android package: only its withdrawals read as payments; a deposit, an ad
+/// or a notice goes to 무시함. These are ordinary rules, so the rule editor
+/// shows them and the user can copy one and change it (`notif_preset`).
+/// Only apps whose real alerts were checked are here; other apps use the
+/// general heuristics. (The app also lists them: src/features/ledger/bankPresets.ts.)
+/// Used by: `read`, `ingest`/`add_typed` (via `read`), the `notif_preset` command.
+pub fn preset_rule(package: &str) -> Option<Rule> {
+    let r = |match_regex: &str, amount_regex: &str, name_regex: &str, date_source: &str, date_regex: &str| Rule {
+        match_regex: match_regex.into(),
+        amount_regex: amount_regex.into(),
+        name_regex: name_regex.into(),
+        name_source: "regex".into(),
+        date_source: date_source.into(),
+        date_regex: date_regex.into(),
+        ..Default::default()
+    };
+    match package {
+        // 우리WON뱅킹 "입출금알림", text:
+        // "[출금] ㈜가나상회 15,000원 1002-000-000***계좌 잔액 100,000원 12/01 15:05:00"
+        // (the balance can be missing or in parentheses). Payee = between
+        // "[출금]" and the amount; date = the MM/DD after "계좌".
+        "com.wooribank.smart.npib" => Some(r(
+            r"^\s*\[출금\]\s*.+?\s+[\d,]+원\s+\S*계좌",
+            r"^\s*\[출금\]\s*.+?\s+([\d,]+)원",
+            r"^\s*\[출금\]\s*(.+?)\s+[\d,]+원",
+            "auto",
+            r"계좌.*?(\d{1,2})/(\d{1,2})",
+        )),
+        // 카카오뱅크: title "출금 12,000원", text "입출금통장(1234) → 홍길동"
+        // (from → to; the receiver is the name). No date in the alert: the day it arrived.
+        "com.kakaobank.channel" => Some(r(
+            r"^\s*출금\s*[\d,]+원[^\n]*\n[^\n]*\S\s*→\s*\S",
+            r"^\s*출금\s*([\d,]+)원",
+            r"→\s*(.+?)\s*$",
+            "posted",
+            "",
+        )),
+        _ => None,
     }
 }
 
@@ -293,13 +329,8 @@ fn withdrawal(payee: &str, amount: i64, day: NaiveDate) -> Parsed {
 /// a bank preset; else the general heuristics (`parse`).
 /// Used by: `ingest`, `suggest`, `resort`, `preview`.
 fn read(package: &str, rule: &Rule, title: &str, text: &str, posted_at_ms: i64) -> Option<Parsed> {
-    if !rule.is_custom() {
-        if let Some(reader) = bank_preset(package) {
-            let posted = Local.timestamp_millis_opt(posted_at_ms).single().unwrap_or_else(Local::now);
-            return reader(title, text, posted);
-        }
-    }
-    parse(rule, title, text, posted_at_ms)
+    let preset = (!rule.is_custom()).then(|| preset_rule(package)).flatten();
+    parse(preset.as_ref().unwrap_or(rule), title, text, posted_at_ms)
 }
 
 /// The app's (enabled flag, rule) from `notif_apps`; None if the app is not
@@ -374,7 +405,7 @@ pub fn ingest(tx: &Connection, items: &[RawNotification]) -> Result<usize> {
 /// reason) when nothing was stored. A bank with a built-in rule needs no
 /// notif_apps row here, so its text can be tried on a phone without the app.
 pub fn add_typed(tx: &Connection, n: &RawNotification) -> Result<bool> {
-    let app = rule_of(tx, &n.package)?.or_else(|| bank_preset(&n.package).map(|_| (1, Rule::default())));
+    let app = rule_of(tx, &n.package)?.or_else(|| preset_rule(&n.package).map(|_| (1, Rule::default())));
     match store(tx, n, app)? {
         Stored::Pending => Ok(true),
         Stored::Ignored => Ok(false),
@@ -413,7 +444,7 @@ pub fn suggest(conn: &Connection, items: &[RawNotification]) -> Result<Vec<Optio
     items
         .iter()
         .map(|n| {
-            let rule = rule_of(conn, &n.package)?.map(|(_, r)| r).or_else(|| bank_preset(&n.package).map(|_| Rule::default()));
+            let rule = rule_of(conn, &n.package)?.map(|(_, r)| r).or_else(|| preset_rule(&n.package).map(|_| Rule::default()));
             Ok(rule.and_then(|rule| read(&n.package, &rule, &n.title, &n.text, n.posted_at)))
         })
         .collect()
@@ -447,12 +478,20 @@ pub fn resort(tx: &Connection) -> Result<usize> {
     Ok(moved)
 }
 
+/// What the rule editor's test shows: the reading (None = goes to 무시함) and
+/// the regex fields that do not compile.
+#[derive(Serialize)]
+pub struct Preview {
+    pub parsed: Option<Parsed>,
+    pub errors: Vec<&'static str>,
+}
+
 /// For the rule editor (`notif_preview`): parses sample text with a rule
 /// that has not been saved yet. An invalid rule object counts as the default.
 /// With `package`, a bank preset applies as in `read` (when the rule is empty).
-pub fn preview(rule: &Value, title: &str, text: &str, package: Option<&str>) -> Option<Parsed> {
+pub fn preview(rule: &Value, title: &str, text: &str, package: Option<&str>) -> Preview {
     let rule: Rule = serde_json::from_value(rule.clone()).unwrap_or_default();
-    read(package.unwrap_or(""), &rule, title, text, Local::now().timestamp_millis())
+    Preview { errors: rule_errors(&rule), parsed: read(package.unwrap_or(""), &rule, title, text, Local::now().timestamp_millis()) }
 }
 
 #[cfg(test)]
@@ -658,6 +697,27 @@ mod tests {
         assert!(d.write(|tx| add_typed(tx, &later)).is_err());
         let n: i64 = d.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM notif_inbox", [], |r| r.get(0))?)).unwrap();
         assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn a_copied_preset_reads_the_same_and_can_be_changed() {
+        // The built-in rule copied as the user's own: same result.
+        let w = preset_rule(WOORI).unwrap();
+        assert!(w.is_custom());
+        let t = "우리WON뱅킹 입출금알림";
+        let out = "[출금] ㈜가나상회 15,000원 1002-000-000***계좌 잔액 100,000원 12/01 15:05:00";
+        assert_eq!(read("com.other", &w, t, out, ts("2026-12-01 15:05")), read(WOORI, &Rule::default(), t, out, ts("2026-12-01 15:05")));
+        // Changed: deposits too (the date regex still finds the day).
+        let both = Rule { match_regex: r"^\s*\[(출금|입금)\]".into(), amount_regex: r"\]\s*.+?\s+([\d,]+)원".into(), name_regex: r"\]\s*(.+?)\s+[\d,]+원".into(), ..w };
+        let p = read(WOORI, &both, t, "[입금] 홍길동 10,000원 1002-000-000***계좌 11/30 09:00:00", ts("2026-12-01 10:00")).unwrap();
+        assert_eq!((p.name.as_str(), p.amount, p.purchased_at.as_str()), ("홍길동", 10000, "2026-11-30"));
+        // "The day it arrived" ignores a date in the text.
+        let posted = Rule { date_source: "posted".into(), ..Default::default() };
+        assert_eq!(parse(&posted, "카드", "승인 9,900원 11/28 10:00 편의점", ts("2026-12-01 09:00")).unwrap().purchased_at, "2026-12-01");
+        // A broken regex is reported, and lets nothing through.
+        let bad = Rule { match_regex: "(".into(), ..Default::default() };
+        assert_eq!(rule_errors(&bad), vec!["match_regex"]);
+        assert!(parse(&bad, "카드", "승인 9,900원", 0).is_none());
     }
 
     #[test]

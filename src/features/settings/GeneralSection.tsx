@@ -1,12 +1,15 @@
+import { useState } from "react";
 import { getWeekStart, WeekStart } from "../../lib/date";
 import { useWeekStartSetting } from "../../lib/weekStart";
 import { orderNav, useHiddenNav, useNavOrder } from "../../app/navPrefs";
 import { NAV } from "../../app/nav";
 import { setTheme, Theme, useThemeSetting } from "../../lib/theme";
 import { swapped } from "./listEdit";
+import { ColorDialog } from "../../components/ColorField";
+import { DEFAULT_PALETTE, PALETTE_MAX, usePalette } from "../../lib/colors";
 
-// The 일반 (general) settings tab: theme, first day of the week, and the
-// sidebar menu (hide items, change their order). Each setting is a synced
+// The 일반 (general) settings tab: theme, first day of the week, the colour
+// palette, and the sidebar menu (hide items, change their order). Each setting is a synced
 // preference handled by its lib/app module; this file only draws the controls.
 // Shown by: Settings.
 
@@ -53,6 +56,7 @@ export default function GeneralSection() {
         ))}
       </div>
     </div>
+    <PaletteCard />
     <div className="card section">
       <div className="section-title">사이드바 메뉴</div>
       <div className="faint small" style={{ marginTop: -6, marginBottom: 10 }}>쓰지 않는 메뉴는 끄면 사이드바에서 숨겨집니다. 기록은 그대로 남고, 다시 켜면 보입니다. ▲▼로 순서를 바꿉니다.</div>
@@ -73,6 +77,42 @@ export default function GeneralSection() {
         )}
       </div>
     </div>
+    </div>
+  );
+}
+
+/**
+ * The colour palette (lib/colors): the fixed colours offered wherever a colour
+ * is picked. A press on a colour changes or deletes it; "+" adds one. Colours
+ * already given to items stay as they are.
+ */
+function PaletteCard() {
+  const [palette, save] = usePalette();
+  // The colour being edited: its index, or "new".
+  const [edit, setEdit] = useState<number | "new" | null>(null);
+  const same = palette.length === DEFAULT_PALETTE.length && palette.every((c, i) => c === DEFAULT_PALETTE[i]);
+  const apply = (hex: string) => {
+    if (edit === "new") save(palette.includes(hex) ? palette : [...palette, hex]);
+    else if (edit !== null) save(palette.map((c, i) => (i === edit ? hex : c)).filter((c, i, a) => a.indexOf(c) === i));
+  };
+  return (
+    <div className="card section">
+      <div className="section-title">색 팔레트</div>
+      <div className="faint small" style={{ marginTop: -6, marginBottom: 10 }}>색을 고르는 곳마다 먼저 보이는 색입니다. 눌러서 바꾸거나 지웁니다. 팔레트를 바꿔도 이미 색을 정한 항목은 그대로입니다.</div>
+      <div className="colors wrap">
+        {palette.map((c, i) => <span key={c} role="button" tabIndex={0} className="color-dot" title={c} aria-label={`${c} 바꾸기`} style={{ background: c }} onClick={() => setEdit(i)} onKeyDown={(e) => e.key === "Enter" && setEdit(i)} />)}
+        {palette.length < PALETTE_MAX && <button className="color-more" onClick={() => setEdit("new")}><span className="color-more-dot" />색 추가</button>}
+      </div>
+      {!same && <button className="btn sm ghost" style={{ marginTop: 8 }} onClick={() => save(DEFAULT_PALETTE)}>기본 팔레트로</button>}
+      {edit !== null && (
+        <ColorDialog
+          title={edit === "new" ? "팔레트에 색 추가" : "팔레트 색 바꾸기"}
+          value={edit === "new" ? null : palette[edit]}
+          onApply={apply}
+          onClose={() => setEdit(null)}
+          extra={edit !== "new" && palette.length > 1 && <button className="btn danger" onClick={() => { save(palette.filter((_, i) => i !== edit)); setEdit(null); }}>팔레트에서 빼기</button>}
+        />
+      )}
     </div>
   );
 }

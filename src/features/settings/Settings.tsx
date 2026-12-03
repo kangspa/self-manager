@@ -1,4 +1,3 @@
-import { isAndroid } from "../../lib/platform";
 import { useEffect } from "react";
 import { useChoice } from "../../lib/uiPrefs";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -18,10 +17,9 @@ import AiSection from "./AiSection";
 
 /** Tab ids; each is also the hash that opens it. */
 type T = "general" | "sync" | "options" | "notif" | "diary" | "daily" | "ai";
-// Payment notifications can only be read on the phone: the PC has no such
-// setting, and its ledger shows what the phone recorded (synced).
-const ANDROID = isAndroid;
-const TABS: [T, string][] = ([["general", "일반"], ["sync", "백업·동기화"], ["options", "선택값 관리"], ["notif", "알림 가계부"], ["diary", "일기 템플릿"], ["daily", "일일 관리 항목"], ["ai", "AI 모델"]] as [T, string][]).filter(([k]) => ANDROID || k !== "notif");
+// 알림 가계부 is on the PC too: notifications are read on the phone, but the
+// 규칙 연결 of each app (synced) can be checked and changed anywhere.
+const TABS: [T, string][] = [["general", "일반"], ["sync", "백업·동기화"], ["options", "선택값 관리"], ["notif", "알림 가계부"], ["diary", "일기 템플릿"], ["daily", "일일 관리 항목"], ["ai", "AI 모델"]];
 
 /** The settings page: header, tabs, and the selected section (only that one is mounted). */
 export default function Settings() {

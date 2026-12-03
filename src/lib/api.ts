@@ -203,6 +203,16 @@ export type Attachment = Row & {
 /** What a notification reads as (notif.rs Parsed). `hint`: something to check before adding it. */
 export type Parsed = { name: string; amount: number; purchased_at: string; cancel: boolean; hint?: string };
 export type RawNotif = { package: string; title: string; text: string; posted_at: number };
+/**
+ * How one app's notifications are read (notif.rs `Rule`; every field may be
+ * missing = empty). Regexes: `match_regex` must match or the notification is
+ * ignored; the first capture group of `amount_regex` / `name_regex` is the
+ * amount / name; `date_regex` groups 1 and 2 are the month and day.
+ * `name_source` "auto" | "title" | "text" | "regex"; `date_source` "auto" | "posted".
+ */
+export type ParseRule = { match_regex?: string; include?: string; exclude?: string; amount_regex?: string; name_regex?: string; name_source?: string; date_source?: string; date_regex?: string };
+/** The rule editor's test: the reading (null = goes to 무시함) and the regex fields that do not compile. */
+export type NotifPreview = { parsed: Parsed | null; errors: string[] };
 
 export type ChatSession = { id: number; title: string; created_at: number; updated_at: number };
 export type ChatTool = { name: string; label: string; note: string; links?: { title: string; url: string }[] };
@@ -225,7 +235,9 @@ export const api = {
   subscriptionSchedule: (from: string, to: string) => invoke<any[]>("subscription_schedule", { from, to }),
   dailyView: (from: string, to: string) => invoke<Record<string, { planned: number[]; logs: Row[] }>>("daily_view", { from, to }),
   /** `pkg`: the app, so a bank app's built-in rule applies when `rule` is empty. */
-  notifPreview: (rule: unknown, title: string, text: string, pkg?: string) => invoke<Parsed | null>("notif_preview", { rule, title, text, package: pkg ?? null }),
+  notifPreview: (rule: unknown, title: string, text: string, pkg?: string) => invoke<NotifPreview>("notif_preview", { rule, title, text, package: pkg ?? null }),
+  /** The built-in rule of a bank app, or null (the app has none). */
+  notifPreset: (pkg: string) => invoke<ParseRule | null>("notif_preset", { package: pkg }),
   /** Once per database: moves stored non-payments (ads, deposits, notices) to 무시함; returns how many. */
   notifResort: async () => {
     const n = await invoke<number>("notif_resort");

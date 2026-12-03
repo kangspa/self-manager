@@ -2,6 +2,8 @@ import { useState } from "react";
 import { db } from "../../lib/api";
 import { OptionItem, useOptions } from "../../lib/hooks";
 import { confirmDialog, Fold, Modal, onEnter } from "../../components/ui";
+import { ColorField } from "../../components/ColorField";
+import { nthColor, usePalette } from "../../lib/colors";
 import { HideButton, moveRow, saveLabel } from "./listEdit";
 
 // User-editable choice lists ("option sets") such as the ledger's payment
@@ -20,8 +22,6 @@ export const OPTION_SETS: [string, string, string][] = [
   ["goal.status", "목표 · 상태", ""],
   ["goal.category", "목표 · 카테고리", ""],
 ];
-/** Colors a value can take; new values cycle through them. */
-const PALETTE = ["#9b9b9b", "#f56c6c", "#f5a623", "#f2d024", "#3bb273", "#2bb3c0", "#4b8bf5", "#b06cf5", "#e86fb0"];
 
 /**
  * One value: color, label (saved when the box loses focus), move up/down,
@@ -33,10 +33,8 @@ function OptionRow({ o, list, i }: { o: OptionItem; list: OptionItem[]; i: numbe
   const move = (dir: -1 | 1) => moveRow("option_items", list, i, dir);
   return (
     <div className="list-row" style={{ opacity: o.archived ? 0.5 : 1 }}>
-      {/* A color select: the box is painted with the chosen color and its text hidden. */}
-      <select value={o.color ?? "#9b9b9b"} onChange={(e) => db.upsert("option_items", { id: o.id, color: e.target.value })} style={{ width: 44, padding: 2, background: o.color ?? "#9b9b9b", color: "transparent" }} aria-label="색">
-        {PALETTE.map((c) => <option key={c} value={c} style={{ background: c }}>{c}</option>)}
-      </select>
+      {/* One dot per row; a press opens the palette and the full picker. */}
+      <ColorField compact value={o.color ?? "#9b9b9b"} onChange={(c) => c && db.upsert("option_items", { id: o.id, color: c })} />
       <input className="grow" value={label} onChange={(e) => setLabel(e.target.value)} onBlur={() => saveLabel("option_items", o, label)} />
       <button className="icon-btn" onClick={() => move(-1)} aria-label="위로">↑</button>
       <button className="icon-btn" onClick={() => move(1)} aria-label="아래로">↓</button>
@@ -49,10 +47,11 @@ function OptionRow({ o, list, i }: { o: OptionItem; list: OptionItem[]; i: numbe
 /** The editor of one set: its values (OptionRow each) and a "new value" box (Enter adds, except mid-IME). */
 function OptionSetBody({ setKey, hint, autoFocus }: { setKey: string; hint: string; autoFocus?: boolean }) {
   const list = useOptions(setKey);
+  const [palette] = usePalette();
   const [label, setLabel] = useState("");
   const add = async () => {
     if (!label.trim()) return;
-    await db.upsert("option_items", { set_key: setKey, label: label.trim(), color: PALETTE[(list.length + 1) % PALETTE.length], sort: list.length });
+    await db.upsert("option_items", { set_key: setKey, label: label.trim(), color: nthColor(palette, list.length), sort: list.length });
     setLabel("");
   };
   return (

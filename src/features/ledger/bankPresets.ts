@@ -1,10 +1,10 @@
 import { ymd } from "../../lib/date";
 
 /*
- * Bank apps with a built-in rule in Rust (src-tauri/src/notif.rs `bank_preset`):
+ * Bank apps with a built-in rule in Rust (src-tauri/src/notif.rs `preset_rule`):
  * only their withdrawal ("출금") alerts are read; deposits, ads and notices go
- * to 무시함. Keep this list in step with `bank_preset`.
- * Used by: features/settings/NotifSection (rule dialog note),
+ * to 무시함. Keep this list in step with `preset_rule`.
+ * Used by: features/ledger/RuleLinks (which apps have a 기본 규칙, its note),
  * features/ledger/Inbox ("문구로 추가": these banks can be picked even when the
  * app is not on the phone, with example texts in their exact format).
  */

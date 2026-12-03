@@ -281,17 +281,19 @@ CREATE INDEX idx_bookings_date ON bookings(date, start_time);
 
 /// Default selectable values and templates inserted into a brand-new database
 /// (only when `user_version` was 0, see `db::migrate`). These rows get plain
-/// small ids, not `db::new_id` ones.
+/// small ids, not `db::new_id` ones. The ids are written out because every
+/// device seeds its own copy and sync matches rows by id: they must stay the
+/// same as in older versions. Ids 5-9 were the example 품목 식비·생활·쇼핑·교통·구독
+/// (no longer seeded); do not reuse them.
 pub const SEED: &str = r#"
-INSERT INTO option_items(set_key,label,color,sort) VALUES
- ('expense.status','결제완료','#4b8bf5',0),('expense.status','배송중','#f5a623',1),
- ('expense.status','배송완료','#3bb273',2),('expense.status','취소/환불','#9b9b9b',3),
- ('expense.item','식비','#f56c6c',0),('expense.item','생활','#4b8bf5',1),('expense.item','쇼핑','#b06cf5',2),
- ('expense.item','교통','#3bb273',3),('expense.item','구독','#f5a623',4),('expense.item','기타','#9b9b9b',5),
- ('expense.location','직접 입력','#9b9b9b',0),
- ('goal.status','예정','#9b9b9b',0),('goal.status','진행','#4b8bf5',1),('goal.status','완료','#3bb273',2),('goal.status','폐기','#f56c6c',3),
- ('goal.category','커리어','#4b8bf5',0),('goal.category','건강','#3bb273',1),('goal.category','학습','#b06cf5',2),
- ('goal.category','재정','#f5a623',3),('goal.category','취미','#f56c6c',4);
+INSERT INTO option_items(id,set_key,label,color,sort) VALUES
+ (1,'expense.status','결제완료','#4b8bf5',0),(2,'expense.status','배송중','#f5a623',1),
+ (3,'expense.status','배송완료','#3bb273',2),(4,'expense.status','취소/환불','#9b9b9b',3),
+ (10,'expense.item','기타','#9b9b9b',0),
+ (11,'expense.location','직접 입력','#9b9b9b',0),
+ (12,'goal.status','예정','#9b9b9b',0),(13,'goal.status','진행','#4b8bf5',1),(14,'goal.status','완료','#3bb273',2),(15,'goal.status','폐기','#f56c6c',3),
+ (16,'goal.category','커리어','#4b8bf5',0),(17,'goal.category','건강','#3bb273',1),(18,'goal.category','학습','#b06cf5',2),
+ (19,'goal.category','재정','#f5a623',3),(20,'goal.category','취미','#f56c6c',4);
 
 INSERT INTO diary_templates(name,fields_json,is_default,sort) VALUES
  ('기본 일기','[{"key":"mood","label":"오늘의 기분","type":"rating"},{"key":"done","label":"오늘 있었던 일","type":"longtext"},{"key":"thanks","label":"감사한 일","type":"text"},{"key":"tomorrow","label":"내일 할 일","type":"text"}]',1,0);

@@ -3,6 +3,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { useChoice } from "../../lib/uiPrefs";
 import { PageHeader, Tabs } from "../../components/ui";
 import { OptionSetsButton } from "../settings/OptionsSection";
+import { RuleLinksButton } from "./RuleLinks";
 import Expenses from "./Expenses";
 import Dashboard from "./Dashboard";
 import Subscriptions from "./Subscriptions";
@@ -42,7 +43,7 @@ export default function Ledger() {
   }, [tab]);
   return (
     <div>
-      <PageHeader title="가계부" icon="💳" actions={<OptionSetsButton prefix="expense." />} />
+      <PageHeader title="가계부" icon="💳" actions={<><OptionSetsButton prefix="expense." /><RuleLinksButton /></>} />
       <Tabs<T> value={tab} onChange={(t) => nav(t === "list" ? "/ledger" : `/ledger/${t}`)} items={[["list", "지출 내역"], ["dashboard", "대시보드"], ["subs", "정기 결제"], ["inbox", "알림함"]]} />
       {tab === "list" && <Expenses />}
       {tab === "dashboard" && <Dashboard />}

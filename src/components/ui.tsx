@@ -64,10 +64,36 @@ export async function run<T>(fn: () => Promise<T>, ok?: string): Promise<T | und
 }
 
 // ---------------- Modal / confirm ----------------
-// The open dialogs, oldest first. Esc closes only the last one: a dialog
-// opened from another (e.g. "값 추가·수정…" over the expense editor) must not
-// take the one below, with its unsaved edits, down with it.
-const openModals: object[] = [];
+// The open layers (dialogs, drop-down lists), oldest first. Esc closes only
+// the last one: a dialog opened from another (e.g. "값 추가·수정…" over the
+// expense editor) must not take the one below, with its unsaved edits, down with it.
+const openLayers: object[] = [];
+
+/**
+ * Esc for a layer over the page while `active`: calls `onEsc` when this layer
+ * is the topmost one. A held key repeats: only a fresh press counts, or one
+ * long press would close the layer below as soon as the top one is gone.
+ */
+function useEscLayer(active: boolean, onEsc: () => void) {
+  // Latest onEsc without re-registering (callers pass a new arrow each render,
+  // and re-registering would move this layer to the top of the stack).
+  const cb = useRef(onEsc);
+  cb.current = onEsc;
+  useEffect(() => {
+    if (!active) return;
+    const me = {};
+    openLayers.push(me);
+    const h = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.repeat || openLayers[openLayers.length - 1] !== me) return;
+      cb.current();
+    };
+    window.addEventListener("keydown", h);
+    return () => {
+      window.removeEventListener("keydown", h);
+      openLayers.splice(openLayers.indexOf(me), 1);
+    };
+  }, [active]);
+}
 
 /**
  * A dialog over the page. Closes (calls `onClose`) on Esc (the topmost dialog
@@ -76,26 +102,7 @@ const openModals: object[] = [];
  * under <body>, so no parent's layout or overflow can clip it. Used by: most pages.
  */
 export function Modal({ open, onClose, title, children, wide, footer }: { open: boolean; onClose: () => void; title?: ReactNode; children: ReactNode; wide?: boolean; footer?: ReactNode }) {
-  // Latest onClose without re-registering (callers pass a new arrow each render,
-  // and re-registering would move this dialog to the top of the stack).
-  const close = useRef(onClose);
-  close.current = onClose;
-  useEffect(() => {
-    if (!open) return;
-    const me = {};
-    openModals.push(me);
-    const h = (e: KeyboardEvent) => {
-      // A held key repeats: only a fresh press closes, or one long press would
-      // close the dialog below as soon as the top one is gone.
-      if (e.key !== "Escape" || e.repeat || openModals[openModals.length - 1] !== me) return;
-      close.current();
-    };
-    window.addEventListener("keydown", h);
-    return () => {
-      window.removeEventListener("keydown", h);
-      openModals.splice(openModals.indexOf(me), 1);
-    };
-  }, [open]);
+  useEscLayer(open, onClose);
   if (!open) return null;
   return createPortal(
     <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
@@ -245,41 +252,133 @@ const OptionManager = lazy(() => import("../features/settings/OptionsSection").t
 const MANAGE = "__manage";
 
 /**
- * Select bound to a user-configurable option set (see Settings > 선택값). Its
- * last entry edits the set right here.
+ * Select bound to a user-configurable option set (see Settings > 선택값): a
+ * button showing the chosen value with its colour dot, and a drop-down list
+ * where every value has its dot too (a native <select> cannot show colours).
+ * Its last entry edits the set right here.
  * `value` / `onChange` use the option id (null = none). Archived options are
  * hidden unless currently chosen. `setKey` is needed only when `options` may
  * be empty (otherwise it is read from the first option).
- * Used by: features (goals/GoalDetail, ledger ExpenseEditor/Subscriptions, settings/NotifSection).
+ * Keys: ↓/↑/Enter/Space open it; ↓/↑/Home/End move; Enter/Space choose;
+ * Esc closes only the list (not the dialog it is in); Tab leaves.
+ * Used by: features (goals/GoalDetail, ledger ExpenseEditor/Subscriptions/RuleLinks).
  */
 export function OptionSelect({ options, value, onChange, placeholder = "선택 안 함", setKey }: { options: OptionItem[]; value: number | null | undefined; onChange: (v: number | null) => void; placeholder?: string; setKey?: string }) {
   const [manage, setManage] = useState(false);
+  const [open, setOpen] = useState(false);
+  // The highlighted entry (index into `entries`).
+  const [active, setActive] = useState(0);
+  const [pos, setPos] = useState<CSSProperties>({});
+  const btn = useRef<HTMLButtonElement>(null);
+  const list = useRef<HTMLDivElement>(null);
   const key = setKey ?? options[0]?.set_key;
   const visible = options.filter((o) => !o.archived || o.id === value);
   const cur = options.find((o) => o.id === value);
+  // "선택 안 함", the values, then "manage".
+  const entries: { v: number | null | typeof MANAGE; label: string; color?: string | null }[] = [
+    { v: null, label: placeholder },
+    ...visible.map((o) => ({ v: o.id, label: o.label, color: o.color || "#9b9b9b" })),
+    ...(key ? [{ v: MANAGE as typeof MANAGE, label: "⚙ 값 추가·수정…" }] : []),
+  ];
+  const chosen = Math.max(0, entries.findIndex((e) => e.v === (value ?? null)));
+
+  // Place the list under the button, or above it when there is more room there.
+  const place = () => {
+    const r = btn.current?.getBoundingClientRect();
+    if (!r) return;
+    const below = window.innerHeight - r.bottom - 8, above = r.top - 8;
+    const width = Math.max(r.width, 180);
+    const left = Math.min(Math.max(8, r.left), window.innerWidth - width - 8);
+    const down = below >= Math.min(260, entries.length * 34 + 10) || below >= above;
+    setPos(down ? { left, width, top: r.bottom + 4, maxHeight: Math.min(320, below) } : { left, width, bottom: window.innerHeight - r.top + 4, maxHeight: Math.min(320, above) });
+  };
+  const show = () => {
+    place();
+    setActive(chosen);
+    setOpen(true);
+  };
+  const choose = (i: number) => {
+    const e = entries[i];
+    setOpen(false);
+    if (!e) return;
+    if (e.v === MANAGE) setManage(true);
+    else if (e.v !== (value ?? null)) onChange(e.v);
+  };
+  useEscLayer(open, () => setOpen(false));
+  useEffect(() => {
+    if (!open) return;
+    // A press anywhere else closes the list; scrolling the page moves it along.
+    const down = (e: PointerEvent) => {
+      const t = e.target as Node;
+      if (!btn.current?.contains(t) && !list.current?.contains(t)) setOpen(false);
+    };
+    const move = (e: Event) => !list.current?.contains(e.target as Node) && place();
+    document.addEventListener("pointerdown", down, true);
+    window.addEventListener("scroll", move, true);
+    window.addEventListener("resize", move);
+    return () => {
+      document.removeEventListener("pointerdown", down, true);
+      window.removeEventListener("scroll", move, true);
+      window.removeEventListener("resize", move);
+    };
+  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (open) list.current?.children[active]?.scrollIntoView({ block: "nearest" });
+  }, [open, active]);
+
+  const onKey = (e: RKeyboardEvent) => {
+    if (e.nativeEvent.isComposing) return;
+    if (!open) {
+      if (["ArrowDown", "ArrowUp", "Enter", " "].includes(e.key)) {
+        e.preventDefault();
+        show();
+      }
+      return;
+    }
+    const last = entries.length - 1;
+    const to = { ArrowDown: Math.min(last, active + 1), ArrowUp: Math.max(0, active - 1), Home: 0, End: last }[e.key];
+    if (to !== undefined) {
+      e.preventDefault();
+      setActive(to);
+    } else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      choose(active);
+    } else if (e.key === "Tab") setOpen(false);
+  };
   return (
-    <div className="opt-select" style={{ ["--c" as any]: cur?.color || "transparent" }}>
-      <select
-        value={value ?? ""}
-        onChange={(e) => {
-          if (e.target.value === MANAGE) return setManage(true);
-          onChange(e.target.value ? Number(e.target.value) : null);
-        }}
-      >
-        <option value="">{placeholder}</option>
-        {visible.map((o) => (
-          <option key={o.id} value={o.id}>
-            {o.label}
-          </option>
-        ))}
-        {key && <option value={MANAGE}>⚙ 값 추가·수정…</option>}
-      </select>
+    <>
+      <button ref={btn} type="button" className="opt-select" aria-haspopup="listbox" aria-expanded={open} onClick={() => (open ? setOpen(false) : show())} onKeyDown={onKey}>
+        {cur ? <span className="opt-dot" style={{ background: cur.color || "#9b9b9b" }} /> : <span className="opt-dot none" />}
+        <span className={`opt-label ${cur ? "" : "faint"}`}>{cur ? cur.label : placeholder}</span>
+        <span className="opt-caret" aria-hidden>▾</span>
+      </button>
+      {open &&
+        createPortal(
+          // mousedown is kept from the button, so focus (and the keys) stay there.
+          <div ref={list} className="opt-pop" role="listbox" style={pos} onMouseDown={(e) => e.preventDefault()}>
+            {entries.map((e, i) => (
+              <div
+                key={String(e.v)}
+                role="option"
+                aria-selected={i === chosen}
+                className={`opt-item ${i === active ? "active" : ""} ${i === chosen ? "on" : ""} ${e.v === MANAGE ? "manage" : ""}`}
+                onMouseEnter={() => setActive(i)}
+                onClick={() => choose(i)}
+              >
+                {e.v === MANAGE ? null : e.v === null ? <span className="opt-dot none" /> : <span className="opt-dot" style={{ background: e.color! }} />}
+                <span className={`opt-label ${e.v === null ? "faint" : ""}`}>{e.label}</span>
+                {i === chosen && <span className="opt-check" aria-hidden>✓</span>}
+              </div>
+            ))}
+          </div>,
+          document.body,
+        )}
       {manage && key && (
         <Suspense fallback={null}>
           <OptionManager setKey={key} onClose={() => setManage(false)} />
         </Suspense>
       )}
-    </div>
+    </>
   );
 }
 

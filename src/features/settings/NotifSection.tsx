@@ -1,116 +1,49 @@
 import { useEffect, useState } from "react";
-import { api, db, Parsed, Row } from "../../lib/api";
+import { api, db } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
-import { won } from "../../lib/date";
-import { Empty, Field, Modal, OptionSelect, toast } from "../../components/ui";
-import { BANK_PRESETS } from "../ledger/bankPresets";
+import { isAndroid } from "../../lib/platform";
+import { Empty, toast } from "../../components/ui";
 import { useLedgerOptions } from "../ledger/ledgerShared";
-import { NotifRule, ruleOf, startValues } from "../ledger/notifRule";
+import { AppIcon, RuleLinks } from "../ledger/RuleLinks";
 
-// The 알림 가계부 (notification ledger) settings tab, Android only: pick which
-// phone apps (card, bank, payment) have their notifications read. Rust and
-// the Android side parse each notification into a ledger inbox entry
-// (`notif_inbox`); the user confirms it in the ledger's 알림함 (inbox).
-// Per app (`notif_apps` row): display name, the 결제 위치 / 항목 / 상태 an
-// expense from it starts with, and an optional parsing rule (keywords,
-// regexes), testable in RuleEditor.
+// The 알림 가계부 (notification ledger) settings tab. On the phone: pick which
+// apps (card, bank, payment) have their notifications read; Rust and the
+// Android side parse each notification into a ledger inbox entry
+// (`notif_inbox`), confirmed in the ledger's 알림함 (inbox). Everywhere (the
+// PC too): the 규칙 연결 of each app read (ledger/RuleLinks: its parsing rule
+// and the 결제 위치 / 품목 / 상태 an expense from it starts with).
 // `api.native(...)` calls the Android plugin (app list, notification access).
-// Shown by: Settings (its tab is hidden on PC).
+// Shown by: Settings.
 
 /** An app installed on the phone (from the Android plugin); `icon` is an image URL. */
 type App = { package: string; label: string; icon?: string };
 
-/**
- * The rule dialog of one watched app (`app` = its notif_apps row). Edits are
- * local until 저장 (save). The test box runs the unsaved rule in Rust
- * (api.notifPreview) on a typed or recent notification and shows what would be
- * recorded: `res` undefined = not tested yet, null = ignored.
- */
-function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
-  const o = useLedgerOptions();
-  const [rule, setRule] = useState<NotifRule>(() => ruleOf(app));
-  const [label, setLabel] = useState(app.label ?? "");
-  const [loc, setLoc] = useState<number | null>(app.location_id);
-  const [title, setTitle] = useState("");
-  const [text, setText] = useState("");
-  const [res, setRes] = useState<Parsed | null | undefined>(undefined);
-  // The app's last 5 notifications, offered as one-click test input.
-  const recent = useRows("notif_inbox", { filters: [{ col: "package", op: "=", value: app.package }], order: [["posted_at", "desc"]], limit: 5 });
-  const set = <K extends keyof NotifRule>(k: K, v: NotifRule[K]) => setRule((r) => ({ ...r, [k]: v }));
-  const test = async () => setRes(await api.notifPreview(rule, title, text, app.package));
-  const bank = BANK_PRESETS[app.package];
-  const preset = bank && `${bank.label}: ${bank.rule}`;
-  const save = async () => {
-    await db.upsert("notif_apps", { id: app.id, label, location_id: loc, rule_json: JSON.stringify(rule) });
-    onClose();
-  };
+/** The tab: on the phone the app checklist (PhoneApps); on the PC only the 규칙 연결 of the apps the phone reads. */
+export default function NotifSection() {
+  if (isAndroid) return <PhoneApps />;
   return (
-    <Modal open wide onClose={onClose} title={`${app.label || app.package} 파싱 규칙`} footer={<><button className="btn" onClick={onClose}>취소</button><button className="btn primary" onClick={save}>저장</button></>}>
-      {preset && <div className="notice" style={{ marginBottom: 10 }}>기본 규칙 · {preset} 아래 키워드·정규식을 채우면 기본 규칙 대신 그 규칙을 씁니다.</div>}
-      <div className="grid2" style={{ gap: "0 12px" }}>
-        <Field label="표시 이름"><input value={label} onChange={(e) => setLabel(e.target.value)} /></Field>
+    <div className="stack">
+      <p className="muted" style={{ margin: 0 }}>
+        알림은 휴대폰에서 읽습니다. 휴대폰에서 고른 앱마다 <b>알림을 읽는 규칙</b>과 그 지출에 처음부터 채울 <b>결제 위치·품목·현재 상태</b>를 여기서도 보고 고칠 수 있으며, 동기화되면 휴대폰도 같은 규칙으로 읽습니다.
+      </p>
+      <div className="card section">
+        <div className="section-title">규칙 연결</div>
+        <RuleLinks />
       </div>
-      <div className="section-title" style={{ marginBottom: 2 }}>자동 입력값</div>
-      <p className="faint small" style={{ marginTop: 0 }}>이 앱 알림을 지출로 등록할 때 처음부터 채워 둘 설정값입니다.</p>
-      <div className="grid2" style={{ gap: "0 12px" }}>
-        <Field label="결제 위치"><OptionSelect options={o.loc} value={loc} onChange={setLoc} setKey="expense.location" /></Field>
-        <Field label="품목"><OptionSelect options={o.item} value={rule.item_id ?? null} onChange={(v) => set("item_id", v)} setKey="expense.item" /></Field>
-        <Field label="현재 상태" hint="선택 안 함이면 첫 번째 상태"><OptionSelect options={o.status} value={rule.status_id ?? null} onChange={(v) => set("status_id", v)} setKey="expense.status" /></Field>
-      </div>
-      <div className="section-title">파싱 규칙</div>
-      <div className="grid2" style={{ gap: "0 12px" }}>
-        <Field label="포함 키워드" hint="쉼표로 구분. 비워 두면 모든 알림을 봅니다. 예: 결제,승인"><input value={rule.include ?? ""} onChange={(e) => set("include", e.target.value)} /></Field>
-        <Field label="제외 키워드" hint="예: 광고,이벤트,취소"><input value={rule.exclude ?? ""} onChange={(e) => set("exclude", e.target.value)} /></Field>
-        <Field label="지출명 가져오기">
-          <select value={rule.name_source ?? "auto"} onChange={(e) => set("name_source", e.target.value)}>
-            <option value="auto">자동 (카드 승인 문구는 가맹점, 아니면 제목)</option>
-            <option value="title">알림 제목</option>
-            <option value="text">알림 내용 첫 줄</option>
-            <option value="regex">정규식</option>
-          </select>
-        </Field>
-        {rule.name_source === "regex" && <Field label="지출명 정규식" hint="첫 번째 괄호 부분을 씁니다"><input value={rule.name_regex ?? ""} onChange={(e) => set("name_regex", e.target.value)} placeholder="상품명:\s*(.+)" /></Field>}
-        <Field label="금액 정규식 (선택)" hint="비워 두면 '12,300원' 같은 금액을 자동으로 찾습니다"><input value={rule.amount_regex ?? ""} onChange={(e) => set("amount_regex", e.target.value)} placeholder="결제금액\s*([\d,]+)" /></Field>
-      </div>
-      <div className="card" style={{ marginTop: 6 }}>
-        <div className="section-title">규칙 테스트</div>
-        {recent.rows.length > 0 && (
-          <div className="row" style={{ marginBottom: 8 }}>
-            <span className="faint small">최근 알림:</span>
-            {recent.rows.map((r) => <button key={r.id} className="btn sm" onClick={() => { setTitle(r.title ?? ""); setText(r.text ?? ""); }}>{(r.title ?? "").slice(0, 12) || "알림"}</button>)}
-          </div>
-        )}
-        <Field label="알림 제목"><input value={title} onChange={(e) => setTitle(e.target.value)} /></Field>
-        <Field label="알림 내용"><textarea rows={3} value={text} onChange={(e) => setText(e.target.value)} placeholder="홍*동님 12,300원 일시불 승인 11/11 13:20 스타벅스" /></Field>
-        <button className="btn sm" onClick={test}>테스트</button>
-        {res !== undefined && (
-          <div className="notice" style={{ marginTop: 8 }}>
-            {res ? <>지출명 <b>{res.name}</b> · 금액 <b>{won(res.amount)}</b> · 날짜 <b>{res.purchased_at}</b></> : "금액을 찾지 못했거나 키워드 조건에 맞지 않아 무시됩니다"}
-          </div>
-        )}
-      </div>
-    </Modal>
+    </div>
   );
 }
 
 /**
- * Android only (the PC has no notifications to read). The phone's apps as a
- * checklist: ticking one starts reading its notifications, with a payment
- * place named after it; unticking stops (its rules are kept for next time).
- * Top: the apps being read; below: every installed app, searchable, with
- * apps that posted notifications lately first.
+ * Android only. The phone's apps as a checklist: ticking one starts reading
+ * its notifications, with a payment place named after it; unticking stops
+ * (its rules are kept for next time). Top: the apps being read, with their
+ * 규칙 연결; below: every installed app, searchable, with apps that posted
+ * notifications lately first.
  */
-export default function NotifSection() {
+function PhoneApps() {
   const apps = useRows("notif_apps", { order: [["label", "asc"]] });
-  const o = useLedgerOptions();
-  const locs = o.loc;
-  // "결제 위치 · 품목 · 상태" an expense from the app starts with, for its list row.
-  const startText = (a: Row) => {
-    const v = startValues(a, o);
-    const name = (list: { id: number; label: string }[], id: number | null) => list.find((x) => x.id === id)?.label ?? "없음";
-    return `결제 위치 ${name(o.loc, v.location_id)} · 품목 ${name(o.item, v.item_id)} · 상태 ${name(o.status, v.status_id)}`;
-  };
-  const [edit, setEdit] = useState<Row | null>(null);
+  const locs = useLedgerOptions().loc;
   const [installed, setInstalled] = useState<App[] | null>(null);
   const [filter, setFilter] = useState("");
   // Whether Android granted notification access (null = not known yet).
@@ -180,23 +113,11 @@ export default function NotifSection() {
         </div>
       )}
       <div className="card section">
-        <div className="section-title">알림을 읽는 앱 <span className="faint small">{on.length}개</span></div>
+        <div className="section-title">알림을 읽는 앱 · 규칙 연결 <span className="faint small">{on.length}개</span></div>
         {on.length === 0 ? (
           <div className="faint small">아직 없습니다. 아래 목록에서 카드사·은행·결제 앱을 체크하세요.</div>
         ) : (
-          <div className="list">
-            {on.map((a) => (
-              <div key={a.id} className="list-row">
-                <AppIcon src={icon(a.package)} />
-                <div className="grow" style={{ minWidth: 0 }}>
-                  <b className="ellipsis">{a.label || a.package}</b>
-                  <div className="faint small">{startText(a)}</div>
-                </div>
-                <button className="btn sm" onClick={() => setEdit(a)}>규칙·테스트</button>
-                <button className="icon-btn" aria-label="그만 읽기" title="그만 읽기" disabled={busy === a.package} onClick={() => toggle({ package: a.package, label: a.label }, false)}>✕</button>
-              </div>
-            ))}
-          </div>
+          <RuleLinks icon={icon} busy={busy} onStop={(a) => toggle({ package: a.package, label: a.label }, false)} />
         )}
       </div>
       <div className="card section">
@@ -223,12 +144,6 @@ export default function NotifSection() {
           </div>
         )}
       </div>
-      {edit && <RuleEditor app={edit} onClose={() => setEdit(null)} />}
     </div>
   );
-}
-
-/** An app's icon, or an empty square of the same size. */
-function AppIcon({ src }: { src?: string }) {
-  return src ? <img className="app-icon" src={src} alt="" /> : <span className="app-icon blank" />;
 }

@@ -304,8 +304,15 @@ async fn daily_view(state: State<'_, AppState>, from: String, to: String, profil
 /// How a parsing rule reads a sample notification (rule editor preview).
 /// `package` lets a bank app's built-in rule apply when `rule` is empty.
 #[tauri::command]
-fn notif_preview(rule: Value, title: String, text: String, package: Option<String>) -> Option<notif::Parsed> {
+fn notif_preview(rule: Value, title: String, text: String, package: Option<String>) -> notif::Preview {
     notif::preview(&rule, &title, &text, package.as_deref())
+}
+
+/// The built-in rule of a bank app (`package`), or null: the rule editor shows
+/// it and starts the user's own rule from it.
+#[tauri::command]
+fn notif_preset(package: String) -> Option<notif::Rule> {
+    notif::preset_rule(&package)
 }
 
 /// Once per database: moves stored notifications that are not payments
@@ -1232,6 +1239,7 @@ pub fn run() {
             subscription_schedule,
             daily_view,
             notif_preview,
+            notif_preset,
             notif_add_typed,
             db_stats,
             notif_suggest,

@@ -39,11 +39,13 @@ src/
     date.ts             날짜 계산·표시 ('YYYY-MM-DD' 문자열 기준)
     filters.ts          지워진 선택값을 필터에서 빼기
     rich.ts             서식 있는 글(노트 본문) 다루기
-    colors.ts, platform.ts, theme.ts, weekStart.ts, profiles.ts
+    colors.ts           색 팔레트(설정 › 일반에서 바꿈, 동기화)
+    platform.ts, theme.ts, weekStart.ts, profiles.ts
   components/           여러 페이지가 함께 쓰는 화면 조각
     ui.tsx              토스트, 모달, 확인 창, 탭, 버튼 묶음(Seg), 선택값 고르기 …
     Period.tsx          일/주/월 보기와 이동, 달력·주간 격자
     RichText.tsx        서식 있는 글 편집기(처음 열 때 불러옴) / RichEditor.tsx 본체
+    ColorField.tsx      색 고르기: 팔레트 점 + "다른 색"(ColorPicker.tsx: 휠·채도·명도·HEX·RGB)
     Attachments.tsx     첨부 파일, MultiFilter.tsx 여러 값 필터, …
   features/             메뉴마다 한 폴더 — 한 기능은 그 폴더만 보면 됩니다
     home/               홈 화면 위젯
@@ -54,7 +56,8 @@ src/
       widgets/          위젯 종류별 코드 (memo, tasks, calendar, ledger, goals, work, daily, diary)
     memos/              메모 (Memos 목록, MemoEditor 편집 창)
     tasks/              체크리스트
-    ledger/             가계부 (Ledger 탭 → Expenses·Dashboard·Subscriptions·Inbox, ExpenseEditor 지출 창)
+    ledger/             가계부 (Ledger 탭 → Expenses·Dashboard·Subscriptions·Inbox, ExpenseEditor 지출 창,
+                        RuleLinks 규칙 연결: 알림 앱마다 읽는 규칙과 채울 선택값)
     goals/              목표 (Goals 목록, GoalDetail 상세, goalSort 정렬)
     diary/              일기
     daily/              일일 관리 (Daily 화면, DayModal 하루 기록 창)

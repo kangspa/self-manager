@@ -6,7 +6,7 @@ import { relTs } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
 import { confirmDialog, Modal } from "../../components/ui";
 import { RichText } from "../../components/RichText";
-import { COLORS } from "../../lib/colors";
+import { ColorField } from "../../components/ColorField";
 
 /**
  * The memo editor: title + rich-text body, autosaved while typing, plus pin,
@@ -49,11 +49,7 @@ export function MemoEditor({ memo, onClose }: { memo: Row; onClose: () => void }
   const head = (
     <div className="row">
       <button className="btn sm" onClick={() => db.upsert("memos", { id: memo.id, pinned: memo.pinned ? 0 : 1 })}>{memo.pinned ? "📌 고정 해제" : "📌 고정"}</button>
-      <div className="colors">
-        {COLORS.map((c) => (
-          <span key={c} className={`color-dot ${(memo.color ?? "") === c ? "on" : ""}`} style={{ background: c || "var(--bg-hover)" }} onClick={() => db.upsert("memos", { id: memo.id, color: c || null })} />
-        ))}
-      </div>
+      <ColorField value={memo.color} onChange={(c) => db.upsert("memos", { id: memo.id, color: c })} none="var(--bg-hover)" />
       <button className="btn sm" onClick={() => setFull(!full)} title={full ? "창으로 보기" : "화면 가득 보며 쓰기 (글자 색·배경 색 툴바)"}>{full ? "↙ 창으로 보기" : "⤢ 크게 보기"}</button>
     </div>
   );

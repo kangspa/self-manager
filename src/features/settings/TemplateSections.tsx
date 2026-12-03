@@ -4,9 +4,9 @@ import { useRows } from "../../lib/hooks";
 import { WEEKDAYS } from "../../lib/date";
 import { confirmDialog, Empty, Field, Fold, Modal, onEnter } from "../../components/ui";
 import { EmojiPicker, PresetIcon } from "../../components/EmojiPicker";
-import { ColorPicker } from "../../components/ColorPicker";
+import { ColorField } from "../../components/ColorField";
 import { DiaryField, parseFields } from "../diary/Diary";
-import { COLORS } from "../../lib/colors";
+import { nthColor, usePalette } from "../../lib/colors";
 import { HideButton, moveRow, saveLabel, swapped } from "./listEdit";
 
 // Two settings tabs that edit "templates" used by other pages:
@@ -116,7 +116,7 @@ function IconModal({ p, onClose }: { p: Row; onClose: () => void }) {
         </div>
         <div>
           <div className="field-label" style={{ marginBottom: 6 }}>배경색 {p.emoji ? "(이모지 뒤 원 색)" : "(이모지가 없으면 점 색)"}</div>
-          <ColorPicker value={p.color ?? null} onChange={(c) => set({ color: c })} />
+          <ColorField value={p.color} onChange={(c) => set({ color: c })} none="var(--accent)" />
         </div>
       </div>
     </Modal>
@@ -195,10 +195,11 @@ function PresetRow({ p, rules, i, list }: { p: Row; rules: Row[]; i: number; lis
 export function DailySection() {
   const presets = useRows("daily_presets", { order: [["sort", "asc"], ["id", "asc"]] });
   const rules = useRows("daily_rules");
+  const [palette] = usePalette();
   const [label, setLabel] = useState("");
   const add = async () => {
     if (!label.trim()) return;
-    await db.upsert("daily_presets", { label: label.trim(), kind: "check", sort: presets.rows.length, color: COLORS[(presets.rows.length % 6) + 1] });
+    await db.upsert("daily_presets", { label: label.trim(), kind: "check", sort: presets.rows.length, color: nthColor(palette, presets.rows.length) });
     setLabel("");
   };
   return (

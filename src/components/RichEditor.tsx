@@ -10,6 +10,8 @@ import { ATT_SCHEME, fileBlock, parseBlocks, registerInserter } from "../lib/ric
 import { useDarkTheme } from "../lib/theme";
 import { AttachmentEditor, fmtSize } from "./Attachments";
 import { toast } from "./ui";
+import { ColorDialog } from "./ColorField";
+import { isHex, usePalette } from "../lib/colors";
 
 /*
  * The rich-text editor itself, built on the BlockNote library (a Notion-like
@@ -104,6 +106,49 @@ const BG_COLORS: [string, string, string][] = [
   ["default", "없음", "transparent"], ["gray", "회색", "#ebeced"], ["brown", "갈색", "#e9e5e3"], ["red", "빨강", "#fbe4e4"], ["orange", "주황", "#f6e9d9"],
   ["yellow", "노랑", "#fbf3db"], ["green", "초록", "#ddedea"], ["blue", "파랑", "#ddebf1"], ["purple", "보라", "#eae4f2"], ["pink", "분홍", "#f4dfeb"],
 ];
+// The CSS colour of the value at the cursor: a named colour from `list`, or a
+// "#rrggbb" picked with "다른 색".
+const shown = (list: [string, string, string][], v: string) => (isHex(v) ? v : list.find(([k]) => k === v)?.[2]);
+
+/**
+ * BlockNote styles only its named colours; a "#rrggbb" one (from "다른 색")
+ * needs a rule of its own. Watches the editor's text and returns the rules
+ * for the hex colours in it.
+ */
+function useHexColorRules(root: React.RefObject<HTMLDivElement | null>) {
+  const [hexes, setHexes] = useState("");
+  useEffect(() => {
+    const el = root.current;
+    if (!el) return;
+    let frame = 0;
+    const scan = () => {
+      frame = 0;
+      const found = new Set<string>();
+      el.querySelectorAll("[data-value],[data-text-color],[data-background-color]").forEach((n) => {
+        for (const a of ["data-value", "data-text-color", "data-background-color"]) {
+          const v = n.getAttribute(a);
+          if (isHex(v)) found.add(v.toLowerCase());
+        }
+      });
+      const next = [...found].sort().join(",");
+      setHexes((p) => (p === next ? p : next));
+    };
+    scan();
+    const mo = new MutationObserver(() => (frame ||= requestAnimationFrame(scan)));
+    mo.observe(el, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-value", "data-text-color", "data-background-color"] });
+    return () => {
+      mo.disconnect();
+      cancelAnimationFrame(frame);
+    };
+  }, [root]);
+  // Only "#rrggbb" values reach here (isHex), so nothing can break out of the rule.
+  return hexes
+    .split(",")
+    .filter(Boolean)
+    .map((h) => `.rich [data-style-type=textColor][data-value="${h}"],.rich [data-text-color="${h}"]{color:${h}}.rich [data-style-type=backgroundColor][data-value="${h}"],.rich [data-background-color="${h}"]{background-color:${h}}`)
+    .join("\n");
+}
+
 const BLOCK_TYPES: [string, string, Record<string, unknown>?][] = [
   ["paragraph", "본문"], ["heading", "제목 1", { level: 1 }], ["heading", "제목 2", { level: 2 }], ["heading", "제목 3", { level: 3 }],
   ["bulletListItem", "글머리 목록"], ["numberedListItem", "번호 목록"], ["checkListItem", "체크박스"], ["toggleListItem", "토글"], ["quote", "인용"], ["codeBlock", "코드"],
@@ -118,6 +163,8 @@ const BLOCK_TYPES: [string, string, Record<string, unknown>?][] = [
  */
 export default function RichEditor({ value, onChange, owner, ensureOwner, onAiNote, toolbar, placeholder, editable = true, autoFocus }: Props) {
   const dark = useDarkTheme();
+  const root = useRef<HTMLDivElement>(null);
+  const hexRules = useHexColorRules(root);
   // Refs mirror the newest props/state for callbacks that the editor keeps
   // from its first render (uploadFile, resolveFileUrl) and would otherwise see stale values.
   const ownerRef = useRef(owner);
@@ -305,9 +352,9 @@ export default function RichEditor({ value, onChange, owner, ensureOwner, onAiNo
   };
 
   return (
-    <div className={`rich ${toolbar ? "rich-full" : ""}`} onKeyDownCapture={editable ? onKeyDownCapture : undefined} {...menuHandlers}>
-      {/* Per-file sync notes (see syncStyles). With the fixed toolbar, BlockNote's floating one is turned off. */}
-      <style>{syncStyles(files)}</style>
+    <div ref={root} className={`rich ${toolbar ? "rich-full" : ""}`} onKeyDownCapture={editable ? onKeyDownCapture : undefined} {...menuHandlers}>
+      {/* Per-file sync notes (see syncStyles) and the colours picked with "다른 색". With the fixed toolbar, BlockNote's floating one is turned off. */}
+      <style>{`${syncStyles(files)}\n${hexRules}`}</style>
       {toolbar && editable && <Toolbar editor={editor} upload={upload} place={placeFile} />}
       <BlockNoteView editor={editor} editable={editable} theme={dark ? "dark" : "light"} onChange={emit} slashMenu={false} formattingToolbar={!toolbar}>
         <SuggestionMenuController triggerCharacter="/" getItems={slashItems} />
@@ -326,6 +373,9 @@ function Toolbar({ editor, upload, place }: { editor: Ed; upload: (f: File) => P
   const [, force] = useState(0);
   // Which colour pop-up is open (text / background), and the file being uploaded.
   const [pop, setPop] = useState<"text" | "bg" | null>(null);
+  // "다른 색" open for the text or background colour.
+  const [custom, setCustom] = useState<"textColor" | "backgroundColor" | null>(null);
+  const [palette] = usePalette();
   const [busy, setBusy] = useState<string | null>(null);
   const input = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -368,6 +418,7 @@ function Toolbar({ editor, upload, place }: { editor: Ed; upload: (f: File) => P
   // The colour name active at the cursor.
   const cur = (kind: "textColor" | "backgroundColor") => (styles[kind] as string) || "default";
   return (
+    <>
     <div className="rich-toolbar" onMouseDown={keep}>
       <select
         value={typeIndex < 0 ? "" : String(typeIndex)}
@@ -389,11 +440,11 @@ function Toolbar({ editor, upload, place }: { editor: Ed; upload: (f: File) => P
       <span className="rich-toolbar-sep" />
       <span className="tb-pop-wrap">
         <button className="tb-btn" title="글자 색" onClick={() => setPop(pop === "text" ? null : "text")}>
-          <span style={{ color: TEXT_COLORS.find(([k]) => k === cur("textColor"))?.[2], fontWeight: 700 }}>A</span>
-          <span className="tb-under" style={{ background: TEXT_COLORS.find(([k]) => k === cur("textColor"))?.[2] }} />
+          <span style={{ color: shown(TEXT_COLORS, cur("textColor")), fontWeight: 700 }}>A</span>
+          <span className="tb-under" style={{ background: shown(TEXT_COLORS, cur("textColor")) }} />
         </button>
         <button className="tb-btn" title="배경 색" onClick={() => setPop(pop === "bg" ? null : "bg")}>
-          <span className="tb-bg" style={{ background: BG_COLORS.find(([k]) => k === cur("backgroundColor"))?.[2] }}>A</span>
+          <span className="tb-bg" style={{ background: shown(BG_COLORS, cur("backgroundColor")) }}>A</span>
         </button>
         {pop && (
           <span className="tb-pop">
@@ -405,6 +456,9 @@ function Toolbar({ editor, upload, place }: { editor: Ed; upload: (f: File) => P
                 </button>
               ))}
             </span>
+            <button className="btn sm" onClick={() => { setCustom(pop === "text" ? "textColor" : "backgroundColor"); setPop(null); }}>
+              <span className="color-more-dot" />다른 색…
+            </button>
           </span>
         )}
       </span>
@@ -414,5 +468,16 @@ function Toolbar({ editor, upload, place }: { editor: Ed; upload: (f: File) => P
       </button>
       <input ref={input} type="file" multiple hidden onChange={(e) => addFiles(e.target.files)} />
     </div>
+    {/* Outside the toolbar: its mousedown guard would keep the dialog's boxes from taking focus. */}
+    {custom && (
+      <ColorDialog
+        title={custom === "textColor" ? "글자 색" : "배경 색"}
+        value={isHex(cur(custom)) ? cur(custom) : null}
+        palette={palette}
+        onApply={(hex) => color(custom, hex)}
+        onClose={() => setCustom(null)}
+      />
+    )}
+    </>
   );
 }
