@@ -178,10 +178,12 @@ fn clean_name(s: &str) -> String {
     s.trim().trim_matches(|c: char| c == '-' || c == '|' || c == ':' || c == ',').trim().chars().take(60).collect()
 }
 
-/// What a rule reads a notification as: title and text on two lines.
-/// Used by: `parse`, `ingest`.
+/// What a rule reads a notification as: the title as the first line, then
+/// the text. A line break inside the title becomes a space, so the first
+/// line is always the whole title and everything after it the text (the
+/// bank presets rely on that). Used by: `parse`.
 fn full_text(title: &str, text: &str) -> String {
-    format!("{title}\n{text}")
+    format!("{}\n{text}", title.replace(['\r', '\n'], " "))
 }
 
 /// A rule's own regex, as written (no flags added: see `Rule`). None when it
@@ -307,7 +309,7 @@ pub fn preset_rule(package: &str) -> Option<Rule> {
         // 우리WON뱅킹 "입출금알림", text:
         // "[출금] ㈜가나상회 15,000원 1002-000-000***계좌 잔액 100,000원 12/01 15:05:00"
         // (the balance can be missing or in parentheses). As in 0.3.3, the
-        // whole alert must start the text (`\A[^\n]*\n` skips the title
+        // whole alert, on one line, must start the text (`\A[^\n]*\n` skips the title
         // line), and the amount, the payee and the date all come from that
         // one match: the amount is the one right before the account ("…원
         // 1002-…계좌", so a payee with its own "1,000원" still gives the
@@ -315,7 +317,8 @@ pub fn preset_rule(package: &str) -> Option<Rule> {
         // after the account.
         "com.wooribank.smart.npib" => {
             let shape = |payee: &str, amount: &str, md: &str| {
-                format!(r"\A[^\n]*\n\s*\[출금\]\s*{payee}\s+{amount}원\s+\S*계좌(?:\s*\(?\s*잔액\s+[\d,]+원\s*\)?)?\s+{md}")
+                // `[^\S\n]` = a space that is not a line break: the alert is one line.
+                format!(r"\A[^\n]*\n\s*\[출금\][^\S\n]*{payee}[^\S\n]+{amount}원[^\S\n]+\S*계좌(?:[^\S\n]*\(?[^\S\n]*잔액[^\S\n]+[\d,]+원[^\S\n]*\)?)?[^\S\n]+{md}")
             };
             let (amt, md) = (r"(?:\d{1,3}(?:,\d{3})+|\d+)", r"\d{1,2}/\d{1,2}");
             Some(r(
@@ -653,6 +656,9 @@ mod tests {
         // The payee comes from the text's arrow, not one in the title.
         let p = read(KAKAO, &r, "출금 12,000원 → 상세", "입출금통장(1234) → 홍길동", 0).unwrap();
         assert_eq!(p.name, "홍길동");
+        // A title of two lines is still the title.
+        let p = read(KAKAO, &r, "출금 12,000원\n상세 → 보기", "입출금통장(1234) → 홍길동", 0).unwrap();
+        assert_eq!(p.name, "홍길동");
     }
 
     #[test]
@@ -672,6 +678,8 @@ mod tests {
         assert!(read(WOORI, &Rule::default(), t, "[출금] A 1,000원 1계좌\n[출금] B 15,000원 2계좌 12/01", 0).is_none());
         let p = read(WOORI, &Rule::default(), "이전 계좌 11/30", "[출금] B 15,000원 2계좌 12/01", ts("2026-12-01 10:00")).unwrap();
         assert_eq!(p.purchased_at, "2026-12-01");
+        // The date must be on the alert's own line.
+        assert!(read(WOORI, &Rule::default(), t, "[출금] A 1,000원 1계좌\n12/01", 0).is_none());
     }
 
     #[test]
