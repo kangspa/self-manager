@@ -1,4 +1,4 @@
-import { CSSProperties, KeyboardEvent as RKeyboardEvent, lazy, ReactNode, Suspense, useEffect, useRef, useState } from "react";
+import { CSSProperties, KeyboardEvent as RKeyboardEvent, lazy, ReactNode, Suspense, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { OptionItem } from "../lib/hooks";
 
@@ -271,6 +271,9 @@ export function OptionSelect({ options, value, onChange, placeholder = "선택 �
   const [pos, setPos] = useState<CSSProperties>({});
   const btn = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLDivElement>(null);
+  // Focus stays on the button; aria-activedescendant tells a screen reader
+  // which entry the arrow keys are on.
+  const uid = useId();
   const key = setKey ?? options[0]?.set_key;
   const visible = options.filter((o) => !o.archived || o.id === value);
   const cur = options.find((o) => o.id === value);
@@ -347,7 +350,7 @@ export function OptionSelect({ options, value, onChange, placeholder = "선택 �
   };
   return (
     <>
-      <button ref={btn} type="button" className="opt-select" aria-haspopup="listbox" aria-expanded={open} onClick={() => (open ? setOpen(false) : show())} onKeyDown={onKey}>
+      <button ref={btn} type="button" className="opt-select" role="combobox" aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? `${uid}-list` : undefined} aria-activedescendant={open ? `${uid}-${active}` : undefined} onClick={() => (open ? setOpen(false) : show())} onKeyDown={onKey}>
         {cur ? <span className="opt-dot" style={{ background: cur.color || "#9b9b9b" }} /> : <span className="opt-dot none" />}
         <span className={`opt-label ${cur ? "" : "faint"}`}>{cur ? cur.label : placeholder}</span>
         <span className="opt-caret" aria-hidden>▾</span>
@@ -355,10 +358,11 @@ export function OptionSelect({ options, value, onChange, placeholder = "선택 �
       {open &&
         createPortal(
           // mousedown is kept from the button, so focus (and the keys) stay there.
-          <div ref={list} className="opt-pop" role="listbox" style={pos} onMouseDown={(e) => e.preventDefault()}>
+          <div ref={list} id={`${uid}-list`} className="opt-pop" role="listbox" style={pos} onMouseDown={(e) => e.preventDefault()}>
             {entries.map((e, i) => (
               <div
                 key={String(e.v)}
+                id={`${uid}-${i}`}
                 role="option"
                 aria-selected={i === chosen}
                 className={`opt-item ${i === active ? "active" : ""} ${i === chosen ? "on" : ""} ${e.v === MANAGE ? "manage" : ""}`}

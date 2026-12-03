@@ -57,13 +57,25 @@ function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
   const toStore = (): NotifRule => (preset && sameParse(rule, preset)) || !isCustom(rule) ? withoutParse(rule) : rule;
   const usesPreset = !!preset && sameParse(rule, preset);
   const test = async () => setRes(await api.notifPreview(toStore(), title, text, app.package));
+  // While saving, the dialog cannot be closed or saved again: a 취소 / Esc
+  // during the regex check must not be followed by the write anyway.
+  const [saving, setSaving] = useState(false);
+  const close = () => !saving && onClose();
   const save = async () => {
-    const r = toStore();
-    // A regex Rust cannot compile would make the app's notifications all go to 무시함.
-    const { errors } = await api.notifPreview(r, "", "", app.package);
-    if (errors.length) return toast(`${errors.map((e) => FIELD_NAMES[e] ?? e).join(", ")}이(가) 올바른 정규식이 아닙니다`, "error");
-    await db.upsert("notif_apps", { id: app.id, label, location_id: loc, rule_json: JSON.stringify(r) });
-    onClose();
+    if (saving) return;
+    setSaving(true);
+    try {
+      const r = toStore();
+      // A regex Rust cannot compile would make the app's notifications all go to 무시함.
+      const { errors } = await api.notifPreview(r, "", "", app.package);
+      if (errors.length) return toast(`${errors.map((e) => FIELD_NAMES[e] ?? e).join(", ")}이(가) 올바른 정규식이 아닙니다`, "error");
+      await db.upsert("notif_apps", { id: app.id, label, location_id: loc, rule_json: JSON.stringify(r) });
+      onClose();
+    } catch (e) {
+      toast(String(e), "error");
+    } finally {
+      setSaving(false);
+    }
   };
   const reset = () => setRule((r) => ({ ...withoutParse(r), ...(preset ?? {}) }));
   const bank = BANK_PRESETS[app.package];
@@ -79,7 +91,9 @@ function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
     );
   const errs = res?.errors ?? [];
   return (
-    <Modal open wide onClose={onClose} title={`${app.label || app.package} · 규칙 연결`} footer={<><button className="btn" onClick={onClose}>취소</button><button className="btn primary" onClick={save}>저장</button></>}>
+    <Modal open wide onClose={close} title={`${app.label || app.package} · 규칙 연결`} footer={<><button className="btn" onClick={close} disabled={saving}>취소</button><button className="btn primary" onClick={save} disabled={saving}>{saving ? "저장 중…" : "저장"}</button></>}>
+      {/* Edits made while saving would not be in what is saved. */}
+      <fieldset disabled={saving} className="bare-fieldset">
       {status && <div className="notice" style={{ marginBottom: 10 }}>{status}</div>}
       <div className="grid2" style={{ gap: "0 12px" }}>
         <Field label="표시 이름"><input value={label} onChange={(e) => setLabel(e.target.value)} /></Field>
@@ -92,7 +106,7 @@ function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
         <Field label="현재 상태" hint="선택 안 함이면 첫 번째 상태"><OptionSelect options={o.status} value={rule.status_id ?? null} onChange={(v) => set("status_id", v)} setKey="expense.status" /></Field>
       </div>
       <div className="section-title" style={{ marginBottom: 2 }}>읽는 규칙</div>
-      <p className="faint small" style={{ marginTop: 0 }}>정규식은 줄마다 ^ $ 가 적용됩니다(제목이 첫 줄, 내용이 다음 줄). 괄호 ( ) 로 묶은 첫 부분을 값으로 씁니다.</p>
+      <p className="faint small" style={{ marginTop: 0 }}>정규식은 제목(첫 줄)과 내용(다음 줄)을 이은 글에서 찾습니다. ^ $ 는 그 글 전체의 처음과 끝이며, 줄마다 쓰려면 맨 앞에 (?m) 을 붙입니다. 괄호 ( ) 로 묶은 첫 부분을 값으로 씁니다.</p>
       <div className="grid2" style={{ gap: "0 12px" }}>
         <Field label="필수 정규식" hint="이 정규식에 맞는 알림만 읽고 나머지는 무시함으로 보냅니다. 비우면 조건 없음"><input {...reProps} value={rule.match_regex ?? ""} onChange={(e) => set("match_regex", e.target.value)} placeholder="^\[출금\]" /></Field>
         <Field label="금액 정규식" hint="비우면 '12,300원' 같은 금액을 자동으로 찾습니다"><input {...reProps} value={rule.amount_regex ?? ""} onChange={(e) => set("amount_regex", e.target.value)} placeholder="결제금액\s*([\d,]+)" /></Field>
@@ -142,6 +156,7 @@ function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
           </div>
         )}
       </div>
+      </fieldset>
     </Modal>
   );
 }
