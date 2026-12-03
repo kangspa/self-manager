@@ -41,6 +41,7 @@ export const sameParse = (a: ParseRule, b: ParseRule) => PARSE_KEYS.every((k) =>
 export const withoutParse = (rule: NotifRule): NotifRule => {
   const r: NotifRule = { ...rule };
   for (const k of PARSE_KEYS) delete r[k];
+  delete r.title_one_line;
   return r;
 };
 

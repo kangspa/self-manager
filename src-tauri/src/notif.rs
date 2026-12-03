@@ -60,6 +60,11 @@ pub struct Rule {
     /// Regex whose capture groups 1 and 2 are the month and the day; empty =
     /// find "11/28 13:20"-style dates automatically.
     pub date_regex: String,
+    /// A line break inside the title becomes a space before reading, so the
+    /// first line is always the whole title and the rest the text. The bank
+    /// presets set it (their regexes rely on it), and a rule copied from one
+    /// keeps it; rules saved before it existed read the title as it came.
+    pub title_one_line: bool,
 }
 
 impl Rule {
@@ -229,6 +234,13 @@ fn is_cancel(full: &str) -> bool {
 /// `name_source`, or by default from the line after the timestamp, then the
 /// title, then the text, then "알림 결제".
 pub fn parse(rule: &Rule, title: &str, text: &str, posted_at_ms: i64) -> Option<Parsed> {
+    let one_line;
+    let title = if rule.title_one_line {
+        one_line = title.replace(['\r', '\n'], " ");
+        one_line.as_str()
+    } else {
+        title
+    };
     let full = full_text(title, text);
     if skipped(rule, &full) {
         return None;
@@ -301,6 +313,7 @@ pub fn preset_rule(package: &str) -> Option<Rule> {
         name_source: "regex".into(),
         date_source: date_source.into(),
         date_regex: date_regex.into(),
+        title_one_line: true,
         ..Default::default()
     };
     match package {
@@ -346,15 +359,10 @@ pub fn preset_rule(package: &str) -> Option<Rule> {
 /// What a notification from `package` reads as (None: not a payment, so it
 /// belongs in 무시함). The app's own rule wins when the user wrote one; else
 /// a bank preset; else the general heuristics (`parse`).
-/// For a preset, a line break inside the title becomes a space: its regexes
-/// take the first line as the whole title and the rest as the text. (A
-/// user's rule gets the title as it came, as in earlier versions.)
 /// Used by: `ingest`, `suggest`, `resort`, `preview`.
 fn read(package: &str, rule: &Rule, title: &str, text: &str, posted_at_ms: i64) -> Option<Parsed> {
-    match (!rule.is_custom()).then(|| preset_rule(package)).flatten() {
-        Some(preset) => parse(&preset, &title.replace(['\r', '\n'], " "), text, posted_at_ms),
-        None => parse(rule, title, text, posted_at_ms),
-    }
+    let preset = (!rule.is_custom()).then(|| preset_rule(package)).flatten();
+    parse(preset.as_ref().unwrap_or(rule), title, text, posted_at_ms)
 }
 
 /// The app's (enabled flag, rule) from `notif_apps`; None if the app is not
@@ -787,6 +795,10 @@ mod tests {
         // "The day it arrived" ignores a date in the text.
         let posted = Rule { date_source: "posted".into(), ..Default::default() };
         assert_eq!(parse(&posted, "카드", "승인 9,900원 11/28 10:00 편의점", ts("2026-12-01 09:00")).unwrap().purchased_at, "2026-12-01");
+        // Edited in one field, a copied preset still reads a two-line title as one.
+        let renamed = Rule { name_regex: r"(?m)^\s*\[출금\]\s*(\S+)".into(), ..preset_rule(WOORI).unwrap() };
+        let p = read(WOORI, &renamed, "Card\nAlert", "[출금] A 1,000원 1계좌 12/01", ts("2026-12-01 10:00")).unwrap();
+        assert_eq!((p.name.as_str(), p.amount, p.purchased_at.as_str()), ("A", 1000, "2026-12-01"));
         // A broken regex is reported, and lets nothing through.
         let bad = Rule { match_regex: "(".into(), ..Default::default() };
         assert_eq!(rule_errors(&bad), vec!["match_regex"]);

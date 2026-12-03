@@ -209,8 +209,10 @@ export type RawNotif = { package: string; title: string; text: string; posted_at
  * ignored; the first capture group of `amount_regex` / `name_regex` is the
  * amount / name; `date_regex` groups 1 and 2 are the month and day.
  * `name_source` "auto" | "title" | "text" | "regex"; `date_source` "auto" | "posted".
+ * `title_one_line`: a line break in the title becomes a space (set by the
+ * bank presets, kept when one is copied and edited).
  */
-export type ParseRule = { match_regex?: string; include?: string; exclude?: string; amount_regex?: string; name_regex?: string; name_source?: string; date_source?: string; date_regex?: string };
+export type ParseRule = { match_regex?: string; include?: string; exclude?: string; amount_regex?: string; name_regex?: string; name_source?: string; date_source?: string; date_regex?: string; title_one_line?: boolean };
 /** The rule editor's test: the reading (null = goes to 무시함) and the regex fields that do not compile. */
 export type NotifPreview = { parsed: Parsed | null; errors: string[] };
 
