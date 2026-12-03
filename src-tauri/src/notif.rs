@@ -304,28 +304,37 @@ pub fn preset_rule(package: &str) -> Option<Rule> {
         ..Default::default()
     };
     match package {
-        // 우리WON뱅킹 "입출금알림", text (its own line):
+        // 우리WON뱅킹 "입출금알림", text:
         // "[출금] ㈜가나상회 15,000원 1002-000-000***계좌 잔액 100,000원 12/01 15:05:00"
-        // (the balance can be missing or in parentheses). The amount is the
-        // one right before the account ("…원 1002-…계좌"), so a payee with
-        // its own "1,000원" in it still gives the withdrawal; the payee is
-        // what comes before it; the date is the MM/DD after the account.
-        "com.wooribank.smart.npib" => Some(r(
-            r"(?m)^\s*\[출금\]\s*.+?\s+(?:\d{1,3}(?:,\d{3})+|\d+)원\s+\S*계좌(?:\s*\(?\s*잔액\s+[\d,]+원\s*\)?)?\s+\d{1,2}/\d{1,2}",
-            r"(?m)^\s*\[출금\]\s*.+?\s+(\d{1,3}(?:,\d{3})+|\d+)원\s+\S*계좌",
-            r"(?m)^\s*\[출금\]\s*(.+?)\s+(?:\d{1,3}(?:,\d{3})+|\d+)원\s+\S*계좌",
-            "auto",
-            r"계좌(?:\s*\(?\s*잔액\s+[\d,]+원\s*\)?)?\s+(\d{1,2})/(\d{1,2})",
-        )),
+        // (the balance can be missing or in parentheses). As in 0.3.3, the
+        // whole alert must start the text (`\A[^\n]*\n` skips the title
+        // line), and the amount, the payee and the date all come from that
+        // one match: the amount is the one right before the account ("…원
+        // 1002-…계좌", so a payee with its own "1,000원" still gives the
+        // withdrawal), the payee what comes before it, the date the MM/DD
+        // after the account.
+        "com.wooribank.smart.npib" => {
+            let shape = |payee: &str, amount: &str, md: &str| {
+                format!(r"\A[^\n]*\n\s*\[출금\]\s*{payee}\s+{amount}원\s+\S*계좌(?:\s*\(?\s*잔액\s+[\d,]+원\s*\)?)?\s+{md}")
+            };
+            let (amt, md) = (r"(?:\d{1,3}(?:,\d{3})+|\d+)", r"\d{1,2}/\d{1,2}");
+            Some(r(
+                &shape(".+?", amt, md),
+                &shape(".+?", r"(\d{1,3}(?:,\d{3})+|\d+)", md),
+                &shape("(.+?)", amt, md),
+                "auto",
+                &shape(".+?", amt, r"(\d{1,2})/(\d{1,2})"),
+            ))
+        }
         // 카카오뱅크: title "출금 12,000원", text "입출금통장(1234) → 홍길동"
-        // (from → to; the receiver, after the first "→", is the name; the
-        // text may span lines). The title (first line) must say 출금, and
-        // both sides of the arrow must be there. No date in the alert: the
-        // day it arrived.
+        // (from → to; the receiver, after the text's first "→", is the name;
+        // the text may span lines). As in 0.3.3, the title (first line) must
+        // say 출금, and both sides of the text's arrow must be there. No date
+        // in the alert: the day it arrived.
         "com.kakaobank.channel" => Some(r(
             r"\A[^\S\n]*출금[^\S\n]*(?:\d{1,3}(?:,\d{3})+|\d+)원[^\n]*\n[^→]*\S[^→]*→\s*\S",
             r"\A[^\S\n]*출금[^\S\n]*(\d{1,3}(?:,\d{3})+|\d+)원",
-            r"(?s)→\s*(.+?)\s*\z",
+            r"\A[^\n]*\n[^→]*→\s*((?s:.+?))\s*\z",
             "posted",
             "",
         )),
@@ -641,6 +650,9 @@ mod tests {
         // 출금 must be the title, not a line of the text.
         assert!(read(KAKAO, &r, "", "출금 12,000원\n입출금통장(1234) → 홍길동", 0).is_none());
         assert!(read(KAKAO, &r, "입금 알림", "출금 12,000원\n입출금통장(1234) → 홍길동", 0).is_none());
+        // The payee comes from the text's arrow, not one in the title.
+        let p = read(KAKAO, &r, "출금 12,000원 → 상세", "입출금통장(1234) → 홍길동", 0).unwrap();
+        assert_eq!(p.name, "홍길동");
     }
 
     #[test]
@@ -653,6 +665,13 @@ mod tests {
         assert_eq!((p.name.as_str(), p.amount), ("한도상회", 3000));
         // No date after the account: not the withdrawal alert's shape.
         assert!(read(WOORI, &Rule::default(), t, "[출금] 가나상회 15,000원 1-2-3계좌", 0).is_none());
+        // Amount, payee and date all come from the alert at the start of the
+        // text, never from another line or from the title.
+        let p = read(WOORI, &Rule::default(), t, "[출금] B 15,000원 2계좌 12/01\n[출금] A 1,000원 1계좌", ts("2026-12-01 10:00")).unwrap();
+        assert_eq!((p.name.as_str(), p.amount, p.purchased_at.as_str()), ("B", 15000, "2026-12-01"));
+        assert!(read(WOORI, &Rule::default(), t, "[출금] A 1,000원 1계좌\n[출금] B 15,000원 2계좌 12/01", 0).is_none());
+        let p = read(WOORI, &Rule::default(), "이전 계좌 11/30", "[출금] B 15,000원 2계좌 12/01", ts("2026-12-01 10:00")).unwrap();
+        assert_eq!(p.purchased_at, "2026-12-01");
     }
 
     #[test]
@@ -745,8 +764,8 @@ mod tests {
         let t = "우리WON뱅킹 입출금알림";
         let out = "[출금] ㈜가나상회 15,000원 1002-000-000***계좌 잔액 100,000원 12/01 15:05:00";
         assert_eq!(read("com.other", &w, t, out, ts("2026-12-01 15:05")), read(WOORI, &Rule::default(), t, out, ts("2026-12-01 15:05")));
-        // Changed: deposits too (the date regex still finds the day).
-        let both = Rule { match_regex: r"(?m)^\s*\[(출금|입금)\]".into(), amount_regex: r"\]\s*.+?\s+([\d,]+)원".into(), name_regex: r"\]\s*(.+?)\s+[\d,]+원".into(), ..w };
+        // Changed: deposits too (each regex changed to allow [입금]).
+        let both = Rule { match_regex: r"(?m)^\s*\[(출금|입금)\]".into(), amount_regex: r"\]\s*.+?\s+([\d,]+)원".into(), name_regex: r"\]\s*(.+?)\s+[\d,]+원".into(), date_regex: r"계좌\s+(\d{1,2})/(\d{1,2})".into(), ..w };
         let p = read(WOORI, &both, t, "[입금] 홍길동 10,000원 1002-000-000***계좌 11/30 09:00:00", ts("2026-12-01 10:00")).unwrap();
         assert_eq!((p.name.as_str(), p.amount, p.purchased_at.as_str()), ("홍길동", 10000, "2026-11-30"));
         // "The day it arrived" ignores a date in the text.
