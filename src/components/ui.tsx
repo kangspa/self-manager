@@ -1,4 +1,4 @@
-import { CSSProperties, KeyboardEvent as RKeyboardEvent, lazy, ReactNode, Suspense, useEffect, useId, useRef, useState } from "react";
+import { CSSProperties, KeyboardEvent as RKeyboardEvent, lazy, ReactNode, Suspense, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { OptionItem } from "../lib/hooks";
 
@@ -400,6 +400,60 @@ export function OptionChip({ options, id }: { options: OptionItem[]; id: number 
 export const onEnter = (fn: () => void) => (e: RKeyboardEvent<HTMLElement>) => {
   if (e.key === "Enter" && !e.nativeEvent.isComposing) fn();
 };
+
+/**
+ * A won amount shown with thousands commas ("12,300", "-5,000") while typing;
+ * `value` / `onChange` carry the plain number (null when empty). Only digits
+ * and a leading "-" are kept, and the caret stays after the same digit when a
+ * comma comes or goes.
+ * Used by: features/ledger (ExpenseEditor, Subscriptions).
+ */
+export function MoneyInput({ value, onChange }: { value: number | string | null | undefined; onChange: (v: number | null) => void }) {
+  const ref = useRef<HTMLInputElement>(null);
+  // Digits before the caret after the last edit, to put the caret back once the commas moved.
+  const caret = useRef<number | null>(null);
+  // A "-" typed while the amount is empty or zero ("-", "-0"): only shown
+  // here, never handed on as -0 (the autosave compares with ===, where -0 is 0
+  // and a deleted "-" would not count as an edit). The next digits keep it.
+  const [held, setHeld] = useState(false);
+  const raw = String(value ?? "").trim();
+  const digits = raw.replace(/\D/g, "").replace(/^0+(?=\d)/, "");
+  const neg = raw.startsWith("-") || (held && digits !== "" && Number(digits) === 0);
+  const shown = digits === "" ? (held ? "-" : "") : (neg ? "-" : "") + digits.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (caret.current == null || !el || document.activeElement !== el) return;
+    let n = caret.current;
+    let i = shown.startsWith("-") ? 1 : 0;
+    while (i < shown.length && n > 0) if (/\d/.test(shown[i++])) n--;
+    el.setSelectionRange(i, i);
+    caret.current = null;
+  });
+  return (
+    <input
+      ref={ref}
+      type="text"
+      inputMode="numeric"
+      value={shown}
+      // Backspace / Delete next to a comma removes the digit beyond it (not just the comma, which would come back).
+      onKeyDown={(e) => {
+        const el = e.currentTarget;
+        const at = el.selectionStart;
+        if (at == null || at !== el.selectionEnd) return;
+        if (e.key === "Backspace" && shown[at - 1] === ",") el.setSelectionRange(at - 1, at - 1);
+        if (e.key === "Delete" && shown[at] === ",") el.setSelectionRange(at + 1, at + 1);
+      }}
+      onChange={(e) => {
+        const t = e.target.value;
+        caret.current = t.slice(0, e.target.selectionStart ?? t.length).replace(/\D/g, "").length;
+        const minus = t.trim().startsWith("-");
+        const d = t.replace(/\D/g, "").slice(0, 15);
+        setHeld(minus && Number(d || "0") === 0);
+        onChange(d === "" ? null : minus ? -Number(d) || 0 : Number(d));
+      }}
+    />
+  );
+}
 
 /** The search input of a list page; pair it with useDebounced so each key press does not query. */
 export function SearchBox({ value, onChange, placeholder = "검색" }: { value: string; onChange: (v: string) => void; placeholder?: string }) {

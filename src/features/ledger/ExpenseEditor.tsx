@@ -1,9 +1,10 @@
 import { useRef, useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { db, Row } from "../../lib/api";
 import { useAutosave } from "../../lib/hooks";
 import { today } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
-import { confirmDialog, toast, Field, Modal, OptionSelect } from "../../components/ui";
+import { confirmDialog, toast, Field, Modal, MoneyInput, OptionSelect } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { paidDay, useLedgerOptions } from "./ledgerShared";
 
@@ -20,6 +21,22 @@ import { paidDay, useLedgerOptions } from "./ledgerShared";
  * Used by: Expenses (list rows, "+ 지출 추가", link.expense) and Inbox (turn a
  * payment notification into an expense).
  */
+/**
+ * `url` as a web address the browser can open ("shop.com/1" gets "https://"),
+ * or null when it is empty or another kind of link (javascript:, file:, ...).
+ */
+function webUrl(url: unknown): string | null {
+  const t = typeof url === "string" ? url.trim() : "";
+  if (!t) return null;
+  const full = /^[a-z][a-z0-9+.-]*:/i.test(t) ? t : `https://${t}`;
+  try {
+    const u = new URL(full);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Full editor for one expense. `row` without id = new expense. */
 /**
  * `create` replaces the plain insert of a new expense (the inbox adds it and
@@ -76,7 +93,7 @@ export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onC
           <input value={d.name ?? ""} onChange={(e) => set("name", e.target.value)} autoFocus={isNew} />
         </Field>
         <Field label="구매 금액 (원)">
-          <input type="number" inputMode="numeric" value={d.amount ?? ""} onChange={(e) => set("amount", e.target.value === "" ? null : Number(e.target.value))} />
+          <MoneyInput value={d.amount} onChange={(v) => set("amount", v)} />
         </Field>
         <Field label="구매 날짜">
           <input type="date" value={(d.purchased_at ?? "").slice(0, 10)} onChange={(e) => e.target.value && set("purchased_at", e.target.value)} />
@@ -106,7 +123,12 @@ export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onC
           <input type="date" value={d.expected_delivery ?? ""} onChange={(e) => set("expected_delivery", e.target.value || null)} />
         </Field>
         <Field label="URL">
-          <input type="url" value={d.url ?? ""} placeholder="https://" onChange={(e) => set("url", e.target.value)} />
+          <div className="row nowrap" style={{ gap: 6 }}>
+            <input type="url" value={d.url ?? ""} placeholder="https://" onChange={(e) => set("url", e.target.value)} style={{ flex: 1, minWidth: 0 }} />
+            {webUrl(d.url) && (
+              <button type="button" className="btn sm" title="브라우저에서 열기" onClick={() => openUrl(webUrl(d.url)!).catch((e) => toast(`열 수 없습니다: ${e}`, "error"))}>열기 ↗</button>
+            )}
+          </div>
         </Field>
       </div>
       <Field label="메모">

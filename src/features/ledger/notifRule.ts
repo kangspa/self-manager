@@ -1,48 +1,26 @@
-import type { ParseRule, Row } from "../../lib/api";
+import type { Row } from "../../lib/api";
 import type { OptionItem } from "../../lib/hooks";
 import { firstLive } from "../../lib/filters";
 import { parseJson } from "../../lib/json";
 
 /*
- * One notification app's settings (its notif_apps row): how its alerts are
- * read and which 설정값 (option values) an expense from it starts with.
- * Used by: features/ledger/RuleLinks (the rule dialog edits it),
+ * One notification app's settings (its notif_apps row): which 설정값 (option
+ * values) an expense from it starts with. How alerts are read is one built-in
+ * rule for every app (src-tauri/src/notif.rs `read`), not set here.
+ * Used by: features/ledger/RuleLinks (the 규칙 연결 dialog edits it),
  * features/ledger/Inbox ("지출로 등록" fills the editor with it).
  */
 
 /**
- * notif_apps.rule_json: the parsing rule Rust reads (ParseRule = notif.rs
- * `Rule`) plus `item_id` / `status_id`, the 품목 / 상태 option an expense
- * from this app starts with (Rust ignores them). The 결제 위치 has its own
- * column, notif_apps.location_id. No parsing fields = the app's built-in rule
- * (bank presets), or the automatic reading for other apps.
+ * notif_apps.rule_json: `item_id` / `status_id`, the 품목 / 상태 option an
+ * expense from this app starts with (Rust ignores the JSON). The 결제 위치 has
+ * its own column, notif_apps.location_id. Rows saved by 0.3.4 and earlier may
+ * also hold parsing fields from per-app rules; they are no longer read, and
+ * the dialog drops them on save.
  */
-export type NotifRule = ParseRule & {
+export type NotifRule = {
   item_id?: number | null;
   status_id?: number | null;
-};
-
-/** The parsing fields of a rule (everything but the 자동 입력값). */
-export const PARSE_KEYS = ["match_regex", "include", "exclude", "amount_regex", "name_source", "name_regex", "date_source", "date_regex"] as const;
-
-// "" and the automatic choices count as not set (as notif.rs is_custom).
-const norm = (k: (typeof PARSE_KEYS)[number], v: string | undefined) => {
-  const t = (v ?? "").trim();
-  return (k === "name_source" || k === "date_source") && t === "auto" ? "" : t;
-};
-
-/** True when `rule` sets any parsing field (then it is used instead of the built-in rule). */
-export const isCustom = (rule: ParseRule) => PARSE_KEYS.some((k) => norm(k, rule[k]) !== "");
-
-/** True when the two rules read notifications the same way. */
-export const sameParse = (a: ParseRule, b: ParseRule) => PARSE_KEYS.every((k) => norm(k, a[k]) === norm(k, b[k]));
-
-/** `rule` without its parsing fields (back to the built-in / automatic reading). */
-export const withoutParse = (rule: NotifRule): NotifRule => {
-  const r: NotifRule = { ...rule };
-  for (const k of PARSE_KEYS) delete r[k];
-  delete r.title_one_line;
-  return r;
 };
 
 export const ruleOf = (app: Row | undefined): NotifRule => {

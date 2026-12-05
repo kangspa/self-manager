@@ -2,7 +2,7 @@ import { useState } from "react";
 import { api, db, Row } from "../../lib/api";
 import { useLoad, useRows } from "../../lib/hooks";
 import { addDays, daysUntil, fmtDate, monthRange, today, WEEKDAYS, won } from "../../lib/date";
-import { confirmDialog, Empty, Field, Modal, OptionChip, OptionSelect, run } from "../../components/ui";
+import { confirmDialog, Empty, Field, Modal, MoneyInput, OptionChip, OptionSelect, run } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { useLedgerOptions } from "./ledgerShared";
 import { firstLive } from "../../lib/filters";
@@ -58,7 +58,7 @@ function SubEditor({ row, onClose }: { row: Partial<Row>; onClose: () => void })
     >
       <Field label="이름"><input value={d.name ?? ""} onChange={(e) => set("name", e.target.value)} autoFocus placeholder="예: 넷플릭스, 통신비" /></Field>
       <div className="grid2" style={{ gap: "0 12px" }}>
-        <Field label="금액 (원)"><input type="number" value={d.amount ?? ""} onChange={(e) => set("amount", e.target.value)} /></Field>
+        <Field label="금액 (원)"><MoneyInput value={d.amount} onChange={(v) => set("amount", v)} /></Field>
         <Field label="주기">
           <select value={d.cycle} onChange={(e) => set("cycle", e.target.value)}>
             {CYCLES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}

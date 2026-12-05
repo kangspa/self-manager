@@ -57,7 +57,7 @@ src/
     memos/              메모 (Memos 목록, MemoEditor 편집 창)
     tasks/              체크리스트
     ledger/             가계부 (Ledger 탭 → Expenses·Dashboard·Subscriptions·Inbox, ExpenseEditor 지출 창,
-                        RuleLinks 규칙 연결: 알림 앱마다 읽는 규칙과 채울 선택값)
+                        RuleLinks 규칙 연결: 알림 앱마다 채울 선택값)
     goals/              목표 (Goals 목록, GoalDetail 상세, goalSort 정렬)
     diary/              일기
     daily/              일일 관리 (Daily 화면, DayModal 하루 기록 창)

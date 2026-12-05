@@ -7,11 +7,11 @@ import { useLedgerOptions } from "../ledger/ledgerShared";
 import { AppIcon, RuleLinks } from "../ledger/RuleLinks";
 
 // The 알림 가계부 (notification ledger) settings tab. On the phone: pick which
-// apps (card, bank, payment) have their notifications read; Rust and the
-// Android side parse each notification into a ledger inbox entry
-// (`notif_inbox`), confirmed in the ledger's 알림함 (inbox). Everywhere (the
-// PC too): the 규칙 연결 of each app read (ledger/RuleLinks: its parsing rule
-// and the 결제 위치 / 품목 / 상태 an expense from it starts with).
+// apps (bank, card, payment) have their notifications read; Rust keeps the
+// withdrawal ("출금") alerts as ledger inbox entries (`notif_inbox`),
+// confirmed in the ledger's 알림함 (inbox). Everywhere (the PC too): the
+// 규칙 연결 of each app read (ledger/RuleLinks: the 결제 위치 / 품목 / 상태
+// an expense from it starts with).
 // `api.native(...)` calls the Android plugin (app list, notification access).
 // Shown by: Settings.
 
@@ -24,7 +24,7 @@ export default function NotifSection() {
   return (
     <div className="stack">
       <p className="muted" style={{ margin: 0 }}>
-        알림은 휴대폰에서 읽습니다. 휴대폰에서 고른 앱마다 <b>알림을 읽는 규칙</b>과 그 지출에 처음부터 채울 <b>결제 위치·품목·현재 상태</b>를 여기서도 보고 고칠 수 있으며, 동기화되면 휴대폰도 같은 규칙으로 읽습니다.
+        알림은 휴대폰에서 읽습니다. '출금'으로 시작하는 알림만 확인 필요에 들어갑니다. 휴대폰에서 고른 앱마다 그 지출에 처음부터 채울 <b>결제 위치·품목·현재 상태</b>를 여기서도 고칠 수 있으며, 동기화되면 휴대폰에도 반영됩니다.
       </p>
       <div className="card section">
         <div className="section-title">규칙 연결</div>

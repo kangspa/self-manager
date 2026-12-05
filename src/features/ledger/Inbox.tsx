@@ -12,7 +12,7 @@ import { BANK_PRESETS } from "./bankPresets";
 import { startValues } from "./notifRule";
 
 /**
- * 가계부 > "알림함" tab: payment notifications captured on the Android phone
+ * 가계부 > "알림함" tab: withdrawal notifications captured on the Android phone
  * (and synced to other devices), waiting to become expenses.
  *
  * Flow: the phone stores notifications from the apps chosen in 설정 › 알림
@@ -29,7 +29,7 @@ import { startValues } from "./notifRule";
  * "문구로 추가": types a notification by hand (pick the app, title, text) and
  * feeds it through the same ingest path as a real one, to test parsing rules
  * or record a notification pasted from elsewhere. Android only.
- * The banks with a built-in rule (bankPresets) can be picked even when the app
+ * The banks with example texts (bankPresets) can be picked even when the app
  * is not on this phone, and offer example texts in their exact format.
  */
 function TestModal({ apps, onClose }: { apps: Row[]; onClose: () => void }) {
@@ -37,7 +37,7 @@ function TestModal({ apps, onClose }: { apps: Row[]; onClose: () => void }) {
     ...apps.map((a): [string, string] => [a.package, a.label || a.package]),
     ...Object.entries(BANK_PRESETS)
       .filter(([p]) => !apps.some((a) => a.package === p))
-      .map(([p, b]): [string, string] => [p, `${b.label} (기본 규칙)`]),
+      .map(([p, b]): [string, string] => [p, `${b.label} (예시)`]),
   ];
   const [pkg, setPkg] = useState(choices[0]?.[0] ?? "");
   const [title, setTitle] = useState("");
@@ -47,7 +47,7 @@ function TestModal({ apps, onClose }: { apps: Row[]; onClose: () => void }) {
     // Not stored (app turned off, same text already there): run() shows the reason and the dialog stays open.
     const pending = await run(() => api.notifAddTyped({ package: pkg, title, text, posted_at: Date.now() }));
     if (pending === undefined) return;
-    toast(pending ? "알림함의 확인 필요에 넣었습니다" : "결제로 읽히지 않아 무시함에 넣었습니다", "ok");
+    toast(pending ? "알림함의 확인 필요에 넣었습니다" : "출금 알림이 아니라서 무시함에 넣었습니다", "ok");
     onClose();
   };
   return (
@@ -110,10 +110,10 @@ export default function Inbox() {
   useEffect(() => {
     if (isAndroid) api.native<{ granted: boolean }>("notificationAccess").then((r) => setAccess(r.granted)).catch(() => setAccess(null));
   }, [isAndroid]);
-  // Notifications stored before they were sorted on arrival: the ones that
-  // are not payments (ads, deposits, notices) move to 무시함, once per database.
+  // Notifications stored under earlier, wider rules: the ones that are not
+  // withdrawal alerts (card approvals, deposits, ads) move to 무시함, once per database.
   useEffect(() => {
-    api.notifResort().then((n) => n > 0 && toast(`결제가 아닌 알림(광고·입금·안내) ${n}건을 무시함으로 옮겼습니다`, "ok"), () => {});
+    api.notifResort().then((n) => n > 0 && toast(`출금 알림이 아닌 알림(카드 승인·입금·광고 등) ${n}건을 무시함으로 옮겼습니다`, "ok"), () => {});
   }, []);
 
   // 무시함 > 전체 삭제: every ignored notification (not only the ones listed).

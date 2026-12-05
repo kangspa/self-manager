@@ -1,12 +1,11 @@
 import { ymd } from "../../lib/date";
 
 /*
- * Bank apps with a built-in rule in Rust (src-tauri/src/notif.rs `preset_rule`):
- * only their withdrawal ("출금") alerts are read; deposits, ads and notices go
- * to 무시함. Keep this list in step with `preset_rule`.
- * Used by: features/ledger/RuleLinks (which apps have a 기본 규칙, its note),
- * features/ledger/Inbox ("문구로 추가": these banks can be picked even when the
- * app is not on the phone, with example texts in their exact format).
+ * Example alerts (made-up data, each bank's exact format) for "문구로 추가".
+ * Every app is read by the same withdrawal rule (src-tauri/src/notif.rs
+ * `read`); these banks are listed because their real alerts were checked.
+ * Used by: features/ledger/Inbox ("문구로 추가": these banks can be picked
+ * even when the app is not on the phone, and their examples filled in).
  */
 
 /** "MM/DD HH:MM:SS" of now, as the bank writes it. */
@@ -18,8 +17,6 @@ function stamp() {
 
 export type BankPreset = {
   label: string;
-  /** What the built-in rule reads (shown in the rule dialog). */
-  rule: string;
   /** Example notifications [button, title, text], made-up data in the bank's format. */
   samples: () => [string, string, string][];
 };
@@ -27,7 +24,6 @@ export type BankPreset = {
 export const BANK_PRESETS: Record<string, BankPreset> = {
   "com.wooribank.smart.npib": {
     label: "우리WON뱅킹",
-    rule: "'[출금] 받는 곳 금액원 … 날짜' 알림만 읽습니다 (받는 곳 → 지출명).",
     samples: () => [
       ["출금 예시", "우리WON뱅킹 입출금알림", `[출금] ㈜가나상회 15,000원 1002-000-000***계좌 잔액 100,000원 ${stamp()}`],
       ["카드 대금 예시", "우리WON뱅킹 입출금알림", `[출금] 우리카드결제대금 300,000원 1002-000-000***계좌 ${stamp()}`],
@@ -36,7 +32,6 @@ export const BANK_PRESETS: Record<string, BankPreset> = {
   },
   "com.kakaobank.channel": {
     label: "카카오뱅크",
-    rule: "제목이 '출금 금액원'인 알림만 읽습니다 (받는 사람 → 지출명, 알림이 온 날).",
     samples: () => [
       ["출금 예시", "출금 12,000원", "입출금통장(1234) → 홍길동"],
       ["입금 예시", "입금 10,000원", "김철수 → 입출금통장(1234)"],

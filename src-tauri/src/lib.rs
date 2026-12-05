@@ -299,24 +299,10 @@ async fn daily_view(state: State<'_, AppState>, from: String, to: String, profil
 }
 
 // ---------------- Notifications → ledger ----------------
-// Android payment notifications become expense suggestions (see notif.rs).
+// Android withdrawal notifications become expense suggestions (see notif.rs).
 
-/// How a parsing rule reads a sample notification (rule editor preview).
-/// `package` lets a bank app's built-in rule apply when `rule` is empty.
-#[tauri::command]
-fn notif_preview(rule: Value, title: String, text: String, package: Option<String>) -> notif::Preview {
-    notif::preview(&rule, &title, &text, package.as_deref())
-}
-
-/// The built-in rule of a bank app (`package`), or null: the rule editor shows
-/// it and starts the user's own rule from it.
-#[tauri::command]
-fn notif_preset(package: String) -> Option<notif::Rule> {
-    notif::preset_rule(&package)
-}
-
-/// Once per database: moves stored notifications that are not payments
-/// (ads, deposits, notices) to 무시함; returns how many moved (see notif::resort).
+/// Once per database: moves stored notifications that are not withdrawal
+/// alerts (card approvals, deposits, ads) to 무시함; returns how many moved (see notif::resort).
 #[tauri::command]
 async fn notif_resort(state: State<'_, AppState>, profile_token: String) -> Result<usize> {
     let _profile = hold(&state, Some(&profile_token))?;
@@ -335,7 +321,7 @@ async fn notif_add_typed(state: State<'_, AppState>, item: notif::RawNotificatio
 #[tauri::command]
 async fn notif_suggest(state: State<'_, AppState>, items: Vec<notif::RawNotification>, profile_token: String) -> Result<Vec<Option<notif::Parsed>>> {
     let _profile = hold(&state, Some(&profile_token))?;
-    state.db.with(|c| notif::suggest(c, &items))
+    Ok(notif::suggest(&items))
 }
 
 /// The user confirmed an inbox notification as this expense.
@@ -1238,8 +1224,6 @@ pub fn run() {
             expense_dashboard,
             subscription_schedule,
             daily_view,
-            notif_preview,
-            notif_preset,
             notif_add_typed,
             db_stats,
             notif_suggest,
