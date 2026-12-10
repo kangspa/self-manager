@@ -2,6 +2,8 @@ import { useEffect } from "react";
 import { useChoice } from "../../lib/uiPrefs";
 import { useLocation, useNavigate } from "react-router-dom";
 import { PageHeader, Tabs } from "../../components/ui";
+import { Icon } from "../../components/Icon";
+import settingsIcon from "@material-symbols/svg-400/rounded/settings.svg?raw";
 import GeneralSection from "./GeneralSection";
 import SyncSection from "./SyncSection";
 import OptionsSection from "./OptionsSection";
@@ -12,7 +14,8 @@ import AiSection from "./AiSection";
 // The 설정 (settings) page, route /settings: a tab bar over the sections,
 // each in its own file in this folder. The open tab is mirrored in the
 // address hash (/settings#ai), so other pages can link to one section
-// (e.g. the chat page's "설정 › AI 모델" link).
+// (e.g. the chat page's "설정 › AI 모델" link). A tab's own add button (the
+// 일기 템플릿 tab's "템플릿 추가") goes to the app header via HeaderActions.
 // Opened by: app/App (lazy route).
 
 /** Tab ids; each is also the hash that opens it. */
@@ -34,7 +37,7 @@ export default function Settings() {
   }, [fromHash]);
   return (
     <div>
-      <PageHeader title="설정" icon="⚙️" />
+      <PageHeader title="설정" icon={<Icon svg={settingsIcon} />} />
       <Tabs<T> value={tab} onChange={(t) => { setTab(t); nav(`/settings#${t}`, { replace: true }); }} items={TABS} />
       {tab === "general" && <GeneralSection />}
       {tab === "sync" && <SyncSection />}

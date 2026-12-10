@@ -7,6 +7,10 @@ import { LooseFiles } from "../../components/Attachments";
 import { confirmDialog, Empty, PageHeader, SearchBox, Tabs, toast, useDebounced } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { richFirstLine } from "../../lib/rich";
+import { Icon } from "../../components/Icon";
+import checklistIcon from "@material-symbols/svg-400/rounded/checklist.svg?raw";
+import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
+import noteIcon from "@material-symbols/svg-400/rounded/sticky_note_2.svg?raw";
 
 /**
  * The checklist page (route "/tasks"): an add form (title + optional due
@@ -121,7 +125,7 @@ export default function Tasks() {
 
   return (
     <div>
-      <PageHeader title="체크리스트" icon="✅" actions={<SearchBox value={q} onChange={setQ} />} />
+      <PageHeader title="체크리스트" icon={<Icon svg={checklistIcon} />} actions={<SearchBox value={q} onChange={setQ} />} />
       <form className="task-add" onSubmit={submit}>
         <input
           className="task-add-title"
@@ -146,7 +150,7 @@ export default function Tasks() {
           <span className="small muted">마감일</span>
           <input type="date" value={due} onChange={(e) => setDue(e.target.value)} />
         </label>
-        <button className="btn primary" type="submit">추가</button>
+        <button className="btn primary" type="submit"><Icon svg={addIcon} /> 추가</button>
       </form>
       <Tabs value={tab} onChange={setTab} items={[["open", "진행 중"], ["done", "완료"], ["all", "전체"]]} />
       {sorted.length === 0 ? (
@@ -169,7 +173,7 @@ export default function Tasks() {
                   <input type="checkbox" checked={done} aria-label="완료" onClick={(e) => e.stopPropagation()} onChange={() => db.upsert("tasks", { id: t.id, done_at: done ? null : Date.now() })} />
                   <div className="task-main">
                     <span className={done ? "done-text" : ""}>{t.title || <span className="faint">제목 없음</span>}</span>
-                    {t.note && !opened && <span className="faint small ellipsis task-note">📝 {richFirstLine(t.note)}</span>}
+                    {t.note && !opened && <span className="faint small ellipsis task-note"><Icon svg={noteIcon} size={14} />{richFirstLine(t.note)}</span>}
                   </div>
                   <span className="task-date" data-label="생성">{created(t.created_at)}</span>
                   <span className="task-date" data-label="마감"><Due due={t.due_at} done={done} /></span>

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <!-- Self Manager: a bold "M" (Manager) with a green check badge, "taken care of". -->
+  <!-- Self Manager: a pencil writing on an open book (a journal being kept), white pages on a blue-violet tile. -->
   <defs>
     <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#4f7cff"/>
@@ -7,7 +7,24 @@
     </linearGradient>
   </defs>
   <rect x="32" y="32" width="960" height="960" rx="224" fill="url(#tile)"/>
-  <path d="M262 742V300L512 566 762 300V742" fill="none" stroke="#fff" stroke-width="112" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="770" cy="754" r="150" fill="#22c58b" stroke="#fff" stroke-width="36"/>
-  <path d="M700 756l50 50 92-104" fill="none" stroke="#fff" stroke-width="44" stroke-linecap="round" stroke-linejoin="round"/>
+  <g transform="translate(-44 -14)">
+    <!-- book: dark cover edge peeking out under two white pages -->
+    <path d="M160 552V846C300 830 440 846 540 896C640 846 780 830 920 846V552C790 540 640 556 540 606C440 556 290 540 160 552Z" fill="#2b2685"/>
+    <path d="M540 588C462 536 330 516 196 532V808C330 794 462 812 540 860Z" fill="#fff"/>
+    <path d="M540 588C618 536 750 516 884 532V808C750 794 618 812 540 860Z" fill="#eef0ff"/>
+    <!-- written lines -->
+    <path d="M254 614C330 606 410 616 478 646M254 690C330 682 410 692 478 722M254 766C318 760 380 766 436 786" fill="none" stroke="#a9b2f2" stroke-width="26" stroke-linecap="round"/>
+    <!-- fresh stroke left by the pencil -->
+    <path d="M590 690C614 658 634 690 658 666S692 652 698 652" fill="none" stroke="#4b45c9" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+    <!-- pencil, drawn along +x from its point, then tilted up-right -->
+    <g transform="translate(700 650) rotate(-60)">
+      <path d="M0 0L150-60H170V60H150Z" fill="#f7d9a8"/>
+      <path d="M0 0L50-20V20Z" fill="#2f2b4a"/>
+      <rect x="150" y="-60" width="230" height="120" fill="#ffb326"/>
+      <rect x="150" y="18" width="230" height="42" fill="#f08a1c"/>
+      <rect x="380" y="-62" width="60" height="124" fill="#d3d9e8"/>
+      <rect x="400" y="-62" width="12" height="124" fill="#9aa3bd"/>
+      <path d="M440-60H474A30 30 0 0 1 504-30V30A30 30 0 0 1 474 60H440Z" fill="#ff8fa6"/>
+    </g>
+  </g>
 </svg>

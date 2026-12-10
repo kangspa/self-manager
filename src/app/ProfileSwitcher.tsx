@@ -4,6 +4,13 @@ import { useTauriEvent } from "../lib/events";
 import { api, notifyChange, ProfileInfo, ProfileList } from "../lib/api";
 import { addProfile, profileLabel, switchProfile } from "../lib/profiles";
 import { confirmDialog, toast } from "../components/ui";
+import { Icon } from "../components/Icon";
+import personAddIcon from "@material-symbols/svg-400/rounded/person_add.svg?raw";
+import loginIcon from "@material-symbols/svg-400/rounded/login.svg?raw";
+import logoutIcon from "@material-symbols/svg-400/rounded/logout.svg?raw";
+import settingsIcon from "@material-symbols/svg-400/rounded/settings.svg?raw";
+import caretUpIcon from "@material-symbols/svg-400/rounded/keyboard_arrow_up.svg?raw";
+import caretDownIcon from "@material-symbols/svg-400/rounded/keyboard_arrow_down.svg?raw";
 
 /*
  * The account (profile) button at the bottom of the sidebar and its pop-up
@@ -84,13 +91,13 @@ export default function ProfileSwitcher({ onNavigate }: { onNavigate?: () => voi
             </button>
           ))}
           <button role="menuitem" className="profile-item add" disabled={busy} onClick={() => go(addProfile, true)}>
-            <span className="profile-avatar sm">＋</span>
+            <span className="profile-avatar sm"><Icon svg={personAddIcon} size={15} /></span>
             <span className="profile-name">다른 계정 추가</span>
           </button>
           <div className="profile-sep" />
           {current && !current.logged_in && (
             <button role="menuitem" className="profile-item add" disabled={busy} onClick={() => go(() => api.googleLogin().then(() => toast("구글 로그인 완료", "ok")), false)}>
-              <span className="profile-avatar sm">G</span>
+              <span className="profile-avatar sm"><Icon svg={loginIcon} size={15} /></span>
               <span className="profile-name">{busy ? "브라우저에서 로그인하세요…" : "구글 로그인"}</span>
             </button>
           )}
@@ -101,7 +108,7 @@ export default function ProfileSwitcher({ onNavigate }: { onNavigate?: () => voi
               disabled={busy}
               onClick={async () => (await confirmDialog("구글 로그아웃할까요? 자동 백업·로드도 꺼집니다.")) && go(() => api.googleLogout(), false)}
             >
-              <span className="profile-avatar sm">⎋</span>
+              <span className="profile-avatar sm"><Icon svg={logoutIcon} size={15} /></span>
               <span className="profile-name">로그아웃</span>
             </button>
           )}
@@ -114,7 +121,7 @@ export default function ProfileSwitcher({ onNavigate }: { onNavigate?: () => voi
               onNavigate?.();
             }}
           >
-            <span className="profile-avatar sm">⚙</span>
+            <span className="profile-avatar sm"><Icon svg={settingsIcon} size={15} /></span>
             <span className="profile-name">설정</span>
           </NavLink>
         </div>
@@ -125,7 +132,8 @@ export default function ProfileSwitcher({ onNavigate }: { onNavigate?: () => voi
           <span className="profile-label" title={current ? profileLabel(current) : undefined}>{current ? profileLabel(current) : "불러오는 중…"}</span>
           {current && !current.logged_in && <span className="profile-sub">로그인 안 됨</span>}
         </span>
-        <span className="profile-caret">{open ? "▾" : "▴"}</span>
+        {/* Points the way the menu will move: up to open it (it opens above), down to close. */}
+        <span className="profile-caret" aria-hidden><Icon svg={open ? caretDownIcon : caretUpIcon} size={18} /></span>
       </button>
     </div>
   );

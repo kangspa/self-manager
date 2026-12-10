@@ -8,6 +8,7 @@ import { liveIds as live } from "../../../lib/filters";
 import { mmdd as md } from "../../../lib/date";
 import { F, ids, Note, pick, useOpts } from "./shared";
 import type { ConfigProps, ViewProps, WidgetDef } from "./types";
+import flagIcon from "@material-symbols/svg-400/rounded/flag.svg?raw";
 
 /**
  * 목표: 고른 카테고리·상태의 목표 목록.
@@ -68,5 +69,5 @@ function GoalsConfig({ cfg, set }: ConfigProps) {
 }
 
 export const goalWidgets: WidgetDef[] = [
-  { type: "goals", icon: "🎯", label: "목표", desc: "고른 카테고리·상태의 목표 목록", size: [2, 2], path: () => "/goals", View: GoalsView, Config: GoalsConfig },
+  { type: "goals", icon: flagIcon, label: "목표", desc: "고른 카테고리·상태의 목표 목록", size: [2, 2], path: () => "/goals", View: GoalsView, Config: GoalsConfig },
 ];

@@ -5,9 +5,13 @@ import { usePrefJson } from "../../lib/uiPrefs";
 import { isAndroid } from "../../lib/platform";
 import { WEEKDAYS } from "../../lib/date";
 import { confirmDialog, Modal, PageHeader, toast } from "../../components/ui";
+import { Icon } from "../../components/Icon";
+import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
+import removeIcon from "@material-symbols/svg-400/rounded/remove.svg?raw";
+import gridIcon from "@material-symbols/svg-400/rounded/grid_view.svg?raw";
 import { defOf, DEFS, WidgetDef } from "./widgets";
 import { defaultLayout, findFree, fits, HOME_KEY, Layout, minGrid, newWidgetId, readLayout, Widget } from "./layout";
-import { Frame } from "./WidgetFrame";
+import { Frame, WidgetIcon } from "./WidgetFrame";
 import { ConfigModal, GridModal } from "./HomeDialogs";
 
 /**
@@ -22,7 +26,7 @@ import { ConfigModal, GridModal } from "./HomeDialogs";
  *   크기 변경       -> "resize mode" (editId): the grid shows its cells, the
  *                     widget can be dragged to move it, dragged by its corner
  *                     to resize it, or changed with the edit bar / arrow keys.
- * "+ 위젯 추가" puts a new widget in the first free spot; "격자" opens GridModal.
+ * "위젯 추가" (header) puts a new widget in the first free spot; "격자" opens GridModal.
  *
  * Used by: app/App.tsx (the home route).
  */
@@ -208,10 +212,11 @@ export default function Home() {
       <PageHeader
         title={`${d.getMonth() + 1}월 ${d.getDate()}일 ${WEEKDAYS[d.getDay()]}요일`}
         sub={HOW}
+        subWrap
         actions={
           <>
-            <button className="btn" onClick={() => setGridOpen(true)} title="홈 격자 크기">격자 {layout.cols}×{layout.rows}</button>
-            <button className="btn primary" onClick={() => setAdding(true)}>+ 위젯 추가</button>
+            <button className="btn" onClick={() => setGridOpen(true)} aria-label={`홈 격자 크기 ${layout.cols}×${layout.rows}`} title="홈 격자 크기"><Icon svg={gridIcon} /> <span className="btn-label">격자 {layout.cols}×{layout.rows}</span></button>
+            <button className="btn primary" onClick={() => setAdding(true)}><Icon svg={addIcon} /> 위젯 추가</button>
           </>
         }
       />
@@ -248,7 +253,7 @@ export default function Home() {
         })}
         {layout.widgets.length === 0 && (
           <button className="home-empty" style={{ gridColumn: `1 / span ${layout.cols}`, gridRow: `1 / span ${layout.rows}` }} onClick={() => setAdding(true)}>
-            + 위젯 추가로 홈 화면을 꾸며 보세요
+            <Icon svg={addIcon} /> 위젯 추가로 홈 화면을 꾸며 보세요
           </button>
         )}
       </div>
@@ -260,15 +265,15 @@ export default function Home() {
           <span className="faint small">위젯을 끌어 옮기고, 오른쪽 아래 모서리를 끌어 크기를 바꿉니다{isAndroid ? "" : " (키보드: 방향키로 옮기기, Shift+방향키로 크기)"}</span>
           <span className="row nowrap">
             가로
-            <button className="btn sm" disabled={!can({ w: editW.w - 1 })} onClick={() => patch(editW.id, { w: editW.w - 1 })} aria-label="가로 줄이기">−</button>
+            <button className="btn sm" disabled={!can({ w: editW.w - 1 })} onClick={() => patch(editW.id, { w: editW.w - 1 })} aria-label="가로 줄이기" title="가로 줄이기"><Icon svg={removeIcon} size={18} /></button>
             <b className="tabnum">{editW.w}</b>
-            <button className="btn sm" disabled={!can({ w: editW.w + 1 })} onClick={() => patch(editW.id, { w: editW.w + 1 })} aria-label="가로 늘리기">+</button>
+            <button className="btn sm" disabled={!can({ w: editW.w + 1 })} onClick={() => patch(editW.id, { w: editW.w + 1 })} aria-label="가로 늘리기" title="가로 늘리기"><Icon svg={addIcon} size={18} /></button>
           </span>
           <span className="row nowrap">
             세로
-            <button className="btn sm" disabled={!can({ h: editW.h - 1 })} onClick={() => patch(editW.id, { h: editW.h - 1 })} aria-label="세로 줄이기">−</button>
+            <button className="btn sm" disabled={!can({ h: editW.h - 1 })} onClick={() => patch(editW.id, { h: editW.h - 1 })} aria-label="세로 줄이기" title="세로 줄이기"><Icon svg={removeIcon} size={18} /></button>
             <b className="tabnum">{editW.h}</b>
-            <button className="btn sm" disabled={!can({ h: editW.h + 1 })} onClick={() => patch(editW.id, { h: editW.h + 1 })} aria-label="세로 늘리기">+</button>
+            <button className="btn sm" disabled={!can({ h: editW.h + 1 })} onClick={() => patch(editW.id, { h: editW.h + 1 })} aria-label="세로 늘리기" title="세로 늘리기"><Icon svg={addIcon} size={18} /></button>
           </span>
           <button className="btn primary sm" onClick={() => setEditId(null)}>완료</button>
         </div>
@@ -314,7 +319,7 @@ export default function Home() {
         <div className="widget-picker">
           {DEFS.map((def) => (
             <button key={def.type} className="widget-pick" onClick={() => add(def)}>
-              <span className="widget-pick-icon">{def.icon}</span>
+              <span className="widget-pick-icon"><WidgetIcon def={def} size={22} /></span>
               <span className="stack-tight">
                 <b>{def.label}</b>
                 <span className="faint small">{def.desc}</span>

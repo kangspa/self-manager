@@ -3,6 +3,9 @@ import { fmtDate, today } from "../../../lib/date";
 import { link } from "../../../lib/links";
 import { diaryPreview as previewOf, moodStars } from "../../diary/preview";
 import type { WidgetDef } from "./types";
+import { Icon } from "../../../components/Icon";
+import diaryIcon from "@material-symbols/svg-400/rounded/auto_stories.svg?raw";
+import editIcon from "@material-symbols/svg-400/rounded/edit.svg?raw";
 
 /**
  * 일기: 오늘 일기 쓰기와 최근 일기.
@@ -27,7 +30,7 @@ function DiaryView() {
             <span className="ellipsis grow faint">{previewOf(mine) || "내용 없음"}</span>
           </>
         ) : (
-          <b className="w-link">✏️ 오늘 일기 쓰기</b>
+          <b className="w-link row nowrap" style={{ gap: 4 }}><Icon svg={editIcon} size={15} /> 오늘 일기 쓰기</b>
         )}
       </div>
       {rows.filter((r) => r.date !== t).map((r) => (
@@ -41,5 +44,5 @@ function DiaryView() {
 }
 
 export const diaryWidgets: WidgetDef[] = [
-  { type: "diary", icon: "📔", label: "일기", desc: "오늘 일기 쓰기와 최근 일기", size: [2, 2], path: () => link.diaryDay(today()), View: DiaryView },
+  { type: "diary", icon: diaryIcon, label: "일기", desc: "오늘 일기 쓰기와 최근 일기", size: [2, 2], path: () => link.diaryDay(today()), View: DiaryView },
 ];

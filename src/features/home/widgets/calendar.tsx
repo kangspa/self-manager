@@ -3,6 +3,7 @@ import { addDays, today } from "../../../lib/date";
 import { mmdd as md } from "../../../lib/date";
 import { F, labelOf, Note, pick, Seg } from "./shared";
 import type { ConfigProps, ViewProps, WidgetDef } from "./types";
+import calendarIcon from "@material-symbols/svg-400/rounded/calendar_month.svg?raw";
 
 /**
  * 일정: 오늘(또는 며칠 안)의 일정.
@@ -38,5 +39,5 @@ const EventsConfig = ({ cfg, set }: ConfigProps) => (
 );
 
 export const calendarWidgets: WidgetDef[] = [
-  { type: "events", icon: "🗓️", label: "일정", desc: "오늘(또는 며칠 안)의 일정", size: [2, 2], path: () => "/calendar", note: (c) => labelOf(EVENT_DAYS, pick(c.days, EVENT_DAYS, 1)), View: EventsView, Config: EventsConfig },
+  { type: "events", icon: calendarIcon, label: "일정", desc: "오늘(또는 며칠 안)의 일정", size: [2, 2], path: () => "/calendar", note: (c) => labelOf(EVENT_DAYS, pick(c.days, EVENT_DAYS, 1)), View: EventsView, Config: EventsConfig },
 ];

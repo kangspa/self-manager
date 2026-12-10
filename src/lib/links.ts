@@ -13,9 +13,24 @@ import { useLocation, useNavigate } from "react-router-dom";
  *   link.workProject(p) features/work/Work          (project view of that project)
  *   link.expense(id)    features/ledger/Expenses    (opens the expense dialog)
  *   link.goal(id)       features/goals/GoalDetail   (a normal route, no query)
+ *   link.newEvent(e)    features/calendar/Calendar  (goes to e.date and opens a NEW event
+ *                                                     filled with `e`; nothing is saved until 저장)
  */
 export const link = {
   memo: (id: number) => `/memos?open=${id}`,
+  /**
+   * Query: new=1, date, title, start/end ('HH:MM', timed only), until (all-day: the last day;
+   * timed: the day `end` is on, when after `date`: "23:00~01:00" ends the next day).
+   */
+  newEvent: (e: NewEventLink) => {
+    const q = new URLSearchParams({ new: "1", date: e.date, title: e.title });
+    if (!e.allDay && e.start) {
+      q.set("start", e.start);
+      if (e.end) q.set("end", e.end);
+    }
+    if (e.endDate) q.set("until", e.endDate);
+    return `/calendar?${q}`;
+  },
   diaryDay: (date: string) => `/diary?date=${date}`,
   workDay: (date: string, item?: number) => `/work?date=${date}${item ? `&item=${item}` : ""}`,
   workProject: (id: number) => `/work?project=${id}`,
@@ -23,8 +38,19 @@ export const link = {
   goal: (id: number) => `/goals/${id}`,
 };
 
-/** 'YYYY-MM-DD'? (links carry dates in this form). Used by: Diary, Work, Expenses to check a query value. */
+/**
+ * A new event to open pre-filled (link.newEvent): `date` 'YYYY-MM-DD', `start`/`end`
+ * 'HH:MM' (ignored when `allDay`), `endDate` the last day of a multi-day all-day
+ * event, or for a timed one the day `end` is on when that is after `date` (none: `date`).
+ * No description: memo text is never carried over. lib/schedule's ScheduleGuess fits.
+ */
+export type NewEventLink = { title: string; date: string; start?: string; end?: string; allDay: boolean; endDate?: string };
+
+/** 'YYYY-MM-DD'? (links carry dates in this form). Used by: Diary, Work, Expenses, Calendar to check a query value. */
 export const isDay = (v: string | null): v is string => !!v && /^\d{4}-\d{2}-\d{2}$/.test(v);
+
+/** 'HH:MM' (24-hour)? Used by: Calendar to check link.newEvent's times. */
+export const isHm = (v: string | null): v is string => !!v && /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
 
 /**
  * Runs `handle` with the query of the current address ("?open=5" -> open=5)
@@ -32,7 +58,7 @@ export const isDay = (v: string | null): v is string => !!v && /^\d{4}-\d{2}-\d{
  * query is removed from the address (`page` = the address without it), so
  * going back or re-rendering does not open the item again.
  *
- * Used by: Memos, Diary, Work, Expenses.
+ * Used by: Memos, Diary, Work, Expenses, Calendar.
  *
  * Example: `useLinkQuery("/memos", (q) => { const id = Number(q.get("open")); if (!id) return false; open(id); })`.
  */

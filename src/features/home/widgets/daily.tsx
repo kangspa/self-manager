@@ -7,6 +7,7 @@ import { useWeekStart } from "../../../lib/weekStart";
 import { run } from "../../../components/ui";
 import { DayModal, EMPTY_DAY, PresetChip, toggleCheck } from "../../daily/DayModal";
 import type { ViewProps, WidgetDef } from "./types";
+import weekIcon from "@material-symbols/svg-400/rounded/date_range.svg?raw";
 
 /**
  * 일일 관리 (이번 주): 요일별로 한 것·할 것, 바로 체크·기록.
@@ -81,5 +82,5 @@ function DailyWeekView({ w, h }: ViewProps) {
 }
 
 export const dailyWidgets: WidgetDef[] = [
-  { type: "dailyWeek", icon: "📅", label: "일일 관리 (이번 주)", desc: "이번 주 요일별로 한 것·할 것", size: [4, 1], path: () => "/daily", onOpen: () => setPref("daily.mode", "week"), View: DailyWeekView },
+  { type: "dailyWeek", icon: weekIcon, label: "일일 관리 (이번 주)", desc: "이번 주 요일별로 한 것·할 것", size: [4, 1], path: () => "/daily", onOpen: () => setPref("daily.mode", "week"), View: DailyWeekView },
 ];

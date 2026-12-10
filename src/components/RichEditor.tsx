@@ -12,6 +12,14 @@ import { AttachmentEditor, fmtSize } from "./Attachments";
 import { toast } from "./ui";
 import { ColorDialog } from "./ColorField";
 import { isHex, usePalette } from "../lib/colors";
+import { Icon } from "./Icon";
+import boldIcon from "@material-symbols/svg-400/rounded/format_bold.svg?raw";
+import italicIcon from "@material-symbols/svg-400/rounded/format_italic.svg?raw";
+import underlineIcon from "@material-symbols/svg-400/rounded/format_underlined.svg?raw";
+import strikeIcon from "@material-symbols/svg-400/rounded/format_strikethrough.svg?raw";
+import codeIcon from "@material-symbols/svg-400/rounded/code.svg?raw";
+import attachIcon from "@material-symbols/svg-400/rounded/attach_file.svg?raw";
+import micIcon from "@material-symbols/svg-400/rounded/mic.svg?raw";
 
 /*
  * The rich-text editor itself, built on the BlockNote library (a Notion-like
@@ -92,7 +100,7 @@ function syncStyles(files: Attachment[]) {
   return [
     `${marked.map(([a]) => sel(a)).join(",")}{position:relative;outline:1px dashed var(--line);outline-offset:2px;border-radius:6px}`,
     `${marked.map(([a]) => `${sel(a)}::after`).join(",")}{content:var(--att-note);position:absolute;top:4px;right:4px;font-size:11px;line-height:1.4;padding:1px 6px;border-radius:4px;background:var(--bg-soft);color:var(--text-soft);pointer-events:none}`,
-    ...marked.map(([a, n]) => `${sel(a)}{--att-note:"⊘ ${n}"}`),
+    ...marked.map(([a, n]) => `${sel(a)}{--att-note:"${n}"}`),
   ].join("\n");
 }
 
@@ -109,6 +117,19 @@ const BG_COLORS: [string, string, string][] = [
 // The CSS colour of the value at the cursor: a named colour from `list`, or a
 // "#rrggbb" picked with "다른 색".
 const shown = (list: [string, string, string][], v: string) => (isHex(v) ? v : list.find(([k]) => k === v)?.[2]);
+/**
+ * The .tb-bg ink class for a background swatch (styles.css): none (the
+ * theme's text colour) with no background, so the "A" stays readable in dark
+ * mode; dark ink on the light named backgrounds; for a custom "#rrggbb" the
+ * ink that contrasts with its brightness.
+ */
+function bgInk(css: string | undefined) {
+  if (!css || css === "transparent") return "";
+  if (!/^#[0-9a-f]{6}$/i.test(css)) return "ink-dark";
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(css.slice(i, i + 2), 16));
+  // Perceived brightness (ITU-R BT.601 weights), 0-255.
+  return r * 0.299 + g * 0.587 + b * 0.114 > 140 ? "ink-dark" : "ink-light";
+}
 
 /**
  * BlockNote styles only its named colours; a "#rrggbb" one (from "다른 색")
@@ -340,7 +361,7 @@ export default function RichEditor({ value, onChange, owner, ensureOwner, onAiNo
         subtext: "회의 녹음 · 받아쓰기 · 요약을 이 자리에",
         aliases: ["ai", "녹음", "회의", "회의록", "노트", "note"],
         group: "업무",
-        icon: <span style={{ fontSize: 18 }}>🎙️</span>,
+        icon: <Icon svg={micIcon} size={18} />,
         onItemClick: () => {
           onAiNote()
             .then((id) => insertOrUpdateBlockForSlashMenu(editor, { type: "aiNote", props: { meetingId: id } } as never))
@@ -434,8 +455,8 @@ function Toolbar({ editor, upload, place }: { editor: Ed; upload: (f: File) => P
         {BLOCK_TYPES.map(([, label], i) => <option key={i} value={i}>{label}</option>)}
       </select>
       <span className="rich-toolbar-sep" />
-      {([["bold", "B", "굵게 (Ctrl+B)"], ["italic", "I", "기울임 (Ctrl+I)"], ["underline", "U", "밑줄 (Ctrl+U)"], ["strike", "S", "취소선"], ["code", "</>", "코드"]] as const).map(([s, l, t]) => (
-        <button key={s} className={`tb-btn tb-${s} ${styles[s] ? "on" : ""}`} title={t} onClick={() => toggle(s)}>{l}</button>
+      {([["bold", boldIcon, "굵게 (Ctrl+B)"], ["italic", italicIcon, "기울임 (Ctrl+I)"], ["underline", underlineIcon, "밑줄 (Ctrl+U)"], ["strike", strikeIcon, "취소선"], ["code", codeIcon, "코드"]] as const).map(([s, svg, t]) => (
+        <button key={s} className={`tb-btn tb-${s} ${styles[s] ? "on" : ""}`} title={t} aria-label={t} aria-pressed={!!styles[s]} onClick={() => toggle(s)}><Icon svg={svg} size={20} /></button>
       ))}
       <span className="rich-toolbar-sep" />
       <span className="tb-pop-wrap">
@@ -444,7 +465,7 @@ function Toolbar({ editor, upload, place }: { editor: Ed; upload: (f: File) => P
           <span className="tb-under" style={{ background: shown(TEXT_COLORS, cur("textColor")) }} />
         </button>
         <button className="tb-btn" title="배경 색" onClick={() => setPop(pop === "bg" ? null : "bg")}>
-          <span className="tb-bg" style={{ background: shown(BG_COLORS, cur("backgroundColor")) }}>A</span>
+          <span className={`tb-bg ${bgInk(shown(BG_COLORS, cur("backgroundColor")))}`} style={{ background: shown(BG_COLORS, cur("backgroundColor")) }}>A</span>
         </button>
         {pop && (
           <span className="tb-pop">
@@ -452,7 +473,7 @@ function Toolbar({ editor, upload, place }: { editor: Ed; upload: (f: File) => P
             <span className="tb-swatches">
               {(pop === "text" ? TEXT_COLORS : BG_COLORS).map(([k, label, css]) => (
                 <button key={k} className={`tb-swatch ${cur(pop === "text" ? "textColor" : "backgroundColor") === k ? "on" : ""}`} title={label} onClick={() => color(pop === "text" ? "textColor" : "backgroundColor", k)}>
-                  {pop === "text" ? <span style={{ color: css, fontWeight: 700 }}>A</span> : <span className="tb-bg" style={{ background: css }}>A</span>}
+                  {pop === "text" ? <span style={{ color: css, fontWeight: 700 }}>A</span> : <span className={`tb-bg ${bgInk(css)}`} style={{ background: css }}>A</span>}
                 </button>
               ))}
             </span>
@@ -464,7 +485,7 @@ function Toolbar({ editor, upload, place }: { editor: Ed; upload: (f: File) => P
       </span>
       <span className="rich-toolbar-sep" />
       <button className="tb-btn wide" title="파일 첨부 (커서 위치에 들어갑니다)" onClick={() => input.current?.click()} disabled={!!busy}>
-        📎 {busy ? `올리는 중: ${busy}` : "파일"}
+        <Icon svg={attachIcon} size={18} /> {busy ? `올리는 중: ${busy}` : "파일"}
       </button>
       <input ref={input} type="file" multiple hidden onChange={(e) => addFiles(e.target.files)} />
     </div>

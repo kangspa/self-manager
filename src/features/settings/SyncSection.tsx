@@ -8,6 +8,11 @@ import { describe } from "../../app/SyncConflict";
 import FileSyncCard from "./FileSyncCard";
 import ProfilesCard from "./ProfilesCard";
 import { LOGIN_NEW_PROFILE } from "../../lib/profiles";
+import { Icon } from "../../components/Icon";
+import saveIcon from "@material-symbols/svg-400/rounded/save.svg?raw";
+import cloudUploadIcon from "@material-symbols/svg-400/rounded/cloud_upload.svg?raw";
+import syncIcon from "@material-symbols/svg-400/rounded/sync.svg?raw";
+import refreshIcon from "@material-symbols/svg-400/rounded/refresh.svg?raw";
 
 // The 백업·동기화 (backup & sync) settings tab. Top to bottom:
 //   - 저장 상태: when the live DB, the manual save on this device and the
@@ -139,7 +144,7 @@ export default function SyncSection() {
         {st.drive_error && <div className="small" style={{ color: "var(--danger)", marginTop: 6 }}>{st.drive_error}</div>}
         {st.logged_in && st.unsynced && <div className="small muted" style={{ marginTop: 6 }}>이 기기에 드라이브로 아직 백업하지 않은 변경이 있습니다.</div>}
         <div className="row" style={{ marginTop: 10 }}>
-          <button className="btn sm" onClick={() => load(true)}>새로고침</button>
+          <button className="btn sm" onClick={() => load(true)}><Icon svg={refreshIcon} /> 새로고침</button>
         </div>
       </div>
 
@@ -147,9 +152,9 @@ export default function SyncSection() {
         <div className="card">
           <div className="section-title">저장</div>
           <div className="row">
-            <button className="btn" disabled={!!busy} onClick={() => act("manual", () => api.manualSave(), "현재 내용을 수동 저장했습니다")}>💾 이 기기에 수동 저장</button>
-            <button className="btn primary" disabled={!!busy || !st.logged_in} onClick={() => act("drive-up", async () => { const o = await api.driveBackup(); if (o.kind !== "needs_choice") toast(describe(o), "ok"); }, "")}>{busy === "drive-up" ? "백업 중…" : "☁️ 드라이브에 백업"}</button>
-            <button className="btn" disabled={!!busy || !st.logged_in} onClick={() => act("drive-sync", async () => { const o = await api.syncNow(); if (o.kind !== "needs_choice") toast(describe(o), "ok"); }, "")}>{busy === "drive-sync" ? "동기화 중…" : "🔄 지금 동기화"}</button>
+            <button className="btn" disabled={!!busy} onClick={() => act("manual", () => api.manualSave(), "현재 내용을 수동 저장했습니다")}><Icon svg={saveIcon} /> 이 기기에 수동 저장</button>
+            <button className="btn primary" disabled={!!busy || !st.logged_in} onClick={() => act("drive-up", async () => { const o = await api.driveBackup(); if (o.kind !== "needs_choice") toast(describe(o), "ok"); }, "")}><Icon svg={cloudUploadIcon} /> {busy === "drive-up" ? "백업 중…" : "드라이브에 백업"}</button>
+            <button className="btn" disabled={!!busy || !st.logged_in} onClick={() => act("drive-sync", async () => { const o = await api.syncNow(); if (o.kind !== "needs_choice") toast(describe(o), "ok"); }, "")}><Icon svg={syncIcon} /> {busy === "drive-sync" ? "동기화 중…" : "지금 동기화"}</button>
           </div>
           <div className="faint small" style={{ marginTop: 6 }}>
             드라이브에도 다른 기기의 새 변경이 있으면 덮어쓰지 않고 양쪽을 합친 뒤 올립니다. 같은 항목이 양쪽에서 다르게 바뀐 경우에만 어느 쪽을 우선할지 묻습니다.

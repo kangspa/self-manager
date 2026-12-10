@@ -4,16 +4,21 @@ import { db, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
 import { usePref } from "../../lib/uiPrefs";
 import { today } from "../../lib/date";
-import { Chip, Empty } from "../../components/ui";
+import { Chip, Empty, HeaderActions } from "../../components/ui";
+import { Icon } from "../../components/Icon";
 import { addAiNote, addItem, AddMenu, AiNote, Kind, kindOf, WorkItem } from "./WorkItem";
 import { ProjectModal } from "./ProjectModal";
 import { Timeline } from "./Timeline";
 import { Capped, LIMIT, newest, NEWEST, NONE, useMeetings, useNotes } from "./workData";
+import newFolderIcon from "@material-symbols/svg-400/rounded/create_new_folder.svg?raw";
+import settingsIcon from "@material-symbols/svg-400/rounded/settings.svg?raw";
 
 // The "프로젝트별" (by project) view of the work page. Left: the project list
 // (archived ones hidden unless asked). Right: the selected project's dates,
 // description, a Timeline of its phases/schedules, its project-level AI notes,
 // then each phase (holding its children) and the items outside any phase.
+// Its buttons "새 프로젝트" and "추가" (into the selected project) sit in the
+// app header (HeaderActions) while this view shows.
 // Shown by: Work.
 
 /** The by-project view. `projects` is every project, already sorted by Work. */
@@ -44,7 +49,7 @@ export function ByProject({ projects }: { projects: Row[] }) {
   // Project-level notes: not inside any item of this project.
   const projectNotes = notes.filter((n) => n.project_id === cur?.id && !(n.work_log_id && ids.has(n.work_log_id)));
 
-  // "+ 추가" menu: a new phase starts on the project's start date when that is
+  // "추가" menu: a new phase starts on the project's start date when that is
   // still ahead; anything else starts today.
   const pick = async (k: Kind | "ai") => {
     if (!cur) return;
@@ -54,8 +59,14 @@ export function ByProject({ projects }: { projects: Row[] }) {
 
   return (
     <div className="split split-left">
+      <HeaderActions>
+        {/* Primary only while there is no project yet: then it is the one thing to do. */}
+        {/* On phones its label hides only while it is secondary (.btn-label rule in styles.css). */}
+        <button className={`btn ${cur ? "" : "primary"}`} aria-label="새 프로젝트" title="새 프로젝트" onClick={() => setEdit({})}><Icon svg={newFolderIcon} /> <span className="btn-label">새 프로젝트</span></button>
+        {cur && <AddMenu className="btn primary" kinds={["phase", "schedule", "log", "ai"]} onPick={pick} />}
+      </HeaderActions>
       <div>
-        <div className="section-title">프로젝트 <button className="btn sm" onClick={() => setEdit({})}>+ 새로</button></div>
+        <div className="section-title">프로젝트</div>
         <div className="list">
           {visible.map((p) => (
             <div key={p.id} className="list-row click" onClick={() => choose(p.id)} style={{ background: cur?.id === p.id ? "var(--bg-hover)" : undefined, opacity: p.archived ? 0.5 : 1 }}>
@@ -69,7 +80,7 @@ export function ByProject({ projects }: { projects: Row[] }) {
       </div>
       <div>
         {!cur ? (
-          <Empty>프로젝트를 만들고, 그 안에 세부 단계·업무 일정·업무 기록·AI 노트를 추가해 보세요</Empty>
+          <Empty>위의 ‘새 프로젝트’로 프로젝트를 만들고, 그 안에 세부 단계·업무 일정·업무 기록·AI 노트를 추가해 보세요</Empty>
         ) : (
           <>
             <div className="row" style={{ marginBottom: 6 }}>
@@ -77,8 +88,7 @@ export function ByProject({ projects }: { projects: Row[] }) {
               <h2 style={{ fontSize: 20 }}>{cur.name}</h2>
               {cur.status && <Chip label={cur.status} color={cur.color} />}
               <span className="spacer" />
-              <button className="btn sm" onClick={() => setEdit(cur)}>설정</button>
-              <AddMenu kinds={["phase", "schedule", "log", "ai"]} onPick={pick} />
+              <button className="btn sm" onClick={() => setEdit(cur)}><Icon svg={settingsIcon} /> 설정</button>
             </div>
             <div className="row small muted" style={{ marginBottom: 8 }}>
               전체 일정
@@ -90,7 +100,7 @@ export function ByProject({ projects }: { projects: Row[] }) {
             <Capped on={capped} />
             <Timeline project={cur} items={mine} />
             {projectNotes.map((m) => <AiNote key={m.id} m={m} />)}
-            {mine.length === 0 && projectNotes.length === 0 && <Empty>‘+ 추가’로 세부 단계(분기), 업무 일정, 업무 기록, AI 노트를 만들 수 있습니다</Empty>}
+            {mine.length === 0 && projectNotes.length === 0 && <Empty>위의 ‘추가’로 세부 단계(분기), 업무 일정, 업무 기록, AI 노트를 만들 수 있습니다</Empty>}
             {phases.map((ph) => <WorkItem key={ph.id} item={ph} projects={projects} phases={phases} notes={notes} children={mine} />)}
             {loose.length > 0 && phases.length > 0 && <div className="section-title" style={{ marginTop: 18 }}>단계 밖의 업무</div>}
             {loose.map((i) => <WorkItem key={i.id} item={i} projects={projects} phases={phases} notes={notes} />)}

@@ -1,6 +1,12 @@
-import { CSSProperties, KeyboardEvent as RKeyboardEvent, lazy, ReactNode, Suspense, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createContext, CSSProperties, KeyboardEvent as RKeyboardEvent, lazy, ReactNode, Suspense, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { OptionItem } from "../lib/hooks";
+import { Icon } from "./Icon";
+import closeIcon from "@material-symbols/svg-400/rounded/close.svg?raw";
+import caretDownIcon from "@material-symbols/svg-400/rounded/keyboard_arrow_down.svg?raw";
+import caretUpIcon from "@material-symbols/svg-400/rounded/keyboard_arrow_up.svg?raw";
+import checkIcon from "@material-symbols/svg-400/rounded/check.svg?raw";
+import tuneIcon from "@material-symbols/svg-400/rounded/tune.svg?raw";
 
 /*
  * Small building blocks shared by every page: toast messages, dialogs
@@ -97,7 +103,7 @@ function useEscLayer(active: boolean, onEsc: () => void) {
 
 /**
  * A dialog over the page. Closes (calls `onClose`) on Esc (the topmost dialog
- * only), on ✕, or on a press on the dark backdrop outside it. `wide` = a wider
+ * only), on the close button, or on a press on the dark backdrop outside it. `wide` = a wider
  * box; `footer` = a button row at the bottom. createPortal draws it directly
  * under <body>, so no parent's layout or overflow can clip it. Used by: most pages.
  */
@@ -109,7 +115,7 @@ export function Modal({ open, onClose, title, children, wide, footer }: { open: 
       <div className={`modal ${wide ? "wide" : ""}`} role="dialog">
         <div className="modal-head">
           <div className="modal-title">{title}</div>
-          <button className="icon-btn" onClick={onClose} aria-label="닫기">✕</button>
+          <button className="icon-btn" onClick={onClose} aria-label="닫기" title="닫기"><Icon svg={closeIcon} size={20} /></button>
         </div>
         <div className="modal-body">{children}</div>
         {footer && <div className="modal-foot">{footer}</div>}
@@ -159,20 +165,57 @@ export function ConfirmHost() {
 }
 
 // ---------------- Layout bits ----------------
-/** A page's title row: icon + title (+ `sub` line below) on the left, `actions` (buttons) on the right. Used by: every menu page. */
-export function PageHeader({ title, icon, actions, sub }: { title: string; icon?: ReactNode; actions?: ReactNode; sub?: ReactNode }) {
+/**
+ * Where a page's title and buttons go: the app header at the top of the main
+ * area (app/App.tsx creates the slots and provides them). `claim` tells the
+ * header a page draws its own title (it then hides the menu name it would
+ * show by default) and returns the function that gives it back.
+ */
+export type HeaderSlotsT = { title: HTMLElement | null; actions: HTMLElement | null; extra: HTMLElement | null; claim: () => () => void };
+export const HeaderSlots = createContext<HeaderSlotsT>({ title: null, actions: null, extra: null, claim: () => () => {} });
+
+/**
+ * A page's title (icon + title, `sub` line below) and its `actions` (buttons,
+ * search box), drawn in the app header rather than in the page: a portal
+ * (React draws them into the header's element while they stay part of this
+ * page, with its state and context). Used by: every menu page.
+ * The `sub` line is one line cut with "..."; `subWrap` lets it wrap on a
+ * phone instead (home's how-to, which must stay readable in full).
+ */
+export function PageHeader({ title, icon, actions, sub, subWrap }: { title: string; icon?: ReactNode; actions?: ReactNode; sub?: ReactNode; subWrap?: boolean }) {
+  const slots = useContext(HeaderSlots);
+  const { claim } = slots;
+  // A layout effect, not useEffect: it runs before the browser paints, so the
+  // header never shows the menu-name fallback and this title together for a
+  // frame (a passive effect can run after the first paint of a lazy page).
+  // styles.css also hides the fallback once the slot has content.
+  useLayoutEffect(() => claim(), [claim]);
   return (
-    <div className="page-head">
-      <div>
-        <h1>
-          {icon && <span className="page-icon">{icon}</span>}
-          {title}
-        </h1>
-        {sub && <div className="page-sub">{sub}</div>}
-      </div>
-      <div className="page-actions">{actions}</div>
-    </div>
+    <>
+      {slots.title &&
+        createPortal(
+          <div className="head-title">
+            <h1>
+              {icon && <span className="page-icon">{icon}</span>}
+              <span className="ellipsis">{title}</span>
+            </h1>
+            {sub && <div className={subWrap ? "page-sub wrap" : "page-sub"}>{sub}</div>}
+          </div>,
+          slots.title,
+        )}
+      {actions && slots.actions && createPortal(actions, slots.actions)}
+    </>
   );
+}
+
+/**
+ * More header buttons from inside a page, e.g. a tab's own "+ 추가" (the
+ * ledger's 지출 내역 tab); drawn after the page's own actions, so the
+ * current tab's main button is the rightmost. Used by: pages with tabs.
+ */
+export function HeaderActions({ children }: { children: ReactNode }) {
+  const { extra } = useContext(HeaderSlots);
+  return extra ? createPortal(children, extra) : null;
 }
 
 /**
@@ -281,7 +324,7 @@ export function OptionSelect({ options, value, onChange, placeholder = "선택 �
   const entries: { v: number | null | typeof MANAGE; label: string; color?: string | null }[] = [
     { v: null, label: placeholder },
     ...visible.map((o) => ({ v: o.id, label: o.label, color: o.color || "#9b9b9b" })),
-    ...(key ? [{ v: MANAGE as typeof MANAGE, label: "⚙ 값 추가·수정…" }] : []),
+    ...(key ? [{ v: MANAGE as typeof MANAGE, label: "값 추가·수정…" }] : []),
   ];
   const chosen = Math.max(0, entries.findIndex((e) => e.v === (value ?? null)));
 
@@ -353,7 +396,7 @@ export function OptionSelect({ options, value, onChange, placeholder = "선택 �
       <button ref={btn} type="button" className="opt-select" role="combobox" aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? `${uid}-list` : undefined} aria-activedescendant={open ? `${uid}-${active}` : undefined} onClick={() => (open ? setOpen(false) : show())} onKeyDown={onKey}>
         {cur ? <span className="opt-dot" style={{ background: cur.color || "#9b9b9b" }} /> : <span className="opt-dot none" />}
         <span className={`opt-label ${cur ? "" : "faint"}`}>{cur ? cur.label : placeholder}</span>
-        <span className="opt-caret" aria-hidden>▾</span>
+        <span className="opt-caret" aria-hidden><Icon svg={caretDownIcon} size={18} /></span>
       </button>
       {open &&
         createPortal(
@@ -369,9 +412,9 @@ export function OptionSelect({ options, value, onChange, placeholder = "선택 �
                 onMouseEnter={() => setActive(i)}
                 onClick={() => choose(i)}
               >
-                {e.v === MANAGE ? null : e.v === null ? <span className="opt-dot none" /> : <span className="opt-dot" style={{ background: e.color! }} />}
+                {e.v === MANAGE ? <Icon svg={tuneIcon} size={16} /> : e.v === null ? <span className="opt-dot none" /> : <span className="opt-dot" style={{ background: e.color! }} />}
                 <span className={`opt-label ${e.v === null ? "faint" : ""}`}>{e.label}</span>
-                {i === chosen && <span className="opt-check" aria-hidden>✓</span>}
+                {i === chosen && <span className="opt-check" aria-hidden><Icon svg={checkIcon} size={16} /></span>}
               </div>
             ))}
           </div>,
@@ -485,7 +528,7 @@ export function Fold({ head, children, defaultOpen = false, faded }: { head: Rea
     <div className={`card fold ${open ? "open" : ""}`} style={faded ? { opacity: 0.55 } : undefined}>
       <button type="button" className="fold-head" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
         <span className="fold-title">{head}</span>
-        <span className="fold-caret" aria-hidden>{open ? "▴" : "▾"}</span>
+        <span className="fold-caret" aria-hidden><Icon svg={open ? caretUpIcon : caretDownIcon} size={20} /></span>
       </button>
       {open && <div className="fold-body">{children}</div>}
     </div>

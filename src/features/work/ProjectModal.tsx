@@ -6,7 +6,7 @@ import { ColorField } from "../../components/ColorField";
 import { STATUSES } from "./WorkItem";
 
 // The dialog that creates or edits a project (name, overall dates, status,
-// description, color, archived). Opened by: ByProject ("+ 새로" and "설정").
+// description, color, archived). Opened by: ByProject ("새 프로젝트" in the header and "설정").
 
 /**
  * Project create/edit dialog. `p` is the project (or `{}` for a new one); edits

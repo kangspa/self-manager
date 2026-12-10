@@ -7,6 +7,9 @@ import { setTheme, Theme, useThemeSetting } from "../../lib/theme";
 import { swapped } from "./listEdit";
 import { ColorDialog } from "../../components/ColorField";
 import { DEFAULT_PALETTE, PALETTE_MAX, usePalette } from "../../lib/colors";
+import { Icon } from "../../components/Icon";
+import arrowUpIcon from "@material-symbols/svg-400/rounded/arrow_upward.svg?raw";
+import arrowDownIcon from "@material-symbols/svg-400/rounded/arrow_downward.svg?raw";
 
 // The 일반 (general) settings tab: theme, first day of the week, the colour
 // palette, and the sidebar menu (hide items, change their order). Each setting is a synced
@@ -59,7 +62,7 @@ export default function GeneralSection() {
     <PaletteCard />
     <div className="card section">
       <div className="section-title">사이드바 메뉴</div>
-      <div className="faint small" style={{ marginTop: -6, marginBottom: 10 }}>쓰지 않는 메뉴는 끄면 사이드바에서 숨겨집니다. 기록은 그대로 남고, 다시 켜면 보입니다. ▲▼로 순서를 바꿉니다.</div>
+      <div className="faint small" style={{ marginTop: -6, marginBottom: 10 }}>쓰지 않는 메뉴는 끄면 사이드바에서 숨겨집니다. 기록은 그대로 남고, 다시 켜면 보입니다. 오른쪽의 위·아래 화살표로 순서를 바꿉니다.</div>
       <div className="list">
         {nav.map(([to, icon, label], i) => (
           <div key={to} className="list-row">
@@ -68,8 +71,8 @@ export default function GeneralSection() {
               <span className="nav-icon">{icon}</span>
               {label}
             </label>
-            <button className="icon-btn" disabled={i === 0} onClick={() => move(i, -1)} aria-label={`${label} 위로`} title="위로">▲</button>
-            <button className="icon-btn" disabled={i === nav.length - 1} onClick={() => move(i, 1)} aria-label={`${label} 아래로`} title="아래로">▼</button>
+            <button className="icon-btn" disabled={i === 0} onClick={() => move(i, -1)} aria-label={`${label} 위로`} title="위로"><Icon svg={arrowUpIcon} size={20} /></button>
+            <button className="icon-btn" disabled={i === nav.length - 1} onClick={() => move(i, 1)} aria-label={`${label} 아래로`} title="아래로"><Icon svg={arrowDownIcon} size={20} /></button>
           </div>
         ))}
         {order.length > 0 && (

@@ -6,6 +6,8 @@ import { today } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
 import { confirmDialog, toast, Field, Modal, MoneyInput, OptionSelect } from "../../components/ui";
 import { RichText } from "../../components/RichText";
+import { Icon } from "../../components/Icon";
+import openIcon from "@material-symbols/svg-400/rounded/open_in_new.svg?raw";
 import { paidDay, useLedgerOptions } from "./ledgerShared";
 
 /**
@@ -18,7 +20,7 @@ import { paidDay, useLedgerOptions } from "./ledgerShared";
  *   pending save. The footer can delete it.
  * - New expense (no id): nothing is written until "추가"; closing discards it.
  *
- * Used by: Expenses (list rows, "+ 지출 추가", link.expense) and Inbox (turn a
+ * Used by: Expenses (list rows, the header's "지출 추가", link.expense) and Inbox (turn a
  * payment notification into an expense).
  */
 /**
@@ -126,7 +128,7 @@ export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onC
           <div className="row nowrap" style={{ gap: 6 }}>
             <input type="url" value={d.url ?? ""} placeholder="https://" onChange={(e) => set("url", e.target.value)} style={{ flex: 1, minWidth: 0 }} />
             {webUrl(d.url) && (
-              <button type="button" className="btn sm" title="브라우저에서 열기" onClick={() => openUrl(webUrl(d.url)!).catch((e) => toast(`열 수 없습니다: ${e}`, "error"))}>열기 ↗</button>
+              <button type="button" className="btn sm" title="브라우저에서 열기" onClick={() => openUrl(webUrl(d.url)!).catch((e) => toast(`열 수 없습니다: ${e}`, "error"))}><Icon svg={openIcon} /> 열기</button>
             )}
           </div>
         </Field>

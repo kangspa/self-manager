@@ -2,7 +2,13 @@ import { useState } from "react";
 import { db, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
 import { WEEKDAYS } from "../../lib/date";
-import { confirmDialog, Empty, Field, Fold, Modal, onEnter } from "../../components/ui";
+import { confirmDialog, Empty, Field, Fold, HeaderActions, Modal, onEnter } from "../../components/ui";
+import { Icon } from "../../components/Icon";
+import arrowUpIcon from "@material-symbols/svg-400/rounded/arrow_upward.svg?raw";
+import arrowDownIcon from "@material-symbols/svg-400/rounded/arrow_downward.svg?raw";
+import deleteIcon from "@material-symbols/svg-400/rounded/delete.svg?raw";
+import closeIcon from "@material-symbols/svg-400/rounded/close.svg?raw";
+import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 import { EmojiPicker, PresetIcon } from "../../components/EmojiPicker";
 import { ColorField } from "../../components/ColorField";
 import { DiaryField, parseFields } from "../diary/Diary";
@@ -50,7 +56,7 @@ function TemplateEditor({ t }: { t: Row }) {
         <input className="grow" style={{ fontWeight: 650 }} value={name} onChange={(e) => { setName(e.target.value); setDirty(true); }} />
         {/* "기본으로" (make default) rewrites is_default on every template in one write, so exactly one is default. */}
         {t.is_default ? <span className="badge ok">기본</span> : <button className="btn sm" onClick={async () => { const all = await db.list("diary_templates"); await db.bulk(all.map((x) => ({ table: "diary_templates" as const, row: { id: x.id, is_default: x.id === t.id ? 1 : 0 } }))); }}>기본으로</button>}
-        <button className="icon-btn" aria-label="삭제" onClick={async () => (await confirmDialog(`'${t.name}' 템플릿을 삭제할까요? 이미 쓴 일기 내용은 남습니다.`, true)) && db.remove("diary_templates", t.id)}>✕</button>
+        <button className="icon-btn" aria-label="템플릿 삭제" title="템플릿 삭제" onClick={async () => (await confirmDialog(`'${t.name}' 템플릿을 삭제할까요? 이미 쓴 일기 내용은 남습니다.`, true)) && db.remove("diary_templates", t.id)}><Icon svg={deleteIcon} size={20} /></button>
       </div>
       {fields.map((f, i) => (
         <div key={f.key} className="row nowrap" style={{ marginBottom: 6 }}>
@@ -59,14 +65,14 @@ function TemplateEditor({ t }: { t: Row }) {
             {TYPES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
           </select>
           {f.type === "select" && <input placeholder="선택지 (쉼표)" value={f.options ?? ""} onChange={(e) => upd(fields.map((x, k) => (k === i ? { ...x, options: e.target.value } : x)))} style={{ width: 160 }} />}
-          <button className="icon-btn" onClick={() => move(i, -1)}>↑</button>
-          <button className="icon-btn" onClick={() => move(i, 1)}>↓</button>
-          <button className="icon-btn" onClick={() => upd(fields.filter((_, k) => k !== i))}>✕</button>
+          <button className="icon-btn" onClick={() => move(i, -1)} aria-label="위로" title="위로"><Icon svg={arrowUpIcon} size={20} /></button>
+          <button className="icon-btn" onClick={() => move(i, 1)} aria-label="아래로" title="아래로"><Icon svg={arrowDownIcon} size={20} /></button>
+          <button className="icon-btn" onClick={() => upd(fields.filter((_, k) => k !== i))} aria-label="항목 빼기" title="항목 빼기"><Icon svg={closeIcon} size={20} /></button>
         </div>
       ))}
       <div className="row">
         {/* A new field gets a unique key from the current time; diary entries store answers under that key, so renaming a field keeps them. */}
-        <button className="btn sm" onClick={() => upd([...fields, { key: `f${Date.now().toString(36)}`, label: "", type: "text" }])}>+ 항목</button>
+        <button className="btn sm" onClick={() => upd([...fields, { key: `f${Date.now().toString(36)}`, label: "", type: "text" }])}><Icon svg={addIcon} /> 항목</button>
         <span className="spacer" />
         {dirty && <button className="btn sm primary" onClick={save}>저장</button>}
       </div>
@@ -75,7 +81,8 @@ function TemplateEditor({ t }: { t: Row }) {
 }
 
 /**
- * The 일기 템플릿 tab: every diary template, and "+ 템플릿 추가" (the first
+ * The 일기 템플릿 tab: every diary template, and "템플릿 추가" in the app
+ * header (HeaderActions, shown only while this tab is open; the first
  * template made becomes the default).
  */
 export function DiarySection() {
@@ -84,9 +91,12 @@ export function DiarySection() {
   // React builds a fresh editor, dropping its local copy for the new data.
   return (
     <div>
+      <HeaderActions>
+        <button className="btn primary" onClick={() => db.upsert("diary_templates", { name: "새 템플릿", fields_json: JSON.stringify([{ key: "f1", label: "오늘의 기록", type: "longtext" }]), is_default: rows.length ? 0 : 1, sort: rows.length })}><Icon svg={addIcon} /> 템플릿 추가</button>
+      </HeaderActions>
       <p className="muted" style={{ marginTop: 0 }}>일기에 쓸 항목을 원하는 대로 구성하세요. 날마다 다른 템플릿을 골라 쓸 수도 있습니다.</p>
+      {rows.length === 0 && <Empty>템플릿이 없습니다</Empty>}
       {rows.map((t) => <TemplateEditor key={`${t.id}-${t.updated_at}`} t={t} />)}
-      <button className="btn" onClick={() => db.upsert("diary_templates", { name: "새 템플릿", fields_json: JSON.stringify([{ key: "f1", label: "오늘의 기록", type: "longtext" }]), is_default: rows.length ? 0 : 1, sort: rows.length })}>+ 템플릿 추가</button>
     </div>
   );
 }
@@ -155,10 +165,10 @@ function PresetRow({ p, rules, i, list }: { p: Row; rules: Row[]; i: number; lis
           <option value="check">체크형</option>
           <option value="memo">메모형</option>
         </select>
-        <button className="icon-btn" onClick={() => move(-1)}>↑</button>
-        <button className="icon-btn" onClick={() => move(1)}>↓</button>
+        <button className="icon-btn" onClick={() => move(-1)} aria-label="위로" title="위로"><Icon svg={arrowUpIcon} size={20} /></button>
+        <button className="icon-btn" onClick={() => move(1)} aria-label="아래로" title="아래로"><Icon svg={arrowDownIcon} size={20} /></button>
         <HideButton table="daily_presets" row={p} />
-        <button className="icon-btn" aria-label="삭제" onClick={async () => (await confirmDialog(`'${p.label}' 항목을 삭제할까요? 이미 남긴 기록은 '메모'로 표시됩니다.`, true)) && db.remove("daily_presets", p.id)}>✕</button>
+        <button className="icon-btn" aria-label="삭제" title="삭제" onClick={async () => (await confirmDialog(`'${p.label}' 항목을 삭제할까요? 이미 남긴 기록은 '메모'로 표시됩니다.`, true)) && db.remove("daily_presets", p.id)}><Icon svg={deleteIcon} size={20} /></button>
       </div>
       <div className="row" style={{ marginTop: 8 }}>
         <span className="muted small">꼭 해야 하는 날</span>
@@ -180,7 +190,7 @@ function PresetRow({ p, rules, i, list }: { p: Row; rules: Row[]; i: number; lis
         {type === "date" && (
           <>
             <input type="date" onChange={(e) => e.target.value && setRule("date", [...new Set([...value.split(",").filter(Boolean), e.target.value])].sort().join(","))} />
-            {value.split(",").filter(Boolean).map((d) => <button key={d} className="btn sm" onClick={() => setRule("date", value.split(",").filter((x) => x && x !== d).join(","))}>{d} ✕</button>)}
+            {value.split(",").filter(Boolean).map((d) => <button key={d} className="btn sm" onClick={() => setRule("date", value.split(",").filter((x) => x && x !== d).join(","))} aria-label={`${d} 빼기`} title="빼기">{d} <Icon svg={closeIcon} /></button>)}
           </>
         )}
       </div>

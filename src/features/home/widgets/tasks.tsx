@@ -3,6 +3,7 @@ import { useRows } from "../../../lib/hooks";
 import { addDays, daysUntil, today } from "../../../lib/date";
 import { F, labelOf, Note, pick, Seg } from "./shared";
 import type { ConfigProps, ViewProps, WidgetDef } from "./types";
+import checklistIcon from "@material-symbols/svg-400/rounded/checklist.svg?raw";
 
 /**
  * 할 일: 마감이 가까운(또는 남은 전체) 할 일, 체크하면 완료.
@@ -44,5 +45,5 @@ const TasksConfig = ({ cfg, set }: ConfigProps) => (
 );
 
 export const taskWidgets: WidgetDef[] = [
-  { type: "tasks", icon: "✅", label: "할 일", desc: "마감이 가까운 할 일, 또는 남은 할 일 전체", size: [2, 2], path: () => "/tasks", note: (c) => labelOf(TASK_MODES, pick(c.mode, TASK_MODES, "due")), View: TasksView, Config: TasksConfig },
+  { type: "tasks", icon: checklistIcon, label: "할 일", desc: "마감이 가까운 할 일, 또는 남은 할 일 전체", size: [2, 2], path: () => "/tasks", note: (c) => labelOf(TASK_MODES, pick(c.mode, TASK_MODES, "due")), View: TasksView, Config: TasksConfig },
 ];

@@ -10,6 +10,14 @@ import { fmtClock, pauseRecording, startRecording, stopRecording, useRecording }
 import { fmtSize, LooseFiles, useAttachmentList } from "../../components/Attachments";
 import { RichText } from "../../components/RichText";
 import { confirmDialog, Empty, run, toast } from "../../components/ui";
+import { Icon } from "../../components/Icon";
+import micIcon from "@material-symbols/svg-400/rounded/mic.svg?raw";
+import recordIcon from "@material-symbols/svg-400/rounded/fiber_manual_record.svg?raw";
+import stopIcon from "@material-symbols/svg-400/rounded/stop.svg?raw";
+import deleteIcon from "@material-symbols/svg-400/rounded/delete.svg?raw";
+import downloadIcon from "@material-symbols/svg-400/rounded/download.svg?raw";
+import openIcon from "@material-symbols/svg-400/rounded/keyboard_arrow_down.svg?raw";
+import closedIcon from "@material-symbols/svg-400/rounded/keyboard_arrow_right.svg?raw";
 
 // AI notes (table `meetings`): a meeting recording turned into minutes, all on
 // this device. Flow and the `status` column:
@@ -57,12 +65,12 @@ const stop = (e: React.SyntheticEvent) => e.stopPropagation();
 export function AiNoteById({ id, defaultOpen }: { id: number; defaultOpen?: boolean }) {
   const { data: m } = useLoad(async () => (await db.get("meetings", id)) ?? undefined, [id], ["meetings"]);
   if (m === null) return <div className="ai-note faint small">AI 노트 불러오는 중…</div>;
-  if (!m) return <div className="ai-note faint small" style={{ padding: "8px 12px" }}>🎙️ 삭제된 AI 노트입니다. 이 줄은 지워도 됩니다.</div>;
+  if (!m) return <div className="ai-note faint small" style={{ padding: "8px 12px" }}><Icon svg={micIcon} /> 삭제된 AI 노트입니다. 이 줄은 지워도 됩니다.</div>;
   return <AiNote m={m} defaultOpen={defaultOpen} />;
 }
 
 /**
- * Record / pause / stop, usable while the note is folded. Shows a "● 녹음"
+ * Record / pause / stop, usable while the note is folded. Shows a "녹음"
  * button when idle, or the running clock with pause and stop while this note
  * records. Re-recording a note that has audio asks first (the old audio goes).
  */
@@ -91,13 +99,13 @@ function RecordControls({ m }: { m: Row }) {
         {!rec.paused && <span className="rec-dot" />}
         <span className="tabnum">{rec.paused ? "일시정지 " : ""}{fmtClock(rec.seconds)}</span>
         <button className="btn sm" onClick={() => pauseRecording(m.id, !rec.paused)}>{rec.paused ? "계속" : "일시정지"}</button>
-        <button className="btn sm primary" onClick={end} disabled={busy}>■ 종료</button>
+        <button className="btn sm primary" onClick={end} disabled={busy}><Icon svg={stopIcon} /> 종료</button>
       </span>
     );
   }
   return (
     <button className="btn sm rec-start" onClick={(e) => { stop(e); start(); }} disabled={busy || BUSY.includes(m.status)} title={hasAudio ? "기존 녹음을 지우고 다시 녹음" : "녹음 시작"}>
-      ● {hasAudio ? "다시 녹음" : "녹음"}
+      <Icon svg={recordIcon} /> {hasAudio ? "다시 녹음" : "녹음"}
     </button>
   );
 }
@@ -116,8 +124,8 @@ export function AiNote({ m, defaultOpen }: { m: Row; defaultOpen?: boolean }) {
   return (
     <div className={`ai-note ${open ? "open" : ""}`}>
       <div className="ai-note-head click" onClick={() => setOpen(!open)}>
-        <span className="faint ai-note-caret">{open ? "▾" : "▸"}</span>
-        <span>🎙️</span>
+        <span className="faint ai-note-caret"><Icon svg={open ? openIcon : closedIcon} size={18} /></span>
+        <Icon svg={micIcon} />
         <input className="bare grow ai-note-title" value={title} placeholder="AI 노트 제목" onClick={stop} onKeyDown={stop} onChange={(e) => setTitle(e.target.value)} aria-label="AI 노트 제목" />
         <span className="faint small nowrap">{fmtDate(m.date)}{m.duration_sec ? ` · ${Math.max(1, Math.round(m.duration_sec / 60))}분` : ""}</span>
         <span className={`badge ${m.status === "done" ? "ok" : m.status === "error" ? "warn" : ""}`}>{MEETING_STATUS[m.status] ?? m.status}</span>
@@ -205,7 +213,7 @@ function AiNoteBody({ m }: { m: Row }) {
         <button className="btn sm" onClick={importFile} disabled={busy || working}>오디오 파일 가져오기</button>
         <span className="spacer" />
         <input type="date" value={m.date ?? ""} onChange={(e) => db.upsert("meetings", { id: mid, date: e.target.value })} aria-label="날짜" />
-        <button className="icon-btn" aria-label="AI 노트 삭제" title="AI 노트 삭제" onClick={async () => (await confirmDialog("이 AI 노트와 녹음 파일을 삭제할까요?", true)) && api.meetingDelete(mid)}>🗑</button>
+        <button className="icon-btn" aria-label="AI 노트 삭제" title="AI 노트 삭제" onClick={async () => (await confirmDialog("이 AI 노트와 녹음 파일을 삭제할까요?", true)) && api.meetingDelete(mid)}><Icon svg={deleteIcon} size={20} /></button>
       </div>
       {m.status === "transcribing" && (
         <div className="row">
@@ -252,10 +260,10 @@ function AiNoteBody({ m }: { m: Row }) {
               <>
                 {audio.local && audio.path ? <audio className="grow" src={convertFileSrc(audio.path)} controls preload="none" /> : <span className="faint small grow">녹음 파일이 이 기기에 없습니다 (동기화 대기 또는 동기화 안 함)</span>}
                 <span className="faint small nowrap">{fmtClock(m.duration_sec || 0)} · {fmtSize(audio.size)}</span>
-                <button className="btn sm" disabled={!audio.local} onClick={download}>⬇ 녹음 파일 받기</button>
+                <button className="btn sm" disabled={!audio.local} onClick={download}><Icon svg={downloadIcon} /> 녹음 파일 받기</button>
               </>
             ) : (
-              <span className="faint small">아직 녹음이 없습니다. 위의 ● 녹음 버튼으로 시작하세요.</span>
+              <span className="faint small">아직 녹음이 없습니다. 위의 ‘녹음’ 버튼으로 시작하세요.</span>
             )}
           </div>
           {segs.length === 0 ? (

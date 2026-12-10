@@ -9,6 +9,11 @@ import { useWeekStart } from "../../lib/weekStart";
 import { Empty, PageHeader, Seg } from "../../components/ui";
 import { DailyIcon } from "../../components/icons";
 import { DayModal, EMPTY_DAY, PresetChip } from "./DayModal";
+import { Icon } from "../../components/Icon";
+import prevIcon from "@material-symbols/svg-400/rounded/chevron_left.svg?raw";
+import nextIcon from "@material-symbols/svg-400/rounded/chevron_right.svg?raw";
+import noteIcon from "@material-symbols/svg-400/rounded/edit_note.svg?raw";
+import tuneIcon from "@material-symbols/svg-400/rounded/tune.svg?raw";
 
 /**
  * The daily-routine page (일일 관리, route "/daily"): a week or month calendar
@@ -34,7 +39,7 @@ export default function Daily() {
   const days = daysBetween(from, to);
   const pmap = new Map(presets.rows.map((p) => [p.id, p]));
   const t = today();
-  // ‹ / ›: n weeks, or n months (to the 1st, so e.g. Jan 31 + 1 never skips February).
+  // Previous / next buttons: n weeks, or n months (to the 1st, so e.g. Jan 31 + 1 never skips February).
   const shift = (n: number) => {
     if (mode === "week") setAnchor(addDays(anchor, 7 * n));
     else {
@@ -68,19 +73,19 @@ export default function Daily() {
         {!compact && notes.map((l) => (
           <div key={l.id} className="daily-note" style={{ ["--c" as any]: pmap.get(l.preset_id)?.color }}>{richPlain(l.note)}</div>
         ))}
-        {compact && notes.length > 0 && <span className="faint small">✎ {notes.length}</span>}
+        {compact && notes.length > 0 && <span className="faint small row nowrap" style={{ gap: 2 }} title={`메모 ${notes.length}개`}><Icon svg={noteIcon} size={14} />{notes.length}</span>}
       </div>
     );
   };
 
   return (
     <div>
-      <PageHeader title="일일 관리" icon={<DailyIcon size={26} />} sub="매일 할 일과 한 일을 한눈에" actions={<Link to="/settings#daily" className="btn">항목·반복 설정</Link>} />
+      <PageHeader title="일일 관리" icon={<DailyIcon size="1.25em" />} sub="매일 할 일과 한 일을 한눈에" actions={<Link to="/settings#daily" className="btn" aria-label="항목·반복 설정" title="항목·반복 설정"><Icon svg={tuneIcon} /> <span className="btn-label">항목·반복 설정</span></Link>} />
       <div className="row" style={{ marginBottom: 14 }}>
         <Seg value={mode} items={[["week", "주"], ["month", "월"]]} onChange={setMode} />
-        <button className="icon-btn" onClick={() => shift(-1)}>‹</button>
+        <button className="icon-btn" onClick={() => shift(-1)} aria-label={mode === "week" ? "이전 주" : "이전 달"} title={mode === "week" ? "이전 주" : "이전 달"}><Icon svg={prevIcon} size={20} /></button>
         <b>{mode === "week" ? `${mmdd(from)} ~ ${mmdd(to)}` : `${a.getFullYear()}년 ${a.getMonth() + 1}월`}</b>
-        <button className="icon-btn" onClick={() => shift(1)}>›</button>
+        <button className="icon-btn" onClick={() => shift(1)} aria-label={mode === "week" ? "다음 주" : "다음 달"} title={mode === "week" ? "다음 주" : "다음 달"}><Icon svg={nextIcon} size={20} /></button>
         <button className="btn sm" onClick={() => setAnchor(today())}>오늘</button>
       </div>
       {presets.rows.length === 0 && <Empty>설정에서 매일 체크할 항목(운동, 독서 등)을 먼저 만들어 주세요</Empty>}

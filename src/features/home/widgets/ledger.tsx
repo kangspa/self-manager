@@ -9,6 +9,10 @@ import { liveIds as live } from "../../../lib/filters";
 import { mmdd as md } from "../../../lib/date";
 import { F, ids, labelOf, Note, pick, Seg, useOpts } from "./shared";
 import type { ConfigProps, ViewProps, WidgetDef } from "./types";
+import receiptIcon from "@material-symbols/svg-400/rounded/receipt_long.svg?raw";
+import chartIcon from "@material-symbols/svg-400/rounded/bar_chart.svg?raw";
+import repeatIcon from "@material-symbols/svg-400/rounded/event_repeat.svg?raw";
+import bellIcon from "@material-symbols/svg-400/rounded/notifications.svg?raw";
 
 /**
  * 가계부: 지출 내역, 대시보드, 정기 결제, 알림함.
@@ -194,8 +198,8 @@ function InboxView() {
 }
 
 export const ledgerWidgets: WidgetDef[] = [
-  { type: "expenses", icon: "💳", label: "지출 내역", desc: "미리 정한 기간·필터·정렬로 본 지출과 합계", size: [2, 2], path: () => "/ledger/list", note: (c) => labelOf(EX_RANGES, pick(c.range, EX_RANGES, "month")), View: ExpensesView, Config: ExpensesConfig },
-  { type: "ledgerDash", icon: "📊", label: "가계부 대시보드", desc: "기간 안의 총 지출, 하루 평균, 품목별 비율", size: [2, 2], path: () => "/ledger/dashboard", note: (c) => labelOf(DASH_PERIODS, pick(c.period, DASH_PERIODS, "month")), View: DashView, Config: DashConfig },
-  { type: "subs", icon: "🔁", label: "정기 결제", desc: "앞으로 며칠 안에 나갈 정기 결제", size: [2, 2], path: () => "/ledger/subs", note: (c) => `${pick(c.days, SUB_DAYS, 7)}일 안`, View: SubsView, Config: SubsConfig },
-  { type: "inbox", icon: "🔔", label: "알림함", desc: "확인이 필요한 결제 알림", size: [2, 2], path: () => "/ledger/inbox", onOpen: () => setPref("ledger.inbox.tab", "pending"), View: InboxView },
+  { type: "expenses", icon: receiptIcon, label: "지출 내역", desc: "미리 정한 기간·필터·정렬로 본 지출과 합계", size: [2, 2], path: () => "/ledger/list", note: (c) => labelOf(EX_RANGES, pick(c.range, EX_RANGES, "month")), View: ExpensesView, Config: ExpensesConfig },
+  { type: "ledgerDash", icon: chartIcon, label: "가계부 대시보드", desc: "기간 안의 총 지출, 하루 평균, 품목별 비율", size: [2, 2], path: () => "/ledger/dashboard", note: (c) => labelOf(DASH_PERIODS, pick(c.period, DASH_PERIODS, "month")), View: DashView, Config: DashConfig },
+  { type: "subs", icon: repeatIcon, label: "정기 결제", desc: "앞으로 며칠 안에 나갈 정기 결제", size: [2, 2], path: () => "/ledger/subs", note: (c) => `${pick(c.days, SUB_DAYS, 7)}일 안`, View: SubsView, Config: SubsConfig },
+  { type: "inbox", icon: bellIcon, label: "알림함", desc: "확인이 필요한 결제 알림", size: [2, 2], path: () => "/ledger/inbox", onOpen: () => setPref("ledger.inbox.tab", "pending"), View: InboxView },
 ];

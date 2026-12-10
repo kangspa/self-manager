@@ -9,6 +9,9 @@ import { MultiFilter } from "../../components/MultiFilter";
 import { firstLive, liveIds } from "../../lib/filters";
 import { useChoice, useIdList } from "../../lib/uiPrefs";
 import { GOAL_ORDER, GoalSort as Sort, GOAL_SORTS as SORTS, sortGoals as sorted } from "./goalSort";
+import { Icon } from "../../components/Icon";
+import flagIcon from "@material-symbols/svg-400/rounded/flag.svg?raw";
+import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 
 /**
  * 개인 목표 page (route /goals): every goal as cards grouped by status
@@ -16,7 +19,7 @@ import { GOAL_ORDER, GoalSort as Sort, GOAL_SORTS as SORTS, sortGoals as sorted 
  *
  * Flow: category/status filters and a search -> useRows reads the goals in the
  * manual order -> sortGoals applies the chosen date sort -> grouped and drawn.
- * "+ 새 목표" (or a board column's "+ 추가") inserts an empty goal right away and
+ * "새 목표" (header) or a board column's "추가" inserts an empty goal right away and
  * opens its page, GoalDetail (/goals/<id>), where it is edited.
  * View, sort and filters are synced preferences (lib/uiPrefs).
  */
@@ -102,12 +105,12 @@ export default function Goals() {
     <div>
       <PageHeader
         title="개인 목표"
-        icon="🎯"
+        icon={<Icon svg={flagIcon} />}
         actions={
           <>
             <SearchBox value={q} onChange={setQ} />
             <OptionSetsButton prefix="goal." />
-            <button className="btn primary" onClick={() => add()}>+ 새 목표</button>
+            <button className="btn primary" onClick={() => add()}><Icon svg={addIcon} /> 새 목표</button>
           </>
         }
       />
@@ -134,12 +137,12 @@ export default function Goals() {
           ))}
         </div>
       ) : (
-        // Empty sections are hidden, except board status columns (they keep their "+ 추가").
+        // Empty sections are hidden, except board status columns (they keep their "추가" button).
         groups.filter((gr) => gr.items.length || (view === "board" && gr.id)).map((gr) => (
           <div key={gr.key} className="section">
             <div className="section-title">
               <span className="row"><Chip label={gr.label} color={gr.color} /> <span className="faint small">{gr.items.length}</span></span>
-              {view === "board" && gr.id && <button className="btn sm ghost" onClick={() => add(gr.id)}>+ 추가</button>}
+              {view === "board" && gr.id && <button className="btn sm ghost" onClick={() => add(gr.id)}><Icon svg={addIcon} /> 추가</button>}
             </div>
             <div className="grid3">
               {gr.items.map((g) => <GoalCard key={g.id} g={g} status={status} cat={cat} onClick={() => nav(`/goals/${g.id}`)} />)}

@@ -8,7 +8,12 @@ import { basisCol, monthsAgo } from "./ledgerMath";
 import { useIdList, usePref, usePrefJson } from "../../lib/uiPrefs";
 import { mmdd, monthRange, today, won, ym } from "../../lib/date";
 import { MultiFilter } from "../../components/MultiFilter";
-import { toast, Empty, OptionChip, SearchBox, Seg, useDebounced } from "../../components/ui";
+import { toast, Empty, HeaderActions, OptionChip, SearchBox, Seg, useDebounced } from "../../components/ui";
+import { Icon } from "../../components/Icon";
+import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
+import prevIcon from "@material-symbols/svg-400/rounded/chevron_left.svg?raw";
+import nextIcon from "@material-symbols/svg-400/rounded/chevron_right.svg?raw";
+import memoIcon from "@material-symbols/svg-400/rounded/sticky_note_2.svg?raw";
 import { BASIS_LABEL, BasisToggle, paidDay, useBasis, useLedgerOptions } from "./ledgerShared";
 import { ExpenseEditor } from "./ExpenseEditor";
 
@@ -20,7 +25,7 @@ import { ExpenseEditor } from "./ExpenseEditor";
  * become one `filters` array -> useRows reads up to LIST_CAP rows for the table,
  * and useStats counts and sums *all* matching rows in Rust, so the totals stay
  * exact even when the list is capped. A text search ignores the date range and
- * searches every period. Clicking a row (or "+ 지출 추가", or a link
+ * searches every period. Clicking a row (or "지출 추가" in the app header, or a link
  * "#/ledger/list?edit=<id>") opens ExpenseEditor.
  *
  * Remembered: range, filters, basis and order are synced preferences
@@ -35,7 +40,7 @@ function useOrder() {
 }
 
 /**
- * What the list shows: one month (‹ ›), the last N months up to today, or a
+ * What the list shows: one month (browsed with the previous / next buttons), the last N months up to today, or a
  * start/end of your own where an empty end is open (all earlier / all later).
  * The choice is a shared preference; the month browsed stays for the session.
  */
@@ -128,7 +133,7 @@ export default function Expenses() {
   const edge = (v: string | null | undefined, open: string) => (cur?.ok ? v ?? open : "…");
   const shown = search ? "전체 기간 검색" : `${from ?? edge(cur?.ok ? cur.first : null, "처음")} ~ ${to ?? edge(cur?.ok ? cur.last : null, "마지막")}`;
   const count = cur?.ok ? cur.count : null;
-  /** Moves the browsed month by `n` (‹ = -1, › = +1). */
+  /** Moves the browsed month by `n` (previous = -1, next = +1). */
   const shift = (n: number) => {
     const d = new Date(`${month}-01T00:00`);
     d.setMonth(d.getMonth() + n);
@@ -147,15 +152,19 @@ export default function Expenses() {
           <button className={range.mode === "custom" ? "on" : ""} onClick={() => range.mode !== "custom" && setRange({ mode: "custom", from, to })}>기간 지정</button>
         </div>
         <SearchBox value={q} onChange={setQ} placeholder="전체 기간 검색" />
-        <span className="spacer" />
-        <button className="btn primary" onClick={() => setEdit({ purchased_at: today(), status_id: firstLive(o.status) })}>+ 지출 추가</button>
       </div>
+      {/* This tab's add button sits in the app header, after the page's own buttons; only while this tab shows. */}
+      <HeaderActions>
+        <button className="btn primary" onClick={() => setEdit({ purchased_at: today(), status_id: firstLive(o.status) })}>
+          <Icon svg={addIcon} /> 지출 추가
+        </button>
+      </HeaderActions>
       <div className="row" style={{ marginBottom: 12 }}>
         {range.mode === "month" && (
           <>
-            <button className="icon-btn" onClick={() => shift(-1)} disabled={!!search}>‹</button>
+            <button className="icon-btn" aria-label="이전 달" title="이전 달" onClick={() => shift(-1)} disabled={!!search}><Icon svg={prevIcon} size={20} /></button>
             <input type="month" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} disabled={!!search} />
-            <button className="icon-btn" onClick={() => shift(1)} disabled={!!search}>›</button>
+            <button className="icon-btn" aria-label="다음 달" title="다음 달" onClick={() => shift(1)} disabled={!!search}><Icon svg={nextIcon} size={20} /></button>
           </>
         )}
         {range.mode === "custom" && (
@@ -225,7 +234,7 @@ export default function Expenses() {
                   </td>
                   <td>
                     {r.name || <span className="faint">(이름 없음)</span>}
-                    {r.memo && <span className="faint small"> · 📝</span>}
+                    {r.memo && <span className="faint small" title="메모 있음"> · <Icon svg={memoIcon} label="메모 있음" /></span>}
                     {r.source === "notification" && <span className="badge">알림</span>}
                   </td>
                   <td><OptionChip options={o.item} id={r.item_id} /></td>

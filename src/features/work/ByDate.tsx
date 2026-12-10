@@ -2,14 +2,18 @@ import { useEffect } from "react";
 import { Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
 import { daysBetween, fmtDate, monthSpan, overlaps } from "../../lib/date";
-import { Empty } from "../../components/ui";
+import { Empty, HeaderActions } from "../../components/ui";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
+import { Icon } from "../../components/Icon";
 import { addAiNote, addItem, AddMenu, AiNote, KIND, kindOf, WorkItem } from "./WorkItem";
 import { Capped, LIMIT, newest, NEWEST, uniq, useMeetings, useNotes, usePhases } from "./workData";
+import folderIcon from "@material-symbols/svg-400/rounded/folder.svg?raw";
+import micIcon from "@material-symbols/svg-400/rounded/mic.svg?raw";
 
 // The "날짜별" (by date) view of the work page: a day / week / month period
 // (usePeriod, remembered per page) and the work items and AI notes in it.
-//   - Day: full WorkItem cards plus the day's AI notes not shown inside an item.
+//   - Day: full WorkItem cards plus the day's AI notes not shown inside an item;
+//     its "추가" menu sits in the app header (HeaderActions) while the day shows.
 //   - Week / month: compact chips per day; clicking one opens that day.
 // Phases span many days, so they appear once as a strip above the period.
 // Shown by: Work.
@@ -53,7 +57,7 @@ export function ByDate({ projects, focus, onLeave }: { projects: Row[]; focus: {
   // the period opens the period's first day instead.
   const chip = (i: Row) => (
     <div key={i.id} className="cal-ev click" style={{ ["--c" as any]: projOf(i)?.color || undefined, whiteSpace: "normal" }} onClick={() => p.openDay(i.date < from ? from : i.date)}>
-      {KIND[kindOf(i)].icon} {i.title || "제목 없음"}{projOf(i) ? <span className="faint"> · {projOf(i)!.name}</span> : null}
+      <Icon svg={KIND[kindOf(i)].icon} /> {i.title || "제목 없음"}{projOf(i) ? <span className="faint"> · {projOf(i)!.name}</span> : null}
     </div>
   );
   const day = p.anchor;
@@ -63,23 +67,25 @@ export function ByDate({ projects, focus, onLeave }: { projects: Row[]; focus: {
 
   return (
     <div>
-      <PeriodNav
-        p={p}
-        extra={p.mode === "day" && <AddMenu kinds={["log", "schedule", "ai"]} onPick={async (k) => (k === "ai" ? addAiNote({ date: day }) : addItem(k, { date: day }))} />}
-      />
+      {p.mode === "day" && (
+        <HeaderActions>
+          <AddMenu className="btn primary" kinds={["log", "schedule", "ai"]} onPick={async (k) => (k === "ai" ? addAiNote({ date: day }) : addItem(k, { date: day }))} />
+        </HeaderActions>
+      )}
+      <PeriodNav p={p} />
       <Capped on={capped} />
       {phasesNow.length > 0 && (
         <div className="phase-strip">
           {phasesNow.map((ph) => (
-            <span key={ph.id} className="chip" style={{ ["--c" as any]: projOf(ph)?.color || "#9b9b9b" }} title={`${fmtDate(ph.date)} ~ ${fmtDate(ph.end_date)}`}>
-              📂 {projOf(ph)?.name ? `${projOf(ph)!.name} › ` : ""}{ph.title || "단계"}{ph.status ? ` · ${ph.status}` : ""}
+            <span key={ph.id} className="chip" style={{ ["--c" as any]: projOf(ph)?.color || "#9b9b9b", gap: 4 }} title={`${fmtDate(ph.date)} ~ ${fmtDate(ph.end_date)}`}>
+              <Icon svg={folderIcon} /> {projOf(ph)?.name ? `${projOf(ph)!.name} › ` : ""}{ph.title || "단계"}{ph.status ? ` · ${ph.status}` : ""}
             </span>
           ))}
         </div>
       )}
       {p.mode === "day" && (
         <>
-          {onDay(day).length === 0 && looseNotes.length === 0 && <Empty>이 날의 업무가 없습니다. ‘+ 추가’로 기록이나 일정을 만들어 보세요</Empty>}
+          {onDay(day).length === 0 && looseNotes.length === 0 && <Empty>이 날의 업무가 없습니다. 위의 ‘추가’로 기록이나 일정을 만들어 보세요</Empty>}
           {onDay(day).map((i) => <WorkItem key={i.id} item={i} projects={projects} phases={allPhases} notes={notes} showProject focus={i.id === wanted} />)}
           {looseNotes.map((m) => <AiNote key={m.id} m={m} />)}
         </>
@@ -91,7 +97,7 @@ export function ByDate({ projects, focus, onLeave }: { projects: Row[]; focus: {
           render={(d) => (
             <>
               {onDay(d).map(chip)}
-              {notesOn(d).map((n) => <div key={`m${n.id}`} className="cal-ev click" onClick={() => p.openDay(d)}>🎙️ {n.title || "AI 노트"}</div>)}
+              {notesOn(d).map((n) => <div key={`m${n.id}`} className="cal-ev click" onClick={() => p.openDay(d)}><Icon svg={micIcon} /> {n.title || "AI 노트"}</div>)}
             </>
           )}
         />
@@ -105,9 +111,9 @@ export function ByDate({ projects, focus, onLeave }: { projects: Row[]; focus: {
             const n = notesOn(d).length;
             return (
               <>
-                {list.slice(0, 3).map((i) => <div key={i.id} className="cal-ev" style={{ ["--c" as any]: projOf(i)?.color || undefined }}>{KIND[kindOf(i)].icon} {i.title || "제목 없음"}</div>)}
+                {list.slice(0, 3).map((i) => <div key={i.id} className="cal-ev" style={{ ["--c" as any]: projOf(i)?.color || undefined }}><Icon svg={KIND[kindOf(i)].icon} /> {i.title || "제목 없음"}</div>)}
                 {list.length > 3 && <span className="cal-more">+{list.length - 3}</span>}
-                {n > 0 && <span className="cal-more">🎙️ {n}</span>}
+                {n > 0 && <span className="cal-more" title={`AI 노트 ${n}개`}><Icon svg={micIcon} /> {n}</span>}
               </>
             );
           }}

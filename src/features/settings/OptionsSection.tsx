@@ -5,13 +5,18 @@ import { confirmDialog, Fold, Modal, onEnter } from "../../components/ui";
 import { ColorField } from "../../components/ColorField";
 import { nthColor, usePalette } from "../../lib/colors";
 import { HideButton, moveRow, saveLabel } from "./listEdit";
+import { Icon } from "../../components/Icon";
+import arrowUpIcon from "@material-symbols/svg-400/rounded/arrow_upward.svg?raw";
+import arrowDownIcon from "@material-symbols/svg-400/rounded/arrow_downward.svg?raw";
+import deleteIcon from "@material-symbols/svg-400/rounded/delete.svg?raw";
+import tuneIcon from "@material-symbols/svg-400/rounded/tune.svg?raw";
 
 // User-editable choice lists ("option sets") such as the ledger's payment
 // places or the goals' categories. Each value is a row of `option_items`
 // (set_key, label, color, sort, archived), read with useOptions (lib/hooks).
 // Three ways in, all sharing OptionSetBody:
 //   - OptionsSection: the 선택값 관리 settings tab (every set).
-//   - OptionSetsButton: "⚙ 선택값" in a page header (that page's sets).
+//   - OptionSetsButton: "선택값" (tune icon) in a page header (that page's sets).
 //   - OptionManager: one set in a dialog, opened from OptionSelect in components/ui.
 
 /** [set_key, title, hint] of every option set; set_key's prefix ("expense.") names the page. */
@@ -36,10 +41,10 @@ function OptionRow({ o, list, i }: { o: OptionItem; list: OptionItem[]; i: numbe
       {/* One dot per row; a press opens the palette and the full picker. */}
       <ColorField compact value={o.color ?? "#9b9b9b"} onChange={(c) => c && db.upsert("option_items", { id: o.id, color: c })} />
       <input className="grow" value={label} onChange={(e) => setLabel(e.target.value)} onBlur={() => saveLabel("option_items", o, label)} />
-      <button className="icon-btn" onClick={() => move(-1)} aria-label="위로">↑</button>
-      <button className="icon-btn" onClick={() => move(1)} aria-label="아래로">↓</button>
+      <button className="icon-btn" onClick={() => move(-1)} aria-label="위로" title="위로"><Icon svg={arrowUpIcon} size={20} /></button>
+      <button className="icon-btn" onClick={() => move(1)} aria-label="아래로" title="아래로"><Icon svg={arrowDownIcon} size={20} /></button>
       <HideButton table="option_items" row={o} />
-      <button className="icon-btn" aria-label="삭제" onClick={async () => (await confirmDialog(`'${o.label}'을(를) 삭제할까요?\n이미 이 값을 쓰는 항목은 '선택 안 함'으로 보입니다. 기록을 유지하려면 '숨기기'를 쓰세요.`, true)) && db.remove("option_items", o.id)}>✕</button>
+      <button className="icon-btn" aria-label="삭제" title="삭제" onClick={async () => (await confirmDialog(`'${o.label}'을(를) 삭제할까요?\n이미 이 값을 쓰는 항목은 '선택 안 함'으로 보입니다. 기록을 유지하려면 '숨기기'를 쓰세요.`, true)) && db.remove("option_items", o.id)}><Icon svg={deleteIcon} size={20} /></button>
     </div>
   );
 }
@@ -99,7 +104,7 @@ export function OptionSetsButton({ prefix }: { prefix: string }) {
   const sets = OPTION_SETS.filter(([k]) => k.startsWith(prefix));
   return (
     <>
-      <button className="btn sm" onClick={() => setOpen(true)} title="이 화면에서 고르는 값을 추가·수정합니다">⚙ 선택값</button>
+      <button className="btn" onClick={() => setOpen(true)} aria-label="선택값" title="이 화면에서 고르는 값을 추가·수정합니다"><Icon svg={tuneIcon} /> <span className="btn-label">선택값</span></button>
       {open && (
         <Modal open wide onClose={() => setOpen(false)} title="선택값 관리" footer={<button className="btn primary" onClick={() => setOpen(false)}>완료</button>}>
           <div className="stack">{sets.map(([k, t, h]) => <OptionSet key={k} setKey={k} title={t} hint={h} />)}</div>

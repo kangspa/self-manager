@@ -2,12 +2,18 @@ import { useState } from "react";
 import { richFirstLine } from "../../lib/rich";
 import { api, db, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
-import { addDays, daysBetween, fmtDate, monthSpan, nowLocal, overlaps, today, ymd } from "../../lib/date";
+import { isDay, isHm, useLinkQuery } from "../../lib/links";
+import { addDays, daysBetween, fmtDate, monthSpan, nowLocal, overlaps, today } from "../../lib/date";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
 import { scheduleReminder, cancelReminder } from "./reminders";
 import { confirmDialog, Empty, Field, Modal, PageHeader, run, toast } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { ColorField } from "../../components/ColorField";
+import { Icon } from "../../components/Icon";
+import calendarIcon from "@material-symbols/svg-400/rounded/calendar_month.svg?raw";
+import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
+import syncIcon from "@material-symbols/svg-400/rounded/sync.svg?raw";
+import bellIcon from "@material-symbols/svg-400/rounded/notifications.svg?raw";
 
 /**
  * 일정 page (route /calendar): events in a day, week or month view.
@@ -16,7 +22,9 @@ import { ColorField } from "../../components/ColorField";
  * -> useRows reads the events that can touch the visible range -> onDay picks
  * each day's events -> day list / week columns / month grid plus the selected
  * day's list. Clicking an event (or "+", or double-clicking a month cell)
- * opens EventEditor. "구글 캘린더 동기화" runs the two-way sync in Rust.
+ * opens EventEditor. "동기화" (header) runs the two-way Google Calendar sync in Rust.
+ * A link.newEvent address (a memo that reads like an appointment) moves to
+ * that day and opens EventEditor as a new event already filled in.
  *
  * Event times are local strings: "YYYY-MM-DDTHH:MM", or "YYYY-MM-DD" for
  * all-day events.
@@ -115,7 +123,7 @@ function EventRows({ events, day, onOpen }: { events: Row[]; day: string; onOpen
             {e.location && <span className="faint small"> · {e.location}</span>}
             {e.description && <div className="faint small ellipsis">{richFirstLine(e.description)}</div>}
           </div>
-          {e.remind_minutes != null && <span className="faint small">🔔</span>}
+          {e.remind_minutes != null && <Icon svg={bellIcon} size={16} label="알림" className="faint" />}
           {e.gcal_id && <span className="badge">Google</span>}
         </div>
       ))}
@@ -128,7 +136,13 @@ export default function Calendar() {
   const p = usePeriod("calendar", "month");
   // The day picked in the month grid (its events list below the grid).
   const [sel, setSel] = useState(today());
-  const [edit, setEdit] = useState<Partial<Row> | null>(null);
+  const [edit, setEditState] = useState<Partial<Row> | null>(null);
+  // Counts editor openings: each new event gets a fresh EventEditor (never an earlier draft).
+  const [opened, setOpened] = useState(0);
+  const setEdit = (e: Partial<Row> | null) => {
+    if (e) setOpened((n) => n + 1);
+    setEditState(e);
+  };
   // The month view shows a fixed 6x7 grid (see monthSpan in lib/date).
   const [from, to] = p.mode === "month" ? monthSpan(p.anchor) : p.range;
   // Events that started up to 40 days before the range can still be running in it.
@@ -136,18 +150,40 @@ export default function Calendar() {
   const { rows } = useRows("events", { filters: [{ col: "start_at", op: "<=", value: `${to}T99` }, { col: "start_at", op: ">=", value: addDays(from, -40) }], order: [["all_day", "desc"], ["start_at", "asc"]], limit: 5000 });
   const onDay = (d: string) => rows.filter((e) => overlaps(e.start_at, e.end_at, d, d));
   const newAt = (d: string) => setEdit({ start_at: `${d}T09:00`, end_at: `${d}T10:00` });
-  // The day "+ 일정" uses: the picked day in month view, else the shown day/week.
+  // The day "일정" (header) uses: the picked day in month view, else the shown day/week.
   const focus = p.mode === "month" ? sel : p.anchor;
+  // link.newEvent: show that day and open a new, unsaved event filled from the link
+  // (closing the editor without 저장 leaves nothing behind).
+  useLinkQuery("/calendar", (q) => {
+    if (q.get("new") !== "1") return false;
+    const date = q.get("date");
+    if (!isDay(date)) return;
+    const start = q.get("start"), end = q.get("end"), until = q.get("until");
+    const timed = isHm(start);
+    p.setAnchor(date);
+    setSel(date);
+    // Timed: the end on `until` when given (an end past midnight, "23:00~01:00"), else on
+    // `date`; kept only when after the start. All-day: `until` is the last day.
+    const endDay = isDay(until) && until > date ? until : null;
+    const startAt = timed ? `${date}T${start}` : date;
+    const endAt = timed && isHm(end) ? `${endDay ?? date}T${end}` : null;
+    setEdit({
+      title: q.get("title") ?? "",
+      all_day: timed ? 0 : 1,
+      start_at: startAt,
+      end_at: timed ? (endAt && endAt > startAt ? endAt : null) : endDay,
+    });
+  });
 
   return (
     <div>
       <PageHeader
         title="일정"
-        icon="🗓️"
+        icon={<Icon svg={calendarIcon} />}
         actions={
           <>
-            <button className="btn" onClick={async () => { const r = await run(() => api.gcalSync()); if (r) toast(`구글 캘린더 동기화 완료: 보냄 ${r.pushed} · 받음 ${r.pulled} · 삭제 ${r.deleted}`, "ok"); }}>구글 캘린더 동기화</button>
-            <button className="btn primary" onClick={() => newAt(focus)}>+ 일정</button>
+            <button className="btn" aria-label="구글 캘린더 동기화" title="구글 캘린더 동기화" onClick={async () => { const r = await run(() => api.gcalSync()); if (r) toast(`구글 캘린더 동기화 완료: 보냄 ${r.pushed} · 받음 ${r.pulled} · 삭제 ${r.deleted}`, "ok"); }}><Icon svg={syncIcon} /> <span className="btn-label">동기화</span></button>
+            <button className="btn primary" onClick={() => newAt(focus)}><Icon svg={addIcon} /> 일정</button>
           </>
         }
       />
@@ -157,7 +193,7 @@ export default function Calendar() {
         <WeekColumns
           days={daysBetween(from, to)}
           onPick={p.openDay}
-          action={(d) => <button className="icon-btn" aria-label="일정 추가" onClick={() => newAt(d)}>+</button>}
+          action={(d) => <button className="icon-btn" aria-label="일정 추가" title="일정 추가" onClick={() => newAt(d)}><Icon svg={addIcon} size={20} /></button>}
           render={(d) =>
             onDay(d).map((e) => (
               <div key={e.id} className="cal-ev click" style={{ ["--c" as any]: e.color || undefined, whiteSpace: "normal" }} onClick={() => setEdit(e)}>
@@ -194,14 +230,14 @@ export default function Calendar() {
               {fmtDate(sel)} 일정
               <span className="row">
                 <button className="btn sm" onClick={() => p.openDay(sel)}>이 날 보기</button>
-                <button className="btn sm" onClick={() => newAt(sel)}>+ 추가</button>
+                <button className="btn sm" onClick={() => newAt(sel)}><Icon svg={addIcon} /> 추가</button>
               </span>
             </div>
             <EventRows events={onDay(sel)} day={sel} onOpen={setEdit} />
           </div>
         </>
       )}
-      {edit && <EventEditor key={edit.id ?? `new-${ymd(new Date())}`} ev={edit} onClose={() => setEdit(null)} />}
+      {edit && <EventEditor key={edit.id ?? `new-${opened}`} ev={edit} onClose={() => setEdit(null)} />}
     </div>
   );
 }

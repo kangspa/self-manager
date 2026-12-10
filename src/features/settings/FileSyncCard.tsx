@@ -3,6 +3,8 @@ import { useTauriEvent } from "../../lib/events";
 import { api, onChange } from "../../lib/api";
 import { fmtSize } from "../../components/Attachments";
 import { run, toast } from "../../components/ui";
+import { Icon } from "../../components/Icon";
+import folderIcon from "@material-symbols/svg-400/rounded/folder.svg?raw";
 
 // The 첨부 파일 동기화 (attachment file sync) card of the 백업·동기화 tab:
 // the size limit for files synced to Google Drive, counts of files by sync
@@ -69,7 +71,7 @@ export default function FileSyncCard({ loggedIn }: { loggedIn: boolean }) {
       <div className="row">
         <button className="btn" disabled={busy || !loggedIn} onClick={async () => { setBusy(true); const r = await run(() => api.filesSync()); setBusy(false); setProgress(null); if (r) toast(`파일 동기화: 올림 ${r.uploaded} · 받음 ${r.downloaded} · 드라이브에서 정리 ${r.removed_from_drive}${r.failed.length ? `
 실패 ${r.failed.length}건 (다음 동기화 때 다시 시도): ${r.failed[0]}` : ""}`, r.failed.length ? "error" : "ok"); load(); }}>
-          {busy ? "파일 동기화 중…" : "📁 파일 지금 동기화"}
+          <Icon svg={folderIcon} /> {busy ? "파일 동기화 중…" : "파일 지금 동기화"}
         </button>
         {progress && <span className="small muted">{progress}</span>}
       </div>

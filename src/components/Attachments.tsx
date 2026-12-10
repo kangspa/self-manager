@@ -3,6 +3,13 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { api, Attachment, db, onChange, Table } from "../lib/api";
 import { insertIntoText, richFileIds } from "../lib/rich";
 import { confirmDialog, Modal, run, toast } from "./ui";
+import { Icon } from "./Icon";
+import imageIcon from "@material-symbols/svg-400/rounded/image.svg?raw";
+import movieIcon from "@material-symbols/svg-400/rounded/movie.svg?raw";
+import micIcon from "@material-symbols/svg-400/rounded/mic.svg?raw";
+import pdfIcon from "@material-symbols/svg-400/rounded/picture_as_pdf.svg?raw";
+import fileIcon from "@material-symbols/svg-400/rounded/draft.svg?raw";
+import moreIcon from "@material-symbols/svg-400/rounded/more_horiz.svg?raw";
 
 /*
  * Files attached to a record (memo, diary day, expense, ...), stored and
@@ -28,7 +35,8 @@ const kindOf = (a: Attachment) => {
   if (m === "application/pdf" || a.name.toLowerCase().endsWith(".pdf")) return "pdf";
   return "file";
 };
-const ICON: Record<string, string> = { image: "🖼️", video: "🎞️", audio: "🎙️", pdf: "📄", file: "📎" };
+// The kind's mark in front of the file name.
+const ICON: Record<string, string> = { image: imageIcon, video: movieIcon, audio: micIcon, pdf: pdfIcon, file: fileIcon };
 
 /**
  * One-line sync state, phrased from this device's point of view.
@@ -161,13 +169,13 @@ function Item({ a, onEdit, onPlace }: { a: Attachment; onEdit: () => void; onPla
       {src && k === "video" && <video className="att-media" src={src} controls preload="metadata" />}
       {src && k === "audio" && <audio className="att-audio" src={src} controls preload="none" />}
       <div className="att-meta">
-        <span className="att-icon">{ICON[k]}</span>
+        <span className="att-icon"><Icon svg={ICON[k]} size={20} /></span>
         <div className="grow" style={{ minWidth: 0 }}>
           <div className="ellipsis att-name">{a.name}</div>
           <div className={`small sync-${label.tone}`}>{fmtSize(a.size)} · {label.text}{a.sync_mode !== "auto" && " · 개별 설정"}</div>
         </div>
         {onPlace && <button className="btn sm" onClick={onPlace} title="커서가 있던 자리(없으면 글 끝)에 넣습니다">본문에 넣기</button>}
-        <button className="icon-btn" aria-label="설정" onClick={onEdit}>⋯</button>
+        <button className="icon-btn" aria-label="설정" title="설정" onClick={onEdit}><Icon svg={moreIcon} size={20} /></button>
       </div>
       {big && src && (
         <Modal open wide onClose={() => setBig(false)} title={a.name}>

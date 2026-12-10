@@ -35,7 +35,7 @@ const usable = (id: number | null | undefined, options: OptionItem[]) => (id != 
  * The 결제 위치 / 항목 / 상태 an expense from `app` starts with. `o` = the
  * ledger's option lists (useLedgerOptions). Without an app setting (or when
  * its option was deleted or archived), 상태 is the first status in use (as for
- * "+ 지출 추가") and the others stay empty.
+ * "지출 추가") and the others stay empty.
  */
 export function startValues(app: Row | undefined, o: { loc: OptionItem[]; item: OptionItem[]; status: OptionItem[] }) {
   const rule = ruleOf(app);

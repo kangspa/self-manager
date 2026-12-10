@@ -11,6 +11,11 @@ import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/P
 import { confirmDialog, Empty, PageHeader, SearchBox, useDebounced } from "../../components/ui";
 import { RichText, RichOwner } from "../../components/RichText";
 import { richPlain } from "../../lib/rich";
+import { Icon } from "../../components/Icon";
+import diaryIcon from "@material-symbols/svg-400/rounded/auto_stories.svg?raw";
+import editIcon from "@material-symbols/svg-400/rounded/edit.svg?raw";
+import starIcon from "@material-symbols/svg-400/rounded/star.svg?raw";
+import starFillIcon from "@material-symbols/svg-400/rounded/star-fill.svg?raw";
 
 /**
  * The diary page (route "/diary"). Entries follow user-made templates
@@ -65,13 +70,27 @@ function FieldInput({ f, value, onChange, owner, ensureOwner }: { f: DiaryField;
   switch (f.type) {
     case "longtext":
       return <RichText value={value ?? ""} onChange={onChange} owner={owner} ensureOwner={ensureOwner} />;
-    // 1-5 stars; tapping the current star again clears it (0).
+    // 1-5 stars (filled up to the rating); tapping the current star again clears it (0).
     case "rating":
       return (
-        <div className="row" style={{ fontSize: 22, gap: 4 }}>
-          {[1, 2, 3, 4, 5].map((n) => (
-            <span key={n} style={{ cursor: "pointer", opacity: (value ?? 0) >= n ? 1 : 0.25 }} onClick={() => onChange(value === n ? 0 : n)}>★</span>
-          ))}
+        <div className="row" style={{ gap: 2 }} role="group" aria-label={f.label}>
+          {[1, 2, 3, 4, 5].map((n) => {
+            const on = (value ?? 0) >= n;
+            return (
+              <button
+                key={n}
+                type="button"
+                // .star-btn (styles.css): faded when off, the lists' .diary-stars colour when on.
+                className={`icon-btn star-btn ${on ? "on" : ""}`}
+                aria-label={`${n}점`}
+                aria-pressed={value === n}
+                title={value === n ? "별점 지우기" : `${n}점`}
+                onClick={() => onChange(value === n ? 0 : n)}
+              >
+                <Icon svg={on ? starFillIcon : starIcon} size={24} />
+              </button>
+            );
+          })}
         </div>
       );
     case "number":
@@ -187,7 +206,7 @@ export default function Diary() {
 
   return (
     <div>
-      <PageHeader title="일기" icon="📔" actions={<SearchBox value={q} onChange={setQ} placeholder="일기 검색" />} />
+      <PageHeader title="일기" icon={<Icon svg={diaryIcon} />} actions={<SearchBox value={q} onChange={setQ} placeholder="일기 검색" />} />
       <PeriodNav p={p} />
       {search ? (
         <div className="list">
@@ -217,7 +236,7 @@ export default function Diary() {
                 <div className="small diary-preview">{previewOf(r) || <span className="faint">내용 없음</span>}</div>
               </div>
             ) : (
-              <button className="btn sm ghost faint" onClick={() => p.openDay(d)}>+ 쓰기</button>
+              <button className="btn sm ghost faint" onClick={() => p.openDay(d)}><Icon svg={editIcon} /> 쓰기</button>
             );
           }}
         />

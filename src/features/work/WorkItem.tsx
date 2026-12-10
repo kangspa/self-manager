@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { ReactNode, useEffect, useRef, useState } from "react";
 import { richNoteIds } from "../../lib/rich";
 import { api, db, Row } from "../../lib/api";
 import { useAutosave } from "../../lib/hooks";
@@ -6,7 +6,16 @@ import { fmtDate, today } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
 import { confirmDialog } from "../../components/ui";
 import { RichText } from "../../components/RichText";
+import { Icon } from "../../components/Icon";
 import { AiNote } from "./AiNote";
+import folderIcon from "@material-symbols/svg-400/rounded/folder.svg?raw";
+import calendarIcon from "@material-symbols/svg-400/rounded/calendar_month.svg?raw";
+import editNoteIcon from "@material-symbols/svg-400/rounded/edit_note.svg?raw";
+import micIcon from "@material-symbols/svg-400/rounded/mic.svg?raw";
+import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
+import deleteIcon from "@material-symbols/svg-400/rounded/delete.svg?raw";
+import openIcon from "@material-symbols/svg-400/rounded/keyboard_arrow_down.svg?raw";
+import closedIcon from "@material-symbols/svg-400/rounded/keyboard_arrow_right.svg?raw";
 
 // Work items: the rows of `work_logs`, three kinds in one table (`kind`):
 //   phase    (세부 단계) a period of a project that holds other items,
@@ -14,7 +23,7 @@ import { AiNote } from "./AiNote";
 //   log      (업무 기록) a record of one day's work.
 // The tree is at most two levels: project -> phase -> schedule/log
 // (`parent_id` points at the phase). Any item can hold AI notes.
-// This file has the kind constants, create helpers, the "+ 추가" menu and the
+// This file has the kind constants, create helpers, the "추가" menu and the
 // WorkItem card. Used by: ByDate, ByProject, SearchResults, Timeline,
 // ProjectModal (STATUSES).
 
@@ -22,12 +31,13 @@ import { AiNote } from "./AiNote";
 export { AiNote };
 
 export type Kind = "phase" | "schedule" | "log";
-/** Icon and Korean label of each kind. */
+/** Icon (a Material Symbol's raw SVG, drawn with <Icon>) and Korean label of each kind. */
 export const KIND: Record<Kind, { icon: string; label: string }> = {
-  phase: { icon: "📂", label: "세부 단계" },
-  schedule: { icon: "🗓️", label: "업무 일정" },
-  log: { icon: "📝", label: "업무 기록" },
+  phase: { icon: folderIcon, label: "세부 단계" },
+  schedule: { icon: calendarIcon, label: "업무 일정" },
+  log: { icon: editNoteIcon, label: "업무 기록" },
 };
+
 /** Status choices for projects, phases and schedules: planned, in progress, done, on hold. */
 export const STATUSES = ["예정", "진행", "완료", "보류"];
 const STATUS_COLOR: Record<string, string> = { 예정: "#9b9b9b", 진행: "#4b8bf5", 완료: "#3bb273", 보류: "#f5a623" };
@@ -86,23 +96,25 @@ async function changeKind(item: Row, kind: Kind) {
 }
 
 /**
- * The "+ 추가" button: with one kind it adds that kind directly; with several
+ * The "추가" button: with one kind it adds that kind directly; with several
  * it opens a small pop-up list (a transparent backdrop closes it on outside
  * click). `onPick` gets the chosen kind, or "ai" for an AI note.
+ * `className` is the button's classes: small inside a card (default), the
+ * primary "btn primary" when placed in the app header (ByDate, ByProject).
  */
-export function AddMenu({ label = "+ 추가", kinds, onPick }: { label?: string; kinds: (Kind | "ai")[]; onPick: (k: Kind | "ai") => void }) {
+export function AddMenu({ label = <><Icon svg={addIcon} /> 추가</>, kinds, onPick, className = "btn sm" }: { label?: ReactNode; kinds: (Kind | "ai")[]; onPick: (k: Kind | "ai") => void; className?: string }) {
   const [open, setOpen] = useState(false);
-  if (kinds.length === 1) return <button className="btn sm" onClick={() => onPick(kinds[0])}>{label}</button>;
+  if (kinds.length === 1) return <button className={className} onClick={() => onPick(kinds[0])}>{label}</button>;
   return (
     <span className="add-menu">
-      <button className="btn sm" onClick={() => setOpen(!open)}>{label}</button>
+      <button className={className} onClick={() => setOpen(!open)} aria-expanded={open}>{label}</button>
       {open && (
         <>
           <span className="add-menu-back" onClick={() => setOpen(false)} />
           <span className="add-menu-pop">
             {kinds.map((k) => (
               <button key={k} onClick={() => { setOpen(false); onPick(k); }}>
-                {k === "ai" ? "🎙️ AI 노트 (회의 녹음·요약)" : `${KIND[k].icon} ${KIND[k].label}`}
+                {k === "ai" ? <><Icon svg={micIcon} /> AI 노트 (회의 녹음·요약)</> : <><Icon svg={KIND[k].icon} /> {KIND[k].label}</>}
               </button>
             ))}
           </span>
@@ -182,7 +194,7 @@ export function WorkItem({ item, projects, phases, notes, children, showProject,
   const listedNotes = myNotes.filter((n) => !placed.has(n.id));
   const kids = kind === "phase" && !nested ? (children ?? []).filter((c) => c.parent_id === item.id && c.id !== item.id && kindOf(c) !== "phase") : [];
 
-  // "+ 이 단계에 추가" / "+ AI 노트": a new child starts on the phase's date.
+  // "이 단계에 추가" / "AI 노트": a new child starts on the phase's date.
   const pick = async (k: Kind | "ai") => {
     if (k === "ai") await addAiNote({ item });
     else await addItem(k, { project_id: item.project_id, parent_id: item.id, date: item.date });
@@ -192,12 +204,13 @@ export function WorkItem({ item, projects, phases, notes, children, showProject,
   return (
     <div ref={box} className={`work-item kind-${kind} ${open ? "open" : ""}`} style={{ ["--c" as any]: project?.color || "var(--line)" }}>
       <div className="work-item-head">
-        <button className="icon-btn" onClick={() => setOpen(!open)} aria-label={open ? "접기" : "펼치기"}>{open ? "▾" : "▸"}</button>
-        <span title={KIND[kind].label}>{KIND[kind].icon}</span>
+        <button className="icon-btn" onClick={() => setOpen(!open)} aria-label={open ? "접기" : "펼치기"}><Icon svg={open ? openIcon : closedIcon} size={20} /></button>
+        {/* `label` also gives the hover tooltip (an SVG <title>). */}
+        <Icon svg={KIND[kind].icon} label={KIND[kind].label} />
         <input className="bare grow work-item-title" placeholder={`${KIND[kind].label} 제목`} value={d.title} onChange={(e) => setD((x) => ({ ...x, title: e.target.value }))} />
         {item.status && <span className="chip" style={{ ["--c" as any]: STATUS_COLOR[item.status] ?? "#9b9b9b" }}>{item.status}</span>}
         {!open && <span className="faint small nowrap">{fmtDate(item.date)}{item.end_date && item.end_date !== item.date ? ` ~ ${fmtDate(item.end_date)}` : ""}</span>}
-        {!open && myNotes.length > 0 && <span className="faint small">🎙️{myNotes.length}</span>}
+        {!open && myNotes.length > 0 && <span className="faint small nowrap" title={`AI 노트 ${myNotes.length}개`}><Icon svg={micIcon} />{myNotes.length}</span>}
         {!open && kids.length > 0 && <span className="faint small">하위 {kids.length}</span>}
       </div>
       {open && (
@@ -222,11 +235,11 @@ export function WorkItem({ item, projects, phases, notes, children, showProject,
             {kind !== "phase" && projPhases.length > 0 && (
               <select value={item.parent_id ?? ""} onChange={(e) => db.upsert("work_logs", { id: item.id, parent_id: e.target.value ? Number(e.target.value) : null })} style={{ width: 140 }} aria-label="단계">
                 <option value="">단계 없음</option>
-                {projPhases.map((p) => <option key={p.id} value={p.id}>📂 {p.title || "제목 없음"}</option>)}
+                {projPhases.map((p) => <option key={p.id} value={p.id}>{p.title || "제목 없음"}</option>)}
               </select>
             )}
             <span className="spacer" />
-            <button className="icon-btn" aria-label="삭제" onClick={async () => (await confirmDialog(kids.length || myNotes.length ? "이 항목을 삭제할까요? 안에 있던 항목과 AI 노트는 한 단계 위로 옮겨집니다." : "이 항목을 삭제할까요?", true)) && db.remove("work_logs", item.id)}>🗑</button>
+            <button className="icon-btn" aria-label="삭제" title="삭제" onClick={async () => (await confirmDialog(kids.length || myNotes.length ? "이 항목을 삭제할까요? 안에 있던 항목과 AI 노트는 한 단계 위로 옮겨집니다." : "이 항목을 삭제할까요?", true)) && db.remove("work_logs", item.id)}><Icon svg={deleteIcon} size={20} /></button>
           </div>
           <RichText value={d.body} onChange={(v) => setD((x) => ({ ...x, body: v }))} placeholder={kind === "phase" ? "이 단계의 목표, 범위…" : "한 일, 이슈, 다음 할 일…"} owner={{ table: "work_logs", id: item.id }} onAiNote={async () => (await addAiNote({ item })).id} />
           <input className="bare small" style={{ width: "100%", color: "var(--text-soft)" }} placeholder="#태그 (쉼표로 구분)" value={d.tags} onChange={(e) => setD((x) => ({ ...x, tags: e.target.value }))} />
@@ -237,7 +250,7 @@ export function WorkItem({ item, projects, phases, notes, children, showProject,
             </div>
           )}
           <div className="row">
-            <AddMenu kinds={kind === "phase" ? ["schedule", "log", "ai"] : ["ai"]} label={kind === "phase" ? "+ 이 단계에 추가" : "+ AI 노트"} onPick={pick} />
+            <AddMenu kinds={kind === "phase" ? ["schedule", "log", "ai"] : ["ai"]} label={kind === "phase" ? <><Icon svg={addIcon} /> 이 단계에 추가</> : <><Icon svg={micIcon} /> AI 노트 추가</>} onPick={pick} />
           </div>
           <LooseFiles ownerTable="work_logs" ownerId={item.id} texts={[d.body]} />
         </div>

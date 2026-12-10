@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { api, ProfileList } from "../../lib/api";
 import { addProfile, profileLabel, switchProfile } from "../../lib/profiles";
 import { confirmDialog, toast } from "../../components/ui";
+import { Icon } from "../../components/Icon";
+import personAddIcon from "@material-symbols/svg-400/rounded/person_add.svg?raw";
 
 // The 계정 (accounts) card of the 백업·동기화 settings tab. A profile is one
 // Google account with its own records, attachments and Drive backup on this
@@ -74,7 +76,7 @@ export default function ProfilesCard() {
       </div>
       <div className="row" style={{ marginTop: 10 }}>
         <button className="btn sm" disabled={busy} onClick={() => go(addProfile, true)}>
-          ＋ 다른 계정 추가
+          <Icon svg={personAddIcon} /> 다른 계정 추가
         </button>
       </div>
     </div>

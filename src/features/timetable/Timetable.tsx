@@ -4,6 +4,10 @@ import { useRows } from "../../lib/hooks";
 import { daysBetween, fmtDate, monthSpan, parseYmd, today, WEEKDAYS } from "../../lib/date";
 import { MonthGrid, PeriodNav, usePeriod } from "../../components/Period";
 import { confirmDialog, Empty, Field, Modal, PageHeader, toast } from "../../components/ui";
+import { Icon } from "../../components/Icon";
+import scheduleIcon from "@material-symbols/svg-400/rounded/schedule.svg?raw";
+import settingsIcon from "@material-symbols/svg-400/rounded/settings.svg?raw";
+import checkIcon from "@material-symbols/svg-400/rounded/check.svg?raw";
 import { bookingAt, endFromInput, endToInput, overlapsSlot, rangeText, runsOf, Slot, slotsOf, toHm, toMin, TtConfig, unitLabel, UNITS, useTimetableConfig } from "./slots";
 
 /**
@@ -14,7 +18,7 @@ import { bookingAt, endFromInput, endToInput, overlapsSlot, rangeText, runsOf, S
  *   day   -> DayView: every slot; pick free ones -> BookingModal (new); click a booking -> BookingModal (edit)
  *   week  -> WeekGrid: a slot x day grid of booked/free; a click opens that day
  *   month -> MonthGrid: free slot count per day ("빈 N타임" / "마감")
- * "⚙ 설정" -> SetupModal (slot length, day start/end), synced via app_settings.
+ * "설정" (header) -> SetupModal (slot length, day start/end), synced via app_settings.
  * Saving checks for overlaps against the database, not the possibly stale list.
  */
 
@@ -47,9 +51,9 @@ export default function Timetable() {
     <div>
       <PageHeader
         title="타임테이블"
-        icon="⏰"
+        icon={<Icon svg={scheduleIcon} />}
         sub={`${unitLabel(config.unit)} 단위 · ${config.start} ~ ${endLabel(config.end)} · 하루 ${slots.length}타임`}
-        actions={<button className="btn" onClick={() => setSetup(true)}>⚙ 설정</button>}
+        actions={<button className="btn" aria-label="타임테이블 설정" title="타임테이블 설정" onClick={() => setSetup(true)}><Icon svg={settingsIcon} /> <span className="btn-label">설정</span></button>}
       />
       <PeriodNav p={p} />
       {p.mode === "day" && <DayView day={p.anchor} slots={slots} list={byDay[p.anchor] ?? []} onNew={(runs) => setDraft({ kind: "new", date: p.anchor, runs })} onOpen={(row) => setDraft({ kind: "edit", row })} />}
@@ -147,7 +151,7 @@ function DayView({ day, slots, list, onNew, onOpen }: { day: string; slots: Slot
             <div key={s.start} className={`tt-row free ${on ? "on" : ""}`} onClick={() => toggle(s.start)} role="checkbox" aria-checked={on}>
               <span className="tt-time">{toHm(s.start)}</span>
               <div className="tt-cell">
-                <span className="tt-check">{on ? "✓" : ""}</span>
+                <span className="tt-check">{on && <Icon svg={checkIcon} size={14} />}</span>
                 <span className="faint small">비어 있음</span>
               </div>
             </div>

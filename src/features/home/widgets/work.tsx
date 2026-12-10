@@ -5,6 +5,10 @@ import { link } from "../../../lib/links";
 import { mmdd as md } from "../../../lib/date";
 import { F, labelOf, Note, num, pick, Seg } from "./shared";
 import type { ConfigProps, ViewProps, WidgetDef } from "./types";
+import { Icon } from "../../../components/Icon";
+import workIcon from "@material-symbols/svg-400/rounded/work.svg?raw";
+import calendarIcon from "@material-symbols/svg-400/rounded/calendar_month.svg?raw";
+import editNoteIcon from "@material-symbols/svg-400/rounded/edit_note.svg?raw";
 
 /**
  * 업무: 오늘부터 며칠 안의 업무 일정·기록.
@@ -17,7 +21,8 @@ import type { ConfigProps, ViewProps, WidgetDef } from "./types";
 
 // ---------- 업무 ----------
 const WORK_DAYS = [[1, "오늘"], [7, "7일"], [30, "30일"]] as const;
-const WORK_ICON: Record<string, string> = { schedule: "🗓️", log: "📝" };
+// The same icons the work page uses per kind (features/work/WorkItem KIND).
+const WORK_ICON: Record<string, string> = { schedule: calendarIcon, log: editNoteIcon };
 /** Items running into or starting in [today, today + days - 1]; running ones first. */
 function WorkView({ cfg }: ViewProps) {
   const days = pick(cfg.days, WORK_DAYS, 7);
@@ -41,7 +46,7 @@ function WorkView({ cfg }: ViewProps) {
         <div key={i.id} className="w-row" tabIndex={0} data-go={link.workDay(i.date < from ? from : i.date, i.id)}>
           <span className="meta">{i.date < from ? "진행 중" : md(i.date)}</span>
           <span className="ellipsis grow">
-            {WORK_ICON[i.kind] ?? "📝"} {i.title || "제목 없음"}
+            <Icon svg={WORK_ICON[i.kind] ?? editNoteIcon} /> {i.title || "제목 없음"}
             {!pid && pname(i.project_id) && <span className="faint"> · {pname(i.project_id)}</span>}
           </span>
           {i.status && <span className="meta">{i.status}</span>}
@@ -67,5 +72,5 @@ function WorkConfig({ cfg, set }: ConfigProps) {
 }
 
 export const workWidgets: WidgetDef[] = [
-  { type: "work", icon: "💼", label: "업무", desc: "오늘부터 며칠 안의 업무 일정·기록", size: [2, 2], path: (c) => (num(c.project, 0) ? link.workProject(num(c.project, 0)) : "/work"), note: (c) => labelOf(WORK_DAYS, pick(c.days, WORK_DAYS, 7)), View: WorkView, Config: WorkConfig },
+  { type: "work", icon: workIcon, label: "업무", desc: "오늘부터 며칠 안의 업무 일정·기록", size: [2, 2], path: (c) => (num(c.project, 0) ? link.workProject(num(c.project, 0)) : "/work"), note: (c) => labelOf(WORK_DAYS, pick(c.days, WORK_DAYS, 7)), View: WorkView, Config: WorkConfig },
 ];

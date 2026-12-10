@@ -2,6 +2,9 @@ import { useState } from "react";
 import { db, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
 import { Empty, Field, Modal, OptionSelect, toast } from "../../components/ui";
+import { Icon } from "../../components/Icon";
+import closeIcon from "@material-symbols/svg-400/rounded/close.svg?raw";
+import linkIcon from "@material-symbols/svg-400/rounded/link.svg?raw";
 import { useLedgerOptions } from "./ledgerShared";
 import { NotifRule, ruleOf, startValues } from "./notifRule";
 
@@ -92,7 +95,7 @@ export function RuleLinks({ icon, onStop, busy }: { icon?: (pkg: string) => stri
                 <div className="faint small">{startText(a)}</div>
               </div>
               <button className="btn sm" onClick={() => setEdit(a)}>설정값 연결</button>
-              {onStop && <button className="icon-btn" aria-label="그만 읽기" title="그만 읽기" disabled={busy === a.package} onClick={() => onStop(a)}>✕</button>}
+              {onStop && <button className="icon-btn" aria-label="그만 읽기" title="그만 읽기" disabled={busy === a.package} onClick={() => onStop(a)}><Icon svg={closeIcon} size={20} /></button>}
             </div>
           ))}
         </div>
@@ -107,7 +110,7 @@ export function RuleLinksButton() {
   const [open, setOpen] = useState(false);
   return (
     <>
-      <button className="btn sm" onClick={() => setOpen(true)} title="알림으로 만든 지출에 처음부터 채울 선택값을 앱마다 정합니다">🔗 규칙 연결</button>
+      <button className="btn" onClick={() => setOpen(true)} aria-label="규칙 연결" title="알림으로 만든 지출에 처음부터 채울 선택값을 앱마다 정합니다"><Icon svg={linkIcon} /> <span className="btn-label">규칙 연결</span></button>
       {open && (
         <Modal open wide onClose={() => setOpen(false)} title="규칙 연결" footer={<button className="btn primary" onClick={() => setOpen(false)}>완료</button>}>
           <p className="muted small" style={{ marginTop: 0 }}>알림 앱마다, 그 알림으로 만든 지출에 처음부터 채울 결제 위치·품목·현재 상태를 정합니다. {READ_RULE}</p>

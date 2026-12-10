@@ -22,6 +22,12 @@ export type ConfigProps = { cfg: Cfg; set: (patch: Cfg) => void };
 export type WidgetDef = {
   /** Stored in the layout: never rename one, or saved widgets become unknown. */
   type: string;
+  /**
+   * The widget's icon: the raw SVG of a Material Symbol (rounded), e.g.
+   * `import checklistIcon from "@material-symbols/svg-400/rounded/checklist.svg?raw"`.
+   * Drawn by WidgetIcon (WidgetFrame.tsx) in the frame header, the add dialog
+   * and the settings dialog title.
+   */
   icon: string;
   label: string;
   desc: string;

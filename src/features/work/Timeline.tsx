@@ -1,6 +1,7 @@
 import { Row } from "../../lib/api";
 import { addDays, fmtDate, parseYmd, today } from "../../lib/date";
 import { KIND, kindOf } from "./WorkItem";
+import { Icon } from "../../components/Icon";
 
 // A simple Gantt-style chart above a project's items. Shown by: ByProject.
 
@@ -27,7 +28,7 @@ export function Timeline({ project, items }: { project: Row; items: Row[] }) {
       <div className="timeline-scale faint small"><span>{fmtDate(a)}</span><span>{fmtDate(b)}</span></div>
       {dated.map((i) => (
         <div key={i.id} className="timeline-row">
-          <span className="timeline-name ellipsis">{KIND[kindOf(i)].icon} {i.title || "제목 없음"}</span>
+          <span className="timeline-name ellipsis"><Icon svg={KIND[kindOf(i)].icon} /> {i.title || "제목 없음"}</span>
           <span className="timeline-track">
             <span className={`timeline-bar ${i.status === "완료" ? "done" : ""}`} style={{ left: `${pos(i.date)}%`, width: `${Math.max(1.5, pos(addDays(i.end_date || i.date, 1)) - pos(i.date))}%` }} />
             {t >= a && t <= b && <span className="timeline-today" style={{ left: `${pos(t)}%` }} />}

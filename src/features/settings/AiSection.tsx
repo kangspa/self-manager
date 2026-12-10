@@ -3,6 +3,8 @@ import { useTauriEvent } from "../../lib/events";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { api, DeviceSettings, ModelInfo, ModelKind, SttConfig } from "../../lib/api";
 import { confirmDialog, Field, run, toast } from "../../components/ui";
+import { Icon } from "../../components/Icon";
+import deleteIcon from "@material-symbols/svg-400/rounded/delete.svg?raw";
 
 // The AI 모델 settings tab: choose, download, resume, import or delete the
 // on-device models, per device (not synced; models are large files).
@@ -74,7 +76,7 @@ function ModelList({ kind, models, selected, onSelect, progress, reload, android
               ) : (
                 <>
                   <button className="btn sm" onClick={() => download(m.file)}>{m.partial > 0 ? "이어받기" : `받기 ${gb(m.size)}`}</button>
-                  {m.partial > 0 && <button className="icon-btn" aria-label="받던 파일 삭제" onClick={() => remove(m)}>✕</button>}
+                  {m.partial > 0 && <button className="icon-btn" aria-label="받던 파일 삭제" title="받던 파일 삭제" onClick={() => remove(m)}><Icon svg={deleteIcon} size={20} /></button>}
                 </>
               )}
             </div>

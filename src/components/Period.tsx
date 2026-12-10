@@ -4,6 +4,9 @@ import { useWeekStart } from "../lib/weekStart";
 import { usePref } from "../lib/uiPrefs";
 import { readStore, writeStore } from "../lib/storage";
 import { Seg } from "./ui";
+import { Icon } from "./Icon";
+import prevIcon from "@material-symbols/svg-400/rounded/chevron_left.svg?raw";
+import nextIcon from "@material-symbols/svg-400/rounded/chevron_right.svg?raw";
 
 /*
  * The day / week / month browsing shared by the calendar, diary, timetable
@@ -48,9 +51,9 @@ export function PeriodNav({ p, extra }: { p: Period; extra?: ReactNode }) {
     <div className="period-nav">
       <Seg value={p.mode} items={(["day", "week", "month"] as ViewMode[]).map((m) => [m, VIEW_LABEL[m]] as const)} onChange={p.setMode} />
       <div className="row nowrap period-move">
-        <button className="icon-btn" onClick={() => p.setAnchor(shiftPeriod(p.mode, p.anchor, -1))} aria-label="이전">‹</button>
+        <button className="icon-btn" onClick={() => p.setAnchor(shiftPeriod(p.mode, p.anchor, -1))} aria-label="이전" title="이전"><Icon svg={prevIcon} size={20} /></button>
         <b className="period-label">{periodLabel(p.mode, p.anchor)}</b>
-        <button className="icon-btn" onClick={() => p.setAnchor(shiftPeriod(p.mode, p.anchor, 1))} aria-label="다음">›</button>
+        <button className="icon-btn" onClick={() => p.setAnchor(shiftPeriod(p.mode, p.anchor, 1))} aria-label="다음" title="다음"><Icon svg={nextIcon} size={20} /></button>
       </div>
       <button className="btn sm" onClick={() => p.setAnchor(today())} disabled={p.anchor === today()}>오늘</button>
       {extra && (

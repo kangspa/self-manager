@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { OptionItem } from "../lib/hooks";
 import { Chip } from "./ui";
+import { Icon } from "./Icon";
+import caretDownIcon from "@material-symbols/svg-400/rounded/keyboard_arrow_down.svg?raw";
 
 /**
  * A filter button that picks several options of one set at once; none picked = no filter.
@@ -17,7 +19,8 @@ export function MultiFilter({ options, value, onChange, label }: { options: Opti
   return (
     <div className="add-menu multi-filter">
       <button className={`btn ${picked.length ? "on" : ""}`} onClick={() => setOpen(!open)}>
-        {picked.length === 0 ? `${label} 전체` : picked.length === 1 ? picked[0].label : `${label} ${picked.length}개`} ▾
+        {picked.length === 0 ? `${label} 전체` : picked.length === 1 ? picked[0].label : `${label} ${picked.length}개`}
+        <Icon svg={caretDownIcon} size={18} />
       </button>
       {open && (
         <>

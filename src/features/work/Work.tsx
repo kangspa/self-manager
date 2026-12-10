@@ -4,6 +4,8 @@ import { writeStore } from "../../lib/storage";
 import { useRows } from "../../lib/hooks";
 import { setPref, usePref } from "../../lib/uiPrefs";
 import { PageHeader, SearchBox, Tabs, useDebounced } from "../../components/ui";
+import { Icon } from "../../components/Icon";
+import workIcon from "@material-symbols/svg-400/rounded/work.svg?raw";
 import { ByProject } from "./ByProject";
 import { ByDate } from "./ByDate";
 import { SearchResults } from "./SearchResults";
@@ -21,7 +23,9 @@ type View = "project" | "date";
 
 /**
  * The work page shell: header + search box, the view tabs (remembered as the
- * synced "work-view" preference), and the chosen view below.
+ * synced "work-view" preference), and the chosen view below. Each view puts
+ * its own add buttons into the header (HeaderActions), so they change with
+ * the tab and disappear while a search shows results.
  */
 export default function Work() {
   const [savedView, saveView] = usePref("work-view");
@@ -68,7 +72,7 @@ export default function Work() {
   });
   return (
     <div>
-      <PageHeader title="업무 관리" icon="💼" actions={<SearchBox value={q} onChange={setQ} placeholder="업무·AI 노트 검색" />} />
+      <PageHeader title="업무 관리" icon={<Icon svg={workIcon} />} actions={<SearchBox value={q} onChange={setQ} placeholder="업무·AI 노트 검색" />} />
       <Tabs<View> value={view} onChange={change} items={[["project", "프로젝트별"], ["date", "날짜별"]]} />
       {search ? <SearchResults q={search} projects={projects.rows} /> : view === "project" ? <ByProject projects={projects.rows} /> : <ByDate key={jump} projects={projects.rows} focus={focus} onLeave={() => setFocus(null)} />}
     </div>

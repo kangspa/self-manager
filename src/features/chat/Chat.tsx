@@ -4,7 +4,20 @@ import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, ChatMessage, ChatSession, ChatStream, ChatTool } from "../../lib/api";
 import { getPref, onPref, setPref } from "../../lib/uiPrefs";
-import { confirmDialog, toast } from "../../components/ui";
+import { confirmDialog, PageHeader, toast } from "../../components/ui";
+import { Icon } from "../../components/Icon";
+// The same icon as the sidebar's 챗봇 menu (app/nav).
+import chatIcon from "@material-symbols/svg-400/rounded/forum.svg?raw";
+import addCommentIcon from "@material-symbols/svg-400/rounded/add_comment.svg?raw";
+// Not "menu": on phones the app's own menu button (same icon) sits right beside it.
+import listIcon from "@material-symbols/svg-400/rounded/history.svg?raw";
+import searchIcon from "@material-symbols/svg-400/rounded/search.svg?raw";
+import webIcon from "@material-symbols/svg-400/rounded/language.svg?raw";
+import pageIcon from "@material-symbols/svg-400/rounded/description.svg?raw";
+import toolIcon from "@material-symbols/svg-400/rounded/build.svg?raw";
+import editIcon from "@material-symbols/svg-400/rounded/edit.svg?raw";
+import deleteIcon from "@material-symbols/svg-400/rounded/delete.svg?raw";
+import stopIcon from "@material-symbols/svg-400/rounded/stop.svg?raw";
 
 /** A link click inside an answer: open it in the system browser, not inside the app. */
 const openLink = (e: { preventDefault: () => void }, url: string) => {
@@ -19,7 +32,9 @@ const openLink = (e: { preventDefault: () => void }, url: string) => {
 // answer is finished) while Rust streams progress as "chat-stream" events
 // (text so far, tools used, status) into `live` below. When the call returns,
 // the saved messages are reloaded from Rust. Left: the list of conversations
-// (sessions); right: the messages, the live answer and the input box.
+// (sessions); right: the messages, the live answer and the input box. The app
+// header shows the open conversation's title and the "새 대화" button (and,
+// on phones, the button that slides the conversation list open).
 // Opened by: app/App (lazy route).
 
 // The answer being made lives outside the page: it keeps going (and is shown
@@ -69,8 +84,8 @@ async function send(session: number | null, text: string, web: boolean): Promise
   }
 }
 
-/** Icon per tool name the model can call (names as in the Rust chat module). */
-const TOOL_ICON: Record<string, string> = { search_records: "🔎", web_search: "🌐", fetch_page: "📄" };
+/** Icon (Material Symbol SVG) per tool name the model can call (names as in the Rust chat module). */
+const TOOL_ICON: Record<string, string> = { search_records: searchIcon, web_search: webIcon, fetch_page: pageIcon };
 
 /** Example questions shown on an empty conversation (click to send). */
 const EXAMPLES = ["이번 달 가계부 지출 합계 알려줘", "이번 주 일정 정리해줘", "최근 업무 기록 요약해줘", "아이작 게임 언제 얼마에 샀지?"];
@@ -135,7 +150,7 @@ function Tools({ tools }: { tools: ChatTool[] }) {
     <div className="chat-tools">
       {tools.map((t, i) => (
         <span key={i} className={`chat-tool ${t.note === "실패" ? "bad" : ""}`}>
-          {TOOL_ICON[t.name] ?? "🛠"} {t.label}
+          <Icon svg={TOOL_ICON[t.name] ?? toolIcon} /> {t.label}
           {t.note ? <span className="faint"> · {t.note}</span> : null}
         </span>
       ))}
@@ -160,8 +175,9 @@ function Sources({ tools }: { tools: ChatTool[] }) {
 }
 
 /**
- * One conversation in the side list: click to open, ✎ to rename in place
- * (Enter or leaving the box saves, Escape cancels), 🗑 to delete after asking.
+ * One conversation in the side list: click to open, the pencil to rename in
+ * place (Enter or leaving the box saves, Escape cancels), the bin to delete
+ * after asking.
  * `onChanged` lets the page reload the list afterwards.
  */
 function SessionItem({ s, on, onPick, onChanged }: { s: ChatSession; on: boolean; onPick: () => void; onChanged: () => void }) {
@@ -184,8 +200,8 @@ function SessionItem({ s, on, onPick, onChanged }: { s: ChatSession; on: boolean
   return (
     <div className={`chat-session ${on ? "on" : ""}`} onClick={onPick}>
       <span className="grow ellipsis">{s.title}</span>
-      <button className="icon-btn sm" aria-label="이름 바꾸기" onClick={(e) => { e.stopPropagation(); setEdit(s.title); }}>✎</button>
-      <button className="icon-btn sm" aria-label="삭제" onClick={(e) => { e.stopPropagation(); remove(); }}>🗑</button>
+      <button className="icon-btn sm" aria-label="이름 바꾸기" title="이름 바꾸기" onClick={(e) => { e.stopPropagation(); setEdit(s.title); }}><Icon svg={editIcon} size={16} /></button>
+      <button className="icon-btn sm" aria-label="삭제" title="삭제" onClick={(e) => { e.stopPropagation(); remove(); }}><Icon svg={deleteIcon} size={16} /></button>
     </div>
   );
 }
@@ -290,7 +306,7 @@ export default function Chat() {
     const s = await send(sid, t, web);
     if (s !== null && view.current === v) setSid(s);
   };
-  // Open a conversation (null = "+ 새 대화"), close the phone list, focus the
+  // Open a conversation (null = "새 대화"), close the phone list, focus the
   // input (after this render, hence setTimeout 0).
   const pick = (id: number | null) => {
     view.current++;
@@ -301,21 +317,29 @@ export default function Chat() {
 
   return (
     <div className={`chat ${listOpen ? "list-open" : ""}`}>
+      <PageHeader
+        title="챗봇"
+        icon={<Icon svg={chatIcon} />}
+        // Only an open conversation's title: with none open the "새 대화" button already says it.
+        sub={sessions.find((s) => s.id === sid)?.title || undefined}
+        actions={
+          <>
+            {/* .chat-list-btn shows only on phones, where the list is a slide-over. */}
+            <button className="btn chat-list-btn" aria-label="대화 목록" title="대화 목록" aria-expanded={listOpen} onClick={() => setListOpen(!listOpen)}><Icon svg={listIcon} /> <span className="btn-label">대화 목록</span></button>
+            <button className="btn primary" onClick={() => pick(null)}><Icon svg={addCommentIcon} /> 새 대화</button>
+          </>
+        }
+      />
       <aside className="chat-side">
-        <button className="btn primary chat-new" onClick={() => pick(null)}>+ 새 대화</button>
         <div className="chat-sessions">
           {sessions.map((s) => (
             <SessionItem key={s.id} s={s} on={s.id === sid} onPick={() => pick(s.id)} onChanged={() => { loadSessions(); if (!sessions.some((x) => x.id === sid)) setSid(null); }} />
           ))}
           {!sessions.length && <div className="faint small" style={{ padding: 8 }}>아직 대화가 없습니다</div>}
         </div>
-        <div className="faint small chat-privacy">대화는 이 기기에만 저장되고, 답변은 이 기기의 AI 모델이 만듭니다. 인터넷 검색을 할 때만 검색어가 검색 서비스(DuckDuckGo 또는 Brave)로 보내지며, 입력창의 🌐 버튼으로 끌 수 있습니다.</div>
+        <div className="faint small chat-privacy">대화는 이 기기에만 저장되고, 답변은 이 기기의 AI 모델이 만듭니다. 인터넷 검색을 할 때만 검색어가 검색 서비스(DuckDuckGo 또는 Brave)로 보내지며, 입력창의 <Icon svg={webIcon} /> 버튼으로 끌 수 있습니다.</div>
       </aside>
       <section className="chat-main">
-        <div className="chat-head">
-          <button className="btn sm chat-list-btn" onClick={() => setListOpen(!listOpen)}>☰ 대화 목록</button>
-          <b className="grow ellipsis">{sessions.find((s) => s.id === sid)?.title ?? "새 대화"}</b>
-        </div>
         <div className="chat-log" ref={logRef}>
           {model === "none" && (
             <div className="card chat-notice">
@@ -362,11 +386,12 @@ export default function Chat() {
           <button
             className={`btn chat-web ${web ? "on" : ""}`}
             aria-pressed={web}
+            aria-label="인터넷 검색"
             disabled={webBusy}
             title={web ? "인터넷 검색 켜짐: 필요하면 검색·페이지 읽기를 합니다" : "인터넷 검색 꺼짐: 이 기기 안의 기록만 봅니다"}
             onClick={() => setWeb(!web)}
           >
-            🌐<span className="chat-web-label">{web ? "켜짐" : "꺼짐"}</span>
+            <Icon svg={webIcon} /><span className="chat-web-label">{web ? "켜짐" : "꺼짐"}</span>
           </button>
           {/* Enter sends only with a mouse/trackpad (desktop); on a touch screen it adds a line. `isComposing` skips the Enter that finishes a Korean IME syllable. */}
           <textarea
@@ -383,7 +408,7 @@ export default function Chat() {
             }}
           />
           {running ? (
-            <button className="btn" onClick={() => api.chatCancel()}>■ 멈추기</button>
+            <button className="btn" onClick={() => api.chatCancel()}><Icon svg={stopIcon} /> 멈추기</button>
           ) : (
             <button className="btn primary" disabled={!draft.trim()} onClick={() => submit()}>보내기</button>
           )}

@@ -2,6 +2,8 @@ import { useEffect, useRef } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useChoice } from "../../lib/uiPrefs";
 import { PageHeader, Tabs } from "../../components/ui";
+import { Icon } from "../../components/Icon";
+import walletIcon from "@material-symbols/svg-400/rounded/account_balance_wallet.svg?raw";
 import { OptionSetsButton } from "../settings/OptionsSection";
 import { RuleLinksButton } from "./RuleLinks";
 import Expenses from "./Expenses";
@@ -11,6 +13,7 @@ import Inbox from "./Inbox";
 
 /**
  * 가계부 page (route /ledger and /ledger/<tab>, see app/App.tsx): the header
+ * (title and page-wide buttons, drawn in the app header bar by PageHeader)
  * plus four tabs, each its own component in this folder:
  *   list      -> Expenses       (expense list with range/filters/sort and exact totals)
  *   dashboard -> Dashboard      (totals for a period: by day/month, item, location, status)
@@ -43,7 +46,8 @@ export default function Ledger() {
   }, [tab]);
   return (
     <div>
-      <PageHeader title="가계부" icon="💳" actions={<><OptionSetsButton prefix="expense." /><RuleLinksButton /></>} />
+      {/* Page-wide buttons go here; each tab adds its own (e.g. "지출 추가") through HeaderActions. */}
+      <PageHeader title="가계부" icon={<Icon svg={walletIcon} />} actions={<><OptionSetsButton prefix="expense." /><RuleLinksButton /></>} />
       <Tabs<T> value={tab} onChange={(t) => nav(t === "list" ? "/ledger" : `/ledger/${t}`)} items={[["list", "지출 내역"], ["dashboard", "대시보드"], ["subs", "정기 결제"], ["inbox", "알림함"]]} />
       {tab === "list" && <Expenses />}
       {tab === "dashboard" && <Dashboard />}

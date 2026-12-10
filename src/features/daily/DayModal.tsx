@@ -5,10 +5,15 @@ import { fmtDate } from "../../lib/date";
 import { Chip, Empty, Modal } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { PresetIcon } from "../../components/EmojiPicker";
+import { Icon } from "../../components/Icon";
+import noteIcon from "@material-symbols/svg-400/rounded/edit_note.svg?raw";
+import checkIcon from "@material-symbols/svg-400/rounded/check.svg?raw";
+import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
+import closeIcon from "@material-symbols/svg-400/rounded/close.svg?raw";
 
 /**
  * The dialog for one day of 일일 관리: tap a check item to log it as done (tap
- * again to undo), tap a memo item or "+ 자유 메모" to write a short note, and
+ * again to undo), tap a memo item or "자유 메모" to write a short note, and
  * see / delete that day's logs. Every change is written to daily_logs at once;
  * the lists that show the day reload by themselves (useRows / useLoad).
  *
@@ -80,12 +85,13 @@ export function DayModal({ date, day, presets, onClose }: { date: string; day: D
             <button key={p.id} className={`preset-btn ${done ? "done" : planned ? "planned" : ""}`} style={{ ["--c" as any]: p.color || "var(--accent)" }} onClick={() => toggle(p)}>
               <PresetIcon emoji={p.emoji} color={p.color} />
               {p.label}
-              {p.kind === "memo" && " ✎"}
-              {done && p.kind !== "memo" && " ✓"}
+              {/* Marks: a memo item opens a note box; a done check item shows a check. */}
+              {p.kind === "memo" && <Icon svg={noteIcon} size={18} label="메모 항목" />}
+              {done && p.kind !== "memo" && <Icon svg={checkIcon} size={18} label="완료" />}
             </button>
           );
         })}
-        <button className="preset-btn" onClick={() => { setMemoFor(null); setNote(""); }}>+ 자유 메모</button>
+        <button className="preset-btn" onClick={() => { setMemoFor(null); setNote(""); }}><Icon svg={addIcon} size={18} /> 자유 메모</button>
       </div>
       {memoFor !== undefined && (
         <div className="section" style={{ marginTop: 14 }}>
@@ -110,7 +116,7 @@ export function DayModal({ date, day, presets, onClose }: { date: string; day: D
                 {l.note && <div className="small" style={{ whiteSpace: "pre-wrap" }}>{richPlain(l.note)}</div>}
               </div>
               <span className="meta">{new Date(l.created_at).toTimeString().slice(0, 5)}</span>
-              <button className="icon-btn" onClick={() => db.remove("daily_logs", l.id)} aria-label="삭제">✕</button>
+              <button className="icon-btn" onClick={() => db.remove("daily_logs", l.id)} aria-label="기록 삭제" title="기록 삭제"><Icon svg={closeIcon} size={20} /></button>
             </div>
           );
         })}

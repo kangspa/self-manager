@@ -6,12 +6,19 @@ import { useAutosave, useLoad, useOptions, useRows } from "../../lib/hooks";
 import { usePref } from "../../lib/uiPrefs";
 import { addDays, isoWeek, mmdd, parseYmd, quarterKey, today, weekRange, ym, ymd } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
-import { confirmDialog, Empty, Field, OptionSelect, Tabs } from "../../components/ui";
+import { confirmDialog, Empty, Field, OptionSelect, PageHeader, Tabs } from "../../components/ui";
 import { RichText } from "../../components/RichText";
+import { Icon } from "../../components/Icon";
+import flagIcon from "@material-symbols/svg-400/rounded/flag.svg?raw";
+import backIcon from "@material-symbols/svg-400/rounded/arrow_back.svg?raw";
+import deleteIcon from "@material-symbols/svg-400/rounded/delete.svg?raw";
+import foldedIcon from "@material-symbols/svg-400/rounded/chevron_right.svg?raw";
+import openIcon from "@material-symbols/svg-400/rounded/keyboard_arrow_down.svg?raw";
 
 /**
  * One goal's page (route /goals/<id>, opened from Goals or link.goal).
  *
+ * Header (PageHeader): "목표" (the name itself is the title input below), "목표 목록" (back) and delete.
  * Top: title, status, category, dates, one-line summary, rich body and files.
  * Text fields autosave; the selects and dates are written at once.
  * Bottom "기간별 기록": a note per quarter, month or ISO week inside the goal's
@@ -99,7 +106,7 @@ function PeriodNote({ goalId, type, pkey, label, note, isCurrent }: { goalId: nu
   return (
     <div className="card" style={{ marginBottom: 8, borderColor: isCurrent ? "var(--accent)" : undefined }}>
       <div className="row" style={{ cursor: "pointer" }} onClick={() => setOpen(!open)}>
-        <span>{open ? "▾" : "▸"}</span>
+        <Icon svg={open ? openIcon : foldedIcon} size={20} />
         <b>{label}</b>
         {isCurrent && <span className="badge ok">현재</span>}
         {/* Folded: a one-line plain-text preview (markdown marks and line breaks flattened). */}
@@ -139,11 +146,18 @@ export default function GoalDetail() {
 
   return (
     <div>
-      <div className="row" style={{ marginBottom: 12 }}>
-        <button className="btn ghost" onClick={() => nav("/goals")}>‹ 목표 목록</button>
-        <span className="spacer" />
-        <button className="btn danger sm" onClick={async () => { if (await confirmDialog("이 목표와 기간별 기록을 모두 삭제할까요?", true)) { await db.remove("goals", gid); nav("/goals"); } }}>삭제</button>
-      </div>
+      {/* A fixed header title: the goal's name is the editable input below, and
+          repeating it in the header showed the same name twice. */}
+      <PageHeader
+        title="목표"
+        icon={<Icon svg={flagIcon} />}
+        actions={
+          <>
+            <button className="btn ghost" aria-label="목표 목록" title="목표 목록" onClick={() => nav("/goals")}><Icon svg={backIcon} /> <span className="btn-label">목표 목록</span></button>
+            <button className="btn danger" aria-label="목표 삭제" title="목표 삭제" onClick={async () => { if (await confirmDialog("이 목표와 기간별 기록을 모두 삭제할까요?", true)) { await db.remove("goals", gid); nav("/goals"); } }}><Icon svg={deleteIcon} /></button>
+          </>
+        }
+      />
       <input className="title-input" placeholder="목표 이름" value={d.title} onChange={(e) => setD((x) => ({ ...x, title: e.target.value }))} autoFocus={!goal.title} />
       <div className="grid3" style={{ marginTop: 14 }}>
         <Field label="상태"><OptionSelect options={status} value={goal.status_id} onChange={(v) => set("status_id", v)} setKey="goal.status" /></Field>

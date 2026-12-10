@@ -1,8 +1,12 @@
 import { useRef, useState } from "react";
 import { isAndroid } from "../../lib/platform";
 import { Modal } from "../../components/ui";
+import { Icon } from "../../components/Icon";
+import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
+import removeIcon from "@material-symbols/svg-400/rounded/remove.svg?raw";
 import { Cfg, WidgetDef } from "./widgets";
 import { Layout, MAX_CELLS, minGrid, Widget } from "./layout";
+import { WidgetIcon } from "./WidgetFrame";
 
 /**
  * The two dialogs of the home screen: a widget's settings (설정값 변경) and the
@@ -29,7 +33,12 @@ export function ConfigModal({ w, def, onSave, onClose }: { w: Widget; def: Widge
     <Modal
       open
       onClose={onClose}
-      title={`${def.icon} ${def.label} 설정`}
+      title={
+        <span className="row nowrap" style={{ gap: 6 }}>
+          <WidgetIcon def={def} />
+          {def.label} 설정
+        </span>
+      }
       footer={
         <>
           <button className="btn" onClick={onClose}>취소</button>
@@ -50,13 +59,13 @@ export function GridModal({ layout, onSave, onReset, onClose }: { layout: Layout
   const [cols, setCols] = useState(layout.cols);
   const [rows, setRows] = useState(layout.rows);
   const min = minGrid(layout);
-  // One "label  −  n  +" row.
+  // One "label  −  n  +" row (remove / add icons as the − and + buttons).
   const Step = ({ label, v, set, lo }: { label: string; v: number; set: (n: number) => void; lo: number }) => (
     <div className="row">
       <span style={{ width: 92 }}>{label}</span>
-      <button className="btn sm" disabled={v <= lo} onClick={() => set(v - 1)} aria-label={`${label} 줄이기`}>−</button>
+      <button className="btn sm" disabled={v <= lo} onClick={() => set(v - 1)} aria-label={`${label} 줄이기`} title="줄이기"><Icon svg={removeIcon} size={18} /></button>
       <b className="tabnum" style={{ width: 28, textAlign: "center" }}>{v}</b>
-      <button className="btn sm" disabled={v >= MAX_CELLS} onClick={() => set(v + 1)} aria-label={`${label} 늘리기`}>+</button>
+      <button className="btn sm" disabled={v >= MAX_CELLS} onClick={() => set(v + 1)} aria-label={`${label} 늘리기`} title="늘리기"><Icon svg={addIcon} size={18} /></button>
     </div>
   );
   return (

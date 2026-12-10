@@ -4,7 +4,12 @@ import { useChoice } from "../../lib/uiPrefs";
 import { Link } from "react-router-dom";
 import { api, db, Parsed, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
-import { confirmDialog, Empty, Field, Modal, run, Tabs, toast } from "../../components/ui";
+import { confirmDialog, Empty, Field, HeaderActions, Modal, run, Tabs, toast } from "../../components/ui";
+import { Icon } from "../../components/Icon";
+import syncIcon from "@material-symbols/svg-400/rounded/sync.svg?raw";
+import editNoteIcon from "@material-symbols/svg-400/rounded/edit_note.svg?raw";
+import deleteSweepIcon from "@material-symbols/svg-400/rounded/delete_sweep.svg?raw";
+import warningIcon from "@material-symbols/svg-400/rounded/warning.svg?raw";
 import { mmdd, won, ymd } from "../../lib/date";
 import { ExpenseEditor } from "./ExpenseEditor";
 import { useLedgerOptions } from "./ledgerShared";
@@ -135,7 +140,7 @@ export default function Inbox() {
     });
   };
 
-  // Opens the same editor as "+ 지출 추가", filled with what was read; nothing
+  // Opens the same editor as "지출 추가", filled with what was read; nothing
   // is saved until the user presses 추가 there.
   // Only the last press opens the editor: a slower check for an earlier
   // notification must not open (and link) the wrong one.
@@ -182,12 +187,28 @@ export default function Inbox() {
           </div>
         )}
       </div>
+      {/* The phone's fetch / type-in buttons sit in the app header while this tab shows,
+          after the page's 선택값 and 규칙 연결. All four are .btn (one height); on a phone
+          the labels hide (.btn-label), so they share one row next to the title row. */}
+      {isAndroid && (
+        <HeaderActions>
+          <button className="btn" aria-label="지금 가져오기" title="지금 가져오기" onClick={() => run(async () => { const n = await api.notifSync(); return n; }, "알림을 가져왔습니다")}>
+            <Icon svg={syncIcon} /> <span className="btn-label">지금 가져오기</span>
+          </button>
+          <button className="btn" aria-label="문구로 추가" title="문구로 추가" onClick={() => setTest(true)}>
+            <Icon svg={editNoteIcon} /> <span className="btn-label">문구로 추가</span>
+          </button>
+        </HeaderActions>
+      )}
       <div className="row" style={{ marginBottom: 8 }}>
         <Tabs value={tab} onChange={setTab} items={[["pending", "확인 필요"], ["parsed", "등록함"], ["ignored", "무시함"]]} />
         <span className="spacer" />
-        {tab === "ignored" && rows.length > 0 && <button className="btn danger" onClick={clearIgnored}>전체 삭제</button>}
-        {isAndroid && <button className="btn" onClick={() => run(async () => { const n = await api.notifSync(); return n; }, "알림을 가져왔습니다")}>지금 가져오기</button>}
-        {isAndroid && <button className="btn" onClick={() => setTest(true)}>문구로 추가</button>}
+        {/* Belongs to the 무시함 list only, so it stays beside these tabs. */}
+        {tab === "ignored" && rows.length > 0 && (
+          <button className="btn danger" onClick={clearIgnored}>
+            <Icon svg={deleteSweepIcon} /> 전체 삭제
+          </button>
+        )}
       </div>
       {rows.length === 0 ? (
         <Empty>{apps.rows.length ? "알림이 없습니다" : isAndroid ? "먼저 설정 › 알림 가계부에서 앱을 고르세요" : "휴대폰에서 알림을 읽을 앱을 고르면 여기에 보입니다"}</Empty>
@@ -206,7 +227,7 @@ export default function Inbox() {
                         <span className="muted">읽은 값 </span>
                         <b>{won(guess[n.id]!.amount)}</b> · {guess[n.id]!.name} · {mmdd(guess[n.id]!.purchased_at)}
                         {guess[n.id]!.cancel && <b style={{ color: "var(--danger)" }}> · 취소·환불 알림일 수 있어요</b>}
-                        {guess[n.id]!.hint && <div className="faint small">⚠ {guess[n.id]!.hint}</div>}
+                        {guess[n.id]!.hint && <div className="faint small"><Icon svg={warningIcon} label="주의" /> {guess[n.id]!.hint}</div>}
                       </>
                     ) : (
                       <span className="faint">금액을 읽지 못했습니다. 등록할 때 직접 입력하세요</span>

@@ -1,4 +1,6 @@
 import { KeyboardEvent as RKeyboardEvent, PointerEvent as RPointerEvent, useRef } from "react";
+import { Icon } from "../../components/Icon";
+import helpIcon from "@material-symbols/svg-400/rounded/help.svg?raw";
 import { WidgetDef } from "./widgets";
 import { Widget } from "./layout";
 
@@ -11,6 +13,19 @@ import { Widget } from "./layout";
  *
  * Used by: features/home/Home.tsx.
  */
+
+/**
+ * A widget kind's icon (WidgetDef.icon, a Material Symbol's raw SVG); a
+ * question-mark icon for an unknown kind. Anything that is not SVG markup
+ * (an emoji left in a def) is shown as plain text rather than broken.
+ * Used by: Frame below, Home.tsx (the add dialog), HomeDialogs.tsx (settings title).
+ */
+export function WidgetIcon({ def, size }: { def: WidgetDef | undefined; size?: number }) {
+  const svg = def?.icon ?? helpIcon;
+  // styles.css keeps every svg.icon from shrinking, so a long label beside it in a
+  // narrow widget cannot squeeze the icon.
+  return svg.trimStart().startsWith("<svg") ? <Icon svg={svg} size={size} /> : <span>{svg}</span>;
+}
 
 /** How long a touch must be held to open the widget menu, in ms. */
 export const HOLD_MS = 500;
@@ -122,7 +137,7 @@ export function Frame({ w, def, editing, bad, onOpen, onMenu, onDrag, onKey }: {
       }}
     >
       <div className="widget-head">
-        <span>{def?.icon ?? "❔"}</span>
+        <WidgetIcon def={def} size={16} />
         <span className="ellipsis">{def?.label ?? "알 수 없는 위젯"}</span>
         {note && <span className="faint ellipsis">· {note}</span>}
       </div>

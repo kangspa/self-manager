@@ -5,7 +5,7 @@ import { NAV } from "./nav";
 import { orderNav, useHiddenNav, useNavOrder } from "./navPrefs";
 
 /**
- * The menu column on the left (on phones: a drawer opened with ☰).
+ * The menu column on the left (on phones: a drawer opened with the header's menu button).
  * `onNavigate` closes the drawer after a menu is picked.
  * `open`: the drawer is slid in (adds the "open" CSS class; phone width only).
  * NavLink is a link that knows whether its address is the current one
