@@ -1,4 +1,4 @@
-import { KeyboardEvent as RKeyboardEvent, PointerEvent as RPointerEvent, useEffect, useRef, useState } from "react";
+import { KeyboardEvent as RKeyboardEvent, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import { usePrefJson } from "../../lib/uiPrefs";
@@ -9,9 +9,11 @@ import { Icon } from "../../components/Icon";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 import removeIcon from "@material-symbols/svg-400/rounded/remove.svg?raw";
 import gridIcon from "@material-symbols/svg-400/rounded/grid_view.svg?raw";
+import arrangeIcon from "@material-symbols/svg-400/rounded/open_with.svg?raw";
+import checkIcon from "@material-symbols/svg-400/rounded/check.svg?raw";
 import { defOf, DEFS, WidgetDef } from "./widgets";
-import { defaultLayout, findFree, fits, HOME_KEY, Layout, minGrid, newWidgetId, readLayout, Widget } from "./layout";
-import { Frame, WidgetIcon } from "./WidgetFrame";
+import { defaultLayout, dropPlan, Edge, findFree, fits, HOME_KEY, Layout, minGrid, newWidgetId, readLayout, resizeBy, Widget } from "./layout";
+import { DragStart, Frame, WidgetIcon } from "./WidgetFrame";
 import { ConfigModal, GridModal } from "./HomeDialogs";
 
 /**
@@ -22,10 +24,14 @@ import { ConfigModal, GridModal } from "./HomeDialogs";
  * (WidgetFrame.tsx), which reports taps, long presses / right clicks and keys
  * back here:
  *   tap            -> open the widget's page (or the clicked row's own link)
- *   long press / right click -> small menu: 설정값 변경 / 크기 변경 / 위젯 삭제
- *   크기 변경       -> "resize mode" (editId): the grid shows its cells, the
- *                     widget can be dragged to move it, dragged by its corner
- *                     to resize it, or changed with the edit bar / arrow keys.
+ *   long press / right click -> small menu: 설정값 변경 / 크기·위치 변경 / 위젯 삭제
+ *   크기·위치 변경 or the header's "배치" -> arrange mode (`arranging`): the
+ *                     grid shows its cells and every widget can be dragged by
+ *                     its body to move it (onto another one of the same size
+ *                     = the two swap; by touch only after a short hold, so a
+ *                     swipe still scrolls) or by a side / corner handle to
+ *                     resize it (at once); a tap selects it; the edit bar has
+ *                     −/+ and "완료", the arrow keys work too.
  * "위젯 추가" (header) puts a new widget in the first free spot; "격자" opens GridModal.
  *
  * Used by: app/App.tsx (the home route).
@@ -33,20 +39,44 @@ import { ConfigModal, GridModal } from "./HomeDialogs";
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 /** The usage hint under the title (and in the add dialog): touch vs mouse wording. */
-const HOW = isAndroid ? "누르면 그 메뉴로 이동 · 길게 누르면 설정값·크기 변경" : "클릭하면 그 메뉴로 이동 · 우클릭하면 설정값·크기 변경";
+const HOW = isAndroid ? "누르면 그 메뉴로 이동 · 길게 누르면 설정값·크기·위치 변경" : "클릭하면 그 메뉴로 이동 · 우클릭하면 설정값·크기·위치 변경";
+/**
+ * The edit bar's "how to move" hint. A finger or pen moves a widget's body only
+ * after a short hold (WidgetFrame ARRANGE_HOLD_MS), a mouse at once: a touch-first
+ * device (Android, a Windows tablet) gets the hold wording, a mouse-first one
+ * that also has a touch screen gets both. Read at render time, since a Windows
+ * 2-in-1 can switch between the two.
+ */
+const moveHint = () => {
+  const mq = (q: string) => typeof window.matchMedia === "function" && window.matchMedia(q).matches;
+  if (isAndroid || mq("(pointer: coarse)")) return "위젯을 잠깐 누른 채 끌어 옮기고";
+  if (mq("(any-pointer: coarse)")) return "위젯을 끌어(터치는 잠깐 누른 채) 옮기고";
+  return "위젯을 끌어 옮기고";
+};
 
 /**
- * A drag in progress (resize mode only). `sx`/`sy`: pointer position at the
- * start; `cw`/`ch`: one cell's width/height in pixels including the gap, so a
- * pixel offset divided by them is an offset in cells; `start`: the widget as it
- * was; `cur`: where it would land now (drawn live, saved only on release).
+ * For how long after the widget menu opens a press outside it does not close
+ * it, in ms. On a phone the menu opens while the finger is still down; the
+ * WebView's own long-press handling can then still send events for that
+ * same press (see the menu guard in Home).
  */
-type Drag = { id: string; mode: "move" | "resize"; sx: number; sy: number; cw: number; ch: number; start: Widget; cur: Widget };
+const MENU_GRACE_MS = 500;
+
+/**
+ * A drag in progress (arrange mode only). `mode`: "move" (the body) or the
+ * border / corner being pulled; `pid`: the pointer that drags (others are
+ * ignored); `sx`/`sy`: pointer position at the start; `cw`/`ch`: one cell's
+ * width/height in pixels including the gap, so a pixel offset divided by them
+ * is an offset in cells; `start`: the widget as it was; `cur`: where it would
+ * land now (drawn live, saved only on release).
+ */
+type Drag = { id: string; mode: "move" | Edge; pid: number; sx: number; sy: number; cw: number; ch: number; start: Widget; cur: Widget };
 
 /**
  * The home page component. State kept here: the layout, which widget's menu is
- * open (`menu`), which one is in resize mode (`editId`), which one's settings
- * dialog is open (`cfgId`), the add / grid dialogs, and the current drag.
+ * open (`menu`), whether arrange mode is on (`arranging`) and which widget the
+ * edit bar and keys act on there (`selId`), which one's settings dialog is open
+ * (`cfgId`), the add / grid dialogs, and the current drag.
  */
 export default function Home() {
   const [layout, setLayout] = usePrefJson<Layout>(HOME_KEY, readLayout);
@@ -56,12 +86,29 @@ export default function Home() {
   const nav = useNavigate();
   const grid = useRef<HTMLDivElement>(null);
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
-  const [editId, setEditId] = useState<string | null>(null);
+  const [arranging, setArranging] = useState(false);
+  const [selId, setSelId] = useState<string | null>(null);
   const [cfgId, setCfgId] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [gridOpen, setGridOpen] = useState(false);
   const [drag, setDrag] = useState<Drag | null>(null);
   const dragRef = useRef<Drag | null>(null);
+  // Ends the current drag without saving it (null when none): for arrange
+  // mode ending, the page going away, and a release that never arrives.
+  const dragAbort = useRef<(() => void) | null>(null);
+  // The menu guard: when the menu opened. A long press opens the menu while
+  // the finger rests on the screen, and the WebView fires its own long-press
+  // `contextmenu` for that press later - while the finger is still down or
+  // only when it lifts (Windows touch, Android for some targets), depending on
+  // the platform and the system's "touch & hold delay". That event is aimed at
+  // whatever is under the finger by then - the full-screen backdrop - so the
+  // backdrop never closes on a contextmenu of its own (it only blocks the
+  // browser's menu). It closes only when a new press that began on it, once
+  // MENU_GRACE_MS had passed, ends (its click, or a right click's contextmenu).
+  const menuAt = useRef(0);
+  // The button of the press that began on the backdrop after the grace time
+  // (null: none, or it began too early); see the backdrop below.
+  const backPress = useRef<number | null>(null);
 
   // Every change goes through setLayout, which saves the synced preference.
   const saveWidgets = (widgets: Widget[]) => setLayout({ ...latest.current, widgets });
@@ -100,72 +147,155 @@ export default function Home() {
   const remove = async (id: string) => {
     const w = find(id);
     if (!w || !(await confirmDialog(`"${defOf(w.type)?.label ?? "알 수 없는"}" 위젯을 홈에서 뺄까요? 기록은 그대로 남습니다.`))) return;
-    if (editId === id) setEditId(null);
+    if (selId === id) setSelId(null);
     saveWidgets(latest.current.widgets.filter((x) => x.id !== id));
   };
 
-  // Starts a move/resize drag. The pointer is followed with window listeners
-  // (not the widget's own), so the drag keeps working when the pointer leaves
-  // the widget; they are removed again when the press ends.
-  const startDrag = (e: RPointerEvent, w: Widget, mode: "move" | "resize") => {
+  // Arrange mode on (with `id` as the selected widget, if any) / off.
+  const arrange = (id: string | null) => {
+    setMenu(null);
+    setArranging(true);
+    setSelId(id);
+  };
+  const stopArranging = () => {
+    dragAbort.current?.();
+    setArranging(false);
+    setSelId(null);
+  };
+  // Leaving the page mid-drag drops the drag's window listeners too.
+  useEffect(() => () => dragAbort.current?.(), []);
+
+  // Opens the widget menu and starts its grace time (see menuAt).
+  const openMenu = (id: string, x: number, y: number) => {
+    menuAt.current = performance.now();
+    backPress.current = null;
+    setMenu({ id, x, y });
+  };
+  // Whether a press now beginning on the backdrop may close the menu (checked
+  // on its pointerdown). That pointerdown cannot come from the finger that
+  // opened the menu (it is still down or has lifted), so only the grace time
+  // is waited out.
+  const menuSettled = () => performance.now() - menuAt.current >= MENU_GRACE_MS;
+
+  // While a drag runs, a touch on the grid must not scroll the page: a finger
+  // on a widget body only starts moving it after a short hold (Frame), and its
+  // touch-action (pan-y, styles.css) would still let the browser take a
+  // vertical slide for scrolling and cancel the drag. Cancelling touchmove
+  // stops that. The listener is non-passive and already in place when the
+  // touch starts (in arrange mode only): Chrome decides at touchstart whether
+  // a touch sequence's moves wait for page listeners at all, so adding one
+  // when the drag begins would be too late.
+  useEffect(() => {
+    const el = grid.current;
+    if (!arranging || !el) return;
+    const noScroll = (ev: TouchEvent) => {
+      if (dragRef.current && ev.cancelable) ev.preventDefault();
+    };
+    el.addEventListener("touchmove", noScroll, { passive: false });
+    return () => el.removeEventListener("touchmove", noScroll);
+  }, [arranging]);
+
+  // Starts a move/resize drag. The pointer is captured by the widget element
+  // and followed with window listeners (not the widget's own), so the drag
+  // keeps working when the pointer leaves the widget. The drag ends with
+  // saving on pointerup, and without saving on pointercancel, on losing the
+  // capture, on the window losing focus or being hidden, and via dragAbort;
+  // every way removes all the listeners, so no drag is left hanging when a
+  // release never arrives.
+  const startDrag = (p: DragStart, wid: string, mode: "move" | Edge) => {
     const el = grid.current;
     if (!el) return;
-    e.preventDefault();
+    // A new primary press while a drag still runs: that drag's release was lost.
+    dragAbort.current?.();
+    // The widget as it is now: a touch drag starts a moment after the press.
     const l = latest.current;
+    const w = l.widgets.find((x) => x.id === wid);
+    if (!w) return;
+    setSelId(w.id);
     const r = el.getBoundingClientRect();
     const cs = getComputedStyle(el);
     const gx = parseFloat(cs.columnGap) || 0;
     const gy = parseFloat(cs.rowGap) || 0;
     // Cell pitch = (grid width minus all gaps) / columns, plus one gap.
-    const d: Drag = { id: w.id, mode, sx: e.clientX, sy: e.clientY, cw: (r.width - gx * (l.cols - 1)) / l.cols + gx, ch: (r.height - gy * (l.rows - 1)) / l.rows + gy, start: w, cur: w };
+    const d: Drag = { id: w.id, mode, pid: p.pid, sx: p.x, sy: p.y, cw: (r.width - gx * (l.cols - 1)) / l.cols + gx, ch: (r.height - gy * (l.rows - 1)) / l.rows + gy, start: w, cur: w };
     dragRef.current = d;
     setDrag(d);
+    // Capture fails when the pointer is already gone; the other end paths still apply.
+    let cap: Element | null = null;
+    try {
+      p.el.setPointerCapture(p.pid);
+      cap = p.el;
+    } catch {
+      cap = null;
+    }
     // The ref, not `drag` state: these listeners were made once, at the start,
     // and would otherwise keep seeing that first render's values.
     const move = (ev: PointerEvent) => {
       const c = dragRef.current;
-      if (!c) return;
+      if (!c || ev.pointerId !== c.pid) return;
       const L = latest.current;
       const dx = Math.round((ev.clientX - c.sx) / c.cw);
       const dy = Math.round((ev.clientY - c.sy) / c.ch);
       const s = c.start;
       // Snapped to whole cells and kept inside the grid; overlap is allowed
-      // while dragging (the frame gets the `bad` style) and is checked on release.
-      const cur = c.mode === "move" ? { ...s, x: clamp(s.x + dx, 0, L.cols - s.w), y: clamp(s.y + dy, 0, L.rows - s.h) } : { ...s, w: clamp(s.w + dx, 1, L.cols - s.x), h: clamp(s.h + dy, 1, L.rows - s.y) };
+      // while dragging (shown by dropPlan's preview / the `bad` style) and is checked on release.
+      const cur = c.mode === "move" ? { ...s, x: clamp(s.x + dx, 0, L.cols - s.w), y: clamp(s.y + dy, 0, L.rows - s.h) } : resizeBy(s, c.mode, dx, dy, L.cols, L.rows);
       // Same cell as before: skip the re-render.
       if (cur.x === c.cur.x && cur.y === c.cur.y && cur.w === c.cur.w && cur.h === c.cur.h) return;
       dragRef.current = { ...c, cur };
       setDrag(dragRef.current);
     };
+    let done = false;
     const end = (commit: boolean) => {
+      if (done) return;
+      done = true;
+      const c = dragRef.current;
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
-      window.removeEventListener("pointercancel", abort);
-      const c = dragRef.current;
+      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("lostpointercapture", lost);
+      window.removeEventListener("blur", abort);
+      document.removeEventListener("visibilitychange", hidden);
+      if (cap?.hasPointerCapture(d.pid)) cap.releasePointerCapture(d.pid);
+      if (dragAbort.current === abort) dragAbort.current = null;
       dragRef.current = null;
       setDrag(null);
-      // Interrupted (the system took the touch): nothing was dropped, nothing changes.
-      if (!commit) return;
+      // Interrupted (the system took the touch, the window went away, ...): nothing was dropped, nothing changes.
+      if (!commit || !c) return;
       const L = latest.current;
-      // Dropped on another widget or off the grid: it goes back where it was.
-      if (c && L.widgets.some((x) => x.id === c.id) && fits(c.cur, L.widgets, L.cols, L.rows)) patch(c.id, { x: c.cur.x, y: c.cur.y, w: c.cur.w, h: c.cur.h });
+      const from = L.widgets.find((x) => x.id === c.id);
+      if (!from || (c.cur.x === from.x && c.cur.y === from.y && c.cur.w === from.w && c.cur.h === from.h)) return;
+      // Dropped where it may not go: it goes back where it was.
+      const next = dropPlan(L, { ...from, x: c.cur.x, y: c.cur.y, w: c.cur.w, h: c.cur.h }, from);
+      if (next) saveWidgets(next);
     };
-    const up = () => end(true);
     const abort = () => end(false);
+    const up = (ev: PointerEvent) => ev.pointerId === d.pid && end(true);
+    const cancel = (ev: PointerEvent) => ev.pointerId === d.pid && end(false);
+    // Only the widget's own capture counts: moving the capture onto it from the
+    // touched child (the browser's implicit touch capture) also fires this, on that child.
+    // After a normal release this comes after pointerup and finds the drag already ended.
+    const lost = (ev: PointerEvent) => ev.pointerId === d.pid && ev.target === cap && end(false);
+    const hidden = () => document.visibilityState === "hidden" && end(false);
+    dragAbort.current = abort;
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
-    window.addEventListener("pointercancel", abort);
+    window.addEventListener("pointercancel", cancel);
+    window.addEventListener("lostpointercapture", lost);
+    window.addEventListener("blur", abort);
+    document.addEventListener("visibilitychange", hidden);
   };
 
-  // Keyboard: Enter opens, the menu key opens the menu; while resizing the
-  // arrows move it and Shift+arrows resize it.
+  // Keyboard: Enter opens, the menu key opens the menu; in arrange mode the
+  // arrows move the focused widget, Shift+arrows resize it, Enter / Esc end it.
   const onKey = (e: RKeyboardEvent<HTMLDivElement>, w: Widget) => {
     const t = e.target as HTMLElement;
-    if (editId === w.id) {
+    if (arranging) {
       const dir: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
       const d = dir[e.key];
       if (d) {
         e.preventDefault();
+        setSelId(w.id);
         const L = latest.current;
         const cur = L.widgets.find((x) => x.id === w.id);
         if (!cur) return;
@@ -173,7 +303,7 @@ export default function Home() {
         if (fits(c, L.widgets, L.cols, L.rows)) patch(w.id, { x: c.x, y: c.y, w: c.w, h: c.h });
       } else if (e.key === "Enter" || e.key === "Escape") {
         e.preventDefault();
-        setEditId(null);
+        stopArranging();
       }
       return;
     }
@@ -181,40 +311,44 @@ export default function Home() {
     if (t !== e.currentTarget && !t.matches("[data-go]")) return;
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
-      if (editId) setEditId(null);
-      else open(w, t);
+      open(w, t);
     }
   };
-  // The widget being resized takes the keyboard; closing the menu gives it back.
-  const focusWidget = (id: string | null) => id && (document.querySelector(`[data-wid="${CSS.escape(id)}"]`) as HTMLElement | null)?.focus();
+  // The selected widget takes the keyboard; closing the menu gives it back.
+  const focusWidget = (id: string | null) => id && (document.querySelector(`[data-wid="${CSS.escape(id)}"]`) as HTMLElement | null)?.focus({ preventScroll: true });
   useEffect(() => {
-    if (editId) focusWidget(editId);
-  }, [editId]);
+    if (selId) focusWidget(selId);
+  }, [selId]);
   const closeMenu = (refocus: boolean) => {
     const id = menu?.id ?? null;
     setMenu(null);
     if (refocus) focusWidget(id);
   };
 
-  // The widgets the resize bar, the menu and the settings dialog are about
+  // The widgets the edit bar, the menu and the settings dialog are about
   // (undefined when that is closed or the widget is gone).
-  const editW = find(editId);
+  const editW = arranging ? find(selId) : undefined;
   // Whether the edit bar's −/+ change would still fit (disables the button).
   const can = (p: Partial<Widget>) => !!editW && fits({ ...editW, ...p }, layout.widgets, layout.cols, layout.rows);
   const menuW = menu ? find(menu.id) : undefined;
   const menuDef = menuW ? defOf(menuW.type) : undefined;
   const cfgW = find(cfgId);
   const cfgDef = cfgW ? defOf(cfgW.type) : undefined;
+  // While dragging: where every widget would end up on release (null = not allowed there).
+  const plan = drag ? dropPlan(layout, drag.cur, layout.widgets.find((x) => x.id === drag.id) ?? drag.start) : null;
   const d = new Date();
 
   return (
-    <div className="home">
+    <div className={`home ${arranging ? "arranging" : ""}`}>
       <PageHeader
         title={`${d.getMonth() + 1}월 ${d.getDate()}일 ${WEEKDAYS[d.getDay()]}요일`}
         sub={HOW}
         subWrap
         actions={
           <>
+            <button className={`btn ${arranging ? "primary" : ""}`} onClick={() => (arranging ? stopArranging() : arrange(null))} aria-pressed={arranging} title="위젯 크기·위치 바꾸기">
+              <Icon svg={arranging ? checkIcon : arrangeIcon} /> <span className="btn-label">{arranging ? "완료" : "배치"}</span>
+            </button>
             <button className="btn" onClick={() => setGridOpen(true)} aria-label={`홈 격자 크기 ${layout.cols}×${layout.rows}`} title="홈 격자 크기"><Icon svg={gridIcon} /> <span className="btn-label">격자 {layout.cols}×{layout.rows}</span></button>
             <button className="btn primary" onClick={() => setAdding(true)}><Icon svg={addIcon} /> 위젯 추가</button>
           </>
@@ -222,31 +356,32 @@ export default function Home() {
       />
       <div
         ref={grid}
-        className={`home-grid ${editId ? "arranging" : ""}`}
+        className={`home-grid ${arranging ? "arranging" : ""}`}
         style={{ ["--cols" as any]: layout.cols, ["--rows" as any]: layout.rows, ["--row-min" as any]: isAndroid ? "64px" : "84px" }}
+        // In arrange mode a long press anywhere on the grid (a drag held still,
+        // a press on an empty cell) must not start the WebView's text selection.
+        onContextMenu={arranging ? (e) => e.preventDefault() : undefined}
       >
-        {/* In resize mode the otherwise invisible cells are drawn as a backdrop. */}
-        {editId &&
+        {/* In arrange mode the otherwise invisible cells are drawn as a backdrop; a tap on one unselects. */}
+        {arranging &&
           Array.from({ length: layout.cols * layout.rows }, (_, i) => (
-            <div key={`c${i}`} className="home-cell" style={{ gridColumn: (i % layout.cols) + 1, gridRow: Math.floor(i / layout.cols) + 1 }} />
+            <div key={`c${i}`} className="home-cell" style={{ gridColumn: (i % layout.cols) + 1, gridRow: Math.floor(i / layout.cols) + 1 }} onClick={() => setSelId(null)} />
           ))}
         {layout.widgets.map((w) => {
-          // The dragged widget is drawn where it would land, not where it is saved.
-          const shown = drag && drag.id === w.id ? drag.cur : w;
+          // While dragging, every widget is drawn where it would land, not where it is saved.
+          const shown = (drag && (plan?.find((x) => x.id === w.id) ?? (drag.id === w.id ? drag.cur : undefined))) || w;
           return (
             <Frame
               key={w.id}
               w={shown}
               def={defOf(w.type)}
-              editing={editId === w.id}
-              bad={!!drag && drag.id === w.id && !fits(drag.cur, layout.widgets, layout.cols, layout.rows)}
-              // While one widget is being resized, a tap elsewhere ends that instead of leaving the page.
-              onOpen={(t) => (editId ? setEditId(null) : open(w, t))}
-              onMenu={(x, y) => {
-                setEditId(null);
-                setMenu({ id: w.id, x, y });
-              }}
-              onDrag={(e, mode) => startDrag(e, w, mode)}
+              editing={arranging}
+              selected={arranging && selId === w.id}
+              bad={!!drag && drag.id === w.id && !plan}
+              onOpen={(t) => open(w, t)}
+              onMenu={(x, y) => openMenu(w.id, x, y)}
+              onDrag={(p, mode) => startDrag(p, w.id, mode)}
+              onSelect={() => setSelId(w.id)}
               onKey={(e) => onKey(e, w)}
             />
           );
@@ -258,24 +393,30 @@ export default function Home() {
         )}
       </div>
 
-      {/* Resize mode: the bar with −/+ buttons for the widget being resized. */}
-      {editW && (
+      {/* Arrange mode: the bar with the hint, −/+ buttons for the selected widget, and 완료. */}
+      {arranging && (
         <div className="home-editbar">
-          <b className="ellipsis">{defOf(editW.type)?.label ?? "위젯"} 크기 변경</b>
-          <span className="faint small">위젯을 끌어 옮기고, 오른쪽 아래 모서리를 끌어 크기를 바꿉니다{isAndroid ? "" : " (키보드: 방향키로 옮기기, Shift+방향키로 크기)"}</span>
-          <span className="row nowrap">
-            가로
-            <button className="btn sm" disabled={!can({ w: editW.w - 1 })} onClick={() => patch(editW.id, { w: editW.w - 1 })} aria-label="가로 줄이기" title="가로 줄이기"><Icon svg={removeIcon} size={18} /></button>
-            <b className="tabnum">{editW.w}</b>
-            <button className="btn sm" disabled={!can({ w: editW.w + 1 })} onClick={() => patch(editW.id, { w: editW.w + 1 })} aria-label="가로 늘리기" title="가로 늘리기"><Icon svg={addIcon} size={18} /></button>
+          <b className="ellipsis">{editW ? `${defOf(editW.type)?.label ?? "위젯"} 크기·위치` : "배치 바꾸기"}</b>
+          <span className="faint small">
+            {moveHint()}(같은 크기 위젯 위에 놓으면 자리 바꿈), 테두리나 모서리를 끌어 크기를 바꿉니다{isAndroid ? "" : " (키보드: 방향키로 옮기기, Shift+방향키로 크기)"}
           </span>
-          <span className="row nowrap">
-            세로
-            <button className="btn sm" disabled={!can({ h: editW.h - 1 })} onClick={() => patch(editW.id, { h: editW.h - 1 })} aria-label="세로 줄이기" title="세로 줄이기"><Icon svg={removeIcon} size={18} /></button>
-            <b className="tabnum">{editW.h}</b>
-            <button className="btn sm" disabled={!can({ h: editW.h + 1 })} onClick={() => patch(editW.id, { h: editW.h + 1 })} aria-label="세로 늘리기" title="세로 늘리기"><Icon svg={addIcon} size={18} /></button>
-          </span>
-          <button className="btn primary sm" onClick={() => setEditId(null)}>완료</button>
+          {editW && (
+            <>
+              <span className="row nowrap">
+                가로
+                <button className="btn sm" disabled={!can({ w: editW.w - 1 })} onClick={() => patch(editW.id, { w: editW.w - 1 })} aria-label="가로 줄이기" title="가로 줄이기"><Icon svg={removeIcon} size={18} /></button>
+                <b className="tabnum">{editW.w}</b>
+                <button className="btn sm" disabled={!can({ w: editW.w + 1 })} onClick={() => patch(editW.id, { w: editW.w + 1 })} aria-label="가로 늘리기" title="가로 늘리기"><Icon svg={addIcon} size={18} /></button>
+              </span>
+              <span className="row nowrap">
+                세로
+                <button className="btn sm" disabled={!can({ h: editW.h - 1 })} onClick={() => patch(editW.id, { h: editW.h - 1 })} aria-label="세로 줄이기" title="세로 줄이기"><Icon svg={removeIcon} size={18} /></button>
+                <b className="tabnum">{editW.h}</b>
+                <button className="btn sm" disabled={!can({ h: editW.h + 1 })} onClick={() => patch(editW.id, { h: editW.h + 1 })} aria-label="세로 늘리기" title="세로 늘리기"><Icon svg={addIcon} size={18} /></button>
+              </span>
+            </>
+          )}
+          <button className="btn primary sm" onClick={stopArranging}>완료</button>
         </div>
       )}
 
@@ -285,8 +426,24 @@ export default function Home() {
         menuW &&
         createPortal(
           <>
-            {/* Closes on the next press, not on the release of the press that opened it. */}
-            <div className="ctx-back" onPointerDown={() => closeMenu(false)} onContextMenu={(e) => { e.preventDefault(); closeMenu(false); }} />
+            {/* Closes when a press that began on the backdrop after the grace time
+                (backPress, menuSettled) ends: a tap / left click on its click, a
+                right click (or a long press on the backdrop) on the contextmenu
+                that follows it (a right click fires no click). Not on pointerdown: the backdrop would be gone
+                before that press ends, and its click would land on the widget
+                underneath and open it. Events without such a press never close
+                it - the click or contextmenu that can still trail the long press
+                that opened the menu (see menuAt) began on the widget, not here.
+                The browser's own menu is always blocked. */}
+            <div
+              className="ctx-back"
+              onPointerDown={(e) => { backPress.current = menuSettled() ? e.button : null; }}
+              onClick={() => backPress.current === 0 && closeMenu(false)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                if (backPress.current !== null) closeMenu(false);
+              }}
+            />
             <div
               className="ctx-menu"
               role="menu"
@@ -305,7 +462,7 @@ export default function Home() {
               }}
             >
               {menuDef?.Config && <button role="menuitem" autoFocus onClick={() => { setCfgId(menuW.id); setMenu(null); }}>설정값 변경</button>}
-              <button role="menuitem" autoFocus={!menuDef?.Config} onClick={() => { setEditId(menuW.id); setMenu(null); }}>크기 변경</button>
+              <button role="menuitem" autoFocus={!menuDef?.Config} onClick={() => arrange(menuW.id)}>크기·위치 변경</button>
               <button role="menuitem" className="danger" onClick={() => { setMenu(null); void remove(menuW.id); }}>위젯 삭제</button>
             </div>
           </>,
@@ -340,7 +497,7 @@ export default function Home() {
           }}
           onReset={async () => {
             if (!(await confirmDialog("홈 화면을 처음 배치로 되돌릴까요? 지금 놓인 위젯과 격자 설정이 바뀝니다."))) return;
-            setEditId(null);
+            stopArranging();
             setLayout(defaultLayout());
             setGridOpen(false);
           }}

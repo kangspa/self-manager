@@ -2,7 +2,8 @@ import { isAndroid } from "../../lib/platform";
 
 /**
  * The home screen's arrangement as plain data, with no screen code: the grid
- * size, the widgets on it, and the geometry rules (fits / findFree / minGrid).
+ * size, the widgets on it, and the geometry rules (fits / findFree / minGrid,
+ * and resizeBy / dropPlan for drags in arrange mode).
  * readLayout() is the gate for stored values: whatever comes back from the
  * synced preference (possibly from an older app or damaged) becomes a valid
  * Layout here, so the rest of the home code never checks again.
@@ -50,6 +51,48 @@ export function findFree(l: Layout, w: number, h: number): { x: number; y: numbe
   for (let y = 0; y + h <= l.rows; y++)
     for (let x = 0; x + w <= l.cols; x++) if (fits({ id: "", type: "", x, y, w, h, cfg: {} }, l.widgets, l.cols, l.rows)) return { x, y };
   return null;
+}
+
+/**
+ * Which border a resize drag holds: a side (n = top, s = bottom, e = right,
+ * w = left) or a corner (two sides at once).
+ */
+export type Edge = "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
+
+const clampInt = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+
+/**
+ * `s` with the held border(s) moved by dx / dy cells. The opposite border
+ * stays put, the widget never gets smaller than one cell and never leaves
+ * the cols × rows grid (overlap with others is checked separately, by dropPlan).
+ * Used by: Home.tsx (border / corner drags).
+ */
+export function resizeBy(s: Widget, edge: Edge, dx: number, dy: number, cols: number, rows: number): Widget {
+  let x0 = s.x, x1 = s.x + s.w, y0 = s.y, y1 = s.y + s.h;
+  if (edge.includes("w")) x0 = clampInt(x0 + dx, 0, x1 - 1);
+  if (edge.includes("e")) x1 = clampInt(x1 + dx, x0 + 1, cols);
+  if (edge.includes("n")) y0 = clampInt(y0 + dy, 0, y1 - 1);
+  if (edge.includes("s")) y1 = clampInt(y1 + dy, y0 + 1, rows);
+  return { ...s, x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+/**
+ * What the widget list becomes if `cur` (a moved or resized copy of a placed
+ * widget, `from` = that widget where it was) is dropped, or null when the
+ * drop is not allowed. Allowed: it fits as it is, or - only for a move (same
+ * size) that lands on exactly one other widget - the two swap places, the
+ * other one going to where the dragged one started, if both then fit.
+ * Used by: Home.tsx (the live preview while dragging, and the drop itself).
+ */
+export function dropPlan(l: Layout, cur: Widget, from: Widget): Widget[] | null {
+  const moved = l.widgets.map((w) => (w.id === cur.id ? cur : w));
+  if (fits(cur, l.widgets, l.cols, l.rows)) return moved;
+  if (cur.w !== from.w || cur.h !== from.h) return null;
+  const hit = l.widgets.filter((o) => o.id !== cur.id && overlap(cur, o));
+  if (hit.length !== 1) return null;
+  const other = { ...hit[0], x: from.x, y: from.y };
+  const next = moved.map((w) => (w.id === other.id ? other : w));
+  return fits(cur, next, l.cols, l.rows) && fits(other, next, l.cols, l.rows) ? next : null;
 }
 
 /** The smallest grid the placed widgets still fit in. */

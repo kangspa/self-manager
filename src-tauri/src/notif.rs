@@ -6,10 +6,14 @@
 //! `ingest`, which stores each one in `notif_inbox` as "pending" when it is a
 //! withdrawal alert, else "ignored" (a deposit, an ad, a notice, ...).
 //!
-//! One built-in rule reads every app (`read`): a notification is a withdrawal
-//! when its title or its text starts with "출금" (symbols such as "[" before
-//! it do not count). The first "금액원" after it is the amount, the words
-//! between "출금" and the amount the expense name. Nothing becomes an expense
+//! Built-in rules read the alerts (`read`): for every app a notification is a
+//! withdrawal only when its title or its text starts with "출금" (symbols such
+//! as "[" before it do not count). The three banks whose real alerts were
+//! checked have their own rule for where the amount, name and date sit
+//! (`kb`, `woori`, `kakaobank`); every other app, and a bank alert that does
+//! not have its usual shape, is read by the default rule (`generic`): the
+//! first "금액원" after "출금" is the amount, the words between "출금" and the
+//! amount the expense name. Nothing becomes an expense
 //! automatically: the UI asks `suggest` what a notification reads as, the user
 //! edits/confirms it, and `register` writes the expense and marks the inbox
 //! row "parsed". Per app the user only picks the 설정값 an expense starts with
@@ -115,29 +119,38 @@ fn is_cancel(full: &str) -> bool {
     re(&C, r"(출금|승인|결제|주문|구매)\s?취소|취소\s?(완료|승인|처리|되었)|환불").is_match(full)
 }
 
-/// Reads one notification with the built-in withdrawal rule; None when it is
-/// not a withdrawal alert (it belongs in 무시함).
-///
-/// - Withdrawal: the title (read as one line), else the text, starts with "출금" (symbols
-///   before it skipped) and that line has an amount. Deposits ("[입금]"),
-///   ads and notices do not.
-/// - Amount: the first "12,300원" on that line after "출금".
-/// - Name: what is between "출금" and the amount ("[출금] 가나상회 15,000원"
-///   -> "가나상회"). When nothing is there (카카오뱅크: title "출금 12,000원",
-///   text "입출금통장(1234) → 홍길동") it comes from what follows that line:
-///   the part after its first "→", else its first line.
-/// - Date: a "12/01 15:05" date on that line, else the day it arrived.
-pub fn read(title: &str, text: &str, posted_at_ms: i64) -> Option<Parsed> {
+/// KB스타뱅킹 (KB국민은행).
+pub const KB: &str = "com.kbstar.kbbank";
+/// 우리WON뱅킹 (우리은행).
+pub const WOORI: &str = "com.wooribank.smart.npib";
+/// 카카오뱅크.
+pub const KAKAOBANK: &str = "com.kakaobank.channel";
+
+/// Reads one notification of app `package`; None when it is not a
+/// withdrawal alert (it belongs in 무시함). The banks with their own rule
+/// (`kb`, `woori`, `kakaobank`) fall back to the default rule (`generic`) when
+/// an alert does not have their usual shape, so a changed format is still
+/// read rather than dropped.
+pub fn read(package: &str, title: &str, text: &str, posted_at_ms: i64) -> Option<Parsed> {
     let posted = Local.timestamp_millis_opt(posted_at_ms).single().unwrap_or_else(Local::now);
     // The title is one line, even when the app breaks it ("출금\n12,000원").
     let title = title.replace(['\r', '\n'], " ");
     let title = title.as_str();
-    // A title like "출금알림" without an amount: the text may still be the alert.
-    let (name, amount, day) = after_withdrawal(title)
-        .and_then(|a| withdrawal(&format!("{a}\n{text}"), posted))
-        .or_else(|| withdrawal(after_withdrawal(text)?, posted))?;
+    // Words a bank's rule read but left out of the name (KB's kind of
+    // withdrawal, e.g. "카드대금출금"): still looked at for the hint below.
+    let mut dropped = String::new();
+    let own = match package {
+        KB => kb(title, text, posted).map(|(reading, kind)| {
+            dropped = kind;
+            reading
+        }),
+        WOORI => woori(text, posted),
+        KAKAOBANK => kakaobank(title, text, posted),
+        _ => None,
+    };
+    let (name, amount, day) = own.or_else(|| generic(title, text, posted))?;
     // A card bill paid from the account may repeat card expenses already recorded.
-    let card_bill = ["카드결제대금", "카드대금", "카드결제"].iter().any(|k| name.contains(k));
+    let card_bill = ["카드결제대금", "카드대금", "카드결제"].iter().any(|k| name.contains(k) || dropped.contains(k));
     Some(Parsed {
         name: if name.is_empty() { "출금".into() } else { name },
         amount,
@@ -147,15 +160,132 @@ pub fn read(title: &str, text: &str, posted_at_ms: i64) -> Option<Parsed> {
     })
 }
 
-/// (name, amount, day) of an alert, from `after` = everything after its
-/// "출금": the rest of that line and the lines below it. See `read`.
-fn withdrawal(after: &str, posted: chrono::DateTime<Local>) -> Option<(String, i64, NaiveDate)> {
-    let (line, rest) = after.split_once(['\r', '\n']).unwrap_or((after, ""));
+/// (name, amount, day) that an alert reads as.
+type Reading = (String, i64, NaiveDate);
+
+/// The default rule: every app without its own rule, and a bank alert that is
+/// not in its bank's usual shape.
+///
+/// - Withdrawal: the title (read as one line), else the text, starts with "출금" (symbols
+///   before it skipped) and that line has an amount. Deposits ("[입금]"),
+///   ads and notices do not.
+/// - Amount: the first "12,300원" on that line after "출금".
+/// - Name: what is between "출금" and the amount ("[출금] 가나상회 15,000원"
+///   -> "가나상회"). When nothing is there (title "출금 12,000원", text
+///   "입출금통장(1234) → 홍길동") it comes from what follows that line:
+///   the part after its first "→", else its first line.
+/// - Date: a "12/01 15:05" date on that line, else the day it arrived.
+fn generic(title: &str, text: &str, posted: chrono::DateTime<Local>) -> Option<Reading> {
+    // A title like "출금알림" without an amount: the text may still be the alert.
+    after_withdrawal(title)
+        .and_then(|a| withdrawal(&format!("{a}\n{text}"), posted))
+        .or_else(|| withdrawal(after_withdrawal(text)?, posted))
+}
+
+/// KB스타뱅킹. Title "출금 12,000원"; text (one line) "홍*동 12/01 15:05
+/// 123456-**-***789 가나상회 스마트폰출금 12,000 잔액100,000": the account
+/// holder, the date-time, the account, who was paid (the description), the
+/// kind of withdrawal ("스마트폰출금", "FBS출금", "체크카드출금", ...), the
+/// amount without "원" and the balance. The description comes after the
+/// amount of the title, so the default rule would not find it.
+///
+/// - Withdrawal: the title starts with "출금" (a deposit's says "입금").
+/// - Amount: the title's "12,000원", else the number just before "잔액".
+/// - Name: the words between the account and the amount, without the kind
+///   (the trailing words that say how the money left: "스마트폰출금",
+///   "자동이체", "전자금융", "오픈뱅킹", "CMS", "지로", ...); the kind when
+///   nothing else is there. Never the holder before the date.
+/// - Date: the text's "12/01 15:05".
+///
+/// Also returns the kind words left out of the name ("" when none were), so
+/// `read` can still tell a card bill ("가나카드 카드대금출금") by them.
+fn kb(title: &str, text: &str, posted: chrono::DateTime<Local>) -> Option<(Reading, String)> {
+    let head = after_withdrawal(title)?;
+    let text = text.replace(['\r', '\n'], " ");
+    static DT: OnceLock<Regex> = OnceLock::new();
+    let c = re(&DT, r"(\d{1,2})/(\d{1,2})\s+(\d{1,2}):(\d{2})").captures(&text)?;
+    let day = day_near(posted, c[1].parse().ok()?, c[2].parse().ok()?)?;
+    let mut words: Vec<&str> = text[c.get(0)?.end()..].split_whitespace().take_while(|w| !w.starts_with("잔액")).collect();
+    // The account ("123456-**-***789") right after the date.
+    let is_account = |w: &str| w.chars().any(|c| c.is_ascii_digit()) && w.chars().all(|c| c.is_ascii_digit() || "-*".contains(c));
+    if words.first().is_some_and(|w| is_account(w)) {
+        words.remove(0);
+    }
+    // The amount just before the balance ("12,000", or "12,000원").
+    let is_number = |w: &str| w.trim_end_matches('원').chars().all(|c| c.is_ascii_digit() || c == ',');
+    let tail = words.last().filter(|w| is_number(w)).and_then(|w| to_amount(w));
+    if tail.is_some() {
+        words.pop();
+    }
+    let amount = amount_won(head).map(|(a, _)| a).or(tail)?;
+    // The kind of withdrawal: the trailing words before the amount. The last
+    // word counts when it ends in a kind ("스마트폰출금", "FBS출금"); any of
+    // them counts when it is a whole kind word ("전자금융", "CMS"), so a
+    // description ending in "공동" or "송금" further left is kept.
+    static KIND_END: OnceLock<Regex> = OnceLock::new();
+    let kind_end = re(&KIND_END, r"(출금|이체|인출|송금|공동|체크카드)$");
+    const KIND_WORDS: [&str; 7] = ["전자금융", "오픈뱅킹", "CMS", "펌뱅킹", "타행이체", "자동이체", "지로"];
+    let mut kinds = 0;
+    for (i, w) in words.iter().enumerate().rev() {
+        let last = i + 1 == words.len();
+        if KIND_WORDS.contains(w) || (last && kind_end.is_match(w)) {
+            kinds += 1;
+        } else {
+            break;
+        }
+    }
+    let split = words.len() - kinds;
+    let mut name = tidy_name(&words[..split].join(" "));
+    let mut kind = words[split..].join(" ");
+    // Only kind words: they are the name.
+    if name.is_empty() {
+        name = tidy_name(&words.join(" "));
+        kind.clear();
+    }
+    Some(((name, amount, day), kind))
+}
+
+/// 우리WON뱅킹. Title "우리WON뱅킹 입출금알림"; text "[출금] ㈜가나상회
+/// 15,000원 1002-000-000***계좌 잔액 100,000원 12/01 15:05:00".
+///
+/// - Withdrawal: the text starts with "[출금]" ("[입금]" is a deposit).
+/// - Amount: the first "15,000원" after it (not the balance).
+/// - Name: the words between "[출금]" and the amount, company markers dropped.
+/// - Date: the "12/01 15:05" at the end, else the day it arrived.
+fn woori(text: &str, posted: chrono::DateTime<Local>) -> Option<Reading> {
+    withdrawal(after_withdrawal(text)?, posted)
+}
+
+/// 카카오뱅크. Title "출금 12,000원"; text "입출금통장(1234) → 홍길동" (from
+/// which account → to whom). The alert has no date.
+///
+/// - Withdrawal: the title starts with "출금" ("입금 10,000원" is a deposit).
+/// - Amount: the title's "12,000원".
+/// - Name: what follows the text's first "→", to the end of that line.
+/// - Date: a "12/01 15:05" in the title, else the day it arrived.
+fn kakaobank(title: &str, text: &str, posted: chrono::DateTime<Local>) -> Option<Reading> {
+    let head = after_withdrawal(title)?;
+    let (amount, _) = amount_won(head)?;
+    let (_, to) = text.split_once('→')?;
+    let name = tidy_name(to.trim_start().split(['\r', '\n']).next().unwrap_or(""));
+    (!name.is_empty()).then_some(())?;
+    Some((name, amount, find_datetime(head, posted).unwrap_or_else(|| posted.date_naive())))
+}
+
+/// The first "12,300원" in `s`: (amount, where that match starts).
+fn amount_won(s: &str) -> Option<(i64, usize)> {
     static AMT: OnceLock<Regex> = OnceLock::new();
-    let m = re(&AMT, r"(\d{1,3}(?:,\d{3})+|\d+)\s*원").captures(line)?;
-    let amount = to_amount(&m[1])?;
+    let m = re(&AMT, r"(\d{1,3}(?:,\d{3})+|\d+)\s*원").captures(s)?;
+    Some((to_amount(&m[1])?, m.get(0)?.start()))
+}
+
+/// (name, amount, day) of an alert, from `after` = everything after its
+/// "출금": the rest of that line and the lines below it. See `generic`.
+fn withdrawal(after: &str, posted: chrono::DateTime<Local>) -> Option<Reading> {
+    let (line, rest) = after.split_once(['\r', '\n']).unwrap_or((after, ""));
+    let (amount, start) = amount_won(line)?;
     let day = find_datetime(line, posted).unwrap_or_else(|| posted.date_naive());
-    let mut name = tidy_name(&line[..m.get(0)?.start()]);
+    let mut name = tidy_name(&line[..start]);
     if name.is_empty() {
         let next = match rest.split_once('→') {
             Some((_, to)) => to.trim_start().split(['\r', '\n']).next().unwrap_or(""),
@@ -202,7 +332,7 @@ fn store(tx: &Connection, n: &RawNotification, enabled: Option<i64>) -> Result<S
     if dup.is_some() {
         return Ok(Stored::Duplicate);
     }
-    let skip = read(&n.title, &n.text, n.posted_at).is_none();
+    let skip = read(&n.package, &n.title, &n.text, n.posted_at).is_none();
     let mut inbox = Map::new();
     inbox.insert("package".into(), json!(n.package));
     inbox.insert("title".into(), json!(n.title));
@@ -269,7 +399,7 @@ pub fn register(tx: &Connection, inbox_id: i64, expense: &Map<String, Value>) ->
 
 /// What each notification reads as (None: not a withdrawal alert).
 pub fn suggest(items: &[RawNotification]) -> Vec<Option<Parsed>> {
-    items.iter().map(|n| read(&n.title, &n.text, n.posted_at)).collect()
+    items.iter().map(|n| read(&n.package, &n.title, &n.text, n.posted_at)).collect()
 }
 
 /// Once per database: moves the "확인 필요" notifications that are not
@@ -277,18 +407,19 @@ pub fn suggest(items: &[RawNotification]) -> Vec<Option<Parsed>> {
 /// shopping orders, ads) to 무시함. Only once, so one the user brings back
 /// with 되돌리기 stays where they put it. Returns how many moved.
 pub fn resort(tx: &Connection) -> Result<usize> {
-    // v2: the one withdrawal rule (v1 sorted with the per-app rules).
+    // v2: the "starts with 출금" rule (v1 sorted with the older per-app rules).
+    // The bank rules added later read the same alerts as withdrawals, so v2 still holds.
     const DONE: &str = "notif_sorted_v2";
     if db::meta_value(tx, DONE)?.is_some() {
         return Ok(0);
     }
-    let rows: Vec<(i64, String, String, i64)> = tx
-        .prepare("SELECT id, COALESCE(title,''), COALESCE(text,''), COALESCE(posted_at,0) FROM notif_inbox WHERE status='pending'")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+    let rows: Vec<(i64, String, String, String, i64)> = tx
+        .prepare("SELECT id, COALESCE(package,''), COALESCE(title,''), COALESCE(text,''), COALESCE(posted_at,0) FROM notif_inbox WHERE status='pending'")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut moved = 0;
-    for (id, title, text, posted) in rows {
-        if read(&title, &text, posted).is_none() {
+    for (id, package, title, text, posted) in rows {
+        if read(&package, &title, &text, posted).is_none() {
             let mut n = Map::new();
             n.insert("id".into(), json!(id));
             n.insert("status".into(), json!("ignored"));
@@ -308,9 +439,9 @@ mod tests {
         Local.from_local_datetime(&chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap()).unwrap().timestamp_millis()
     }
 
-    /// (name, amount, date) of a notification that reads as a withdrawal.
-    fn r(title: &str, text: &str, posted: &str) -> (String, i64, String) {
-        let p = read(title, text, ts(posted)).unwrap();
+    /// (name, amount, date) of a notification of app `pkg` that reads as a withdrawal.
+    fn r(pkg: &str, title: &str, text: &str, posted: &str) -> (String, i64, String) {
+        let p = read(pkg, title, text, ts(posted)).unwrap();
         (p.name, p.amount, p.purchased_at)
     }
 
@@ -318,68 +449,120 @@ mod tests {
         (name.into(), amount, date.into())
     }
 
-    const WOORI: &str = "우리WON뱅킹 입출금알림";
+    /// An app without a rule of its own (the default rule).
+    const OTHER: &str = "com.example.bank";
+    const WOORI_TITLE: &str = "우리WON뱅킹 입출금알림";
+
+    // All names, accounts and amounts below are made up.
+
+    #[test]
+    fn kb_withdrawals() {
+        // Title "출금 금액원"; text "holder MM/DD HH:MM account description kind amount 잔액balance".
+        let text = "홍*동 12/01 15:05 123456-**-***789 가나상회 스마트폰출금 12,000 잔액100,000";
+        assert_eq!(r(KB, "출금 12,000원", text, "2026-12-01 15:06"), t("가나상회", 12000, "2026-12-01"));
+        // The description may have spaces; other kinds of withdrawal are dropped as well.
+        assert_eq!(r(KB, "출금 4,500원", "홍*동 11/30 09:10 123456-**-***789 다라 편의점 체크카드출금 4,500 잔액95,500", "2026-12-01 08:00"), t("다라 편의점", 4500, "2026-11-30"));
+        assert_eq!(r(KB, "출금 30,000원", "홍*동 12/01 10:00 123456-**-***789 마바12345 FBS출금 30,000 잔액70,000", "2026-12-01 10:00").0, "마바12345");
+        // Only the kind before the amount: it becomes the name.
+        assert_eq!(r(KB, "출금 30,000원", "홍*동 12/01 10:00 123456-**-***789 FBS출금 30,000 잔액70,000", "2026-12-01 10:00").0, "FBS출금");
+        // A December withdrawal notified in January.
+        assert_eq!(r(KB, "출금 9,900원", "홍*동 12/31 23:59 123456-**-***789 영상구독 전자금융출금 9,900 잔액1,000", "2027-01-01 00:01").2, "2026-12-31");
+        // A title without the amount: the number before 잔액.
+        assert_eq!(r(KB, "출금", "홍*동 12/01 15:05 123456-**-***789 가나상회 스마트폰출금 12,000 잔액100,000", "2026-12-01 15:06").1, 12000);
+        // A card bill gets a hint.
+        let p = read(KB, "출금 300,000원", "홍*동 12/01 03:00 123456-**-***789 KB카드결제 자동이체 300,000 잔액10,000", 0).unwrap();
+        assert_eq!((p.name.as_str(), p.amount, p.hint.is_some()), ("KB카드결제", 300000, true));
+        // The card bill may be said only by the kind, which is not in the name.
+        let p = read(KB, "출금 300,000원", "홍*동 12/01 03:00 123456-**-***789 가나카드 카드대금출금 300,000 잔액10,000", 0).unwrap();
+        assert_eq!((p.name.as_str(), p.amount, p.hint.is_some()), ("가나카드", 300000, true));
+        assert!(read(KB, "출금 12,000원", "홍*동 12/01 15:05 123456-**-***789 가나상회 스마트폰출금 12,000 잔액100,000", 0).unwrap().hint.is_none());
+        // Other kinds, as whole trailing words, are dropped too (several of them).
+        for kind in ["전자금융", "오픈뱅킹", "CMS", "펌뱅킹", "타행이체", "자동이체", "지로", "전자금융 출금", "CMS 출금"] {
+            let text = format!("홍*동 12/01 10:00 123456-**-***789 가나보험 {kind} 50,000 잔액70,000");
+            assert_eq!(r(KB, "출금 50,000원", &text, "2026-12-01 10:00").0, "가나보험", "{kind}");
+            // Only the kind: it becomes the name.
+            let text = format!("홍*동 12/01 10:00 123456-**-***789 {kind} 50,000 잔액70,000");
+            assert_eq!(r(KB, "출금 50,000원", &text, "2026-12-01 10:00").0, kind);
+        }
+        // A kind only as the end of a description word further left is kept.
+        assert_eq!(r(KB, "출금 5,000원", "홍*동 12/01 10:00 123456-**-***789 가나공동 스마트폰출금 5,000 잔액70,000", "2026-12-01 10:00").0, "가나공동");
+        assert_eq!(r(KB, "출금 5,000원", "홍*동 12/01 10:00 123456-**-***789 가나지로상회 5,000 잔액70,000", "2026-12-01 10:00").0, "가나지로상회");
+        // Not in the usual shape: the default rule still reads it.
+        assert_eq!(r(KB, "출금 12,000원", "가나상회", "2026-12-01 15:06"), t("가나상회", 12000, "2026-12-01"));
+        // Deposits and notices are not expenses.
+        assert!(read(KB, "입금 50,000원", "홍*동 12/01 15:05 123456-**-***789 김철수 전자금융입금 50,000 잔액150,000", 0).is_none());
+        assert!(read(KB, "이벤트 안내", "지금 참여하면 최대 10,000원 혜택", 0).is_none());
+    }
 
     #[test]
     fn woori_withdrawals() {
         // "[출금] 받는 곳 금액원 계좌 잔액 … 날짜" in the text.
-        assert_eq!(r(WOORI, "[출금] ㈜가나상회 15,000원 1002-000-000***계좌 잔액 100,000원 12/01 15:05:00", "2026-12-01 15:05"), t("가나상회", 15000, "2026-12-01"));
-        assert_eq!(r(WOORI, "[출금] 주식회사 다라 2,500원 1002-000-000***계좌 잔액 200,000원 11/30 09:04:01", "2026-12-01 08:00"), t("다라", 2500, "2026-11-30"));
-        assert_eq!(r(WOORI, "[출금] 배달클럽_가게 4,000원 1002-000-000***계좌 잔액 250,000원 11/30 10:36:29", "2026-11-30 10:36"), t("배달클럽_가게", 4000, "2026-11-30"));
+        for pkg in [WOORI, OTHER] {
+            assert_eq!(r(pkg, WOORI_TITLE, "[출금] ㈜가나상회 15,000원 1002-000-000***계좌 잔액 100,000원 12/01 15:05:00", "2026-12-01 15:05"), t("가나상회", 15000, "2026-12-01"));
+        }
+        assert_eq!(r(WOORI, WOORI_TITLE, "[출금] 주식회사 다라 2,500원 1002-000-000***계좌 잔액 200,000원 11/30 09:04:01", "2026-12-01 08:00"), t("다라", 2500, "2026-11-30"));
+        assert_eq!(r(WOORI, WOORI_TITLE, "[출금] 배달클럽_가게 4,000원 1002-000-000***계좌 잔액 250,000원 11/30 10:36:29", "2026-11-30 10:36"), t("배달클럽_가게", 4000, "2026-11-30"));
+        assert_eq!(r(WOORI, WOORI_TITLE, "[출금] 가나마트(역점) 3,000원 1002-000-000***계좌 잔액 50,000원 12/01 15:05:00", "2026-12-01 15:05").0, "가나마트(역점)");
         // The balance in parentheses, no time: the day it arrived.
-        assert_eq!(r(WOORI, "[출금] (주)가나상회 15,000원 1-2-3계좌 (잔액 100,000원) 12/01", "2026-12-02 09:00"), t("가나상회", 15000, "2026-12-02"));
+        assert_eq!(r(WOORI, WOORI_TITLE, "[출금] (주)가나상회 15,000원 1-2-3계좌 (잔액 100,000원) 12/01", "2026-12-02 09:00"), t("가나상회", 15000, "2026-12-02"));
         // A card bill gets a hint.
-        let p = read(WOORI, "[출금] 우리카드결제대금 300,000원 1002-000-000***계좌 12/01 03:08:55", 0).unwrap();
+        let p = read(WOORI, WOORI_TITLE, "[출금] 우리카드결제대금 300,000원 1002-000-000***계좌 12/01 03:08:55", 0).unwrap();
         assert_eq!((p.name.as_str(), p.amount, p.hint.is_some()), ("우리카드결제대금", 300000, true));
         // A December withdrawal notified in January.
-        assert_eq!(r(WOORI, "[출금] 영상구독서비스 9,900원 1002-000-000***계좌 12/31 23:59:00", "2027-01-01 00:01").2, "2026-12-31");
+        assert_eq!(r(WOORI, WOORI_TITLE, "[출금] 영상구독서비스 9,900원 1002-000-000***계좌 12/31 23:59:00", "2027-01-01 00:01").2, "2026-12-31");
         // Deposits are not expenses.
-        assert!(read(WOORI, "[입금] 홍길동        12,000원 1002-000-000***계좌 잔액 50,000원 12/01 15:06:20", 0).is_none());
-        assert!(read(WOORI, "[입금] 체크할인캐시백 210원 1002-000-000***계좌 잔액 60,000원 12/01 10:25:09", 0).is_none());
+        assert!(read(WOORI, WOORI_TITLE, "[입금] 홍길동        12,000원 1002-000-000***계좌 잔액 50,000원 12/01 15:06:20", 0).is_none());
+        assert!(read(WOORI, WOORI_TITLE, "[입금] 체크할인캐시백 210원 1002-000-000***계좌 잔액 60,000원 12/01 10:25:09", 0).is_none());
     }
 
     #[test]
     fn kakaobank_withdrawals() {
         // Title "출금 금액원", text "from → to": the receiver is the name, the day it arrived the date.
-        assert_eq!(r("출금 12,000원", "입출금통장(1234) → 홍길동", "2026-12-01 15:06"), t("홍길동", 12000, "2026-12-01"));
-        // The arrow may come on a later line; one in the title's line is not the name.
-        assert_eq!(r("출금 12,000원", "입출금통장(1234)\n잔액 안내\n→ 홍길동", "2026-12-01 15:06").0, "홍길동");
-        assert_eq!(r("출금 12,000원 → 상세", "입출금통장(1234) → 홍길동", "2026-12-01 15:06").0, "홍길동");
-        // A title broken over lines is read as one line.
-        assert_eq!(r("출금\n12,000원", "입출금통장(1234) → 홍길동", "2026-12-01 15:06"), t("홍길동", 12000, "2026-12-01"));
-        assert_eq!(r("출금 12,000원\r\n상세 → 보기", "입출금통장(1234) → 홍길동", "2026-12-01 15:06").0, "홍길동");
-        // No arrow: the next line; nothing at all: "출금".
-        assert_eq!(r("출금 12,000원", "가나상회", "2026-12-01 15:06").0, "가나상회");
-        assert_eq!(r("출금 12,000원", "", "2026-12-01 15:06").0, "출금");
-        // Deposits and ads are not expenses.
-        assert!(read("입금 10,000원", "김철수 → 입출금통장(1234)", 0).is_none());
-        assert!(read("(광고) 💡 최고 연 5% 적금 출시", "AI 목표적금으로 월 최대 100만원까지, 자유롭게 저축해 보세요.", 0).is_none());
-        assert!(read("(광고) 수고했어 오늘도~🎵", "지친 홍길동님을 위한 소소한 퀴즈 혜택 도착!", 0).is_none());
+        for pkg in [KAKAOBANK, OTHER] {
+            assert_eq!(r(pkg, "출금 12,000원", "입출금통장(1234) → 홍길동", "2026-12-01 15:06"), t("홍길동", 12000, "2026-12-01"));
+            // The arrow may come on a later line; one in the title's line is not the name.
+            assert_eq!(r(pkg, "출금 12,000원", "입출금통장(1234)\n잔액 안내\n→ 홍길동", "2026-12-01 15:06").0, "홍길동");
+            assert_eq!(r(pkg, "출금 12,000원 → 상세", "입출금통장(1234) → 홍길동", "2026-12-01 15:06").0, "홍길동");
+            // A title broken over lines is read as one line.
+            assert_eq!(r(pkg, "출금\n12,000원", "입출금통장(1234) → 홍길동", "2026-12-01 15:06"), t("홍길동", 12000, "2026-12-01"));
+            assert_eq!(r(pkg, "출금 12,000원\r\n상세 → 보기", "입출금통장(1234) → 홍길동", "2026-12-01 15:06").0, "홍길동");
+            // No arrow: the next line; nothing at all: "출금".
+            assert_eq!(r(pkg, "출금 12,000원", "가나상회", "2026-12-01 15:06").0, "가나상회");
+            assert_eq!(r(pkg, "출금 12,000원", "", "2026-12-01 15:06").0, "출금");
+            // Deposits and ads are not expenses.
+            assert!(read(pkg, "입금 10,000원", "김철수 → 입출금통장(1234)", 0).is_none());
+            assert!(read(pkg, "(광고) 💡 최고 연 5% 적금 출시", "AI 목표적금으로 월 최대 100만원까지, 자유롭게 저축해 보세요.", 0).is_none());
+            assert!(read(pkg, "(광고) 수고했어 오늘도~🎵", "지친 홍길동님을 위한 소소한 퀴즈 혜택 도착!", 0).is_none());
+        }
+        assert_eq!(r(KAKAOBANK, "출금 1,250,000원", "입출금통장(1234) → 가나상사(월세)", "2026-12-01 15:06"), t("가나상사(월세)", 1250000, "2026-12-01"));
     }
 
     #[test]
     fn only_alerts_that_start_with_withdrawal() {
         // Symbols before "출금" do not count; words do.
-        assert_eq!(r("", "■ 출금 : 가나상회 5,000원", "2026-12-01 10:00"), t("가나상회", 5000, "2026-12-01"));
-        assert!(read("[출금알림]", "", 0).is_none());
+        assert_eq!(r(OTHER, "", "■ 출금 : 가나상회 5,000원", "2026-12-01 10:00"), t("가나상회", 5000, "2026-12-01"));
+        assert!(read(OTHER, "[출금알림]", "", 0).is_none());
         // A title "출금알림" without an amount: the text is read.
-        assert_eq!(r("[출금알림]", "[출금] 가나상회 5,000원 1-2-3계좌 12/01 10:00:00", "2026-12-01 10:00"), t("가나상회", 5000, "2026-12-01"));
-        assert!(read("KB국민카드", "홍*동님 12,300원 일시불 승인 11/11 13:20 스타벅스강남점 누적 523,000원", 0).is_none());
-        assert!(read("주문이 완료되었어요", "결제금액 24,900원", 0).is_none());
-        assert!(read("입금 알림", "오늘 출금 12,000원", 0).is_none());
-        assert!(read("환율동향 안내", "홍*동님, [주간환율전망] 한국은행의 강한 성장 전망", 0).is_none());
+        assert_eq!(r(OTHER, "[출금알림]", "[출금] 가나상회 5,000원 1-2-3계좌 12/01 10:00:00", "2026-12-01 10:00"), t("가나상회", 5000, "2026-12-01"));
+        for pkg in [OTHER, KB, WOORI, KAKAOBANK] {
+            assert!(read(pkg, "KB국민카드", "홍*동님 12,300원 일시불 승인 11/11 13:20 스타벅스강남점 누적 523,000원", 0).is_none());
+            assert!(read(pkg, "주문이 완료되었어요", "결제금액 24,900원", 0).is_none());
+            assert!(read(pkg, "입금 알림", "오늘 출금 12,000원", 0).is_none());
+            assert!(read(pkg, "환율동향 안내", "홍*동님, [주간환율전망] 한국은행의 강한 성장 전망", 0).is_none());
+        }
         // The amount must be on the 출금 line: a balance on a later line is not it.
-        assert!(read("출금 알림", "잔액 50,000원", 0).is_none());
-        assert!(read("", "[출금] 가나상회\n15,000원", 0).is_none());
-        assert!(read("", "[출금] 가나상회\r15,000원", 0).is_none());
+        assert!(read(OTHER, "출금 알림", "잔액 50,000원", 0).is_none());
+        assert!(read(OTHER, "", "[출금] 가나상회\n15,000원", 0).is_none());
+        assert!(read(OTHER, "", "[출금] 가나상회\r15,000원", 0).is_none());
         // The date must be on the 출금 line too.
-        assert_eq!(r("이전 계좌 11/30 10:00", "[출금] B 15,000원 2계좌", "2026-12-01 10:00").2, "2026-12-01");
-        assert_eq!(r("", "[출금] B 15,000원 2계좌\n11/30 10:00", "2026-12-01 10:00").2, "2026-12-01");
+        assert_eq!(r(OTHER, "이전 계좌 11/30 10:00", "[출금] B 15,000원 2계좌", "2026-12-01 10:00").2, "2026-12-01");
+        assert_eq!(r(OTHER, "", "[출금] B 15,000원 2계좌\n11/30 10:00", "2026-12-01 10:00").2, "2026-12-01");
         // The first amount after 출금 is the amount, as the alert puts it.
-        assert_eq!(r("", "[출금] 한도상회 3,000원 1-2-3계좌 잔액 9,000원 12/01 10:00:00", "2026-12-01 10:00"), t("한도상회", 3000, "2026-12-01"));
-        assert_eq!(r("", "출금 15000원", "2026-12-01 10:00").1, 15000);
+        assert_eq!(r(OTHER, "", "[출금] 한도상회 3,000원 1-2-3계좌 잔액 9,000원 12/01 10:00:00", "2026-12-01 10:00"), t("한도상회", 3000, "2026-12-01"));
+        assert_eq!(r(OTHER, "", "출금 15000원", "2026-12-01 10:00").1, 15000);
         // A cancelled withdrawal is marked.
-        assert!(read("", "[출금취소] 가나상회 5,000원", 0).unwrap().cancel);
+        assert!(read(OTHER, "", "[출금취소] 가나상회 5,000원", 0).unwrap().cancel);
+        assert!(read(KB, "출금취소 5,000원", "홍*동 12/01 10:00 123456-**-***789 가나상회 스마트폰출금 5,000 잔액9,000", 0).unwrap().cancel);
     }
 
     #[test]
@@ -387,7 +570,7 @@ mod tests {
         let dir = db::test_dir("notif", "wait");
         let d = db::Db::open(dir.join("a.db")).unwrap();
         d.write(|tx| Ok(tx.execute("INSERT INTO notif_apps (package, label, enabled, rule_json) VALUES ('com.bank', '은행', 1, '{}')", [])?)).unwrap();
-        let out = RawNotification { package: "com.bank".into(), title: WOORI.into(), text: "[출금] 편의점 9,900원 1-2-3계좌 11/28 10:00:00".into(), posted_at: ts("2026-11-28 10:01") };
+        let out = RawNotification { package: "com.bank".into(), title: WOORI_TITLE.into(), text: "[출금] 편의점 9,900원 1-2-3계좌 11/28 10:00:00".into(), posted_at: ts("2026-11-28 10:01") };
         let ad = RawNotification { package: "com.bank".into(), title: "(광고) 혜택".into(), text: "5,000원 할인".into(), posted_at: ts("2026-11-28 10:02") };
         assert_eq!(d.write(|tx| ingest(tx, &[out.clone(), ad, out.clone()])).unwrap(), 1);
         d.with(|c| {
@@ -418,7 +601,7 @@ mod tests {
         let d = db::Db::open(dir.join("a.db")).unwrap();
         d.write(|tx| {
             // Stored under the earlier rules: all pending.
-            for (title, text) in [("(광고) 혜택", "퀴즈"), ("KB국민카드", "승인 9,900원 11/28 10:00 편의점"), (WOORI, "[입금] 홍길동 1,000원 1-2-3계좌 12/01 10:00:00"), (WOORI, "[출금] 가게 5,000원 1-2-3계좌 12/01 11:00:00")] {
+            for (title, text) in [("(광고) 혜택", "퀴즈"), ("KB국민카드", "승인 9,900원 11/28 10:00 편의점"), (WOORI_TITLE, "[입금] 홍길동 1,000원 1-2-3계좌 12/01 10:00:00"), (WOORI_TITLE, "[출금] 가게 5,000원 1-2-3계좌 12/01 11:00:00")] {
                 tx.execute("INSERT INTO notif_inbox (package, title, text, posted_at, status) VALUES ('com.bank', ?1, ?2, ?3, 'pending')", rusqlite::params![title, text, ts("2026-12-01 11:00")])?;
             }
             Ok(())
@@ -434,9 +617,9 @@ mod tests {
     fn typed_in_alerts() {
         let dir = db::test_dir("notif", "typed");
         let d = db::Db::open(dir.join("a.db")).unwrap();
-        let bank = "com.wooribank.smart.npib";
-        let out = RawNotification { package: bank.into(), title: WOORI.into(), text: "[출금] 가나상회 15,000원 1002-000-000***계좌 잔액 100,000원 12/01 15:05:00".into(), posted_at: ts("2026-12-01 15:05") };
-        let dep = RawNotification { package: bank.into(), title: WOORI.into(), text: "[입금] 홍길동 10,000원 1002-000-000***계좌 12/01 15:06:00".into(), posted_at: ts("2026-12-01 15:06") };
+        let bank = WOORI;
+        let out = RawNotification { package: bank.into(), title: WOORI_TITLE.into(), text: "[출금] 가나상회 15,000원 1002-000-000***계좌 잔액 100,000원 12/01 15:05:00".into(), posted_at: ts("2026-12-01 15:05") };
+        let dep = RawNotification { package: bank.into(), title: WOORI_TITLE.into(), text: "[입금] 홍길동 10,000원 1002-000-000***계좌 12/01 15:06:00".into(), posted_at: ts("2026-12-01 15:06") };
         // The listener's queue is strict: an app that is not selected is dropped.
         assert_eq!(d.write(|tx| ingest(tx, &[out.clone(), dep.clone()])).unwrap(), 0);
         // Typed in, an app without a notif_apps row is read.

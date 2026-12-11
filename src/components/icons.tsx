@@ -29,39 +29,26 @@ export function DailyIcon({ size = 18 }: { size?: number | string }) {
 }
 
 /**
- * App mark: a pencil writing on an open book (a journal being kept) on the
- * blue-violet tile. Same artwork as src-tauri/icons/app-icon.svg (and
- * public/favicon.svg); gradient ids are "sm-" prefixed so they cannot clash
- * with other inline SVG on the page.
+ * App mark: a journal being written with a pencil, as a flat Material
+ * Symbols-style glyph on transparency - the journal outlined (with a spine
+ * band and a label line, its right edge cut away along the pencil) and a
+ * solid pencil. Same glyph as src-tauri/icons/app-icon.svg (and
+ * public/favicon.svg). The colour is the fixed brand blue #4a78f0 rather than
+ * var(--accent), so it matches the taskbar/launcher icon and stays above
+ * 3:1 contrast on both the light and dark sidebars (--side). No ids, so any number of
+ * copies can share a page.
  * Used by: app/Sidebar.
  */
 export function AppLogo({ size = 24 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 1024 1024" aria-hidden="true">
-      <defs>
-        <linearGradient id="sm-tile" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stopColor="#4f7cff" />
-          <stop offset="1" stopColor="#6a3ff0" />
-        </linearGradient>
-      </defs>
-      <rect x="32" y="32" width="960" height="960" rx="224" fill="url(#sm-tile)" />
-      <g transform="translate(-44 -14)">
-        {/* book: dark cover edge under two white pages, lines already written on the left */}
-        <path d="M160 552V846C300 830 440 846 540 896C640 846 780 830 920 846V552C790 540 640 556 540 606C440 556 290 540 160 552Z" fill="#2b2685" />
-        <path d="M540 588C462 536 330 516 196 532V808C330 794 462 812 540 860Z" fill="#fff" />
-        <path d="M540 588C618 536 750 516 884 532V808C750 794 618 812 540 860Z" fill="#eef0ff" />
-        <path d="M254 614C330 606 410 616 478 646M254 690C330 682 410 692 478 722M254 766C318 760 380 766 436 786" fill="none" stroke="#a9b2f2" strokeWidth="26" strokeLinecap="round" />
-        <path d="M590 690C614 658 634 690 658 666S692 652 698 652" fill="none" stroke="#4b45c9" strokeWidth="20" strokeLinecap="round" strokeLinejoin="round" />
-        {/* pencil, drawn along +x from its point, then tilted up-right */}
-        <g transform="translate(700 650) rotate(-60)">
-          <path d="M0 0L150-60H170V60H150Z" fill="#f7d9a8" />
-          <path d="M0 0L50-20V20Z" fill="#2f2b4a" />
-          <rect x="150" y="-60" width="230" height="120" fill="#ffb326" />
-          <rect x="150" y="18" width="230" height="42" fill="#f08a1c" />
-          <rect x="380" y="-62" width="60" height="124" fill="#d3d9e8" />
-          <rect x="400" y="-62" width="12" height="124" fill="#9aa3bd" />
-          <path d="M440-60H474A30 30 0 0 1 504-30V30A30 30 0 0 1 474 60H440Z" fill="#ff8fa6" />
-        </g>
+      <g fill="#4a78f0">
+        {/* journal: rounded outline, cut open on the right where the pencil passes */}
+        <path d="M768,273.6V240A112,112 0 0 0 656,128H240A112,112 0 0 0 128,240V784A112,112 0 0 0 240,896H656A112,112 0 0 0 768,784V590.4L704,654.4V784A48,48 0 0 1 656,832H240A48,48 0 0 1 192,784V240A48,48 0 0 1 240,192H656A48,48 0 0 1 704,240V337.6Z" />
+        {/* spine band and label line */}
+        <path d="M288,160V864M416,352H592" fill="none" stroke="#4a78f0" strokeWidth="64" strokeLinecap="round" />
+        {/* pencil: body with tip, then the eraser cap; the thin stroke rounds the corners */}
+        <path d="M438.5,761.5L489.4,617.3L745.4,361.3L838.7,454.6L582.7,710.6ZM770.8,335.8L830.2,276.4L923.6,369.8L864.2,429.2Z" stroke="#4a78f0" strokeWidth="12" strokeLinejoin="round" />
       </g>
     </svg>
   );

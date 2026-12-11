@@ -5,8 +5,9 @@ import { parseJson } from "../../lib/json";
 
 /*
  * One notification app's settings (its notif_apps row): which 설정값 (option
- * values) an expense from it starts with. How alerts are read is one built-in
- * rule for every app (src-tauri/src/notif.rs `read`), not set here.
+ * values) an expense from it starts with. How alerts are read is built in
+ * (src-tauri/src/notif.rs `read`: a rule per checked bank, see bankPresets,
+ * and a default rule for the rest), not set here.
  * Used by: features/ledger/RuleLinks (the 규칙 연결 dialog edits it),
  * features/ledger/Inbox ("지출로 등록" fills the editor with it).
  */

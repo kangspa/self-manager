@@ -7,19 +7,24 @@ import closeIcon from "@material-symbols/svg-400/rounded/close.svg?raw";
 import linkIcon from "@material-symbols/svg-400/rounded/link.svg?raw";
 import { useLedgerOptions } from "./ledgerShared";
 import { NotifRule, ruleOf, startValues } from "./notifRule";
+import { BANK_PRESETS } from "./bankPresets";
 
 /*
  * 규칙 연결 (rule links): for each app whose notifications are read, which
  * 설정값 (결제 위치 · 품목 · 현재 상태) an expense from it starts with. How
- * alerts are read is not set here: one built-in rule reads every app (only
- * alerts that start with "출금", see src-tauri/src/notif.rs `read`).
+ * alerts are read is not set here: built-in rules read them (only alerts
+ * that start with "출금"; KB스타뱅킹 · 우리WON뱅킹 · 카카오뱅크 have their own,
+ * described in bankPresets; see src-tauri/src/notif.rs `read`).
  * Works on the PC too: it edits the synced notif_apps rows.
  * Used by: features/ledger/Ledger (the "규칙 연결" header button),
  * features/settings/NotifSection (the 알림 가계부 settings tab).
  */
 
-/** What the dialogs say about how alerts are read (the same for every app). */
+/** What the dialogs say about how alerts are read: the default rule, for apps without their own. */
 export const READ_RULE = "제목이나 내용이 '출금'으로 시작하는 알림만 확인 필요에 넣습니다. '출금' 뒤 첫 금액(예: 12,300원)이 구매 금액, 그 사이 글이 지출명, 알림 속 날짜(없으면 알림이 온 날)가 구매 날짜입니다.";
+
+/** How `pkg`'s alerts are read: its bank's own rule, else the default rule. */
+const readRuleOf = (pkg: string) => BANK_PRESETS[pkg]?.rule ?? `기본 규칙: ${READ_RULE}`;
 
 /** The dialog of one app (`app` = its notif_apps row). Edits stay local until 저장. */
 function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
@@ -58,7 +63,7 @@ function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
         <Field label="품목"><OptionSelect options={o.item} value={rule.item_id ?? null} onChange={(v) => setRule((r) => ({ ...r, item_id: v }))} setKey="expense.item" /></Field>
         <Field label="현재 상태" hint="선택 안 함이면 첫 번째 상태"><OptionSelect options={o.status} value={rule.status_id ?? null} onChange={(v) => setRule((r) => ({ ...r, status_id: v }))} setKey="expense.status" /></Field>
       </div>
-      <p className="faint small">{READ_RULE}</p>
+      <p className="faint small">{readRuleOf(app.package)}</p>
       </fieldset>
     </Modal>
   );
@@ -113,7 +118,7 @@ export function RuleLinksButton() {
       <button className="btn" onClick={() => setOpen(true)} aria-label="규칙 연결" title="알림으로 만든 지출에 처음부터 채울 선택값을 앱마다 정합니다"><Icon svg={linkIcon} /> <span className="btn-label">규칙 연결</span></button>
       {open && (
         <Modal open wide onClose={() => setOpen(false)} title="규칙 연결" footer={<button className="btn primary" onClick={() => setOpen(false)}>완료</button>}>
-          <p className="muted small" style={{ marginTop: 0 }}>알림 앱마다, 그 알림으로 만든 지출에 처음부터 채울 결제 위치·품목·현재 상태를 정합니다. {READ_RULE}</p>
+          <p className="muted small" style={{ marginTop: 0 }}>알림 앱마다, 그 알림으로 만든 지출에 처음부터 채울 결제 위치·품목·현재 상태를 정합니다. KB스타뱅킹·우리WON뱅킹·카카오뱅크는 은행마다 맞춘 규칙으로, 다른 앱은 기본 규칙으로 읽습니다. 기본 규칙: {READ_RULE}</p>
           <RuleLinks />
         </Modal>
       )}

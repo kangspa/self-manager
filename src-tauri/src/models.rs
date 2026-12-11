@@ -72,6 +72,7 @@ pub const PRESETS: &[Preset] = &[
     Preset { kind: Kind::Stt, file: "ggml-large-v3-turbo-q5_0.bin", label: "Whisper large-v3 turbo (Q5)", note: "가장 정확, PC 권장", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin", size: 574_041_195 },
     Preset { kind: Kind::Llm, file: "Qwen3.5-2B-Q4_K_M.gguf", label: "Qwen3.5 2B", note: "폰 권장 (RAM 6GB 이상)", url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf", size: 1_280_835_840 },
     Preset { kind: Kind::Llm, file: "Qwen3.5-4B-Q4_K_M.gguf", label: "Qwen3.5 4B", note: "고사양 폰(RAM 8GB+) · PC", url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf", size: 2_740_937_888 },
+    Preset { kind: Kind::Llm, file: "Qwen3.5-9B-Q4_K_M.gguf", label: "Qwen3.5 9B", note: "PC 전용 · RAM 16GB 이상 권장", url: "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf", size: 5_680_522_464 },
     Preset { kind: Kind::Llm, file: "gemma-4-E2B-it-Q4_K_M.gguf", label: "Gemma 4 E2B", note: "PC · 한국어 요약 품질 좋음", url: "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf", size: 3_106_738_272 },
     Preset { kind: Kind::Llm, file: "gemma-4-E4B-it-Q4_K_M.gguf", label: "Gemma 4 E4B", note: "PC 권장 · 요약 품질 가장 좋음", url: "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf", size: 4_977_171_584 },
 ];

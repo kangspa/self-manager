@@ -778,13 +778,39 @@ a.profile-item { text-decoration: none; }
 .widget input, .widget textarea { user-select: text; -webkit-user-select: text; }
 .widget-head { display: flex; align-items: center; gap: 6px; padding: 8px 12px 4px; font-size: 12.5px; font-weight: 600; color: var(--text-soft); min-width: 0; flex-shrink: 0; }
 .widget-body { flex: 1; min-height: 0; overflow: auto; padding: 0 12px 10px; }
-.widget.editing { outline: 2px solid var(--accent); outline-offset: -1px; cursor: move; touch-action: none; z-index: 2; box-shadow: var(--shadow); }
-.widget.editing .widget-body { pointer-events: none; }
-.widget.editing.bad { outline-color: var(--danger); }
+/* Arrange mode (Home `arranging`): every widget drags, its content is inert, and its side / corner
+   handles may reach a little into the gap (overflow visible). A vertical swipe on a widget body still
+   scrolls the page (pan-y); a finger moves the widget only after a short hold (WidgetFrame
+   ARRANGE_HOLD_MS), and Home then cancels touchmove so the drag is not taken for a scroll.
+   The handles resize at once, so they allow no panning at all (touch-action: none below). */
+.home.arranging { padding-bottom: 80px; }
+/* z-index 1 makes each widget its own stacking context, so its handles (z-index 3) only rise above its
+   own content; the selected (= dragged) widget, z-index 2, then draws over every other widget and its handles. */
+.widget.editing { outline: 2px dashed color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: -1px; overflow: visible; cursor: move; touch-action: pan-y; z-index: 1; }
+.widget.editing.selected { outline: 2px solid var(--accent); z-index: 2; box-shadow: var(--shadow); }
+.widget.editing .widget-body { pointer-events: none; overflow: hidden; }
+.widget.editing.bad { outline: 2px solid var(--danger); }
 .widget:focus-visible, .w-row[data-go]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .work-item.flash { animation: work-flash 1.6s ease-out; }
 @keyframes work-flash { from { box-shadow: 0 0 0 3px var(--accent); } to { box-shadow: 0 0 0 3px transparent; } }
-.widget-handle { position: absolute; right: 0; bottom: 0; width: 28px; height: 28px; cursor: nwse-resize; touch-action: none; background: linear-gradient(135deg, transparent 55%, var(--accent) 55%); }
+/* Resize handles (WidgetFrame HANDLES): --hs side thickness, --hc corner size, --ho how far they reach outside. */
+.widget-handle { --hs: 14px; --hc: 22px; --ho: -4px; position: absolute; z-index: 3; touch-action: none; }
+.widget-handle.h-n, .widget-handle.h-s { left: calc(var(--hc) + var(--ho)); right: calc(var(--hc) + var(--ho)); height: var(--hs); cursor: ns-resize; }
+.widget-handle.h-e, .widget-handle.h-w { top: calc(var(--hc) + var(--ho)); bottom: calc(var(--hc) + var(--ho)); width: var(--hs); cursor: ew-resize; }
+.widget-handle.h-nw, .widget-handle.h-ne, .widget-handle.h-sw, .widget-handle.h-se { width: var(--hc); height: var(--hc); }
+.widget-handle.h-n, .widget-handle.h-nw, .widget-handle.h-ne { top: var(--ho); }
+.widget-handle.h-s, .widget-handle.h-sw, .widget-handle.h-se { bottom: var(--ho); }
+.widget-handle.h-w, .widget-handle.h-nw, .widget-handle.h-sw { left: var(--ho); }
+.widget-handle.h-e, .widget-handle.h-ne, .widget-handle.h-se { right: var(--ho); }
+.widget-handle.h-nw, .widget-handle.h-se { cursor: nwse-resize; }
+.widget-handle.h-ne, .widget-handle.h-sw { cursor: nesw-resize; }
+/* The visible grip: a short bar on a side, a dot on a corner; full strength on the selected widget. */
+.widget-handle::after { content: ""; position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); border-radius: 99px; background: var(--accent); opacity: 0.45; }
+.widget-handle.h-n::after, .widget-handle.h-s::after { width: min(24px, 100%); height: 4px; }
+.widget-handle.h-e::after, .widget-handle.h-w::after { width: 4px; height: min(24px, 100%); }
+.widget-handle.h-nw::after, .widget-handle.h-ne::after, .widget-handle.h-sw::after, .widget-handle.h-se::after { width: 9px; height: 9px; }
+.widget.selected .widget-handle::after { opacity: 1; }
+@media (pointer: coarse) { .widget-handle { --hs: 18px; --hc: 26px; } }
 .w-empty { color: var(--text-faint); font-size: 13px; padding: 2px 0; }
 .w-row { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 3px 0; font-size: 13.5px; }
 .w-row[data-go]:hover { color: var(--accent); }
@@ -825,6 +851,7 @@ a.profile-item { text-decoration: none; }
 @media (max-width: 760px) {
   .content.home-content { padding: 12px 10px calc(16px + env(safe-area-inset-bottom)); }
   .home-grid { --gap: 8px; }
+  .home.arranging { padding-bottom: 150px; }
   .widget-head { padding: 6px 10px 2px; }
   .widget-body { padding: 0 10px 8px; }
 }

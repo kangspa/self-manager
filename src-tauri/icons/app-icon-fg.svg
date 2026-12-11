@@ -1,23 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <!-- Android adaptive-icon foreground: the app-icon.svg artwork without its tile, shrunk into the
-       launcher safe zone (a 66/108 circle), on transparency. The tile colour comes from
-       ic_launcher_background (see icon-manifest.json). Keep in sync with app-icon.svg. -->
-  <g transform="translate(512 512) scale(0.58) translate(-520 -528)">
-    <g transform="translate(-44 -14)">
-      <path d="M160 552V846C300 830 440 846 540 896C640 846 780 830 920 846V552C790 540 640 556 540 606C440 556 290 540 160 552Z" fill="#2b2685"/>
-      <path d="M540 588C462 536 330 516 196 532V808C330 794 462 812 540 860Z" fill="#fff"/>
-      <path d="M540 588C618 536 750 516 884 532V808C750 794 618 812 540 860Z" fill="#eef0ff"/>
-      <path d="M254 614C330 606 410 616 478 646M254 690C330 682 410 692 478 722M254 766C318 760 380 766 436 786" fill="none" stroke="#a9b2f2" stroke-width="26" stroke-linecap="round"/>
-      <path d="M590 690C614 658 634 690 658 666S692 652 698 652" fill="none" stroke="#4b45c9" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
-      <g transform="translate(700 650) rotate(-60)">
-        <path d="M0 0L150-60H170V60H150Z" fill="#f7d9a8"/>
-        <path d="M0 0L50-20V20Z" fill="#2f2b4a"/>
-        <rect x="150" y="-60" width="230" height="120" fill="#ffb326"/>
-        <rect x="150" y="18" width="230" height="42" fill="#f08a1c"/>
-        <rect x="380" y="-62" width="60" height="124" fill="#d3d9e8"/>
-        <rect x="400" y="-62" width="12" height="124" fill="#9aa3bd"/>
-        <path d="M440-60H474A30 30 0 0 1 504-30V30A30 30 0 0 1 474 60H440Z" fill="#ff8fa6"/>
-      </g>
-    </g>
+  <!-- Android adaptive-icon foreground: the app-icon.svg glyph scaled 0.6 about the centre so it fits the
+       launcher safe zone (a 66/108 circle; farthest point ~298 of 313 units), on transparency. The background
+       is plain white (app-icon-bg.svg, bg_color in icon-manifest.json). Keep in sync with app-icon.svg. -->
+  <g transform="translate(204.8 204.8) scale(0.6)">
+    <path fill="#4a78f0" d="M768,273.6V240A112,112 0 0 0 656,128H240A112,112 0 0 0 128,240V784A112,112 0 0 0 240,896H656A112,112 0 0 0 768,784V590.4L704,654.4V784A48,48 0 0 1 656,832H240A48,48 0 0 1 192,784V240A48,48 0 0 1 240,192H656A48,48 0 0 1 704,240V337.6Z"/>
+    <path fill="none" stroke="#4a78f0" stroke-width="64" stroke-linecap="round" d="M288,160V864M416,352H592"/>
+    <path fill="#4a78f0" stroke="#4a78f0" stroke-width="12" stroke-linejoin="round" d="M438.5,761.5L489.4,617.3L745.4,361.3L838.7,454.6L582.7,710.6ZM770.8,335.8L830.2,276.4L923.6,369.8L864.2,429.2Z"/>
   </g>
 </svg>
