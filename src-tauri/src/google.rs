@@ -8,8 +8,11 @@
 //!   new *session* (`GoogleConfig::session`); a login as a different account
 //!   also forgets the old account's Drive state (`start_session`).
 //! - Tokens: `access_token` returns a cached token or gets a new one
-//!   (desktop: refresh token; Android: silent re-authorization). Every REST
-//!   call below starts with it.
+//!   (desktop: refresh token; Android: silent re-authorization, checked with
+//!   Google's tokeninfo for whose it is and how long it really lasts). Every
+//!   REST call below runs through `authed`: a token Google refuses (401) is
+//!   dropped - on Android from Play services' cache too - and the call made
+//!   once more with a fresh one.
 //! - Drive backup (sync.rs): `find_backup`, `upload_backup`, `download_backup`.
 //! - Calendar (calendar.rs): `calendar_list`, `calendar_put`, `calendar_delete`.
 //! - Attachment files (attachments.rs): `list_files`, `upload_file`,
@@ -107,16 +110,72 @@ fn token_expiry(expires_in: Option<i64>) -> i64 {
     now_s() + expires_in.unwrap_or(3600) - 60
 }
 
-/// Android does not report a token's lifetime; Google tokens last an hour,
-/// so one is treated as valid for 50 minutes (seconds).
+/// The longest a token from the Android plugin is used (seconds). Google
+/// tokens last an hour from when they were *issued*, and Play services hands
+/// out its cached token, which may be much older: the real remaining time
+/// comes from Google (`token_info`), this only caps it.
 #[cfg_attr(desktop, allow(dead_code))]
 const ANDROID_TOKEN_SECS: i64 = 50 * 60;
 
-/// Expiry for a token from the Android plugin (see `ANDROID_TOKEN_SECS`).
+/// How long a token from the Android plugin is used when Google could not say
+/// (tokeninfo unreachable): briefly, so it is checked again soon.
+#[cfg_attr(desktop, allow(dead_code))]
+const ANDROID_UNKNOWN_SECS: i64 = 5 * 60;
+
+/// A cached token with less time than this left (seconds) is not used: Play
+/// services is asked for a new one instead.
+#[cfg_attr(desktop, allow(dead_code))]
+const MIN_TOKEN_LEFT: i64 = 5 * 60;
+
+/// When a token from the Android plugin stops being used, at `now` (seconds),
+/// given what Google reported as its remaining lifetime (`expires_in`): that
+/// minus a minute of margin, at most `ANDROID_TOKEN_SECS`; unknown, briefly.
+/// The margin never takes the whole rest of the lifetime (up to a minute of
+/// it is kept): a nearly expired token that Play services hands back even
+/// after being asked for a new one (clearing its cache failed) is then used
+/// for what is left, instead of each call repeating the whole renewal. A call
+/// it no longer covers gets a 401 and is retried (`retry_unauthorized`).
 /// Used by: `login_mobile`, `access_token` (Android re-authorization).
 #[cfg_attr(desktop, allow(dead_code))]
-fn android_token_expiry() -> i64 {
-    now_s() + ANDROID_TOKEN_SECS
+fn android_expiry_at(now: i64, expires_in: Option<i64>) -> i64 {
+    now + expires_in.map(|s| (s - 60).max(s.min(60)).max(0)).unwrap_or(ANDROID_UNKNOWN_SECS).min(ANDROID_TOKEN_SECS)
+}
+
+/// What Google's tokeninfo endpoint says about an access token.
+#[derive(Debug, Default)]
+#[cfg_attr(desktop, allow(dead_code))]
+struct TokenInfo {
+    /// The account it was issued to (present with the email scope).
+    email: Option<String>,
+    /// Seconds it stays valid.
+    expires_in: Option<i64>,
+}
+
+/// tokeninfo JSON -> `TokenInfo` (it sends numbers as strings).
+#[cfg_attr(desktop, allow(dead_code))]
+fn parse_token_info(v: &Value) -> TokenInfo {
+    let expires_in = v["expires_in"].as_i64().or_else(|| v["expires_in"].as_str().and_then(|s| s.trim().parse().ok()));
+    let email = v["email"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    TokenInfo { email, expires_in }
+}
+
+/// Asks Google about `token` (who it belongs to, how long it lasts). A token
+/// Google no longer accepts fails with a 4xx `api_error` (`is_refused`).
+/// Used by: `access_token`, `login_mobile` (Android only).
+#[cfg_attr(desktop, allow(dead_code))]
+async fn token_info(http: &reqwest::Client, token: &str) -> Result<TokenInfo> {
+    let v: Value = check(http.get("https://oauth2.googleapis.com/tokeninfo").query(&[("access_token", token)]).send().await?).await?.json().await?;
+    Ok(parse_token_info(&v))
+}
+
+/// Whether a token from Play services must be swapped for a fresh one first:
+/// Google refused it, or it is about to expire (an old cached copy).
+#[cfg_attr(desktop, allow(dead_code))]
+fn stale_token(info: &Result<TokenInfo>) -> bool {
+    match info {
+        Ok(i) => i.expires_in.is_some_and(|s| s < MIN_TOKEN_LEFT),
+        Err(e) => is_refused(e),
+    }
 }
 
 /// The error for a failed Google call: the status and the first 400
@@ -135,6 +194,107 @@ async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     Err(api_error(status, &body))
+}
+
+/// Google refused the access token itself (HTTP 401): it expired early, was
+/// revoked, or is a stale copy handed back from a cache.
+fn is_unauthorized(e: &Error) -> bool {
+    matches!(e, Error::Msg(m) if m.starts_with("Google API 401"))
+}
+
+/// Google refused the token: tokeninfo answers 400 (`invalid_token`) for a
+/// dead one, userinfo 401. Other replies (429, 5xx) say nothing about it.
+fn is_refused(e: &Error) -> bool {
+    matches!(e, Error::Msg(m) if m.starts_with("Google API 400") || m.starts_with("Google API 401"))
+}
+
+/// Google refused even a freshly fetched token: shown instead of its raw 401
+/// reply, which says nothing to the user.
+const REFUSED_AGAIN: &str = "구글이 로그인 권한을 받아들이지 않았습니다. 설정 › 백업·동기화에서 다시 로그인해 주세요.";
+
+/// Runs `call` with a token from `get`. A token Google refuses (401) is
+/// dropped by `reject`, and `call` runs once more with a fresh one: one dead
+/// token must not fail every call until its recorded expiry. Only a 401 is
+/// retried; the request was then not carried out, so repeating it is safe.
+/// A second 401 drops that token too and fails with `REFUSED_AGAIN`.
+/// Used by: `authed` (the real calls), the tests.
+async fn retry_unauthorized<T, GF, CF, RF>(get: impl Fn() -> GF, call: impl Fn(String) -> CF, reject: impl Fn(String) -> RF, same: impl Fn() -> bool) -> Result<T>
+where
+    GF: std::future::Future<Output = Result<String>>,
+    CF: std::future::Future<Output = Result<T>>,
+    RF: std::future::Future<Output = ()>,
+{
+    // `same`: still the session (account) the work started in. A token fetched
+    // after a login, logout or profile switch belongs to another account, so
+    // the request (e.g. a calendar event) must not be sent with it.
+    let token = get().await?;
+    if !same() {
+        return Err(Error::session(SESSION_CHANGED));
+    }
+    match call(token.clone()).await {
+        Err(e) if is_unauthorized(&e) => {
+            reject(token.clone()).await;
+            if !same() {
+                return Err(Error::session(SESSION_CHANGED));
+            }
+            let fresh = get().await?;
+            if !same() {
+                return Err(Error::session(SESSION_CHANGED));
+            }
+            match call(fresh.clone()).await {
+                Err(e) if is_unauthorized(&e) => {
+                    eprintln!("google token refused twice: {e}");
+                    reject(fresh.clone()).await;
+                    Err(Error::msg(REFUSED_AGAIN))
+                }
+                r => r,
+            }
+        }
+        r => r,
+    }
+}
+
+/// `retry_unauthorized` with this app's token store (`reject_token`).
+/// Every Drive / Calendar call below goes through it.
+async fn authed<T, GF, CF>(app: &AppHandle, get: impl Fn() -> GF, call: impl Fn(String) -> CF) -> Result<T>
+where
+    GF: std::future::Future<Output = Result<String>>,
+    CF: std::future::Future<Output = Result<T>>,
+{
+    // Bound to the active profile for the whole call, retry included: a
+    // profile switch cannot happen in between (it only try-locks for writing,
+    // so this nested try-read never waits on it), so a switch away and back
+    // cannot hand this call the other profile's token while the session key
+    // below still looks unchanged. During a switch this fails at once (BUSY).
+    let state = app.state::<AppState>();
+    let _profile = crate::hold(&state, None)?;
+    // The account the call belongs to, taken before any token is fetched
+    // (a login or logout within the profile still changes it).
+    let key = |app: &AppHandle| {
+        let d = app.state::<AppState>().device.get();
+        (d.google.session, d.google.email.clone(), d.drive_epoch)
+    };
+    let started = key(app);
+    retry_unauthorized(get, call, |t| reject_token(app, t), || key(app) == started).await
+}
+
+/// Forgets an access token Google refused: the stored copy (only while it is
+/// still the stored one) so the next `access_token` gets a new one, and on
+/// Android also Play services' cached copy, which it would otherwise hand
+/// back again on the next request.
+async fn reject_token(app: &AppHandle, token: String) {
+    let _ = app.state::<AppState>().device.update(|d| {
+        if d.google.access_token.as_deref() == Some(token.as_str()) {
+            d.google.access_token = None;
+            d.google.expires_at = 0;
+        }
+    });
+    #[cfg(mobile)]
+    {
+        if let Err(e) = crate::mobile::google_clear_token_bg(app, &token).await {
+            eprintln!("clear google token: {e}");
+        }
+    }
 }
 
 /// Sends a DELETE; success, or a status in `gone` ("already deleted"),
@@ -178,7 +338,7 @@ async fn each_page(http: &reqwest::Client, url: &str, token: &str, query: Vec<(&
 ///    browser; Google redirects back to `http://127.0.0.1:<port>?code=...`.
 /// 3. Exchange the code + verifier for tokens, fetch the email/picture, and
 ///    store them as a new session.
-/// Returns the account's email (empty if it could not be read).
+/// Returns the account's email; fails if it could not be read (`known_email`).
 #[cfg(desktop)]
 pub async fn login_desktop(app: &AppHandle) -> Result<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -274,9 +434,9 @@ pub async fn login_desktop(app: &AppHandle) -> Result<String> {
     .json()
     .await?;
     let user = fetch_user(&state.http, &tok.access_token).await.ok();
-    let email = user.as_ref().map(|u| u.0.clone());
+    let email = known_email(user.as_ref().map(|u| u.0.clone()))?;
     let picture = user.and_then(|u| u.1);
-    start_session(app, &profile, email.as_deref(), |d| {
+    start_session(app, &profile, Some(&email), |d| {
         d.google.picture = picture.clone();
         d.google.access_token = Some(tok.access_token.clone());
         d.google.expires_at = token_expiry(tok.expires_in);
@@ -284,12 +444,24 @@ pub async fn login_desktop(app: &AppHandle) -> Result<String> {
         d.google.client_id.clear();
         d.google.client_secret.clear();
         d.google.refresh_token = tok.refresh_token.clone();
-        d.google.email = email.clone();
+        d.google.email = Some(email.clone());
         d.google.authorized = true;
     })
     .await?;
-    Ok(email.unwrap_or_default())
+    Ok(email)
 }
+
+/// A login whose account address could not be read is refused.
+/// `start_session` counts an unknown address as another account and drops
+/// the sync point and merge base (`base.db`); the next sync would then see
+/// every difference as a conflict. Android also needs the address to renew
+/// tokens (`access_token`). Used by: `login_desktop`, `login_mobile`.
+fn known_email(email: Option<String>) -> Result<String> {
+    email.map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).ok_or_else(|| Error::msg(NO_EMAIL))
+}
+
+/// The login could not read the account's address (see `known_email`).
+const NO_EMAIL: &str = "구글 계정 주소를 확인하지 못해 로그인을 마치지 못했습니다. 네트워크를 확인하고 다시 로그인해 주세요.";
 
 /// Whether a login as `email` continues the account the stored Drive state
 /// belongs to. Only a known, identical address counts: if either side is
@@ -465,10 +637,17 @@ pub const SESSION_CHANGED: &str = "구글 로그인 상태가 바뀌어 이 작�
 pub const LOGIN_EXPIRED: &str = "구글 로그인이 만료됐습니다. 설정 › 백업·동기화에서 다시 로그인해 주세요.";
 
 /// Google Play services reports a missing connection as status 7 (NETWORK_ERROR).
+/// A Play services call that timed out (`AUTH_TIMEOUT`) counts too: it says
+/// nothing about the login, so the session is kept and retried later.
 #[cfg_attr(desktop, allow(dead_code))]
 fn is_network_failure(msg: &str) -> bool {
-    msg.contains("NETWORK_ERROR") || msg.trim_start().starts_with("7:") || msg.contains(": 7:")
+    msg.contains("NETWORK_ERROR") || msg.trim_start().starts_with("7:") || msg.contains(": 7:") || msg.contains(AUTH_TIMEOUT)
 }
+
+/// A Play services authorization that did not answer in time.
+/// Used by: mobile.rs (`google_authorize_bg`), `is_network_failure`.
+#[cfg_attr(desktop, allow(dead_code))]
+pub const AUTH_TIMEOUT: &str = "구글 인증 응답이 없습니다 (시간 초과). 네트워크 연결을 확인해 주세요.";
 
 /// Google no longer accepts the stored refresh token (expired - 7 days while
 /// the OAuth app is in "Testing" - or revoked): end the session so the app
@@ -493,6 +672,9 @@ async fn fetch_user(http: &reqwest::Client, token: &str) -> Result<(String, Opti
     Ok((v["email"].as_str().unwrap_or("").to_string(), picture))
 }
 
+/// Longest wait for the background profile-picture fetch (see `refresh_picture`).
+const PICTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// Fetches the account picture when the profile has none: accounts signed in
 /// before pictures were shown, or whose first fetch failed. No new login is
 /// needed; the sign-in scopes already return it. Written only into the same,
@@ -503,8 +685,14 @@ pub async fn refresh_picture(app: &AppHandle) -> Result<bool> {
     if !g.authorized || g.email.is_none() || g.picture.is_some() {
         return Ok(false);
     }
-    let token = access_token(app).await?;
-    let (email, picture) = fetch_user(&state.http, &token).await?;
+    // `authed` holds the profile for the whole call, and this background
+    // nicety must not keep a profile switch waiting on a stalled request
+    // (the shared HTTP client allows minutes for big transfers): 20 s at most.
+    let call = authed(app, || access_token(app), |token| async move { fetch_user(&app.state::<AppState>().http, &token).await });
+    let (email, picture) = match tokio::time::timeout(PICTURE_TIMEOUT, call).await {
+        Ok(r) => r?,
+        Err(_) => return Err(Error::msg("프로필 사진을 가져오는 데 시간이 너무 오래 걸립니다")),
+    };
     if picture.is_none() {
         return Ok(false);
     }
@@ -569,18 +757,63 @@ pub async fn access_token(app: &AppHandle) -> Result<String> {
             return end(LOGIN_EXPIRED.into());
         };
         // Silent (non-interactive) authorization for the signed-in account.
-        let r = match crate::mobile::google_authorize(app, false, Some(&account), false) {
-            Ok(r) => r,
-            Err(e) if e.to_string().contains(crate::mobile::NEEDS_CONSENT) => return end(LOGIN_EXPIRED.into()),
-            Err(e) if is_network_failure(&e.to_string()) => return Err(e),
-            // E.g. the signed-in account was removed from the phone.
-            Err(e) => return end(format!("구글 권한을 다시 받아야 합니다 ({e}). 설정 › 백업·동기화에서 다시 로그인해 주세요.")),
+        // Err holds what this function then returns.
+        // On a blocking thread (see `google_authorize_bg`): a Play services
+        // call that never answers must not keep the profile lock held.
+        let silent = || async {
+            crate::mobile::google_authorize_bg(app, false, Some(account.clone()), false).await.map_err(|e| {
+                let m = e.to_string();
+                if m.contains(crate::mobile::NEEDS_CONSENT) {
+                    end(LOGIN_EXPIRED.into())
+                } else if is_network_failure(&m) {
+                    Err(e)
+                } else {
+                    // E.g. the signed-in account was removed from the phone.
+                    end(format!("구글 권한을 다시 받아야 합니다 ({e}). 설정 › 백업·동기화에서 다시 로그인해 주세요."))
+                }
+            })
         };
-        let issued_to = match fetch_email(&state.http, &r.access_token).await {
-            Ok(v) => v,
-            // Google rejected the token it just gave: no use retrying it.
-            Err(e) if e.to_string().starts_with("Google API 4") => return end(format!("구글 권한을 확인하지 못했습니다 ({e}). 다시 로그인해 주세요.")),
-            Err(e) => return Err(e),
+        let mut r = match silent().await {
+            Ok(r) => r,
+            Err(out) => return out,
+        };
+        // Play services hands out its cached token for as long as it believes
+        // in it, without saying how long it has left: it may be revoked, or
+        // minutes from expiry. Google says (tokeninfo); a token it refuses or
+        // that is nearly expired is cleared from that cache, and a new one
+        // asked for once.
+        let mut retried = false;
+        let info = loop {
+            let info = token_info(&state.http, &r.access_token).await;
+            if retried || !stale_token(&info) {
+                match info {
+                    Ok(i) => break i,
+                    // Google rejected even a fresh token: no use retrying it.
+                    Err(e) if is_refused(&e) => return end(format!("구글 권한을 확인하지 못했습니다 ({e}). 다시 로그인해 주세요.")),
+                    Err(e) => return Err(e),
+                }
+            }
+            retried = true;
+            // Not cleared (an earlier clear is still stuck, or it failed):
+            // Play services would hand back the same token, and Google's
+            // refusal of it would read as a refused fresh one and end this
+            // session. Says nothing about the login, so keep the session.
+            if let Err(e) = crate::mobile::google_clear_token_bg(app, &r.access_token).await {
+                eprintln!("clear google token: {e}");
+                return Err(Error::msg(AUTH_TIMEOUT));
+            }
+            r = match silent().await {
+                Ok(r) => r,
+                Err(out) => return out,
+            };
+        };
+        let issued_to = match info.email.clone() {
+            Some(v) => v,
+            None => match fetch_email(&state.http, &r.access_token).await {
+                Ok(v) => v,
+                Err(e) if is_refused(&e) => return end(format!("구글 권한을 확인하지 못했습니다 ({e}). 다시 로그인해 주세요.")),
+                Err(e) => return Err(e),
+            },
         };
         if !issued_to.eq_ignore_ascii_case(&account) {
             return end(WRONG_ACCOUNT.into());
@@ -591,7 +824,7 @@ pub async fn access_token(app: &AppHandle) -> Result<String> {
             // never revive one that ended or was logged out meanwhile.
             if d.google.session == g.session && d.google.authorized && d.google.email == g.email {
                 d.google.access_token = Some(r.access_token.clone());
-                d.google.expires_at = android_token_expiry();
+                d.google.expires_at = android_expiry_at(now_s(), info.expires_in);
                 kept = true;
             }
         })?;
@@ -659,19 +892,41 @@ pub async fn login_mobile(app: &AppHandle) -> Result<String> {
     let profile = crate::profiles::active_id(app);
     // The user picks the account (profiles hold different ones); start_session
     // handles a switch and refuses an account another profile has.
-    let r = crate::mobile::google_authorize(app, true, None, true)?;
+    let mut r = crate::mobile::google_authorize_bg(app, true, None, true).await?;
+    // Even a login gets Play services' cached token when consent is still on
+    // record. One Google refuses (revoked) or that is about to expire is
+    // cleared from that cache and asked for again, for the account just picked.
+    let mut info = token_info(&state.http, &r.access_token).await;
+    if stale_token(&info) {
+        // Not cleared: asking again would return the same stale token, so the
+        // login stops here (nothing saved yet) instead of storing it.
+        if let Err(e) = crate::mobile::google_clear_token_bg(app, &r.access_token).await {
+            eprintln!("clear google token: {e}");
+            return Err(Error::msg(AUTH_TIMEOUT));
+        }
+        r = crate::mobile::google_authorize_bg(app, true, r.account.clone(), false).await?;
+        info = token_info(&state.http, &r.access_token).await;
+    }
+    let info = info.ok();
     let user = fetch_user(&state.http, &r.access_token).await.ok();
-    let email = r.email.clone().filter(|e| !e.is_empty()).or_else(|| user.as_ref().map(|u| u.0.clone()));
+    let email = known_email(
+        r.email
+            .clone()
+            .filter(|e| !e.is_empty())
+            .or_else(|| info.as_ref().and_then(|i| i.email.clone()))
+            .or_else(|| user.as_ref().map(|u| u.0.clone())),
+    )?;
     let picture = user.and_then(|u| u.1);
-    start_session(app, &profile, email.as_deref(), |d| {
+    let expires_at = android_expiry_at(now_s(), info.and_then(|i| i.expires_in));
+    start_session(app, &profile, Some(&email), |d| {
         d.google.picture = picture.clone();
         d.google.access_token = Some(r.access_token.clone());
-        d.google.expires_at = android_token_expiry();
-        d.google.email = email.clone();
+        d.google.expires_at = expires_at;
+        d.google.email = Some(email.clone());
         d.google.authorized = true;
     })
     .await?;
-    Ok(email.unwrap_or_default())
+    Ok(email)
 }
 
 /// Revokes the token at Google (best effort, errors ignored) and clears the
@@ -731,20 +986,20 @@ fn parse_drive_file(v: &Value) -> DriveFile {
 /// Returns the newest match (None if there is no backup yet) and remembers
 /// its id. Used by: sync.rs, attachments.rs.
 pub async fn find_backup(app: &AppHandle) -> Result<Option<DriveFile>> {
-    let state = app.state::<AppState>();
-    let (token, epoch) = drive_session(app).await?;
+    let epoch = app.state::<AppState>().device.get().drive_epoch;
     let q = format!("name='{BACKUP_NAME}' and trashed=false");
-    let v: Value = check(
-        state
-            .http
-            .get(DRIVE_FILES)
-            .bearer_auth(&token)
-            .query(&[("q", q.as_str()), ("spaces", "drive"), ("fields", "files(id,name,modifiedTime,size,appProperties)"), ("orderBy", "modifiedTime desc")])
-            .send()
-            .await?,
-    )
-    .await?
-    .json()
+    let v: Value = authed(app, || session_at(app, epoch), |token| {
+        let q = q.clone();
+        async move {
+            let req = app
+                .state::<AppState>()
+                .http
+                .get(DRIVE_FILES)
+                .bearer_auth(&token)
+                .query(&[("q", q.as_str()), ("spaces", "drive"), ("fields", "files(id,name,modifiedTime,size,appProperties)"), ("orderBy", "modifiedTime desc")]);
+            Ok(check(req.send().await?).await?.json().await?)
+        }
+    })
     .await?;
     let file = v["files"].as_array().and_then(|a| a.first()).map(parse_drive_file);
     if let Some(f) = &file {
@@ -791,20 +1046,26 @@ async fn find_or_create_folder(app: &AppHandle, token: &str, name: &str, parent:
 /// stored with it as an appProperty so other devices can compare versions
 /// without downloading.
 pub async fn upload_backup(app: &AppHandle, path: &std::path::Path, local_modified: i64) -> Result<DriveFile> {
-    let (token, epoch) = drive_session(app).await?;
+    let epoch = app.state::<AppState>().device.get().drive_epoch;
     let size = tokio::fs::metadata(path).await?.len();
     let existing = match drive_state(app, epoch)?.drive_file_id {
         Some(id) => Some(id),
         None => find_backup(app).await?.map(|f| f.id),
     };
     let device = if cfg!(target_os = "android") { "android" } else { "desktop" };
-    let mut meta = json!({ "appProperties": { "localModified": local_modified.to_string(), "device": device } });
-    if existing.is_none() {
-        let folder = ensure_folder(app, &token, epoch).await?;
-        meta["name"] = json!(BACKUP_NAME);
-        meta["parents"] = json!([folder]);
-    }
-    let v = match resumable_upload(app, &token, path, size, meta, existing.as_deref()).await {
+    let meta = json!({ "appProperties": { "localModified": local_modified.to_string(), "device": device } });
+    let upload = authed(app, || session_at(app, epoch), |token| {
+        let (mut meta, existing) = (meta.clone(), existing.clone());
+        async move {
+            if existing.is_none() {
+                let folder = ensure_folder(app, &token, epoch).await?;
+                meta["name"] = json!(BACKUP_NAME);
+                meta["parents"] = json!([folder]);
+            }
+            resumable_upload(app, &token, path, size, meta, existing.as_deref()).await
+        }
+    });
+    let v = match upload.await {
         Err(Error::Msg(m)) if m == "drive-file-missing" => {
             // The file was deleted from Drive; forget the id and create a new one.
             record_drive(app, epoch, |d| d.drive_file_id = None)?;
@@ -822,10 +1083,11 @@ pub async fn upload_backup(app: &AppHandle, path: &std::path::Path, local_modifi
 /// The whole backup file's bytes, in memory (the DB is small; attachments
 /// use the streaming `download_file`).
 pub async fn download_backup(app: &AppHandle, id: &str) -> Result<Vec<u8>> {
-    let state = app.state::<AppState>();
-    let token = access_token(app).await?;
-    let resp = check(state.http.get(format!("{DRIVE_FILES}/{id}?alt=media")).bearer_auth(&token).send().await?).await?;
-    Ok(resp.bytes().await?.to_vec())
+    authed(app, || access_token(app), |token| async move {
+        let resp = check(app.state::<AppState>().http.get(format!("{DRIVE_FILES}/{id}?alt=media")).bearer_auth(&token).send().await?).await?;
+        Ok(resp.bytes().await?.to_vec())
+    })
+    .await
 }
 
 // ---------------- Calendar ----------------
@@ -834,8 +1096,6 @@ pub async fn download_backup(app: &AppHandle, id: &str) -> Result<Vec<u8>> {
 /// page tokens. Recurring events come expanded into single instances, and
 /// deleted ones are included (status "cancelled") so the sync can delete them.
 pub async fn calendar_list(app: &AppHandle, time_min: &str, time_max: &str) -> Result<Vec<Value>> {
-    let state = app.state::<AppState>();
-    let token = access_token(app).await?;
     let q: Vec<(&str, String)> = vec![
         ("timeMin", time_min.to_string()),
         ("timeMax", time_max.to_string()),
@@ -843,35 +1103,45 @@ pub async fn calendar_list(app: &AppHandle, time_min: &str, time_max: &str) -> R
         ("showDeleted", "true".into()),
         ("maxResults", "2500".into()),
     ];
-    let mut out = Vec::new();
-    each_page(&state.http, EVENTS_URL, &token, q, |v| {
-        if let Some(items) = v["items"].as_array() {
-            out.extend(items.iter().cloned());
+    authed(app, || access_token(app), |token| {
+        let q = q.clone();
+        async move {
+            let mut out = Vec::new();
+            each_page(&app.state::<AppState>().http, EVENTS_URL, &token, q, |v| {
+                if let Some(items) = v["items"].as_array() {
+                    out.extend(items.iter().cloned());
+                }
+            })
+            .await?;
+            Ok(out)
         }
     })
-    .await?;
-    Ok(out)
+    .await
 }
 
 /// Insert (id = None) or update a primary-calendar event. Returns the API object.
 pub async fn calendar_put(app: &AppHandle, gcal_id: Option<&str>, body: &Value) -> Result<Value> {
-    let state = app.state::<AppState>();
-    let token = access_token(app).await?;
-    let base = EVENTS_URL;
-    let req = match gcal_id {
-        Some(id) => state.http.put(format!("{base}/{}", urlencoding::encode(id))),
-        None => state.http.post(base),
-    };
-    Ok(check(req.bearer_auth(&token).json(body).send().await?).await?.json().await?)
+    authed(app, || access_token(app), |token| async move {
+        let state = app.state::<AppState>();
+        let http = &state.http;
+        let req = match gcal_id {
+            Some(id) => http.put(format!("{EVENTS_URL}/{}", urlencoding::encode(id))),
+            None => http.post(EVENTS_URL),
+        };
+        Ok(check(req.bearer_auth(&token).json(body).send().await?).await?.json().await?)
+    })
+    .await
 }
 
 /// Deletes a primary-calendar event; one already gone counts as success.
 pub async fn calendar_delete(app: &AppHandle, gcal_id: &str) -> Result<()> {
-    let state = app.state::<AppState>();
-    let token = access_token(app).await?;
     let url = format!("{EVENTS_URL}/{}", urlencoding::encode(gcal_id));
     // 404/410 = already gone, which is what we wanted.
-    delete_gone_ok(&state.http, &url, &token, &[404, 410]).await
+    authed(app, || access_token(app), |token| {
+        let url = url.clone();
+        async move { delete_gone_ok(&app.state::<AppState>().http, &url, &token, &[404, 410]).await }
+    })
+    .await
 }
 
 // ---------------- Attachment files (SelfManager/files/<sha256>) ----------------
@@ -890,20 +1160,21 @@ async fn ensure_files_folder(app: &AppHandle, token: &str, epoch: u64) -> Result
 
 /// sha256 -> Drive file id of every stored attachment.
 pub async fn list_files(app: &AppHandle, epoch: u64) -> Result<std::collections::HashMap<String, String>> {
-    let state = app.state::<AppState>();
-    let token = session_at(app, epoch).await?;
-    let folder = ensure_files_folder(app, &token, epoch).await?;
-    let q: Vec<(&str, String)> = vec![("q", format!("'{folder}' in parents and trashed=false")), ("fields", "nextPageToken,files(id,name)".into()), ("pageSize", "1000".into())];
-    let mut out = std::collections::HashMap::new();
-    each_page(&state.http, DRIVE_FILES, &token, q, |v| {
-        for f in v["files"].as_array().into_iter().flatten() {
-            if let (Some(name), Some(id)) = (f["name"].as_str(), f["id"].as_str()) {
-                out.insert(name.to_string(), id.to_string());
+    authed(app, || session_at(app, epoch), |token| async move {
+        let folder = ensure_files_folder(app, &token, epoch).await?;
+        let q: Vec<(&str, String)> = vec![("q", format!("'{folder}' in parents and trashed=false")), ("fields", "nextPageToken,files(id,name)".into()), ("pageSize", "1000".into())];
+        let mut out = std::collections::HashMap::new();
+        each_page(&app.state::<AppState>().http, DRIVE_FILES, &token, q, |v| {
+            for f in v["files"].as_array().into_iter().flatten() {
+                if let (Some(name), Some(id)) = (f["name"].as_str(), f["id"].as_str()) {
+                    out.insert(name.to_string(), id.to_string());
+                }
             }
-        }
+        })
+        .await?;
+        Ok(out)
     })
-    .await?;
-    Ok(out)
+    .await
 }
 
 /// Streams a file to Drive through a resumable session (no size limit, never
@@ -957,9 +1228,11 @@ pub async fn resumable_upload(app: &AppHandle, token: &str, path: &std::path::Pa
 /// Uploads one attachment as `SelfManager/files/<sha>`. Refused if the
 /// account changed since `epoch`.
 pub async fn upload_file(app: &AppHandle, epoch: u64, sha: &str, path: &std::path::Path, size: u64) -> Result<()> {
-    let token = session_at(app, epoch).await?;
-    let folder = ensure_files_folder(app, &token, epoch).await?;
-    resumable_upload(app, &token, path, size, json!({ "name": sha, "parents": [folder] }), None).await?;
+    authed(app, || session_at(app, epoch), |token| async move {
+        let folder = ensure_files_folder(app, &token, epoch).await?;
+        resumable_upload(app, &token, path, size, json!({ "name": sha, "parents": [folder] }), None).await
+    })
+    .await?;
     Ok(())
 }
 
@@ -968,9 +1241,12 @@ pub async fn upload_file(app: &AppHandle, epoch: u64, sha: &str, path: &std::pat
 pub async fn download_file(app: &AppHandle, epoch: u64, id: &str, dest: &std::path::Path, sha: &str) -> Result<()> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
-    let state = app.state::<AppState>();
-    let token = session_at(app, epoch).await?;
-    let resp = check(state.http.get(format!("{DRIVE_FILES}/{id}?alt=media")).timeout(std::time::Duration::from_secs(6 * 3600)).bearer_auth(&token).send().await?).await?;
+    // Only the request is retried on a refused token; the body streams once.
+    let resp = authed(app, || session_at(app, epoch), |token| async move {
+        let req = app.state::<AppState>().http.get(format!("{DRIVE_FILES}/{id}?alt=media")).timeout(std::time::Duration::from_secs(6 * 3600)).bearer_auth(&token);
+        check(req.send().await?).await
+    })
+    .await?;
     tokio::fs::create_dir_all(dest.parent().unwrap()).await?;
     let part = dest.with_extension("part");
     let mut f = tokio::fs::File::create(&part).await?;
@@ -993,9 +1269,12 @@ pub async fn download_file(app: &AppHandle, epoch: u64, id: &str, dest: &std::pa
 
 /// Deletes one attachment file on Drive; already gone (404) counts as success.
 pub async fn delete_file(app: &AppHandle, epoch: u64, id: &str) -> Result<()> {
-    let state = app.state::<AppState>();
-    let token = session_at(app, epoch).await?;
-    delete_gone_ok(&state.http, &format!("{DRIVE_FILES}/{id}"), &token, &[404]).await
+    let url = format!("{DRIVE_FILES}/{id}");
+    authed(app, || session_at(app, epoch), |token| {
+        let url = url.clone();
+        async move { delete_gone_ok(&app.state::<AppState>().http, &url, &token, &[404]).await }
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -1045,6 +1324,8 @@ mod tests {
         assert!(is_network_failure("com.google.android.gms.common.api.ApiException: 7: "));
         assert!(!is_network_failure("구글 재로그인이 필요합니다"));
         assert!(!is_network_failure("4: SIGN_IN_REQUIRED"));
+        // A timed-out Play services call keeps the session, like a network error.
+        assert!(is_network_failure(AUTH_TIMEOUT));
     }
 
     #[test]
@@ -1076,5 +1357,160 @@ mod tests {
         assert!(d.drive_file_id.is_none() && d.drive_folder_id.is_none() && d.drive_files_folder_id.is_none());
         assert!(d.synced_local_modified.is_none(), "the next sync must not trust the old account's sync point");
         assert_eq!(d.drive_epoch, 1, "work started before the reset can no longer record anything");
+    }
+
+    const REFUSED: &str = r#"Google API 401 Unauthorized: { "error": { "code": 401, "message": "Request had invalid authentication credentials." } }"#;
+
+    /// A token Google refuses is dropped and the call made once more with a
+    /// fresh one, instead of failing every call until the stored expiry.
+    #[test]
+    fn a_refused_token_is_dropped_and_the_call_retried_once() {
+        use std::cell::RefCell;
+        let issued = RefCell::new(vec!["fresh".to_string(), "stale".to_string()]);
+        let rejected = RefCell::new(Vec::<String>::new());
+        let calls = RefCell::new(Vec::<String>::new());
+        let r: Result<&str> = tauri::async_runtime::block_on(retry_unauthorized(
+            || {
+                let t = issued.borrow_mut().pop().unwrap();
+                async move { Ok(t) }
+            },
+            |t| {
+                calls.borrow_mut().push(t.clone());
+                async move { if t == "stale" { Err(Error::msg(REFUSED)) } else { Ok("done") } }
+            },
+            |t: String| {
+                rejected.borrow_mut().push(t);
+                async {}
+            },
+            || true,
+        ));
+        assert_eq!(r.unwrap(), "done");
+        assert_eq!(*calls.borrow(), vec!["stale".to_string(), "fresh".to_string()]);
+        assert_eq!(*rejected.borrow(), vec!["stale".to_string()]);
+    }
+
+    /// Only a 401 is retried, and only once; other errors pass through as they are.
+    #[test]
+    fn only_one_retry_and_only_for_a_refused_token() {
+        use std::cell::Cell;
+        let (gets, calls, rejects) = (Cell::new(0), Cell::new(0), Cell::new(0));
+        let always_refused: Result<()> = tauri::async_runtime::block_on(retry_unauthorized(
+            || {
+                gets.set(gets.get() + 1);
+                async { Ok("t".to_string()) }
+            },
+            |_| {
+                calls.set(calls.get() + 1);
+                async { Err(Error::msg(REFUSED)) }
+            },
+            |_| {
+                rejects.set(rejects.get() + 1);
+                async {}
+            },
+            || true,
+        ));
+        let e = always_refused.unwrap_err();
+        assert_eq!(e.to_string(), REFUSED_AGAIN, "a second refusal asks for a new login instead of showing Google's raw reply");
+        assert!(!is_unauthorized(&e));
+        assert_eq!((gets.get(), calls.get(), rejects.get()), (2, 2, 2), "the second token is dropped too");
+
+        calls.set(0);
+        let forbidden: Result<()> = tauri::async_runtime::block_on(retry_unauthorized(
+            || async { Ok("t".to_string()) },
+            |_| {
+                calls.set(calls.get() + 1);
+                async { Err(Error::msg("Google API 403 Forbidden: quota")) }
+            },
+            |_| {
+                if true {
+                    panic!("a 403 is not the token's fault");
+                }
+                async {}
+            },
+            || true,
+        ));
+        assert!(forbidden.is_err());
+        assert_eq!(calls.get(), 1);
+        assert!(!is_unauthorized(&Error::session(REFUSED)), "only a Google API reply counts");
+    }
+
+    /// A login, logout or profile switch while a call waits for its retry:
+    /// the retry must not send the request with the other account's token.
+    #[test]
+    fn a_retry_after_an_account_change_is_not_sent() {
+        use std::cell::Cell;
+        let (calls, switched) = (Cell::new(0), Cell::new(false));
+        let r: Result<()> = tauri::async_runtime::block_on(retry_unauthorized(
+            || async { Ok("t".to_string()) },
+            |_| {
+                calls.set(calls.get() + 1);
+                async { Err(Error::msg(REFUSED)) }
+            },
+            // The switch happens while the first (refused) call is out.
+            |_| {
+                switched.set(true);
+                async {}
+            },
+            || !switched.get(),
+        ));
+        assert_eq!(r.unwrap_err().to_string(), SESSION_CHANGED);
+        assert_eq!(calls.get(), 1, "only the first call, with the starting account's token, went out");
+
+        // A switch before the first call: nothing is sent at all.
+        calls.set(0);
+        let r: Result<()> = tauri::async_runtime::block_on(retry_unauthorized(
+            || async { Ok("t".to_string()) },
+            |_| {
+                calls.set(calls.get() + 1);
+                async { Ok(()) }
+            },
+            |_| async {},
+            || false,
+        ));
+        assert!(r.is_err());
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn token_info_gives_the_account_and_the_time_left() {
+        let i = parse_token_info(&json!({"email": "a@example.com", "expires_in": "1234", "exp": "1700000000"}));
+        assert_eq!((i.email.as_deref(), i.expires_in), (Some("a@example.com"), Some(1234)));
+        let i = parse_token_info(&json!({"expires_in": 99}));
+        assert_eq!((i.email, i.expires_in), (None, Some(99)));
+        let i = parse_token_info(&json!({"email": " "}));
+        assert_eq!((i.email, i.expires_in), (None, None));
+    }
+
+    /// The stored expiry follows what Google says is left, not a fixed 50
+    /// minutes from when Play services handed the (possibly old) token over.
+    #[test]
+    fn an_android_token_is_used_only_as_long_as_google_says() {
+        assert_eq!(android_expiry_at(1000, Some(600)), 1000 + 540, "an old cached token: minutes, not 50");
+        assert_eq!(android_expiry_at(1000, Some(3599)), 1000 + ANDROID_TOKEN_SECS, "capped");
+        assert_eq!(android_expiry_at(1000, Some(90)), 1000 + 60, "short: up to a minute is kept");
+        assert_eq!(android_expiry_at(1000, Some(30)), 1000 + 30, "about to expire: used for what is left, not renewed on every call");
+        assert_eq!(android_expiry_at(1000, Some(0)), 1000);
+        assert_eq!(android_expiry_at(1000, Some(-5)), 1000, "never in the past");
+        assert_eq!(android_expiry_at(1000, None), 1000 + ANDROID_UNKNOWN_SECS, "unknown: checked again soon");
+    }
+
+    #[test]
+    fn a_refused_or_nearly_expired_token_is_swapped() {
+        assert!(stale_token(&Ok(TokenInfo { email: None, expires_in: Some(MIN_TOKEN_LEFT - 1) })));
+        assert!(!stale_token(&Ok(TokenInfo { email: None, expires_in: Some(3000) })));
+        assert!(!stale_token(&Ok(TokenInfo::default())), "unknown time: kept, with a short expiry");
+        assert!(stale_token(&Err(Error::msg(r#"Google API 400 Bad Request: {"error": "invalid_token"}"#))));
+        assert!(!stale_token(&Err(Error::msg("http: connection refused"))), "offline: not the token's fault");
+        assert!(!stale_token(&Err(Error::msg("Google API 429 Too Many Requests: slow down"))), "busy: not the token's fault");
+    }
+
+    /// A login that could not read the account's address fails instead of
+    /// starting a session for an unknown account, which would drop the sync
+    /// point and merge base (every difference would then be a conflict).
+    #[test]
+    fn a_login_without_an_address_is_refused() {
+        assert_eq!(known_email(Some(" a@example.com ".into())).unwrap(), "a@example.com");
+        assert!(known_email(Some("".into())).is_err());
+        assert!(known_email(None).is_err());
     }
 }

@@ -1,8 +1,9 @@
-import { KeyboardEvent as RKeyboardEvent, useEffect, useRef, useState } from "react";
+import { KeyboardEvent as RKeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import { usePrefJson } from "../../lib/uiPrefs";
 import { isAndroid } from "../../lib/platform";
+import { safeInsets } from "../../lib/safeArea";
 import { WEEKDAYS } from "../../lib/date";
 import { confirmDialog, Modal, PageHeader, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
@@ -38,7 +39,7 @@ import { ConfigModal, GridModal } from "./HomeDialogs";
  */
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
-/** The usage hint under the title (and in the add dialog): touch vs mouse wording. */
+/** The usage hint in the add dialog (not in the header: it took a phone header's space): touch vs mouse wording. */
 const HOW = isAndroid ? "누르면 그 메뉴로 이동 · 길게 누르면 설정값·크기·위치 변경" : "클릭하면 그 메뉴로 이동 · 우클릭하면 설정값·크기·위치 변경";
 /**
  * The edit bar's "how to move" hint. A finger or pen moves a widget's body only
@@ -61,6 +62,29 @@ const moveHint = () => {
  * same press (see the menu guard in Home).
  */
 const MENU_GRACE_MS = 500;
+
+/**
+ * Places a fixed popup of the measured size near the press point (x, y) so
+ * all of it stays in the visible area: below the point, or above it when
+ * there is no room below, then clamped to the edges. The visible area is the
+ * visual viewport minus the system bars, so it does not depend on whether the
+ * keyboard is open (adjustResize already shrinks the WebView for it).
+ */
+function placePopup(el: HTMLElement, x: number, y: number) {
+  const M = 8;
+  const vv = window.visualViewport;
+  const ins = safeInsets();
+  const minX = (vv?.offsetLeft ?? 0) + M;
+  const maxX = (vv ? vv.offsetLeft + vv.width : window.innerWidth) - M;
+  const minY = (vv?.offsetTop ?? 0) + ins.top + M;
+  const maxY = (vv ? vv.offsetTop + vv.height : window.innerHeight) - ins.bottom - M;
+  const { width: w, height: h } = el.getBoundingClientRect();
+  const left = Math.max(minX, Math.min(x, maxX - w));
+  let top = y + h <= maxY ? y : y - h;
+  top = Math.max(minY, Math.min(top, maxY - h));
+  el.style.left = `${left}px`;
+  el.style.top = `${top}px`;
+}
 
 /**
  * A drag in progress (arrange mode only). `mode`: "move" (the body) or the
@@ -109,6 +133,18 @@ export default function Home() {
   // The button of the press that began on the backdrop after the grace time
   // (null: none, or it began too early); see the backdrop below.
   const backPress = useRef<number | null>(null);
+  // The open menu's element: placed by its measured size before it paints,
+  // and again when the visible area changes (rotation, system bars).
+  const menuEl = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = menuEl.current;
+    if (!menu || !el) return;
+    const place = () => placePopup(el, menu.x, menu.y);
+    place();
+    const vv = window.visualViewport;
+    (vv ?? window).addEventListener("resize", place);
+    return () => (vv ?? window).removeEventListener("resize", place);
+  }, [menu]);
 
   // Every change goes through setLayout, which saves the synced preference.
   const saveWidgets = (widgets: Widget[]) => setLayout({ ...latest.current, widgets });
@@ -135,7 +171,7 @@ export default function Home() {
     for (const [w, h] of sizes) {
       const at = findFree(l, w, h);
       if (at) {
-        saveWidgets([...l.widgets, { id: newWidgetId(), type: d.type, ...at, w, h, cfg: {} }]);
+        saveWidgets([...l.widgets, { id: newWidgetId(), type: d.type, ...at, w, h, cfg: { ...d.initCfg } }]);
         setAdding(false);
         toast(`${d.label} 위젯을 추가했습니다`, "ok");
         return;
@@ -342,15 +378,16 @@ export default function Home() {
     <div className={`home ${arranging ? "arranging" : ""}`}>
       <PageHeader
         title={`${d.getMonth() + 1}월 ${d.getDate()}일 ${WEEKDAYS[d.getDay()]}요일`}
-        sub={HOW}
-        subWrap
+        // The phone header is one fixed row, so the hint lives only in the
+        // add-widget dialog there; a PC header has room for it.
+        sub={isAndroid ? undefined : HOW}
         actions={
           <>
-            <button className={`btn ${arranging ? "primary" : ""}`} onClick={() => (arranging ? stopArranging() : arrange(null))} aria-pressed={arranging} title="위젯 크기·위치 바꾸기">
+            <button className={`btn ${arranging ? "primary" : ""}`} onClick={() => (arranging ? stopArranging() : arrange(null))} aria-pressed={arranging} aria-label={arranging ? "배치 완료" : "위젯 배치"} title="위젯 크기·위치 바꾸기">
               <Icon svg={arranging ? checkIcon : arrangeIcon} /> <span className="btn-label">{arranging ? "완료" : "배치"}</span>
             </button>
             <button className="btn" onClick={() => setGridOpen(true)} aria-label={`홈 격자 크기 ${layout.cols}×${layout.rows}`} title="홈 격자 크기"><Icon svg={gridIcon} /> <span className="btn-label">격자 {layout.cols}×{layout.rows}</span></button>
-            <button className="btn primary" onClick={() => setAdding(true)}><Icon svg={addIcon} /> 위젯 추가</button>
+            <button className="btn primary" onClick={() => setAdding(true)} aria-label="위젯 추가" title="위젯 추가"><Icon svg={addIcon} /> <span className="btn-label">위젯 추가</span></button>
           </>
         }
       />
@@ -447,7 +484,7 @@ export default function Home() {
             <div
               className="ctx-menu"
               role="menu"
-              style={{ left: Math.max(8, Math.min(menu.x, window.innerWidth - 188)), top: Math.max(8, Math.min(menu.y, window.innerHeight - 150)) }}
+              ref={menuEl}
               onContextMenu={(e) => e.preventDefault()}
               onKeyDown={(e) => {
                 const items = [...e.currentTarget.querySelectorAll("button")];

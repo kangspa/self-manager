@@ -1,21 +1,19 @@
 import { useState } from "react";
-import { isDay, useLinkQuery } from "../../lib/links";
+import { isDay } from "../../lib/links";
 import { readStore, writeStore } from "../../lib/storage";
-import { firstLive, liveIds } from "../../lib/filters";
-import { db, Filter, Row } from "../../lib/api";
+import { liveIds } from "../../lib/filters";
+import { Filter, Row } from "../../lib/api";
 import { useRows, useStats } from "../../lib/hooks";
 import { basisCol, monthsAgo } from "./ledgerMath";
 import { useIdList, usePref, usePrefJson } from "../../lib/uiPrefs";
-import { mmdd, monthRange, today, won, ym } from "../../lib/date";
+import { monthRange, today, won, ym } from "../../lib/date";
 import { MultiFilter } from "../../components/MultiFilter";
-import { toast, Empty, HeaderActions, OptionChip, SearchBox, Seg, useDebounced } from "../../components/ui";
+import { Empty, SearchBox, Seg, useDebounced } from "../../components/ui";
 import { Icon } from "../../components/Icon";
-import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 import prevIcon from "@material-symbols/svg-400/rounded/chevron_left.svg?raw";
 import nextIcon from "@material-symbols/svg-400/rounded/chevron_right.svg?raw";
-import memoIcon from "@material-symbols/svg-400/rounded/sticky_note_2.svg?raw";
-import { BASIS_LABEL, BasisToggle, paidDay, useBasis, useLedgerOptions } from "./ledgerShared";
-import { ExpenseEditor } from "./ExpenseEditor";
+import { BasisToggle, useBasis, useLedgerOptions } from "./ledgerShared";
+import { ExpenseTable } from "./ExpenseTable";
 
 /**
  * 가계부 > "지출 내역" tab: the expense list (rendered by Ledger.tsx).
@@ -25,8 +23,9 @@ import { ExpenseEditor } from "./ExpenseEditor";
  * become one `filters` array -> useRows reads up to LIST_CAP rows for the table,
  * and useStats counts and sums *all* matching rows in Rust, so the totals stay
  * exact even when the list is capped. A text search ignores the date range and
- * searches every period. Clicking a row (or "지출 추가" in the app header, or a link
- * "#/ledger/list?edit=<id>") opens ExpenseEditor.
+ * searches every period. Clicking a row calls `onEdit` (Ledger.tsx opens
+ * ExpenseEditor; it also handles "지출 추가" in the app header and the link
+ * "#/ledger/list?edit=<id>").
  *
  * Remembered: range, filters, basis and order are synced preferences
  * (lib/uiPrefs); the month being browsed lives only for this session.
@@ -67,29 +66,17 @@ function useMonth() {
   return [m, set] as const;
 }
 
-/** The most rows one list shows (the backend's cap); totals still count all. */
-const LIST_CAP = 5000;
+/** The most rows one list shows (the backend's cap); totals still count all. Also used by Lists. */
+export const LIST_CAP = 5000;
 
-const md = mmdd;
-
-/** The expense list screen. No props; all state comes from preferences, the address and the database. */
-export default function Expenses() {
+/** The expense list screen. All state comes from preferences and the database; `onEdit` opens a row. */
+export default function Expenses({ onEdit }: { onEdit: (r: Row) => void }) {
   const [month, setMonth] = useMonth();
   const [range, setRange] = usePrefJson("ledger.range", readRange);
   const [q, setQ] = useState("");
   const [fLoc, setFLoc] = useIdList("ledger.filter.location");
   const [fItem, setFItem] = useIdList("ledger.filter.item");
   const [fStatus, setFStatus] = useIdList("ledger.filter.status");
-  const [edit, setEdit] = useState<Partial<Row> | null>(null);
-  // link.expense(id) ("#/ledger/list?edit=<id>", a home widget row) opens that expense.
-  useLinkQuery("/ledger/list", (q) => {
-    const id = Number(q.get("edit"));
-    if (!id) return false;
-    db.get("expenses", id).then(
-      (r) => (r ? setEdit(r) : toast("지출을 찾을 수 없습니다 (지워졌을 수 있습니다)", "error")),
-      (e) => toast(String(e), "error"),
-    );
-  });
   const o = useLedgerOptions();
   const [basis, setBasis] = useBasis(true);
   const [order, setOrder] = useOrder();
@@ -121,13 +108,6 @@ export default function Expenses() {
   // While the next ones load (other filters, or an expense changed) the figure
   // says so instead of showing the previous one or the listed rows' sum.
   const cur = useStats("expenses", { filters, search }, "amount", col);
-  // The day shown first follows the basis; the other one shows under it when it differs.
-  const dayOf = (r: Row) => (basis === "paid" ? paidDay(r) : basis === "delivery" ? r.expected_delivery ?? "" : r.purchased_at);
-  const otherDay = (r: Row) => {
-    if (basis === "delivery") return r.purchased_at ? `구매 ${md(r.purchased_at)}` : "";
-    if (paidDay(r) === (r.purchased_at ?? "").slice(0, 10)) return ""; // withdrawn the day it was bought
-    return basis === "paid" ? `구매 ${md(r.purchased_at)}` : `출금 ${md(r.paid_at)}`;
-  };
   const filtered = lLoc.length + lItem.length + lStatus.length > 0;
   // The days actually covered, for open ends ("처음" / "마지막").
   const edge = (v: string | null | undefined, open: string) => (cur?.ok ? v ?? open : "…");
@@ -153,12 +133,6 @@ export default function Expenses() {
         </div>
         <SearchBox value={q} onChange={setQ} placeholder="전체 기간 검색" />
       </div>
-      {/* This tab's add button sits in the app header, after the page's own buttons; only while this tab shows. */}
-      <HeaderActions>
-        <button className="btn primary" onClick={() => setEdit({ purchased_at: today(), status_id: firstLive(o.status) })}>
-          <Icon svg={addIcon} /> 지출 추가
-        </button>
-      </HeaderActions>
       <div className="row" style={{ marginBottom: 12 }}>
         {range.mode === "month" && (
           <>
@@ -213,45 +187,8 @@ export default function Expenses() {
       {rows.length === 0 ? (
         <Empty>{basis === "delivery" && !search ? "이 기간에 도착 예정인 지출이 없습니다 (예상 배송일을 넣은 지출만 보입니다)" : "지출 내역이 없습니다"}</Empty>
       ) : (
-        <div className="tbl-wrap">
-          <table className="tbl">
-            <thead>
-              <tr>
-                <th>{BASIS_LABEL[basis]}</th>
-                <th>지출명</th>
-                <th>품목</th>
-                <th>결제 위치</th>
-                <th>상태</th>
-                <th className="num">금액</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((r) => (
-                <tr key={r.id} className="click" onClick={() => setEdit(r)}>
-                  <td className="meta">
-                    {md(dayOf(r)) || <span className="faint">-</span>}
-                    {otherDay(r) && <div className="faint small">{otherDay(r)}</div>}
-                  </td>
-                  <td>
-                    {r.name || <span className="faint">(이름 없음)</span>}
-                    {r.memo && <span className="faint small" title="메모 있음"> · <Icon svg={memoIcon} label="메모 있음" /></span>}
-                    {r.source === "notification" && <span className="badge">알림</span>}
-                  </td>
-                  <td><OptionChip options={o.item} id={r.item_id} /></td>
-                  <td><OptionChip options={o.loc} id={r.location_id} /></td>
-                  <td>
-                    <OptionChip options={o.status} id={r.status_id} />
-                    {r.expected_delivery && basis !== "delivery" && <span className="faint small"> {mmdd(r.expected_delivery)} 도착</span>}
-                  </td>
-                  <td className="num"><b>{won(r.amount)}</b></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <ExpenseTable rows={rows} basis={basis} onEdit={onEdit} />
       )}
-      {/* `key` makes React build a fresh dialog per expense instead of reusing the old form state. */}
-      {edit && <ExpenseEditor key={edit.id ?? "new"} row={edit} onClose={() => setEdit(null)} />}
     </div>
   );
 }

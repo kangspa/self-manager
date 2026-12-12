@@ -92,7 +92,7 @@ export function DiarySection() {
   return (
     <div>
       <HeaderActions>
-        <button className="btn primary" onClick={() => db.upsert("diary_templates", { name: "새 템플릿", fields_json: JSON.stringify([{ key: "f1", label: "오늘의 기록", type: "longtext" }]), is_default: rows.length ? 0 : 1, sort: rows.length })}><Icon svg={addIcon} /> 템플릿 추가</button>
+        <button className="btn primary" onClick={() => db.upsert("diary_templates", { name: "새 템플릿", fields_json: JSON.stringify([{ key: "f1", label: "오늘의 기록", type: "longtext" }]), is_default: rows.length ? 0 : 1, sort: rows.length })} aria-label="템플릿 추가" title="템플릿 추가"><Icon svg={addIcon} /> <span className="btn-label">템플릿 추가</span></button>
       </HeaderActions>
       <p className="muted" style={{ marginTop: 0 }}>일기에 쓸 항목을 원하는 대로 구성하세요. 날마다 다른 템플릿을 골라 쓸 수도 있습니다.</p>
       {rows.length === 0 && <Empty>템플릿이 없습니다</Empty>}

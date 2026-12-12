@@ -290,6 +290,25 @@ export default function Chat() {
     const el = logRef.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [msgs, cur?.text, cur?.tools.length, cur?.status]);
+  // The log shrinks while the input grows with a long draft (up to half the
+  // screen); if the log was scrolled to the end, keep its end in view.
+  useEffect(() => {
+    const el = logRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let atEnd = true;
+    const onScroll = () => {
+      atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+    };
+    const ro = new ResizeObserver(() => {
+      if (atEnd) el.scrollTop = el.scrollHeight;
+    });
+    el.addEventListener("scroll", onScroll, { passive: true });
+    ro.observe(el);
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      ro.disconnect();
+    };
+  }, []);
 
   const running = !!cur;
   // Whether the running answer belongs to the conversation on screen (for a
@@ -326,7 +345,7 @@ export default function Chat() {
           <>
             {/* .chat-list-btn shows only on phones, where the list is a slide-over. */}
             <button className="btn chat-list-btn" aria-label="대화 목록" title="대화 목록" aria-expanded={listOpen} onClick={() => setListOpen(!listOpen)}><Icon svg={listIcon} /> <span className="btn-label">대화 목록</span></button>
-            <button className="btn primary" onClick={() => pick(null)}><Icon svg={addCommentIcon} /> 새 대화</button>
+            <button className="btn primary" aria-label="새 대화" title="새 대화" onClick={() => pick(null)}><Icon svg={addCommentIcon} /> <span className="btn-label">새 대화</span></button>
           </>
         }
       />
@@ -382,17 +401,11 @@ export default function Chat() {
             </>
           )}
         </div>
+        {/* The input on the left; on the right the web search toggle stacked
+            above the send button. The row stretches the input to the height of
+            that button column (its minimum); typing grows it up to half the
+            screen (styles.css), then it scrolls inside. */}
         <div className="chat-input">
-          <button
-            className={`btn chat-web ${web ? "on" : ""}`}
-            aria-pressed={web}
-            aria-label="인터넷 검색"
-            disabled={webBusy}
-            title={web ? "인터넷 검색 켜짐: 필요하면 검색·페이지 읽기를 합니다" : "인터넷 검색 꺼짐: 이 기기 안의 기록만 봅니다"}
-            onClick={() => setWeb(!web)}
-          >
-            <Icon svg={webIcon} /><span className="chat-web-label">{web ? "켜짐" : "꺼짐"}</span>
-          </button>
           {/* Enter sends only with a mouse/trackpad (desktop); on a touch screen it adds a line. `isComposing` skips the Enter that finishes a Korean IME syllable. */}
           <textarea
             ref={inputRef}
@@ -407,11 +420,23 @@ export default function Chat() {
               }
             }}
           />
-          {running ? (
-            <button className="btn" onClick={() => api.chatCancel()}><Icon svg={stopIcon} /> 멈추기</button>
-          ) : (
-            <button className="btn primary" disabled={!draft.trim()} onClick={() => submit()}>보내기</button>
-          )}
+          <div className="chat-input-btns">
+            <button
+              className={`btn chat-web ${web ? "on" : ""}`}
+              aria-pressed={web}
+              aria-label="인터넷 검색"
+              disabled={webBusy}
+              title={web ? "인터넷 검색 켜짐: 필요하면 검색·페이지 읽기를 합니다" : "인터넷 검색 꺼짐: 이 기기 안의 기록만 봅니다"}
+              onClick={() => setWeb(!web)}
+            >
+              <Icon svg={webIcon} /><span className="chat-web-label">{web ? "켜짐" : "꺼짐"}</span>
+            </button>
+            {running ? (
+              <button className="btn" onClick={() => api.chatCancel()}><Icon svg={stopIcon} /> 멈추기</button>
+            ) : (
+              <button className="btn primary" disabled={!draft.trim()} onClick={() => submit()}>보내기</button>
+            )}
+          </div>
         </div>
       </section>
     </div>

@@ -1,10 +1,10 @@
-import { FormEvent, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { useChoice } from "../../lib/uiPrefs";
 import { db, Row } from "../../lib/api";
 import { useAutosave, useRows } from "../../lib/hooks";
 import { daysUntil } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
-import { confirmDialog, Empty, PageHeader, SearchBox, Tabs, toast, useDebounced } from "../../components/ui";
+import { confirmDialog, Empty, Field, Modal, PageHeader, SearchBox, Tabs, toast, useDebounced } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { richFirstLine } from "../../lib/rich";
 import { Icon } from "../../components/Icon";
@@ -13,8 +13,8 @@ import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 import noteIcon from "@material-symbols/svg-400/rounded/sticky_note_2.svg?raw";
 
 /**
- * The checklist page (route "/tasks"): an add form (title + optional due
- * date), tabs 진행 중 / 완료 / 전체 (remembered as a synced preference), and the
+ * The checklist page (route "/tasks"): the header's add button (a dialog with
+ * title + optional due date), tabs 진행 중 / 완료 / 전체 (remembered as a synced preference), and the
  * task table. Clicking a row unfolds TaskMemo under it to edit the title,
  * note, due date and attachments.
  *
@@ -64,11 +64,91 @@ function TaskMemo({ task, focusTitle }: { task: Row; focusTitle?: boolean }) {
   );
 }
 
+/**
+ * The "할 일 추가" dialog (the header's add button): title and optional due
+ * date. `onAdded` gets the saved row (`untitled`: saved with no title, so the
+ * page unfolds it for editing).
+ */
+function AddTask({ onClose, onAdded }: { onClose: () => void; onAdded: (row: Row, untitled: boolean) => void }) {
+  const [title, setTitle] = useState("");
+  const [due, setDue] = useState("");
+  // Enter pressed while a Korean syllable is still being composed only ends the
+  // composition; remember it and add once the composition is committed. Some
+  // browsers then also send a plain Enter, so a second add right after one is
+  // ignored. The input's own value is used: React state can lag behind the IME.
+  const pendingEnter = useRef(false);
+  const lastAdd = useRef(0);
+  const titleEl = useRef<HTMLInputElement>(null);
+  const add = async () => {
+    if (Date.now() - lastAdd.current < 400) return;
+    lastAdd.current = Date.now();
+    const t = (titleEl.current?.value ?? title).trim();
+    try {
+      const row = await db.upsert("tasks", { title: t, due_at: due || null });
+      onClose();
+      onAdded(row, !t);
+    } catch (e) {
+      toast(`추가하지 못했습니다: ${e}`, "error");
+    }
+  };
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title="할 일 추가"
+      footer={
+        <>
+          <button className="btn" onClick={onClose}>취소</button>
+          <button className="btn primary" onClick={add}>추가</button>
+        </>
+      }
+    >
+      <div>
+        <Field label="할 일">
+          <input
+            ref={titleEl}
+            value={title}
+            autoFocus
+            enterKeyHint="done"
+            placeholder="무엇을 할까요?"
+            onChange={(e) => setTitle(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter") return;
+              e.preventDefault();
+              // An empty Enter does nothing (the 추가 button can still add a
+              // blank task to fill in).
+              if (e.nativeEvent.isComposing) pendingEnter.current = true;
+              else if (e.currentTarget.value.trim()) add();
+            }}
+            onCompositionEnd={() => {
+              if (pendingEnter.current) {
+                pendingEnter.current = false;
+                add();
+              }
+            }}
+          />
+        </Field>
+        <Field label="마감일 (선택)">
+          <input
+            type="date"
+            value={due}
+            onChange={(e) => setDue(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter") return;
+              e.preventDefault();
+              if (titleEl.current?.value.trim()) add();
+            }}
+          />
+        </Field>
+      </div>
+    </Modal>
+  );
+}
+
 /** The checklist page. `openId`: the task unfolded for editing (null = none). */
 export default function Tasks() {
   const [tab, setTab] = useChoice("tasks.tab", ["open", "done", "all"] as const, "open");
-  const [title, setTitle] = useState("");
-  const [due, setDue] = useState("");
+  const [adding, setAdding] = useState(false);
   const [q, setQ] = useState("");
   const [openId, setOpenId] = useState<number | null>(null);
   // A task added with no title opens with its title field focused.
@@ -87,71 +167,30 @@ export default function Tasks() {
     return (a.due_at ?? "").localeCompare(b.due_at ?? "") || b.id - a.id;
   });
 
-  // Enter pressed while a Korean syllable is still being composed only ends the
-  // composition; remember it and add once the composition is committed. Some
-  // browsers then also send a plain Enter, so a second add right after one is
-  // ignored. The input's own value is used: React state can lag behind the IME.
-  const pendingEnter = useRef(false);
-  const lastAdd = useRef(0);
-  const titleRef = useRef(title);
-  titleRef.current = title;
-  // `blank`: the 추가 button with nothing typed makes an untitled task and
-  // opens it, so the button always does something visible.
-  const add = async (raw?: string, blank = false) => {
-    const t = (raw ?? titleRef.current).trim();
-    if ((!t && !blank) || Date.now() - lastAdd.current < 400) return;
-    lastAdd.current = Date.now();
-    setTitle("");
-    titleRef.current = "";
-    try {
-      const row = await db.upsert("tasks", { title: t, due_at: due || null });
-      // Make sure the new task is on screen: not filtered out by the 완료 tab or a search.
-      if (tab === "done") setTab("open");
-      if (q) setQ("");
-      if (!t) {
-        setOpenId(row.id);
-        setFreshId(row.id);
-      }
-    } catch (e) {
-      toast(`추가하지 못했습니다: ${e}`, "error");
+  // Make sure a new task is on screen: not filtered out by the 완료 tab or a search.
+  const added = (row: Row, untitled: boolean) => {
+    if (tab === "done") setTab("open");
+    if (q) setQ("");
+    // Saved without a title: unfold it with the title field focused.
+    if (untitled) {
+      setOpenId(row.id);
+      setFreshId(row.id);
     }
-  };
-  // The 추가 button (form submit). Enter in the title box is handled by its
-  // onKeyDown instead (preventDefault there keeps it from submitting the form).
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    add(undefined, true);
   };
 
   return (
     <div>
-      <PageHeader title="체크리스트" icon={<Icon svg={checklistIcon} />} actions={<SearchBox value={q} onChange={setQ} />} />
-      <form className="task-add" onSubmit={submit}>
-        <input
-          className="task-add-title"
-          placeholder="할 일 추가"
-          value={title}
-          enterKeyHint="done"
-          onChange={(e) => setTitle(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key !== "Enter") return;
-            e.preventDefault();
-            if (e.nativeEvent.isComposing) pendingEnter.current = true;
-            else add(e.currentTarget.value);
-          }}
-          onCompositionEnd={(e) => {
-            if (pendingEnter.current) {
-              pendingEnter.current = false;
-              add(e.currentTarget.value);
-            }
-          }}
-        />
-        <label className="task-add-due" title="마감일">
-          <span className="small muted">마감일</span>
-          <input type="date" value={due} onChange={(e) => setDue(e.target.value)} />
-        </label>
-        <button className="btn primary" type="submit"><Icon svg={addIcon} /> 추가</button>
-      </form>
+      <PageHeader
+        title="체크리스트"
+        icon={<Icon svg={checklistIcon} />}
+        actions={
+          <>
+            <SearchBox value={q} onChange={setQ} />
+            <button className="btn primary" aria-label="할 일 추가" title="할 일 추가" onClick={() => setAdding(true)}><Icon svg={addIcon} /> <span className="btn-label">추가</span></button>
+          </>
+        }
+      />
+      {adding && <AddTask onClose={() => setAdding(false)} onAdded={added} />}
       <Tabs value={tab} onChange={setTab} items={[["open", "진행 중"], ["done", "완료"], ["all", "전체"]]} />
       {sorted.length === 0 ? (
         <Empty>할 일이 없습니다</Empty>

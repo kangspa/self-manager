@@ -110,7 +110,7 @@ export default function Goals() {
           <>
             <SearchBox value={q} onChange={setQ} />
             <OptionSetsButton prefix="goal." />
-            <button className="btn primary" onClick={() => add()}><Icon svg={addIcon} /> 새 목표</button>
+            <button className="btn primary" aria-label="새 목표" title="새 목표" onClick={() => add()}><Icon svg={addIcon} /> <span className="btn-label">새 목표</span></button>
           </>
         }
       />

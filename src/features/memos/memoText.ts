@@ -26,7 +26,7 @@ export function memoPreview(m: Row) {
 
 /**
  * Saves `text` as a new untitled memo (its first line then reads as the title).
- * Used by: features/memos/Memos (quick add), features/home/widgets (빠른 메모).
+ * Used by: features/memos/Memos ("새 메모", with ""), features/home/widgets (빠른 메모).
  */
 export const addTextMemo = (text: string) => db.upsert("memos", { title: "", body: text });
 

@@ -1,39 +1,133 @@
 import { api, Filter, Row } from "../../../lib/api";
-import { useKeyedLoad, useOptions, useRows, useStats } from "../../../lib/hooks";
+import { useKeyedLoad, useRows, useStats } from "../../../lib/hooks";
 import { addDays, fmtDate, monthRange, parseYmd, relTs, today, won } from "../../../lib/date";
 import { Basis, basisCol, dashRange, DASH_PERIODS, DashPeriod, monthsAgo } from "../../ledger/ledgerMath";
+import { getTemplates, ListTemplate, listPath, templateQuery, templateSummary, useTemplates } from "../../ledger/ledgerTemplates";
 import { setPref } from "../../../lib/uiPrefs";
-import { MultiFilter } from "../../../components/MultiFilter";
 import { link } from "../../../lib/links";
 import { liveIds as live } from "../../../lib/filters";
 import { mmdd as md } from "../../../lib/date";
 import { F, ids, labelOf, Note, pick, Seg, useOpts } from "./shared";
-import type { ConfigProps, ViewProps, WidgetDef } from "./types";
+import type { Cfg, ConfigProps, ViewProps, WidgetDef } from "./types";
 import receiptIcon from "@material-symbols/svg-400/rounded/receipt_long.svg?raw";
 import chartIcon from "@material-symbols/svg-400/rounded/bar_chart.svg?raw";
 import repeatIcon from "@material-symbols/svg-400/rounded/event_repeat.svg?raw";
 import bellIcon from "@material-symbols/svg-400/rounded/notifications.svg?raw";
 
 /**
- * 가계부: 지출 내역, 대시보드, 정기 결제, 알림함.
+ * 가계부: 가계부 리스트, 대시보드, 정기 결제, 알림함.
  * Four ledger widgets, each opening its tab of the ledger page:
- *   expenses   - expenses in a period with filters, sort and a total
+ *   expenses   - 가계부 리스트: the expenses of one 리스트 template, with a total
  *   ledgerDash - the period's total, daily average and share per item
  *   subs       - subscription payments due in the next 7 / 14 / 30 days
  *   inbox      - payment notifications (phone) still waiting to be checked
  * Used by: widgets/index.ts.
  */
 
-// ---------- 지출 내역 ----------
+// ---------- 가계부 리스트 ----------
+/*
+ * Widget type "expenses" (the type name is stored in layouts and never
+ * changes). It shows one template of 가계부 > 리스트 (cfg.template = the
+ * template id; ledger/ledgerTemplates.ts). A widget added since templates
+ * exist starts with the stamp `v: 2` (WidgetDef.initCfg). Widgets saved before
+ * (the old "지출 내역" widget) have neither `v` nor `template` - including ones
+ * never configured, whose cfg is {} ("이번 달") - and keep showing exactly what
+ * they showed (LegacyExpensesView) until a template is chosen in their settings.
+ */
 const EX_RANGES = [["month", "이번 달"], ["1", "최근 1개월"], ["3", "최근 3개월"], ["6", "최근 6개월"], ["12", "최근 1년"], ["all", "전체 기간"]] as const;
 const BASES = [["purchase", "구매일"], ["paid", "출금일"], ["delivery", "배송일"]] as const;
 const ORDERS = [["desc", "최신순"], ["asc", "오래된순"]] as const;
+/** The stamp of a widget made since templates exist (see above). */
+const TEMPLATE_ERA: Cfg = { v: 2 };
+/** The template id the widget shows, or null (none chosen). */
+const tplOf = (cfg: Cfg) => (typeof cfg.template === "string" && cfg.template ? cfg.template : null);
+/** A widget from before templates: no template chosen and no stamp. */
+const isLegacy = (cfg: Cfg) => !tplOf(cfg) && cfg.v !== TEMPLATE_ERA.v;
+/** The legacy widget's period, as its note and settings name it. */
+const legacyLabel = (cfg: Cfg) => labelOf(EX_RANGES, pick(cfg.range, EX_RANGES, "month"));
+/** The template shown: the chosen one; with none chosen, the first. */
+function chosen(cfg: Cfg, list: ListTemplate[]) {
+  const id = tplOf(cfg);
+  return id ? list.find((t) => t.id === id) : list[0];
+}
+
 /**
- * The 50 first expenses for the settings (period, which date counts, sort,
+ * The 50 first expenses of the chosen template (its range, basis, sort and
  * filters), with count and sum over all matching ones (not just the 50).
+ * Each row opens that expense on the template's page.
+ */
+function ExpensesView(p: ViewProps) {
+  const [list] = useTemplates();
+  if (isLegacy(p.cfg)) return <LegacyExpensesView {...p} />;
+  const t = chosen(p.cfg, list);
+  if (!t) return <Note>{tplOf(p.cfg) ? "고른 템플릿이 지워졌습니다. 설정값 변경에서 다시 고르세요" : "가계부 › 리스트에서 템플릿을 만들어 주세요"}</Note>;
+  return <TemplateView t={t} />;
+}
+function TemplateView({ t }: { t: ListTemplate }) {
+  const loc = useOpts("expense.location");
+  const item = useOpts("expense.item");
+  const status = useOpts("expense.status");
+  const { col, filters, order } = templateQuery(t, { loc: loc.rows, item: item.rows, status: status.rows });
+  const { rows, fresh } = useRows("expenses", { filters, order, limit: 50 });
+  const st = useStats("expenses", { filters }, "amount", col);
+  const day = (r: Row) => (t.basis === "paid" ? r.paid_at || r.purchased_at : t.basis === "delivery" ? r.expected_delivery : r.purchased_at) ?? "";
+  // Wait for the option sets: until then the filters would be dropped (an unfiltered flash).
+  if (!(loc.ready && item.ready && status.ready) || !fresh) return null;
+  return (
+    <>
+      <div className="w-sum">{!st ? "계산 중…" : st.ok ? <>{st.count.toLocaleString("ko-KR")}건 · <b>{won(st.sum)}</b></> : "합계를 계산하지 못했습니다"}</div>
+      {rows.length === 0 && <Note>지출이 없습니다</Note>}
+      {rows.map((r) => (
+        <div key={r.id} className="w-row" tabIndex={0} data-go={`${listPath(t.id)}?edit=${r.id}`}>
+          <span className="meta">{md(day(r))}</span>
+          <span className="ellipsis grow">{r.name || "이름 없음"}</span>
+          <span className="meta">{won(r.amount)}</span>
+        </div>
+      ))}
+    </>
+  );
+}
+/** Settings: which template (made and edited in 가계부 › 리스트). */
+function ExpensesConfig({ cfg, set }: ConfigProps) {
+  const [list] = useTemplates();
+  const legacy = isLegacy(cfg);
+  // The stored choice ("" = none). With none, a placeholder option stands
+  // for it, so picking any template (even the first) always stores it.
+  const id = tplOf(cfg) ?? "";
+  const gone = !!id && !list.some((t) => t.id === id);
+  const shown = legacy ? undefined : chosen(cfg, list);
+  return (
+    <div className="stack">
+      <F label="템플릿">
+        <select value={id} onChange={(e) => e.target.value && set({ template: e.target.value })}>
+          {legacy && <option value="">이전 설정 그대로 ({legacyLabel(cfg)})</option>}
+          {!legacy && !id && <option value="">{list.length ? `첫 템플릿 (자동: ${list[0].name})` : "템플릿 없음"}</option>}
+          {gone && <option value={id}>지워진 템플릿 (다시 고르세요)</option>}
+          {list.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+        </select>
+      </F>
+      <div className="faint small">{shown ? `${templateSummary(shown)}. ` : ""}템플릿은 가계부 › 리스트에서 만들고 고칩니다.</div>
+    </div>
+  );
+}
+/**
+ * The note beside the widget's title: the template's name (or the legacy
+ * period). A component reading the synced templates, so a rename or delete
+ * shows at once.
+ */
+function ExpensesNote({ cfg }: { cfg: Cfg }) {
+  const [list] = useTemplates();
+  if (isLegacy(cfg)) return <>{legacyLabel(cfg)}</>;
+  const t = chosen(cfg, list);
+  return <>{t ? t.name : tplOf(cfg) ? "지워진 템플릿" : "템플릿 없음"}</>;
+}
+
+/**
+ * An old "지출 내역" widget (no template): the 50 first expenses for its own
+ * settings (period, which date counts, sort, filters), with count and sum.
  * Each row opens that expense (link.expense).
  */
-function ExpensesView({ cfg }: ViewProps) {
+function LegacyExpensesView({ cfg }: ViewProps) {
   const loc = useOpts("expense.location");
   const item = useOpts("expense.item");
   const status = useOpts("expense.status");
@@ -76,31 +170,6 @@ function ExpensesView({ cfg }: ViewProps) {
     </>
   );
 }
-/** Settings: period, date basis, sort and the three option filters. */
-function ExpensesConfig({ cfg, set }: ConfigProps) {
-  const loc = useOptions("expense.location");
-  const item = useOptions("expense.item");
-  const status = useOptions("expense.status");
-  return (
-    <div className="stack">
-      <F label="기간">
-        <select value={pick(cfg.range, EX_RANGES, "month")} onChange={(e) => set({ range: e.target.value })}>
-          {EX_RANGES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
-        </select>
-      </F>
-      <F label="날짜 기준"><Seg value={pick(cfg.basis, BASES, "purchase")} items={BASES} onChange={(basis) => set({ basis })} /></F>
-      <F label="정렬"><Seg value={pick(cfg.order, ORDERS, "desc")} items={ORDERS} onChange={(order) => set({ order })} /></F>
-      <F label="필터 (고르지 않으면 전체)">
-        <div className="row">
-          <MultiFilter label="결제 위치" options={loc} value={ids(cfg.loc)} onChange={(v) => set({ loc: v })} />
-          <MultiFilter label="품목" options={item} value={ids(cfg.item)} onChange={(v) => set({ item: v })} />
-          <MultiFilter label="상태" options={status} value={ids(cfg.status)} onChange={(v) => set({ status: v })} />
-        </div>
-      </F>
-    </div>
-  );
-}
-
 // ---------- 가계부 대시보드 ----------
 const DASH_BASES = [["purchase", "구매일"], ["paid", "출금일"]] as const;
 /**
@@ -198,7 +267,19 @@ function InboxView() {
 }
 
 export const ledgerWidgets: WidgetDef[] = [
-  { type: "expenses", icon: receiptIcon, label: "지출 내역", desc: "미리 정한 기간·필터·정렬로 본 지출과 합계", size: [2, 2], path: () => "/ledger/list", note: (c) => labelOf(EX_RANGES, pick(c.range, EX_RANGES, "month")), View: ExpensesView, Config: ExpensesConfig },
+  {
+    type: "expenses",
+    icon: receiptIcon,
+    label: "가계부 리스트",
+    desc: "가계부 › 리스트의 템플릿 하나로 본 지출과 합계",
+    size: [2, 2],
+    initCfg: TEMPLATE_ERA,
+    // Read at tap time, so always the current templates.
+    path: (c) => (isLegacy(c) ? "/ledger/list" : listPath(chosen(c, getTemplates())?.id)),
+    note: (c) => <ExpensesNote cfg={c} />,
+    View: ExpensesView,
+    Config: ExpensesConfig,
+  },
   { type: "ledgerDash", icon: chartIcon, label: "가계부 대시보드", desc: "기간 안의 총 지출, 하루 평균, 품목별 비율", size: [2, 2], path: () => "/ledger/dashboard", note: (c) => labelOf(DASH_PERIODS, pick(c.period, DASH_PERIODS, "month")), View: DashView, Config: DashConfig },
   { type: "subs", icon: repeatIcon, label: "정기 결제", desc: "앞으로 며칠 안에 나갈 정기 결제", size: [2, 2], path: () => "/ledger/subs", note: (c) => `${pick(c.days, SUB_DAYS, 7)}일 안`, View: SubsView, Config: SubsConfig },
   { type: "inbox", icon: bellIcon, label: "알림함", desc: "확인이 필요한 결제 알림", size: [2, 2], path: () => "/ledger/inbox", onOpen: () => setPref("ledger.inbox.tab", "pending"), View: InboxView },

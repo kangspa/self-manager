@@ -1,4 +1,4 @@
-import type { ComponentType } from "react";
+import type { ComponentType, ReactNode } from "react";
 
 /**
  * What every home widget is made of. Each widget file (memo.tsx, ledger.tsx, ...)
@@ -33,12 +33,14 @@ export type WidgetDef = {
   desc: string;
   /** Size when added, in cells. */
   size: [number, number];
+  /** Settings a newly added widget starts with (none: {}); lets a kind tell new widgets from ones saved by an older version. */
+  initCfg?: Cfg;
   /** The page a tap opens (an app route such as "/memos" or a link.* address). */
   path: (cfg: Cfg) => string;
   /** Runs right before opening `path` (e.g. which tab the page opens on). */
   onOpen?: (cfg: Cfg) => void;
-  /** A short note beside the label (the period shown, ...). */
-  note?: (cfg: Cfg) => string;
+  /** A short note beside the label (the period shown, ...); may be an element that loads its own data. */
+  note?: (cfg: Cfg) => ReactNode;
   /** Draws the widget's content inside its frame. */
   View: ComponentType<ViewProps>;
   /** The settings form (none: the menu has no 설정값 변경). */

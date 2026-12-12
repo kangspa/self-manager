@@ -1,0 +1,62 @@
+import type { Row } from "../../lib/api";
+import { mmdd as md, won } from "../../lib/date";
+import { OptionChip } from "../../components/ui";
+import { Icon } from "../../components/Icon";
+import memoIcon from "@material-symbols/svg-400/rounded/sticky_note_2.svg?raw";
+import type { Basis } from "./ledgerMath";
+import { BASIS_LABEL, paidDay, useLedgerOptions } from "./ledgerShared";
+
+/**
+ * The expense table of the ledger's lists: day (on `basis`, the other day
+ * under it when it differs), name, item, location, status and amount. A click
+ * on a row calls `onEdit` with it (the ledger opens ExpenseEditor).
+ * Used by: Expenses (지출 내역) and Lists (리스트 templates).
+ */
+export function ExpenseTable({ rows, basis, onEdit }: { rows: Row[]; basis: Basis; onEdit: (r: Row) => void }) {
+  const o = useLedgerOptions();
+  // The day shown first follows the basis; the other one shows under it when it differs.
+  const dayOf = (r: Row) => (basis === "paid" ? paidDay(r) : basis === "delivery" ? r.expected_delivery ?? "" : r.purchased_at);
+  const otherDay = (r: Row) => {
+    if (basis === "delivery") return r.purchased_at ? `구매 ${md(r.purchased_at)}` : "";
+    if (paidDay(r) === (r.purchased_at ?? "").slice(0, 10)) return ""; // withdrawn the day it was bought
+    return basis === "paid" ? `구매 ${md(r.purchased_at)}` : `출금 ${md(r.paid_at)}`;
+  };
+  return (
+    <div className="tbl-wrap">
+      <table className="tbl">
+        <thead>
+          <tr>
+            <th>{BASIS_LABEL[basis]}</th>
+            <th>지출명</th>
+            <th>품목</th>
+            <th>결제 위치</th>
+            <th>상태</th>
+            <th className="num">금액</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.id} className="click" onClick={() => onEdit(r)}>
+              <td className="meta">
+                {md(dayOf(r)) || <span className="faint">-</span>}
+                {otherDay(r) && <div className="faint small">{otherDay(r)}</div>}
+              </td>
+              <td>
+                {r.name || <span className="faint">(이름 없음)</span>}
+                {r.memo && <span className="faint small" title="메모 있음"> · <Icon svg={memoIcon} label="메모 있음" /></span>}
+                {r.source === "notification" && <span className="badge">알림</span>}
+              </td>
+              <td><OptionChip options={o.item} id={r.item_id} /></td>
+              <td><OptionChip options={o.loc} id={r.location_id} /></td>
+              <td>
+                <OptionChip options={o.status} id={r.status_id} />
+                {r.expected_delivery && basis !== "delivery" && <span className="faint small"> {md(r.expected_delivery)} 도착</span>}
+              </td>
+              <td className="num"><b>{won(r.amount)}</b></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}

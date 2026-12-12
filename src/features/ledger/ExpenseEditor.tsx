@@ -20,8 +20,9 @@ import { paidDay, useLedgerOptions } from "./ledgerShared";
  *   pending save. The footer can delete it.
  * - New expense (no id): nothing is written until "추가"; closing discards it.
  *
- * Used by: Expenses (list rows, the header's "지출 추가", link.expense) and Inbox (turn a
- * payment notification into an expense).
+ * Used by: Ledger (row clicks in 지출 내역 and 리스트, the header's "지출 추가",
+ * link.expense and "?edit=" links) and Inbox (turn a payment notification into
+ * an expense).
  */
 /**
  * `url` as a web address the browser can open ("shop.com/1" gets "https://"),

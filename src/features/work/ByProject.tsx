@@ -61,7 +61,7 @@ export function ByProject({ projects }: { projects: Row[] }) {
     <div className="split split-left">
       <HeaderActions>
         {/* Primary only while there is no project yet: then it is the one thing to do. */}
-        {/* On phones its label hides only while it is secondary (.btn-label rule in styles.css). */}
+        {/* On phones, like every header button with an icon, it shows only its icon (styles.css). */}
         <button className={`btn ${cur ? "" : "primary"}`} aria-label="새 프로젝트" title="새 프로젝트" onClick={() => setEdit({})}><Icon svg={newFolderIcon} /> <span className="btn-label">새 프로젝트</span></button>
         {cur && <AddMenu className="btn primary" kinds={["phase", "schedule", "log", "ai"]} onPick={pick} />}
       </HeaderActions>

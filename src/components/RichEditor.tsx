@@ -51,7 +51,7 @@ type Props = {
   ensureOwner?: () => Promise<RichOwner>;
   /** Offered in the "/" menu: creates an AI note and returns its id (work items). */
   onAiNote?: () => Promise<number>;
-  /** Fixed toolbar on top: text and background colour, styles, file button (full-screen editing). */
+  /** Fixed toolbar on top: text and background colour, styles, file button (e.g. the memo editor, window or full screen). */
   toolbar?: boolean;
   placeholder?: string;
   editable?: boolean;

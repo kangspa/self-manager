@@ -14,7 +14,11 @@ import android.provider.MediaStore
 import android.util.Base64
 import android.provider.Settings
 import android.text.TextUtils
+import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResult
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContract
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.result.IntentSenderRequest
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
@@ -24,10 +28,12 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import com.google.android.gms.auth.GoogleAuthUtil
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.Scope
+import java.util.UUID
 
 @InvokeArg
 class AuthArgs {
@@ -37,6 +43,11 @@ class AuthArgs {
     var account: String? = null
     /** Show the phone's account chooser first (login: each profile holds its own account). */
     var pickAccount: Boolean = false
+}
+
+@InvokeArg
+class ClearTokenArgs {
+    var token: String = ""
 }
 
 @InvokeArg
@@ -60,74 +71,156 @@ class NativePlugin(private val activity: Activity) : Plugin(activity) {
 
     // ---------- Google (Identity Services AuthorizationClient) ----------
 
+    /**
+     * The interactive login in progress. A new login ends the previous one
+     * (rejected at once); whatever arrives for an ended login is dropped.
+     * Each login screen gets its own result callback (`launchForResult`), so
+     * a screen's result only ever reaches the request that opened it.
+     */
+    private var loginInvoke: Invoke? = null
+
+    /** False once a newer login replaced this one (its replies are dropped). */
+    private fun live(invoke: Invoke) = loginInvoke === invoke
+
+    private fun fail(invoke: Invoke, msg: String) {
+        if (loginInvoke === invoke) loginInvoke = null
+        invoke.reject(msg)
+    }
+
+    private fun done(invoke: Invoke, ret: JSObject) {
+        if (loginInvoke === invoke) loginInvoke = null
+        invoke.resolve(ret)
+    }
+
+    /**
+     * Opens a login screen with a callback of its own. Tauri's
+     * startActivityForResult keeps one callback per launcher, shared with
+     * every other screen opened for a result (file pickers, other plugins, a
+     * second login): a later screen takes it over and the earlier result
+     * lands on the wrong request, or nowhere. A registry entry under a fresh
+     * key cannot be taken over; it is removed once its result arrives.
+     * The key is random, not a counter: when Android restores the app after
+     * killing it, the registry comes back with the results of screens opened
+     * before, and a counter starting over would hand one to a new request.
+     */
+    private fun <I> launchForResult(invoke: Invoke, contract: ActivityResultContract<I, ActivityResult>, input: I, onResult: (ActivityResult) -> Unit) {
+        try {
+            val registry = (activity as ComponentActivity).activityResultRegistry
+            var launcher: ActivityResultLauncher<I>? = null
+            launcher = registry.register("selfmanager.google.login.${UUID.randomUUID()}", contract) { result ->
+                launcher?.unregister()
+                onResult(result)
+            }
+            launcher.launch(input)
+        } catch (e: Exception) {
+            fail(invoke, e.message ?: "구글 로그인 창을 열지 못했습니다")
+        }
+    }
+
     @Command
     fun googleAuthorize(invoke: Invoke) {
         val args = invoke.parseArgs(AuthArgs::class.java)
+        if (args.interactive) {
+            loginInvoke?.reject("새 로그인 요청으로 이전 로그인이 취소됐습니다")
+            loginInvoke = invoke
+        }
         if (args.pickAccount) {
             // Without an account Google silently reuses the last one, so another
             // account could never be added. The system chooser needs no permission.
             val intent = AccountManager.newChooseAccountIntent(null, null, arrayOf("com.google"), null, null, null, null)
-            startActivityForResult(invoke, intent, "onAccountPicked")
+            launchForResult(invoke, ActivityResultContracts.StartActivityForResult(), intent) { result ->
+                if (!live(invoke)) return@launchForResult
+                val name = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)
+                if (result.resultCode != Activity.RESULT_OK || name.isNullOrBlank()) {
+                    fail(invoke, "구글 로그인이 취소됐습니다")
+                } else {
+                    authorize(invoke, args, name)
+                }
+            }
             return
         }
         authorize(invoke, args, args.account)
     }
 
-    @ActivityCallback
-    fun onAccountPicked(invoke: Invoke, result: ActivityResult) {
-        val name = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)
-        if (result.resultCode != Activity.RESULT_OK || name.isNullOrBlank()) {
-            invoke.reject("구글 로그인이 취소됐습니다")
-            return
-        }
-        authorize(invoke, invoke.parseArgs(AuthArgs::class.java), name)
-    }
-
     private fun authorize(invoke: Invoke, args: AuthArgs, account: String?) {
         val scopes = args.scopes.filter { it.startsWith("https://") }.map { Scope(it) }
         val builder = AuthorizationRequest.builder().setRequestedScopes(scopes)
-        account?.takeIf { it.isNotBlank() }?.let { builder.setAccount(Account(it, "com.google")) }
+        val chosen = account?.takeIf { it.isNotBlank() }
+        chosen?.let { builder.setAccount(Account(it, "com.google")) }
         val request = builder.build()
         Identity.getAuthorizationClient(activity).authorize(request)
             .addOnSuccessListener { result ->
+                // A replaced login (already rejected) opens no more screens.
+                if (args.interactive && !live(invoke)) return@addOnSuccessListener
                 if (result.hasResolution()) {
                     if (!args.interactive) {
-                        invoke.reject("구글 재로그인이 필요합니다")
+                        fail(invoke, "구글 재로그인이 필요합니다")
                         return@addOnSuccessListener
                     }
-                    // Launch the consent screen; the result arrives in onAuthResult.
+                    // The consent screen; its result comes back to this request only.
                     val req = IntentSenderRequest.Builder(result.pendingIntent!!.intentSender).build()
-                    startIntentSenderForResult(invoke, req, "onAuthResult")
+                    launchForResult(invoke, ActivityResultContracts.StartIntentSenderForResult(), req) { r ->
+                        onConsent(invoke, r, chosen)
+                    }
                 } else {
-                    resolve(invoke, result)
+                    resolve(invoke, result, chosen)
                 }
             }
-            .addOnFailureListener { e -> invoke.reject(e.message ?: "authorization failed") }
+            .addOnFailureListener { e ->
+                if (args.interactive && !live(invoke)) return@addOnFailureListener
+                fail(invoke, e.message ?: "authorization failed")
+            }
     }
 
-    @ActivityCallback
-    fun onAuthResult(invoke: Invoke, result: ActivityResult) {
+    /** The consent screen's answer for `invoke`, asked for `account`. */
+    private fun onConsent(invoke: Invoke, result: ActivityResult, account: String?) {
+        if (!live(invoke)) return
         if (result.resultCode != Activity.RESULT_OK) {
-            invoke.reject("구글 로그인이 취소됐습니다")
+            fail(invoke, "구글 로그인이 취소됐습니다")
             return
         }
         try {
             val auth = Identity.getAuthorizationClient(activity).getAuthorizationResultFromIntent(result.data)
-            resolve(invoke, auth)
+            resolve(invoke, auth, account)
         } catch (e: Exception) {
-            invoke.reject(e.message ?: "authorization failed")
+            fail(invoke, e.message ?: "authorization failed")
         }
     }
 
-    private fun resolve(invoke: Invoke, r: AuthorizationResult) {
+    /**
+     * Drops a token from Play services' cache. authorize() keeps handing out a
+     * cached token, even one Google no longer accepts (revoked, or expired
+     * before the app expected); once cleared, the next authorize() gets a new one.
+     */
+    @Command
+    fun googleClearToken(invoke: Invoke) {
+        val token = invoke.parseArgs(ClearTokenArgs::class.java).token
+        if (token.isBlank()) {
+            invoke.resolve(JSObject())
+            return
+        }
+        // A blocking call: never on the main thread.
+        Thread {
+            try {
+                GoogleAuthUtil.clearToken(activity, token)
+                invoke.resolve(JSObject())
+            } catch (e: Exception) {
+                invoke.reject(e.message ?: "clear token failed")
+            }
+        }.start()
+    }
+
+    /** Replies with the token and the account it was asked for (if one was). */
+    private fun resolve(invoke: Invoke, r: AuthorizationResult, account: String?) {
         val token = r.accessToken
         if (token.isNullOrEmpty()) {
-            invoke.reject("access token 없음")
+            fail(invoke, "access token 없음")
             return
         }
         val ret = JSObject()
         ret.put("accessToken", token)
-        invoke.resolve(ret)
+        account?.let { ret.put("account", it) }
+        done(invoke, ret)
     }
 
     // ---------- Notification listener ----------

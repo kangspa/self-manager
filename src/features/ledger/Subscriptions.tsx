@@ -2,7 +2,7 @@ import { useState } from "react";
 import { api, db, Row } from "../../lib/api";
 import { useLoad, useRows } from "../../lib/hooks";
 import { addDays, daysUntil, fmtDate, monthRange, today, WEEKDAYS, won } from "../../lib/date";
-import { confirmDialog, Empty, Field, HeaderActions, Modal, MoneyInput, OptionChip, OptionSelect, run } from "../../components/ui";
+import { confirmDialog, Empty, Field, Modal, MoneyInput, OptionChip, OptionSelect, run } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 import { RichText } from "../../components/RichText";
@@ -118,14 +118,14 @@ export default function Subscriptions() {
 
   return (
     <div>
-      {/* This tab's add button sits in the app header, only while this tab shows. */}
-      <HeaderActions>
+      {/* The add button sits at the right end of the total's row (the app header
+          keeps the ledger-wide buttons, the same on every tab). */}
+      <div className="row nowrap" style={{ marginBottom: 14 }}>
+        <span className="muted">월 환산 합계 <b style={{ color: "var(--text)" }}>{won(monthlyTotal)}</b></span>
+        <span className="spacer" />
         <button className="btn primary" onClick={() => setEdit({})}>
           <Icon svg={addIcon} /> 정기 결제 추가
         </button>
-      </HeaderActions>
-      <div className="row" style={{ marginBottom: 14 }}>
-        <span className="muted">월 환산 합계 <b style={{ color: "var(--text)" }}>{won(monthlyTotal)}</b></span>
       </div>
       <div className="grid2">
         <div>

@@ -6,8 +6,14 @@
 //! - changed identically       -> take it
 //! - changed differently       -> conflict, resolved by the side the user prefers
 //! Deletions are changes too (row in base, missing on one side).
+//! Only the three final states are compared: what a side did in between (a
+//! memo made and deleted again) leaves no trace and is no change.
 //! Unique natural keys (one diary entry per date, ...) are checked afterwards;
-//! two different rows claiming the same key also count as a conflict.
+//! two different rows claiming the same key also count as a conflict, unless
+//! they hold the same content (both devices made the same row). Files attached
+//! to a row given up that way move to the row kept in its place.
+//! Screen preferences (app_settings "ui:*") never conflict: the later pick wins
+//! (not user content stored there, such as the ledger list templates).
 //!
 //! Flow of [`merge_files`] (called by sync.rs `reconcile_once` when both this
 //! device and Drive changed since the last sync):
@@ -122,6 +128,23 @@ fn unique_keys(table: &str) -> &'static [&'static str] {
     }
 }
 
+/// Whether a row is a screen preference: an app_settings row "ui:<key>"
+/// (src/lib/uiPrefs.ts). Each device writes those by itself as the user picks
+/// a view or a sort, so both sides often hold a different pick; which one came
+/// last decides, never a question to the user. Returns the test for `table`
+/// with the columns `cols`. Used by: `merge_files` (for `merge_table`, `dedupe`).
+/// Not the "ui:" rows in `CONTENT_PREFS`: they hold what the user made, not a
+/// pick, and still conflict like any other row.
+fn pref_rows(table: &str, cols: &[String]) -> impl Fn(&Row) -> bool {
+    let key = if table == "app_settings" { cols.iter().position(|c| c == "key") } else { None };
+    move |row: &Row| matches!(key.map(|k| &row[k]), Some(Value::Text(s)) if s.starts_with("ui:") && !CONTENT_PREFS.contains(&s.as_str()))
+}
+
+/// "ui:" settings that are user content rather than a screen pick: losing one
+/// side's edit silently would lose work. `ui:ledger.templates` holds the
+/// 가계부 > 리스트 templates (src/features/ledger/ledgerTemplates.ts).
+const CONTENT_PREFS: &[&str] = &["ui:ledger.templates"];
+
 /// A merged row, with where it came from (`dedupe` uses that to keep the
 /// preferred side's row).
 struct Merged {
@@ -150,7 +173,10 @@ fn as_ms(v: &Value) -> i64 {
 /// `updated_at` is never compared (only bookkeeping); the later one is kept.
 /// Conflicts are always resolved here (by `prefer`); the caller decides
 /// whether to write the result.
-fn merge_table(cols: &[String], b: &Table, l: &Table, r: &Table, prefer: Prefer, rep: &mut Report) -> (Vec<Merged>, usize) {
+/// Rows `minor` accepts (screen preferences, see `pref_rows`) never count as
+/// a conflict: edited differently on both sides, the later `updated_at`
+/// wins; deleted on one side and edited on the other, the edit stays.
+fn merge_table(cols: &[String], b: &Table, l: &Table, r: &Table, prefer: Prefer, minor: &dyn Fn(&Row) -> bool, rep: &mut Report) -> (Vec<Merged>, usize) {
     let upd = cols.iter().position(|c| c == "updated_at");
     let same = |x: &Row, y: &Row| x.iter().zip(y).enumerate().all(|(i, (a, b))| Some(i) == upd || a == b);
     let eq = |x: Option<&Row>, y: Option<&Row>| match (x, y) {
@@ -182,6 +208,9 @@ fn merge_table(cols: &[String], b: &Table, l: &Table, r: &Table, prefer: Prefer,
                     // Column-level: only columns changed differently on both sides conflict.
                     let mut row = a.clone();
                     let mut conflicted = false;
+                    // A preference takes the later edit instead (see above).
+                    let quiet = minor(a) && minor(c);
+                    let take_local = if quiet { upd.map_or(true, |u| as_ms(&a[u]) >= as_ms(&c[u])) } else { prefer == Prefer::Local };
                     for i in 0..cols.len() {
                         if Some(i) == upd {
                             row[i] = if as_ms(&c[i]) > as_ms(&a[i]) { c[i].clone() } else { a[i].clone() };
@@ -196,10 +225,10 @@ fn merge_table(cols: &[String], b: &Table, l: &Table, r: &Table, prefer: Prefer,
                             a[i].clone()
                         } else {
                             conflicted = true;
-                            if prefer == Prefer::Local { a[i].clone() } else { c[i].clone() }
+                            if take_local { a[i].clone() } else { c[i].clone() }
                         };
                     }
-                    if conflicted {
+                    if conflicted && !quiet {
                         conflicts += 1;
                     } else {
                         rep.from_local += 1;
@@ -207,7 +236,15 @@ fn merge_table(cols: &[String], b: &Table, l: &Table, r: &Table, prefer: Prefer,
                     }
                     Some(row)
                 }
-                // Deleted on one side, edited on the other.
+                // Deleted on one side, edited on the other: a preference keeps the edit.
+                (Some(a), None) if minor(a) => {
+                    rep.from_local += 1;
+                    pick(lo)
+                }
+                (None, Some(c)) if minor(c) => {
+                    rep.from_remote += 1;
+                    pick(ro)
+                }
                 _ => {
                     conflicts += 1;
                     if prefer == Prefer::Local { pick(lo) } else { pick(ro) }
@@ -226,13 +263,22 @@ fn merge_table(cols: &[String], b: &Table, l: &Table, r: &Table, prefer: Prefer,
 /// different ids; the merge would hold both and break the UNIQUE constraint.
 /// Of each such group the row present on the preferred side (then the newest)
 /// stays.
-fn dedupe(table: &str, cols: &[String], rows: &mut Vec<Merged>, prefer: Prefer) -> usize {
+/// Not a conflict, though one row still stays:
+/// - rows equal in everything but id and timestamps (both devices made the
+///   same thing, e.g. imported the same Google Calendar event or saved the
+///   same setting): Drive's row stays, so the other devices keep theirs;
+/// - screen preferences (`minor`, see `pref_rows`): the newest stays.
+/// Each dropped row's id is added to `moved` with the id of the row kept in
+/// its place, so what pointed at it (attachments) can follow (`repoint`).
+fn dedupe(table: &str, cols: &[String], rows: &mut Vec<Merged>, prefer: Prefer, minor: &dyn Fn(&Row) -> bool, moved: &mut HashMap<i64, i64>) -> usize {
     let keys = unique_keys(table);
     if keys.is_empty() {
         return 0;
     }
+    let id = cols.iter().position(|c| c == "id");
     let kidx: Vec<usize> = keys.iter().filter_map(|k| cols.iter().position(|c| c == k)).collect();
     let upd = cols.iter().position(|c| c == "updated_at");
+    let content: Vec<usize> = (0..cols.len()).filter(|&i| !matches!(cols[i].as_str(), "id" | "created_at" | "updated_at")).collect();
     let mut groups: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
     for (i, m) in rows.iter().enumerate() {
         let key: Vec<String> = kidx.iter().map(|&k| format!("{:?}", m.row[k])).collect();
@@ -244,19 +290,55 @@ fn dedupe(table: &str, cols: &[String], rows: &mut Vec<Merged>, prefer: Prefer) 
     let mut drop = BTreeSet::new();
     let mut collisions = 0;
     for (_, idxs) in groups.into_iter().filter(|(_, v)| v.len() > 1) {
-        collisions += 1;
-        let side = |m: &Merged| if prefer == Prefer::Local { m.in_local } else { m.in_remote };
+        let first = &rows[idxs[0]].row;
+        let identical = idxs.iter().all(|&i| content.iter().all(|&c| rows[i].row[c] == first[c]));
+        let quiet = identical || idxs.iter().all(|&i| minor(&rows[i].row));
+        if !quiet {
+            collisions += 1;
+        }
+        let side = |m: &Merged| match (identical, quiet) {
+            (true, _) => m.in_remote,
+            (false, true) => true,
+            _ if prefer == Prefer::Local => m.in_local,
+            _ => m.in_remote,
+        };
         let keep = idxs
             .iter()
             .copied()
             .max_by_key(|&i| (side(&rows[i]), upd.map(|u| as_ms(&rows[i].row[u])).unwrap_or(0)))
             .unwrap();
-        drop.extend(idxs.into_iter().filter(|&i| i != keep));
+        for i in idxs.into_iter().filter(|&i| i != keep) {
+            if let Some(p) = id {
+                if let (Value::Integer(from), Value::Integer(to)) = (&rows[i].row[p], &rows[keep].row[p]) {
+                    moved.insert(*from, *to);
+                }
+            }
+            drop.insert(i);
+        }
     }
     for i in drop.into_iter().rev() {
         rows.remove(i);
     }
     collisions
+}
+
+/// Points attachments of rows `dedupe` dropped at the rows kept in their
+/// place (`moved`: dropped id -> kept id, per owner table), so a file added
+/// on one device to, say, that day's diary entry stays with that entry
+/// instead of becoming invisible. Used by: `merge_files`.
+fn repoint(cols: &[String], rows: &mut [Merged], moved: &HashMap<String, HashMap<i64, i64>>) {
+    let (Some(t), Some(o)) = (cols.iter().position(|c| c == "owner_table"), cols.iter().position(|c| c == "owner_id")) else {
+        return;
+    };
+    for m in rows {
+        let Value::Text(table) = &m.row[t] else { continue };
+        let Some(map) = moved.get(table) else { continue };
+        if let Value::Integer(owner) = m.row[o] {
+            if let Some(&to) = map.get(&owner) {
+                m.row[o] = Value::Integer(to);
+            }
+        }
+    }
 }
 
 /// Merges `local` and `remote` (given `base`) into `out`.
@@ -294,6 +376,8 @@ pub fn merge_files(base: Option<&Path>, local: &Path, remote: &Path, out: &Path,
     let mut rep = Report::default();
     let mut merged: Vec<(&str, Vec<String>, Vec<Merged>)> = Vec::new();
     let mut conflicts = 0;
+    // Per table, rows `dedupe` dropped -> the rows kept in their place.
+    let mut moved: HashMap<String, HashMap<i64, i64>> = HashMap::new();
     // The side conflicts are resolved by. Without a choice, a result with
     // conflicts is not written (below) and one without doesn't depend on the
     // side, so Local is only a placeholder then.
@@ -318,9 +402,18 @@ pub fn merge_files(base: Option<&Path>, local: &Path, remote: &Path, out: &Path,
         if t.name == "bookings" && remote_bookings_as_base {
             r = Table { cols: l.cols.clone(), rows: b.rows.clone() };
         }
-        let (mut rows, c) = merge_table(&l.cols, &b, &l, &r, side, &mut rep);
-        conflicts += c + dedupe(t.name, &l.cols, &mut rows, side);
+        let minor = pref_rows(t.name, &l.cols);
+        let (mut rows, c) = merge_table(&l.cols, &b, &l, &r, side, &minor, &mut rep);
+        let mut gone = HashMap::new();
+        conflicts += c + dedupe(t.name, &l.cols, &mut rows, side, &minor, &mut gone);
+        if !gone.is_empty() {
+            moved.insert(t.name.to_string(), gone);
+        }
         merged.push((t.name, l.cols, rows));
+    }
+    // After all tables, whatever order they come in.
+    if let Some((_, cols, rows)) = merged.iter_mut().find(|(n, _, _)| *n == "attachments") {
+        repoint(cols, rows, &moved);
     }
     rep.conflicts = conflicts;
     // The user has to choose a side first: report only (`applied` stays false).
@@ -738,5 +831,162 @@ mod tests {
         let c = Connection::open(d.join("o.db")).unwrap();
         let n: i64 = c.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 1, "remote edit wins over local delete");
+    }
+
+    /// Base, local and remote copies of one starting DB under `d`
+    /// (b.db / l.db / r.db), each built by `seed`.
+    fn three(d: &Path, seed: impl Fn(&Db)) {
+        let base = Db::open(d.join("base.db")).unwrap();
+        seed(&base);
+        for f in ["l", "r", "b"] {
+            base.snapshot_to(&d.join(format!("{f}.db"))).unwrap();
+        }
+    }
+    fn settings(p: &Path) -> Vec<(i64, String, String)> {
+        let c = Connection::open(p).unwrap();
+        let mut s = c.prepare("SELECT id, key, COALESCE(value,'') FROM app_settings WHERE key <> 'sync_max_mb' ORDER BY key, id").unwrap();
+        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|x| x.unwrap()).collect()
+    }
+    fn pause() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    /// Only final states are compared: a memo the PC made and removed again
+    /// between two syncs is no change at all, whatever the phone did meanwhile.
+    #[test]
+    fn a_memo_made_and_removed_again_is_no_change() {
+        let d = test_dir("merge", "netzero");
+        three(&d, |b| {
+            up(b, "memos", json!({"title": "A"}));
+        });
+        let pc = Db::open(d.join("r.db")).unwrap();
+        let tmp = up(&pc, "memos", json!({"title": "temp"}));
+        pc.write(|tx| db::delete(tx, "memos", tmp)).unwrap();
+        drop(pc);
+        let phone = Db::open(d.join("l.db")).unwrap();
+        up(&phone, "memos", json!({"title": "phone"}));
+        drop(phone);
+        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        assert_eq!(rep.conflicts, 0);
+        assert!(rep.applied);
+        let titles: Vec<String> = memos(&d.join("out.db")).into_iter().map(|m| m.1).collect();
+        assert_eq!(titles, vec!["A".to_string(), "phone".to_string()]);
+    }
+
+    /// Both devices made the same row (same unique key, same content, own ids):
+    /// e.g. both imported one Google Calendar event, or saved the same setting.
+    /// Not a conflict; Drive's row stays.
+    #[test]
+    fn the_same_row_made_on_both_sides_is_no_conflict() {
+        let d = test_dir("merge", "same-row");
+        three(&d, |_| {});
+        let ev = json!({"title": "E", "start_at": "2026-12-01T10:00", "gcal_id": "g1", "gcal_etag": "e1"});
+        let l = Db::open(d.join("l.db")).unwrap();
+        up(&l, "events", ev.clone());
+        up(&l, "app_settings", json!({"key": "hidden_nav", "value": "[\"/chat\"]"}));
+        drop(l);
+        pause();
+        let r = Db::open(d.join("r.db")).unwrap();
+        let rid = up(&r, "events", ev);
+        up(&r, "app_settings", json!({"key": "hidden_nav", "value": "[\"/chat\"]"}));
+        drop(r);
+        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        assert_eq!(rep.conflicts, 0);
+        assert!(rep.applied);
+        let c = Connection::open(d.join("out.db")).unwrap();
+        let ids: Vec<i64> = c.prepare("SELECT id FROM events").unwrap().query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect();
+        assert_eq!(ids, vec![rid], "Drive's row stays");
+        assert_eq!(settings(&d.join("out.db")).len(), 1);
+    }
+
+    /// The same key made on both sides with different values is still a conflict
+    /// (only screen preferences resolve by themselves).
+    #[test]
+    fn a_setting_made_differently_on_both_sides_conflicts() {
+        let d = test_dir("merge", "setting");
+        three(&d, |_| {});
+        let l = Db::open(d.join("l.db")).unwrap();
+        up(&l, "app_settings", json!({"key": "hidden_nav", "value": "[\"/chat\"]"}));
+        drop(l);
+        let r = Db::open(d.join("r.db")).unwrap();
+        up(&r, "app_settings", json!({"key": "hidden_nav", "value": "[]"}));
+        drop(r);
+        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        assert_eq!(rep.conflicts, 1);
+        assert!(!rep.applied);
+    }
+
+    /// Screen preferences picked differently on both devices: the later pick
+    /// wins without asking, both for an existing row and for a key both made.
+    #[test]
+    fn screen_preferences_take_the_later_pick() {
+        let d = test_dir("merge", "prefs");
+        three(&d, |b| {
+            up(b, "app_settings", json!({"key": "ui:ledger.order", "value": "date"}));
+        });
+        let l = Db::open(d.join("l.db")).unwrap();
+        let r = Db::open(d.join("r.db")).unwrap();
+        // Phone picks first, PC later; for the new key PC first, phone later.
+        let row = settings(&d.join("b.db"))[0].0;
+        up(&l, "app_settings", json!({"id": row, "value": "amount"}));
+        up(&r, "app_settings", json!({"key": "ui:memo.full", "value": "0"}));
+        pause();
+        up(&r, "app_settings", json!({"id": row, "value": "name"}));
+        pause();
+        up(&l, "app_settings", json!({"key": "ui:memo.full", "value": "1"}));
+        drop((l, r));
+        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        assert_eq!(rep.conflicts, 0);
+        assert!(rep.applied);
+        let got: Vec<(String, String)> = settings(&d.join("out.db")).into_iter().map(|s| (s.1, s.2)).collect();
+        assert_eq!(got, vec![("ui:ledger.order".to_string(), "name".to_string()), ("ui:memo.full".to_string(), "1".to_string())]);
+    }
+
+    /// The 리스트 templates are user content kept under a "ui:" key: edited
+    /// differently on both devices they are asked about, not silently replaced.
+    #[test]
+    fn ledger_templates_edited_on_both_sides_conflict() {
+        let d = test_dir("merge", "templates");
+        three(&d, |b| {
+            up(b, "app_settings", json!({"key": "ui:ledger.templates", "value": "[]"}));
+        });
+        let row = settings(&d.join("b.db"))[0].0;
+        let l = Db::open(d.join("l.db")).unwrap();
+        up(&l, "app_settings", json!({"id": row, "value": "[{\"name\":\"phone\"}]"}));
+        drop(l);
+        pause();
+        let r = Db::open(d.join("r.db")).unwrap();
+        up(&r, "app_settings", json!({"id": row, "value": "[{\"name\":\"pc\"}]"}));
+        drop(r);
+        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        assert_eq!(rep.conflicts, 1);
+        assert!(!rep.applied);
+    }
+
+    /// Both devices made the same diary day; the phone also added a file to
+    /// its copy. The phone's row gives way to Drive's, and the file moves with
+    /// it instead of pointing at a row that no longer exists.
+    #[test]
+    fn a_file_on_a_row_given_up_follows_the_row_kept() {
+        let d = test_dir("merge", "repoint");
+        three(&d, |_| {});
+        let day = json!({"date": "2026-12-01", "values_json": "{}"});
+        let l = Db::open(d.join("l.db")).unwrap();
+        let lid = up(&l, "diary_entries", day.clone());
+        let att = up(&l, "attachments", json!({"owner_table": "diary_entries", "owner_id": lid, "name": "a.jpg", "size": 1, "sha256": "x"}));
+        drop(l);
+        pause();
+        let r = Db::open(d.join("r.db")).unwrap();
+        let rid = up(&r, "diary_entries", day);
+        drop(r);
+        assert_ne!(lid, rid);
+        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        assert_eq!(rep.conflicts, 0);
+        assert!(rep.applied);
+        let c = Connection::open(d.join("out.db")).unwrap();
+        let kept: i64 = c.query_row("SELECT id FROM diary_entries", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, rid, "Drive's row stays");
+        let owner: i64 = c.query_row("SELECT owner_id FROM attachments WHERE id=?1", [att], |r| r.get(0)).unwrap();
+        assert_eq!(owner, rid, "the file follows the kept row");
     }
 }

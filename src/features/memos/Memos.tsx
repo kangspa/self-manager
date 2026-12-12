@@ -1,24 +1,21 @@
 import { useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
 import { useLinkQuery } from "../../lib/links";
-import { addTextMemo, memoPreview, memoTitle, offerSchedule } from "./memoText";
+import { addTextMemo, memoPreview, memoTitle } from "./memoText";
 import { useRows } from "../../lib/hooks";
 import { relTs } from "../../lib/date";
-import { Empty, onEnter, PageHeader, SearchBox, toast, useDebounced } from "../../components/ui";
+import { Empty, PageHeader, SearchBox, toast, useDebounced } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import { MemoEditor } from "./MemoEditor";
 import memoIcon from "@material-symbols/svg-400/rounded/sticky_note_2.svg?raw";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 import pinnedIcon from "@material-symbols/svg-400/rounded/keep-fill.svg?raw";
-import sendIcon from "@material-symbols/svg-400/rounded/send.svg?raw";
 
 /**
- * The memo page (route "/memos"): a quick-add box (Enter or its button saves
- * the typed line as a memo), a search box and the memo
- * cards (pinned first, then latest edited). Clicking a card, or arriving by a
- * link such as "#/memos?open=5", opens it in MemoEditor. The search box and
- * "새 메모" sit in the app header (PageHeader). A quick memo that reads like an
- * appointment is offered as a calendar event (memoText.offerSchedule).
+ * The memo page (route "/memos"): a search box and the memo cards (pinned
+ * first, then latest edited). Clicking a card, or arriving by a link such as
+ * "#/memos?open=5", opens it in MemoEditor. The search box and "새 메모" sit in
+ * the app header (PageHeader); on a phone they share the title's line, with
+ * "새 메모" shown as its icon only (the shared phone header rules in styles.css).
  *
  * Used by: app/App.tsx (route).
  */
@@ -26,7 +23,6 @@ import sendIcon from "@material-symbols/svg-400/rounded/send.svg?raw";
 /** The memo page; `openId` is the memo open in the editor (null = none). */
 export default function Memos() {
   const [q, setQ] = useState("");
-  const [quick, setQuick] = useState("");
   const [openId, setOpenId] = useState<number | null>(null);
   // The search runs once typing pauses, not on every key.
   const search = useDebounced(q);
@@ -50,21 +46,13 @@ export default function Memos() {
     setOpenId(id);
   });
 
-  const go = useNavigate();
-  // "새 메모" (header): always a new, empty memo opened for writing. Whatever is
-  // typed in the quick-add box stays there (it is saved only by its own Enter / button).
+  // The memo "새 메모" just made (MemoEditor deletes it if closed still empty).
+  const [freshId, setFreshId] = useState<number | null>(null);
+  // "새 메모" (header): always a new, empty memo opened for writing.
   const addEmpty = async () => {
     const r = await addTextMemo("");
+    setFreshId(r.id);
     setOpenId(r.id);
-  };
-  // Quick add (Enter or the button in the box): the typed text becomes a new
-  // memo's body, without opening it.
-  const addQuick = async () => {
-    const text = quick.trim();
-    if (!text) return;
-    const r = await addTextMemo(text);
-    setQuick("");
-    void offerSchedule({ memoId: r.id, before: "", after: text, go });
   };
 
   return (
@@ -75,14 +63,10 @@ export default function Memos() {
         actions={
           <>
             <SearchBox value={q} onChange={setQ} />
-            <button className="btn primary" onClick={addEmpty}><Icon svg={addIcon} /> 새 메모</button>
+            <button className="btn primary memo-add" onClick={addEmpty} aria-label="새 메모" title="새 메모"><Icon svg={addIcon} /> <span className="btn-label">새 메모</span></button>
           </>
         }
       />
-      <div className="quick-add">
-        <input placeholder="떠오른 생각을 적고 Enter" value={quick} onChange={(e) => setQuick(e.target.value)} onKeyDown={onEnter(addQuick)} />
-        <button className="btn" onClick={addQuick} disabled={!quick.trim()} aria-label="메모 저장" title="메모 저장"><Icon svg={sendIcon} size={20} /></button>
-      </div>
       {rows.length === 0 ? (
         <Empty>{search ? "검색 결과가 없습니다" : "아직 메모가 없습니다"}</Empty>
       ) : (
@@ -100,7 +84,17 @@ export default function Memos() {
         </div>
       )}
       {/* `key`: another memo gets a fresh editor, never the previous one's draft. */}
-      {open && <MemoEditor key={open.id} memo={open} onClose={() => setOpenId(null)} />}
+      {open && (
+        <MemoEditor
+          key={open.id}
+          memo={open}
+          fresh={open.id === freshId}
+          onClose={() => {
+            setOpenId(null);
+            setFreshId(null);
+          }}
+        />
+      )}
     </div>
   );
 }

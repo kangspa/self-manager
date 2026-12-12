@@ -1,6 +1,7 @@
 import { createContext, CSSProperties, KeyboardEvent as RKeyboardEvent, lazy, ReactNode, Suspense, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { OptionItem } from "../lib/hooks";
+import { safeInsets } from "../lib/safeArea";
 import { Icon } from "./Icon";
 import closeIcon from "@material-symbols/svg-400/rounded/close.svg?raw";
 import caretDownIcon from "@material-symbols/svg-400/rounded/keyboard_arrow_down.svg?raw";
@@ -179,10 +180,11 @@ export const HeaderSlots = createContext<HeaderSlotsT>({ title: null, actions: n
  * search box), drawn in the app header rather than in the page: a portal
  * (React draws them into the header's element while they stay part of this
  * page, with its state and context). Used by: every menu page.
- * The `sub` line is one line cut with "..."; `subWrap` lets it wrap on a
- * phone instead (home's how-to, which must stay readable in full).
+ * The `sub` line is one line cut with "..." (the phone header is one row of
+ * a fixed height; see the .app-header rules in styles.css for how `actions`
+ * become icon-only there).
  */
-export function PageHeader({ title, icon, actions, sub, subWrap }: { title: string; icon?: ReactNode; actions?: ReactNode; sub?: ReactNode; subWrap?: boolean }) {
+export function PageHeader({ title, icon, actions, sub }: { title: string; icon?: ReactNode; actions?: ReactNode; sub?: ReactNode }) {
   const slots = useContext(HeaderSlots);
   const { claim } = slots;
   // A layout effect, not useEffect: it runs before the browser paints, so the
@@ -199,7 +201,7 @@ export function PageHeader({ title, icon, actions, sub, subWrap }: { title: stri
               {icon && <span className="page-icon">{icon}</span>}
               <span className="ellipsis">{title}</span>
             </h1>
-            {sub && <div className={subWrap ? "page-sub wrap" : "page-sub"}>{sub}</div>}
+            {sub && <div className="page-sub">{sub}</div>}
           </div>,
           slots.title,
         )}
@@ -332,7 +334,8 @@ export function OptionSelect({ options, value, onChange, placeholder = "선택 �
   const place = () => {
     const r = btn.current?.getBoundingClientRect();
     if (!r) return;
-    const below = window.innerHeight - r.bottom - 8, above = r.top - 8;
+    const ins = safeInsets();
+    const below = window.innerHeight - ins.bottom - r.bottom - 8, above = r.top - ins.top - 8;
     const width = Math.max(r.width, 180);
     const left = Math.min(Math.max(8, r.left), window.innerWidth - width - 8);
     const down = below >= Math.min(260, entries.length * 34 + 10) || below >= above;

@@ -4,7 +4,7 @@ import { useChoice } from "../../lib/uiPrefs";
 import { Link } from "react-router-dom";
 import { api, db, Parsed, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
-import { confirmDialog, Empty, Field, HeaderActions, Modal, run, Tabs, toast } from "../../components/ui";
+import { confirmDialog, Empty, Field, Modal, run, Tabs, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import syncIcon from "@material-symbols/svg-400/rounded/sync.svg?raw";
 import editNoteIcon from "@material-symbols/svg-400/rounded/edit_note.svg?raw";
@@ -187,22 +187,21 @@ export default function Inbox() {
           </div>
         )}
       </div>
-      {/* The phone's fetch / type-in buttons sit in the app header while this tab shows,
-          after the page's 선택값 and 규칙 연결. All four are .btn (one height); on a phone
-          the labels hide (.btn-label), so they share one row next to the title row. */}
-      {isAndroid && (
-        <HeaderActions>
-          <button className="btn" aria-label="지금 가져오기" title="지금 가져오기" onClick={() => run(async () => { const n = await api.notifSync(); return n; }, "알림을 가져왔습니다")}>
-            <Icon svg={syncIcon} /> <span className="btn-label">지금 가져오기</span>
-          </button>
-          <button className="btn" aria-label="문구로 추가" title="문구로 추가" onClick={() => setTest(true)}>
-            <Icon svg={editNoteIcon} /> <span className="btn-label">문구로 추가</span>
-          </button>
-        </HeaderActions>
-      )}
       <div className="row" style={{ marginBottom: 8 }}>
         <Tabs value={tab} onChange={setTab} items={[["pending", "확인 필요"], ["parsed", "등록함"], ["ignored", "무시함"]]} />
         <span className="spacer" />
+        {/* The phone's fetch / type-in buttons stay on this tab's own row (the app header
+            keeps the ledger-wide buttons, the same on every tab); icons only on a phone. */}
+        {isAndroid && (
+          <>
+            <button className="btn ledger-icon-m" aria-label="지금 가져오기" title="지금 가져오기" onClick={() => run(async () => { const n = await api.notifSync(); return n; }, "알림을 가져왔습니다")}>
+              <Icon svg={syncIcon} /> <span className="btn-label">지금 가져오기</span>
+            </button>
+            <button className="btn ledger-icon-m" aria-label="문구로 추가" title="문구로 추가" onClick={() => setTest(true)}>
+              <Icon svg={editNoteIcon} /> <span className="btn-label">문구로 추가</span>
+            </button>
+          </>
+        )}
         {/* Belongs to the 무시함 list only, so it stays beside these tabs. */}
         {tab === "ignored" && rows.length > 0 && (
           <button className="btn danger" onClick={clearIgnored}>

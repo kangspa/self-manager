@@ -9,7 +9,7 @@
 //! returns an error, so callers only reach it on Android (they check
 //! `cfg!(target_os = "android")` or the UI only offers the feature there).
 //!
-//! Used by: google.rs (`google_authorize`, `NEEDS_CONSENT`), lib.rs
+//! Used by: google.rs (`google_authorize`, `google_clear_token`, `NEEDS_CONSENT`), lib.rs
 //! (`init`, notification sync, `native_call` passthrough, save to Downloads).
 //!
 //! Rust notes: `#[cfg(target_os = "android")]` removes the item from desktop
@@ -18,6 +18,8 @@
 //! a generic parameter required by Tauri's plugin API.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::sync::Mutex;
 use serde_json::Value;
 use tauri::plugin::{Builder, TauriPlugin};
 use tauri::{AppHandle, Runtime};
@@ -53,6 +55,10 @@ pub struct GoogleAuth {
     pub access_token: String,
     #[serde(default)]
     pub email: Option<String>,
+    /// The phone account the token was asked for (the one picked at login),
+    /// so a stale token can be asked for again for the same account.
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 /// Arguments for `googleAuthorize`, sent to Kotlin as camelCase JSON.
@@ -94,6 +100,101 @@ pub const NEEDS_CONSENT: &str = "구글 재로그인이 필요합니다";
 pub fn google_authorize(app: &AppHandle, interactive: bool, account: Option<&str>, pick_account: bool) -> Result<GoogleAuth> {
     let scopes = crate::google::SCOPES.split(' ').map(String::from).collect();
     run(app, "googleAuthorize", AuthArgs { interactive, scopes, account: account.map(String::from), pick_account })
+}
+
+/// Removes `token` from Play services' token cache. `google_authorize` hands
+/// out that cached token for as long as Play services believes in it, even
+/// after Google stopped accepting it; cleared, the next call gets a new one.
+/// Used by: google.rs (a token Google refused or that is about to expire).
+pub fn google_clear_token(app: &AppHandle, token: &str) -> Result<()> {
+    #[derive(Serialize)]
+    struct A<'a> {
+        token: &'a str,
+    }
+    let _: Value = run(app, "googleClearToken", A { token })?;
+    Ok(())
+}
+
+/// `google_authorize` on a blocking thread. The plugin call blocks until Play
+/// services answers; awaited this way, a timeout or a dropped future frees
+/// the caller (and the profile lock it holds) even if that answer never comes.
+/// Bounded: a silent call (no screen shown) gets `SILENT_AUTH_SECS`, one that
+/// shows the account chooser or consent screen `INTERACTIVE_AUTH_SECS` (the
+/// user is picking; same as the desktop login). On timeout the blocking
+/// thread is left to finish on its own and its answer is dropped.
+/// Used by: google.rs (`access_token`, `login_mobile`).
+/// Silent calls are retried on their own (every sync), so while an earlier
+/// one for the same account is still stuck in Play services no new thread is
+/// started (see `Busy`) and the call fails at once with `AUTH_TIMEOUT` (the
+/// session is kept). Interactive ones start only from a tap, so are not held.
+pub async fn google_authorize_bg(app: &AppHandle, interactive: bool, account: Option<String>, pick_account: bool) -> Result<GoogleAuth> {
+    let app = app.clone();
+    let secs = if interactive { INTERACTIVE_AUTH_SECS } else { SILENT_AUTH_SECS };
+    // Per account, so one profile's stuck call does not hold up another's.
+    let busy = if interactive {
+        None
+    } else {
+        match Busy::claim(format!("silent:{}", account.as_deref().unwrap_or(""))) {
+            Some(b) => Some(b),
+            None => return Err(Error::msg(crate::google::AUTH_TIMEOUT)),
+        }
+    };
+    let job = tauri::async_runtime::spawn_blocking(move || {
+        let _busy = busy;
+        google_authorize(&app, interactive, account.as_deref(), pick_account)
+    });
+    match tokio::time::timeout(std::time::Duration::from_secs(secs), job).await {
+        Ok(joined) => joined.map_err(|e| Error::msg(format!("google authorize: {e}")))?,
+        // Worded as a network failure, so callers keep the session and retry later.
+        Err(_) => Err(Error::msg(crate::google::AUTH_TIMEOUT)),
+    }
+}
+
+/// `google_clear_token` on a blocking thread, for the same reason, bounded
+/// by `CLEAR_TOKEN_SECS`, and skipped while an earlier clear of the same
+/// token is still stuck (other tokens, so other profiles, are not held up).
+/// Used by: google.rs.
+pub async fn google_clear_token_bg(app: &AppHandle, token: &str) -> Result<()> {
+    let (app, token) = (app.clone(), token.to_string());
+    let Some(busy) = Busy::claim(format!("clear:{token}")) else {
+        return Err(Error::msg("clear google token: an earlier call is still running"));
+    };
+    let job = tauri::async_runtime::spawn_blocking(move || {
+        let _busy = busy;
+        google_clear_token(&app, &token)
+    });
+    match tokio::time::timeout(std::time::Duration::from_secs(CLEAR_TOKEN_SECS), job).await {
+        Ok(joined) => joined.map_err(|e| Error::msg(format!("clear google token: {e}")))?,
+        Err(_) => Err(Error::msg("clear google token: timed out")),
+    }
+}
+
+/// Longest waits for the Play services calls above, in seconds.
+const SILENT_AUTH_SECS: u64 = 30;
+const INTERACTIVE_AUTH_SECS: u64 = 300;
+const CLEAR_TOKEN_SECS: u64 = 15;
+/// Targets (an account's silent call, a token's clear) with a
+/// blocking Play services call still running. A call that timed out keeps its
+/// thread until Play services answers; retries for the same target must not
+/// pile up more such threads, while other targets go ahead.
+static BUSY: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// One claimed entry of `BUSY`; released when the blocking call ends
+/// (dropped inside the thread, so a timed-out caller does not release it early).
+struct Busy(String);
+
+impl Busy {
+    /// None while that target is already claimed.
+    fn claim(key: String) -> Option<Busy> {
+        let mut set = BUSY.lock().unwrap_or_else(|p| p.into_inner());
+        set.insert(key.clone()).then(|| Busy(key))
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.0);
+    }
 }
 
 /// No arguments (serializes to `{}`).
@@ -140,5 +241,20 @@ pub fn passthrough(app: &AppHandle, cmd: &str) -> Result<Value> {
     match cmd {
         "listApps" | "notificationAccess" | "openNotificationSettings" | "recentPackages" => run(app, cmd, Empty {}),
         _ => Err(Error::msg("unknown native command")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_call_waits_until_the_first_one_ends() {
+        let first = Busy::claim("test:a".into()).expect("free at start");
+        assert!(Busy::claim("test:a".into()).is_none(), "a stuck call blocks a second thread for the same target");
+        let other = Busy::claim("test:b".into());
+        assert!(other.is_some(), "another target (another profile's account or token) is not held up");
+        drop(first);
+        assert!(Busy::claim("test:a".into()).is_some(), "free again once the call ends");
     }
 }

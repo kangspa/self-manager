@@ -1,11 +1,11 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { db, Row } from "../../lib/api";
-import { useAutosave } from "../../lib/hooks";
-import { getPref, setPref } from "../../lib/uiPrefs";
+import { api, db, Row } from "../../lib/api";
+import { useAutosave, useMediaQuery } from "../../lib/hooks";
 import { relTs } from "../../lib/date";
+import { isAndroid } from "../../lib/platform";
 import { LooseFiles } from "../../components/Attachments";
-import { confirmDialog, Modal } from "../../components/ui";
+import { confirmDialog, Modal, toast } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { ColorField } from "../../components/ColorField";
 import { Icon } from "../../components/Icon";
@@ -18,8 +18,17 @@ import backIcon from "@material-symbols/svg-400/rounded/arrow_back.svg?raw";
 
 /**
  * The memo editor: title + rich-text body, autosaved while typing, plus pin,
- * color, attachments and delete. It opens as a dialog or as a full-screen page
- * (with the formatting toolbar); that choice is a synced preference.
+ * color, attachments and delete. Both views show the formatting toolbar.
+ *   PC (wide screen)  a tall centred window; "크게 보기" switches to the
+ *                     full-screen page until the editor closes (every memo
+ *                     opens as a window again; nothing is remembered, so a
+ *                     phone's full screen never carries over to the PC).
+ *   phone (Android in either orientation, or <= 760px)
+ *                     always the full-screen page: a window with margins would
+ *                     leave little room above the on-screen keyboard.
+ * Title, toolbar, attachments and the window's head/foot rows start at the
+ * body text's left edge (past the editor's drag-handle gutter): .memo-edit in
+ * styles.css.
  * Pin and color are saved at once and read back from `memo` (the row the
  * page passes in, which reloads after every save); title and body live in the
  * autosave draft.
@@ -29,30 +38,47 @@ import backIcon from "@material-symbols/svg-400/rounded/arrow_back.svg?raw";
  * Used by: features/memos/Memos.tsx.
  */
 
-/** Preference key: "1" = open memos full screen. */
-export const FULL_KEY = "memo.full";
-/** Whether memos open full screen (the stored preference). */
-export const loadFull = () => getPref(FULL_KEY) === "1";
-
-/** Edits `memo`; closing first starts saving any pending typing, then calls `onClose`. */
-export function MemoEditor({ memo, onClose }: { memo: Row; onClose: () => void }) {
+/**
+ * Edits `memo`; closing first starts saving any pending typing, then calls `onClose`.
+ * `fresh`: the memo was just made by "새 메모"; closed still empty, it is deleted.
+ */
+export function MemoEditor({ memo, fresh = false, onClose }: { memo: Row; fresh?: boolean; onClose: () => void }) {
   // `flush` writes pending typing now (before switching view or closing).
   const [draft, setDraft, flush] = useAutosave({ title: memo.title ?? "", body: memo.body ?? "" }, (v) => db.upsert("memos", { id: memo.id, ...v }));
   // The text as it was when opened: only schedules written in this session are offered.
   const [before] = useState(() => memoPlain(memo.title, memo.body));
   const go = useNavigate();
-  // Full screen is remembered (on every device): whoever writes that way keeps doing so.
-  const [full, setFullState] = useState(loadFull);
+  // A phone always edits full screen; the PC opens a window and may switch for this memo only.
+  // Android counts as a phone in landscape too (wider than 760px), so turning
+  // it never swaps the view (and remounts the editor) mid-edit.
+  const narrow = useMediaQuery("(max-width: 760px)");
+  const phone = isAndroid || narrow;
+  const [big, setBig] = useState(false);
+  const full = phone || big;
   const setFull = (on: boolean) => {
     flush();
-    setFullState(on);
-    setPref(FULL_KEY, on ? "1" : "0");
+    setBig(on);
   };
   const close = () => {
-    flush();
     onClose();
+    // A memo made by "새 메모" and closed with nothing in it is removed, not left as "제목 없음".
+    if (fresh && !memoPlain(draft.title, draft.body) && !memo.pinned && !memo.color) {
+      void dropIfEmpty();
+      return;
+    }
+    flush();
     // After closing, so the question shows over the memo list, not the editor.
     void offerSchedule({ memoId: memo.id, title: draft.title, before, after: memoPlain(draft.title, draft.body), go });
+  };
+  // Pending typing is written first, so the delete always comes after it; a
+  // memo with files is kept (deleting it would delete them too).
+  const dropIfEmpty = async () => {
+    try {
+      await flush();
+      if ((await api.attList("memos", memo.id)).length === 0) await db.remove("memos", memo.id);
+    } catch (e) {
+      toast(String(e), "error");
+    }
   };
   const del = async () => {
     if (await confirmDialog("이 메모를 삭제할까요?", true)) {
@@ -67,18 +93,21 @@ export function MemoEditor({ memo, onClose }: { memo: Row; onClose: () => void }
         <Icon svg={memo.pinned ? pinnedIcon : pinIcon} /> {memo.pinned ? "고정 해제" : "고정"}
       </button>
       <ColorField value={memo.color} onChange={(c) => db.upsert("memos", { id: memo.id, color: c })} none="var(--bg-hover)" />
-      <button className="btn sm" onClick={() => setFull(!full)} title={full ? "창으로 보기" : "화면 가득 보며 쓰기 (글자 색·배경 색 툴바)"}>
-        <Icon svg={full ? windowIcon : fullIcon} /> {full ? "창으로 보기" : "크게 보기"}
-      </button>
+      {!phone && (
+        <button className="btn sm" onClick={() => setFull(!full)} title={full ? "창으로 보기" : "화면 가득 보며 쓰기"}>
+          <Icon svg={full ? windowIcon : fullIcon} /> {full ? "창으로 보기" : "크게 보기"}
+        </button>
+      )}
     </div>
   );
   const fields = (
-    <>
-      <input className="title-input" style={{ fontSize: full ? 28 : 20 }} placeholder="제목" value={draft.title} onChange={(e) => setDraft((d) => ({ ...d, title: e.target.value }))} />
-      {/* `key`: switching view makes a new editor, so it starts with the toolbar setting. */}
-      <RichText key={full ? "full" : "modal"} value={draft.body} onChange={(v) => setDraft((d) => ({ ...d, body: v }))} placeholder="내용을 입력하세요" autoFocus owner={{ table: "memos", id: memo.id }} toolbar={full} />
-      <LooseFiles ownerTable="memos" ownerId={memo.id} texts={[draft.body]} />
-    </>
+    <div className="memo-edit">
+      <input className="title-input" style={{ fontSize: full ? 28 : 22 }} placeholder="제목" value={draft.title} onChange={(e) => setDraft((d) => ({ ...d, title: e.target.value }))} />
+      <RichText value={draft.body} onChange={(v) => setDraft((d) => ({ ...d, body: v }))} placeholder="내용을 입력하세요" autoFocus owner={{ table: "memos", id: memo.id }} toolbar />
+      <div className="memo-edit-files">
+        <LooseFiles ownerTable="memos" ownerId={memo.id} texts={[draft.body]} />
+      </div>
+    </div>
   );
   if (full) {
     return (

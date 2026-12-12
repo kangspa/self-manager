@@ -11,7 +11,7 @@ import { useLocation, useNavigate } from "react-router-dom";
  *   link.diaryDay(d)    features/diary/Diary        (opens that day to read/write)
  *   link.workDay(d, i)  features/work/Work          (date view of that day, item `i` unfolded)
  *   link.workProject(p) features/work/Work          (project view of that project)
- *   link.expense(id)    features/ledger/Expenses    (opens the expense dialog)
+ *   link.expense(id)    features/ledger/Ledger      (opens the expense dialog, on any ledger tab)
  *   link.goal(id)       features/goals/GoalDetail   (a normal route, no query)
  *   link.newEvent(e)    features/calendar/Calendar  (goes to e.date and opens a NEW event
  *                                                     filled with `e`; nothing is saved until 저장)

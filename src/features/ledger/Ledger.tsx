@@ -1,58 +1,111 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
+import { db, Row } from "../../lib/api";
 import { useChoice } from "../../lib/uiPrefs";
-import { PageHeader, Tabs } from "../../components/ui";
+import { useLinkQuery } from "../../lib/links";
+import { firstLive } from "../../lib/filters";
+import { today } from "../../lib/date";
+import { PageHeader, Tabs, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import walletIcon from "@material-symbols/svg-400/rounded/account_balance_wallet.svg?raw";
+import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 import { OptionSetsButton } from "../settings/OptionsSection";
 import { RuleLinksButton } from "./RuleLinks";
+import { useLedgerOptions } from "./ledgerShared";
+import { ExpenseEditor } from "./ExpenseEditor";
 import Expenses from "./Expenses";
+import Lists from "./Lists";
 import Dashboard from "./Dashboard";
 import Subscriptions from "./Subscriptions";
 import Inbox from "./Inbox";
 
 /**
- * 가계부 page (route /ledger and /ledger/<tab>, see app/App.tsx): the header
- * (title and page-wide buttons, drawn in the app header bar by PageHeader)
- * plus four tabs, each its own component in this folder:
- *   list      -> Expenses       (expense list with range/filters/sort and exact totals)
+ * 가계부 page (route /ledger/<tab>, see app/App.tsx): the header (title and
+ * page-wide buttons, drawn in the app header bar by PageHeader) plus five
+ * tabs, each its own component in this folder:
  *   dashboard -> Dashboard      (totals for a period: by day/month, item, location, status)
+ *   lists     -> Lists          (saved list templates; /ledger/lists/<template id>)
+ *   list      -> Expenses       (지출 내역: expense list with range/filters/sort and exact totals)
  *   subs      -> Subscriptions  (recurring payments)
  *   inbox     -> Inbox          (payment notifications to turn into expenses)
  * The tab lives in the address, so links and the back button work; the last
- * tab seen is also remembered (synced pref "ledger.tab").
+ * tab seen is also remembered (synced pref "ledger.tab"), and a bare "/ledger"
+ * opens it.
+ *
+ * The header is the same on every tab (선택값, 규칙 연결, 지출 추가), so it never
+ * changes height when switching tabs. "지출 추가" always opens a new single
+ * expense, and the expense editor for a row click (Expenses, Lists) or a link
+ * "?edit=<id>" (lib/links link.expense) lives here too, so it works on any tab.
  */
 
-type T = "list" | "dashboard" | "subs" | "inbox";
+type T = "dashboard" | "lists" | "list" | "subs" | "inbox";
+const TABS: [T, string][] = [["dashboard", "대시보드"], ["lists", "리스트"], ["list", "지출 내역"], ["subs", "정기 결제"], ["inbox", "알림함"]];
+const KEYS = TABS.map(([k]) => k);
+/** An address segment, decoded; a malformed one ("%E0") reads as none instead of throwing. */
+function segment(s: string | undefined) {
+  if (!s) return undefined;
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return undefined;
+  }
+}
 
 /** The ledger page; renders only the active tab's component. */
 export default function Ledger() {
   const loc = useLocation();
   const nav = useNavigate();
-  const tab = (loc.pathname.split("/")[2] || "list") as T;
+  const parts = loc.pathname.split("/");
+  const seg = parts[2] as T | undefined;
+  const valid = !!seg && KEYS.includes(seg);
   // Coming back to 가계부 opens the tab seen last; a link to a tab opens that tab.
-  const [last, setLast] = useChoice<T>("ledger.tab", ["list", "dashboard", "subs", "inbox"], "list");
-  // `entry` = the tab we are redirecting to on a bare "/ledger" visit. Until the
-  // address reaches it, `tab` still reads "list" and must not overwrite `last`.
-  const entry = useRef<T | null>(loc.pathname === "/ledger" && last !== "list" ? last : null);
-  // Runs once on open (empty dependency list).
+  const [last, setLast] = useChoice<T>("ledger.tab", KEYS, "dashboard");
+  const tab: T = valid ? seg! : last;
+  // A bare (or unknown) "/ledger/..." address moves to the remembered tab, keeping its query.
   useEffect(() => {
-    if (entry.current) nav(`/ledger/${entry.current}`, { replace: true });
-  }, []);
+    if (!valid) nav(`/ledger/${last}${loc.search}`, { replace: true });
+  }, [valid]);
   useEffect(() => {
-    if (entry.current && tab !== entry.current) return; // still on the way there
-    entry.current = null;
-    setLast(tab);
-  }, [tab]);
+    if (valid && seg !== last) setLast(seg!);
+  }, [seg]);
+
+  const o = useLedgerOptions();
+  const [edit, setEdit] = useState<Partial<Row> | null>(null);
+  // link.expense(id) ("#/ledger/list?edit=<id>", a home widget row) opens that expense on any tab.
+  useLinkQuery(valid ? loc.pathname : `/ledger/${last}`, (q) => {
+    const id = Number(q.get("edit"));
+    if (!id) return false;
+    db.get("expenses", id).then(
+      (r) => (r ? setEdit(r) : toast("지출을 찾을 수 없습니다 (지워졌을 수 있습니다)", "error")),
+      (e) => toast(String(e), "error"),
+    );
+  });
+
   return (
     <div>
-      {/* Page-wide buttons go here; each tab adds its own (e.g. "지출 추가") through HeaderActions. */}
-      <PageHeader title="가계부" icon={<Icon svg={walletIcon} />} actions={<><OptionSetsButton prefix="expense." /><RuleLinksButton /></>} />
-      <Tabs<T> value={tab} onChange={(t) => nav(t === "list" ? "/ledger" : `/ledger/${t}`)} items={[["list", "지출 내역"], ["dashboard", "대시보드"], ["subs", "정기 결제"], ["inbox", "알림함"]]} />
-      {tab === "list" && <Expenses />}
+      {/* The same buttons on every tab (no tab adds its own through HeaderActions);
+          on a phone they show only their icons (styles.css, the phone header rules). */}
+      <PageHeader
+        title="가계부"
+        icon={<Icon svg={walletIcon} />}
+        actions={
+          <>
+            <OptionSetsButton prefix="expense." />
+            <RuleLinksButton />
+            <button className="btn primary" aria-label="지출 추가" title="지출 추가" onClick={() => setEdit({ purchased_at: today(), status_id: firstLive(o.status) })}>
+              <Icon svg={addIcon} /> <span className="btn-label">지출 추가</span>
+            </button>
+          </>
+        }
+      />
+      <Tabs<T> value={tab} onChange={(t) => nav(`/ledger/${t}`)} items={TABS} />
       {tab === "dashboard" && <Dashboard />}
+      {tab === "lists" && <Lists tid={segment(parts[3])} onEdit={setEdit} />}
+      {tab === "list" && <Expenses onEdit={setEdit} />}
       {tab === "subs" && <Subscriptions />}
       {tab === "inbox" && <Inbox />}
+      {/* `key` makes React build a fresh dialog per expense instead of reusing the old form state. */}
+      {edit && <ExpenseEditor key={edit.id ?? "new"} row={edit} onClose={() => setEdit(null)} />}
     </div>
   );
 }
