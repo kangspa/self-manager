@@ -6,6 +6,9 @@ import { Empty, Seg } from "../../components/ui";
 import { BasisToggle, useBasis } from "./ledgerShared";
 import { dashRange, DASH_PERIODS, DashPeriod } from "./ledgerMath";
 import { isDay } from "../../lib/links";
+import { placePopup, POPUP_GRACE_MS } from "../../lib/safeArea";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 
 /**
  * 가계부 > "대시보드" tab (rendered by Ledger.tsx).
@@ -37,26 +40,203 @@ function monthsBetween(a: string, b: string) {
   return out;
 }
 
+/** One item's share of a bar (a by_month_item / by_day_item row); a null label is "미지정". */
+type Split = { id: number | null; label: string | null; color: string | null; total: number; count: number };
+/** One bar: a day ('YYYY-MM-DD') or month ('YYYY-MM'), its total and its split by item (largest first). */
+type BarDatum = { key: string; total: number; items: Split[] };
+
+/** How long a finger must rest on a bar to show its breakdown, in ms (like a widget's long press). */
+const HOLD_MS = 500;
+
+/**
+ * The open breakdown: which bar, where (the pointer or the bar), and how it
+ * opened. `held`: by a long press - it stays until a press outside it that
+ * began POPUP_GRACE_MS or more after it opened. Otherwise it is a hover (or
+ * keyboard focus) tip that goes when the mouse leaves (or focus moves on).
+ */
+type Tip = { key: string; x: number; y: number; held: boolean };
+
+/** A bar's day or month in words: "11월 5일" or "2026년 11월". */
+const barTitle = (key: string) =>
+  key.length === 10 ? `${Number(key.slice(5, 7))}월 ${Number(key.slice(8))}일` : `${key.slice(0, 4)}년 ${Number(key.slice(5, 7))}월`;
+
+/** An item's share of the bar, in whole percent ("<1%" for a sliver). */
+function share(part: number, total: number) {
+  if (total <= 0) return "";
+  const p = (part / total) * 100;
+  return p > 0 && p < 1 ? "<1%" : `${Math.round(p)}%`;
+}
+
+/** The breakdown box of one bar: its total, then each item's amount and share. */
+function BarTip({ d, held, at }: { d: BarDatum; held: boolean; at: React.RefObject<HTMLDivElement | null> }) {
+  return (
+    <div ref={at} className={`bar-tip ${held ? "" : "hover"}`} role="tooltip" onContextMenu={(e) => e.preventDefault()}>
+      <div className="bar-tip-head">
+        <b>{barTitle(d.key)}</b>
+        <b>{won(d.total)}</b>
+      </div>
+      {d.items.length === 0 && <div className="faint">지출 없음</div>}
+      {d.items.map((it) => (
+        <div key={it.id ?? "none"} className="bar-tip-row">
+          <span className="dot" style={{ ["--c" as any]: it.color || "#9b9b9b" }} />
+          <span className="ellipsis">{it.label ?? <span className="faint">미지정</span>}</span>
+          <span>{won(it.total)}</span>
+          <span className="faint pct">{share(it.total, d.total)}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** A bar's label under it: a day number (only the 1st and every 5th), "11월", or "25.11" when years differ. */
+function barLabel(key: string, years: boolean) {
+  if (key.length === 10) {
+    const day = Number(key.slice(8));
+    return day === 1 || day % 5 === 0 ? day : " ";
+  }
+  return years ? `${key.slice(2, 4)}.${Number(key.slice(5))}` : `${Number(key.slice(5))}월`;
+}
+
 /**
  * Vertical bar chart over time. `data` keys are days ('YYYY-MM-DD') or months
  * ('YYYY-MM'); the key length decides which. Bars scale to the largest total.
  * Day labels show only the 1st and every 5th day to stay readable.
+ *
+ * Each bar's split by item shows in a box (BarTip): while the mouse is over
+ * the bar, while the bar has keyboard focus, or - on a touch screen - after a
+ * finger rests on it for HOLD_MS. A long-pressed box stays open, and for its
+ * first POPUP_GRACE_MS ignores presses: the WebView can still send events for
+ * the press that opened it (see the widget menu in features/home/Home).
  */
-function Bars({ data }: { data: { key: string; total: number }[] }) {
+function Bars({ data }: { data: BarDatum[] }) {
+  const [tip, setTip] = useState<Tip | null>(null);
+  // The long press: its timer and where the finger went down (null once it moved or fired).
+  const timer = useRef<number | undefined>(undefined);
+  const start = useRef<{ x: number; y: number } | null>(null);
+  // When the held box opened, and the button of a press that began on the
+  // backdrop after the grace time (null: none, or it began too early).
+  const openedAt = useRef(0);
+  const backPress = useRef<number | null>(null);
+  const box = useRef<HTMLDivElement>(null);
+  const cur = tip ? data.find((d) => d.key === tip.key) : undefined;
+
+  const stopHold = () => {
+    window.clearTimeout(timer.current);
+    start.current = null;
+  };
+  useEffect(() => () => window.clearTimeout(timer.current), []);
+  // The bar went away (another period chosen): close its box, backdrop included.
+  useEffect(() => {
+    if (tip && !cur) setTip(null);
+  }, [tip, cur]);
+  // Placed by its measured size before it paints, and again when the visible area changes.
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!tip || !el) return;
+    const place = () => placePopup(el, tip.x, tip.y);
+    place();
+    const vv = window.visualViewport;
+    (vv ?? window).addEventListener("resize", place);
+    return () => (vv ?? window).removeEventListener("resize", place);
+  }, [tip]);
+  // Escape closes a held box.
+  useEffect(() => {
+    if (!tip?.held) return;
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setTip(null);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [tip?.held]);
+
+  const hold = (key: string, x: number, y: number) => {
+    stopHold();
+    navigator.vibrate?.(15);
+    openedAt.current = performance.now();
+    backPress.current = null;
+    setTip({ key, x, y, held: true });
+  };
+  // A hover box sits just below-right of the pointer and follows it.
+  const hover = (key: string, x: number, y: number) => {
+    if (tip?.held) return;
+    if (tip?.key === key && box.current) {
+      placePopup(box.current, x + 14, y + 14);
+      return;
+    }
+    setTip({ key, x: x + 14, y: y + 14, held: false });
+  };
+  const unhover = (key: string) => setTip((t) => (t && !t.held && t.key === key ? null : t));
+
   const max = Math.max(1, ...data.map((d) => d.total));
   if (!data.length) return <Empty>데이터 없음</Empty>;
   const daily = data[0]?.key.length === 10;
   // Months of different years need the year to tell them apart.
   const years = !daily && data[0].key.slice(0, 4) !== data[data.length - 1].key.slice(0, 4);
   return (
-    <div className="bars">
-      {data.map((d) => (
-        <div key={d.key} className="bar-col" title={`${d.key} · ${won(d.total)}`}>
-          <div className="bar" style={{ height: `${(d.total / max) * 100}%` }} />
-          <span className="bar-label">{daily ? (Number(d.key.slice(8)) === 1 || Number(d.key.slice(8)) % 5 === 0 ? Number(d.key.slice(8)) : " ") : years ? `${d.key.slice(2, 4)}.${Number(d.key.slice(5))}` : `${Number(d.key.slice(5))}월`}</span>
-        </div>
-      ))}
-    </div>
+    <>
+      <div className="bars">
+        {data.map((d) => (
+          <div
+            key={d.key}
+            className={`bar-col ${tip?.key === d.key ? "on" : ""}`}
+            tabIndex={0}
+            aria-label={`${barTitle(d.key)} ${won(d.total)}`}
+            onPointerEnter={(e) => e.pointerType === "mouse" && hover(d.key, e.clientX, e.clientY)}
+            onPointerMove={(e) => {
+              if (e.pointerType === "mouse") return hover(d.key, e.clientX, e.clientY);
+              const s = start.current;
+              if (s && Math.hypot(e.clientX - s.x, e.clientY - s.y) > 10) stopHold(); // scrolling, not holding
+            }}
+            onPointerLeave={(e) => e.pointerType === "mouse" && unhover(d.key)}
+            onPointerDown={(e) => {
+              if (e.pointerType === "mouse" || !e.isPrimary) return;
+              const { clientX: x, clientY: y } = e;
+              start.current = { x, y };
+              window.clearTimeout(timer.current);
+              timer.current = window.setTimeout(() => hold(d.key, x, y), HOLD_MS);
+            }}
+            onPointerUp={stopHold}
+            onPointerCancel={stopHold}
+            // A long press can bring the WebView's own contextmenu (before or
+            // instead of the timer): it opens the box too, never the browser menu.
+            onContextMenu={(e) => {
+              e.preventDefault();
+              const s = start.current;
+              if (s) hold(d.key, s.x, s.y);
+            }}
+            onFocus={(e) => {
+              if (tip?.held || !e.currentTarget.matches(":focus-visible")) return;
+              const r = e.currentTarget.getBoundingClientRect();
+              setTip({ key: d.key, x: r.left, y: r.bottom + 4, held: false });
+            }}
+            onBlur={() => unhover(d.key)}
+          >
+            <div className="bar" style={{ height: `${(d.total / max) * 100}%` }} />
+            <span className="bar-label">{barLabel(d.key, years)}</span>
+          </div>
+        ))}
+      </div>
+      {tip &&
+        cur &&
+        createPortal(
+          <>
+            {/* A held box closes like the widget menu: when a press that began
+                on the backdrop after the grace time ends (its click, or the
+                contextmenu of a right click / long press). */}
+            {tip.held && (
+              <div
+                className="ctx-back"
+                onPointerDown={(e) => { backPress.current = performance.now() - openedAt.current >= POPUP_GRACE_MS ? e.button : null; }}
+                onClick={() => backPress.current === 0 && setTip(null)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  if (backPress.current !== null) setTip(null);
+                }}
+              />
+            )}
+            <BarTip d={cur} held={tip.held} at={box} />
+          </>,
+          document.body,
+        )}
+    </>
   );
 }
 
@@ -102,13 +282,18 @@ export default function Dashboard() {
   const span = dayDiff(from, to) + 1;
   // Bars per day for month-sized ranges (custom up to 45 days), else per month.
   const daily = p === "month" || p === "last" || (p === "custom" && span <= 45);
-  // Show every day (or month) of the range, including ones with no spending.
+  // Show every day (or month) of the range, including ones with no spending,
+  // each with its split by item.
+  const splits = new Map<string, Split[]>();
+  for (const r of (daily ? data?.by_day_item : data?.by_month_item) ?? []) {
+    const list = splits.get(r.key) ?? [];
+    list.push(r);
+    splits.set(r.key, list);
+  }
+  const bar = (k: string, rows: any[] | undefined): BarDatum => ({ key: k, total: rows?.find((d: any) => d.key === k)?.total ?? 0, items: splits.get(k) ?? [] });
   const series = daily
-    ? Array.from({ length: Math.max(0, span) }, (_, i) => {
-        const k = addDays(from, i);
-        return data?.by_day.find((d: any) => d.key === k) ?? { key: k, total: 0 };
-      })
-    : monthsBetween(from, to).map((k) => data?.by_month.find((d: any) => d.key === k) ?? { key: k, total: 0 });
+    ? Array.from({ length: Math.max(0, span) }, (_, i) => bar(addDays(from, i), data?.by_day))
+    : monthsBetween(from, to).map((k) => bar(k, data?.by_month));
 
   return (
     <div>
@@ -137,7 +322,7 @@ export default function Dashboard() {
           </div>
           <div className="card section">
             <div className="section-title">{daily ? "일별 지출" : "월별 지출"} <span className="muted small">{byPaid ? "출금일 기준" : "구매일 기준"}</span></div>
-            <Bars data={series ?? []} />
+            <Bars data={series} />
           </div>
           <div className="grid2 section">
             <div className="card"><div className="section-title">품목별</div><HBars rows={data.by_item} total={data.total} /></div>

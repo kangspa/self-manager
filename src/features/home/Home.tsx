@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import { usePrefJson } from "../../lib/uiPrefs";
 import { isAndroid } from "../../lib/platform";
-import { safeInsets } from "../../lib/safeArea";
+import { placePopup, POPUP_GRACE_MS } from "../../lib/safeArea";
 import { WEEKDAYS } from "../../lib/date";
 import { confirmDialog, Modal, PageHeader, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
@@ -55,36 +55,8 @@ const moveHint = () => {
   return "위젯을 끌어 옮기고";
 };
 
-/**
- * For how long after the widget menu opens a press outside it does not close
- * it, in ms. On a phone the menu opens while the finger is still down; the
- * WebView's own long-press handling can then still send events for that
- * same press (see the menu guard in Home).
- */
-const MENU_GRACE_MS = 500;
-
-/**
- * Places a fixed popup of the measured size near the press point (x, y) so
- * all of it stays in the visible area: below the point, or above it when
- * there is no room below, then clamped to the edges. The visible area is the
- * visual viewport minus the system bars, so it does not depend on whether the
- * keyboard is open (adjustResize already shrinks the WebView for it).
- */
-function placePopup(el: HTMLElement, x: number, y: number) {
-  const M = 8;
-  const vv = window.visualViewport;
-  const ins = safeInsets();
-  const minX = (vv?.offsetLeft ?? 0) + M;
-  const maxX = (vv ? vv.offsetLeft + vv.width : window.innerWidth) - M;
-  const minY = (vv?.offsetTop ?? 0) + ins.top + M;
-  const maxY = (vv ? vv.offsetTop + vv.height : window.innerHeight) - ins.bottom - M;
-  const { width: w, height: h } = el.getBoundingClientRect();
-  const left = Math.max(minX, Math.min(x, maxX - w));
-  let top = y + h <= maxY ? y : y - h;
-  top = Math.max(minY, Math.min(top, maxY - h));
-  el.style.left = `${left}px`;
-  el.style.top = `${top}px`;
-}
+/** How long the widget menu ignores presses outside it after opening (see the menu guard in Home). */
+const MENU_GRACE_MS = POPUP_GRACE_MS;
 
 /**
  * A drag in progress (arrange mode only). `mode`: "move" (the body) or the

@@ -3,7 +3,7 @@
  * CSS px, read through a hidden probe element since env() is not readable
  * from script. On an edge-to-edge Android WebView the window reaches under
  * both bars, so innerHeight alone would let a popup hide behind them.
- * Used by: features/home/Home (widget menu), components/MultiFilter, components/ui (OptionSelect).
+ * Used by: placePopup below, components/MultiFilter, components/ui (OptionSelect).
  */
 export function safeInsets(): { top: number; bottom: number } {
   const probe = document.createElement("div");
@@ -15,4 +15,37 @@ export function safeInsets(): { top: number; bottom: number } {
   const out = { top: parseFloat(cs.paddingTop) || 0, bottom: parseFloat(cs.paddingBottom) || 0 };
   probe.remove();
   return out;
+}
+
+/**
+ * For how long after a popup opens by a long press a press outside it does
+ * not close it, in ms. On a phone the popup opens while the finger is still
+ * down; the WebView's own long-press handling can then still send events for
+ * that same press, aimed at whatever is under the finger by then.
+ * Used by: features/home/Home (widget menu), features/ledger/Dashboard (bar breakdown).
+ */
+export const POPUP_GRACE_MS = 500;
+
+/**
+ * Places a fixed popup of the measured size near the press point (x, y) so
+ * all of it stays in the visible area: below the point, or above it when
+ * there is no room below, then clamped to the edges. The visible area is the
+ * visual viewport minus the system bars, so it does not depend on whether the
+ * keyboard is open (adjustResize already shrinks the WebView for it).
+ * Used by: features/home/Home (widget menu), features/ledger/Dashboard (bar breakdown).
+ */
+export function placePopup(el: HTMLElement, x: number, y: number) {
+  const M = 8;
+  const vv = window.visualViewport;
+  const ins = safeInsets();
+  const minX = (vv?.offsetLeft ?? 0) + M;
+  const maxX = (vv ? vv.offsetLeft + vv.width : window.innerWidth) - M;
+  const minY = (vv?.offsetTop ?? 0) + ins.top + M;
+  const maxY = (vv ? vv.offsetTop + vv.height : window.innerHeight) - ins.bottom - M;
+  const { width: w, height: h } = el.getBoundingClientRect();
+  const left = Math.max(minX, Math.min(x, maxX - w));
+  let top = y + h <= maxY ? y : y - h;
+  top = Math.max(minY, Math.min(top, maxY - h));
+  el.style.left = `${left}px`;
+  el.style.top = `${top}px`;
 }

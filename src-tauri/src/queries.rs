@@ -156,7 +156,9 @@ fn subscription_monthly_total(conn: &Connection) -> Result<f64> {
 /// the day the money leaves.
 ///
 /// Returns one JSON object: `total`, `count`, `by_month`, `by_day`, `by_item`,
-/// `by_location`, `by_status` (each a list of `{key|id, total, count}`), `top`
+/// `by_location`, `by_status` (each a list of `{key|id, total, count}`),
+/// `by_month_item` / `by_day_item` (`{key, id, label, color, total, count}`:
+/// each month's / day's spending per item), `top`
 /// (5 largest), `subscription_monthly` and `upcoming` (charges in the next 30
 /// days). Only fixed column names are formatted into the SQL; the dates go in
 /// as `?1`/`?2` parameters.
@@ -186,12 +188,28 @@ pub fn expense_dashboard(conn: &Connection, from: &str, to: &str, by_paid: bool)
     let by_item = group("item_id")?;
     let by_location = group("location_id")?;
     let by_status = group("status_id")?;
+    // Each bar of the chart split by item (shown when a bar is hovered or
+    // held): per month and per day, largest first within a bar.
+    let split = |len: u8| {
+        query_json(
+            conn,
+            &format!(
+                "SELECT substr({day},1,{len}) AS key, e.item_id AS id, o.label AS label, o.color AS color, SUM(e.amount) AS total, COUNT(*) AS count
+                 FROM expenses e LEFT JOIN option_items o ON o.id = e.item_id
+                 WHERE {range} GROUP BY key, e.item_id ORDER BY key, total DESC"
+            ),
+            &p,
+        )
+    };
+    let by_month_item = split(7)?;
+    let by_day_item = split(10)?;
     let top = query_json(conn, &format!("SELECT id, name, amount, {day} AS day FROM expenses WHERE {range} ORDER BY amount DESC LIMIT 5"), &p)?;
     let today = chrono::Local::now().date_naive();
     let upcoming = subscription_schedule(conn, &format_date(today), &format_date(today + Duration::days(30)))?;
     Ok(json!({
         "total": totals[0]["total"], "count": totals[0]["count"],
         "by_month": by_month, "by_day": by_day, "by_item": by_item, "by_location": by_location, "by_status": by_status,
+        "by_month_item": by_month_item, "by_day_item": by_day_item,
         "top": top, "subscription_monthly": subscription_monthly_total(conn)?, "upcoming": upcoming,
     }))
 }
@@ -256,6 +274,46 @@ mod tests {
         assert_eq!(w[0], d("2026-11-04"));
         let y = subscription_dates("yearly", Some(15), Some(2), None, None, d("2026-01-01"), d("2027-12-31"));
         assert_eq!(y, vec![d("2026-02-15"), d("2027-02-15")]);
+    }
+
+    /// Each bar's split by item: per month and per day, largest first, an
+    /// expense without an item as its own row (id null), counted on the
+    /// withdrawal day when asked.
+    #[test]
+    fn dashboard_splits_each_bar_by_item() {
+        let dir = crate::db::test_dir("test", "dash-split");
+        let db = crate::db::Db::open(dir.join("live.db")).unwrap();
+        db.with(|c| {
+            c.execute("INSERT INTO option_items(id, set_key, label, color) VALUES (9001, 'expense_item', '식비', '#f00'), (9002, 'expense_item', '교통', NULL)", [])?;
+            c.execute_batch(
+                "INSERT INTO expenses(name, amount, purchased_at, paid_at, item_id, source) VALUES
+                 ('a', 1000, '2026-11-03', NULL, 9001, 'manual'),
+                 ('b', 3000, '2026-11-03', NULL, 9002, 'manual'),
+                 ('c', 500,  '2026-11-20', NULL, 9001, 'manual'),
+                 ('d', 200,  '2026-11-20', NULL, NULL, 'manual'),
+                 ('e', 4000, '2026-11-30', '2026-12-01', 9001, 'manual')",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let v = db.with(|c| expense_dashboard(c, "2026-11-01", "2026-12-31", false)).unwrap();
+        let rows = |k: &str| v[k].as_array().unwrap().iter().map(|r| (r["key"].as_str().unwrap().to_string(), r["label"].as_str().map(String::from), r["total"].as_f64().unwrap())).collect::<Vec<_>>();
+        let s = |x: &str| Some(x.to_string());
+        assert_eq!(rows("by_month_item"), vec![("2026-11".into(), s("식비"), 5500.0), ("2026-11".into(), s("교통"), 3000.0), ("2026-11".into(), None, 200.0)]);
+        assert_eq!(
+            rows("by_day_item"),
+            vec![
+                ("2026-11-03".into(), s("교통"), 3000.0),
+                ("2026-11-03".into(), s("식비"), 1000.0),
+                ("2026-11-20".into(), s("식비"), 500.0),
+                ("2026-11-20".into(), None, 200.0),
+                ("2026-11-30".into(), s("식비"), 4000.0),
+            ]
+        );
+        // By withdrawal day, 'e' moves to December.
+        let v = db.with(|c| expense_dashboard(c, "2026-11-01", "2026-12-31", true)).unwrap();
+        let months: Vec<(String, f64)> = v["by_month_item"].as_array().unwrap().iter().map(|r| (r["key"].as_str().unwrap().to_string(), r["total"].as_f64().unwrap())).collect();
+        assert_eq!(months, vec![("2026-11".into(), 3000.0), ("2026-11".into(), 1500.0), ("2026-11".into(), 200.0), ("2026-12".into(), 4000.0)]);
     }
 
     #[test]
