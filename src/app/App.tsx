@@ -2,6 +2,8 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react
 import { HashRouter, Route, Routes, useLocation } from "react-router-dom";
 import { ConfirmHost, HeaderSlots, Toasts } from "../components/ui";
 import { SyncConflictHost } from "./SyncConflict";
+import { PageGuard } from "./PageGuard";
+import { useDailyReminders } from "../features/daily/reminders";
 import Home from "../features/home/Home";
 import { setWeekStart } from "../lib/date";
 import { useWeekStartSetting } from "../lib/weekStart";
@@ -100,6 +102,8 @@ function Shell() {
         <div className={`content ${loc.pathname.startsWith("/chat") ? "full" : loc.pathname === "/" ? "home-content" : ""}`}>
           <HeaderSlots.Provider value={slots}>
           {/* Suspense shows the fallback while a lazy page's code is still loading. */}
+          {/* PageGuard: one page failing shows an error there, not a blank window. */}
+          <PageGuard resetKey={loc.pathname}>
           <Suspense fallback={<div className="empty">불러오는 중…</div>}>
             {/* Routes shows the first Route whose path matches the address; "/ledger/*" has its own sub-routes. */}
             <Routes>
@@ -119,6 +123,7 @@ function Shell() {
               <Route path="/chat" element={<Chat />} />
             </Routes>
           </Suspense>
+          </PageGuard>
           </HeaderSlots.Provider>
         </div>
       </div>
@@ -128,9 +133,10 @@ function Shell() {
   );
 }
 
-/** The root component (drawn by main.tsx). Also starts listening to events sent by Rust. */
+/** The root component (drawn by main.tsx). Also starts listening to events sent by Rust, and (Android) keeps daily reminders scheduled. */
 export default function App() {
   useBackendEvents();
+  useDailyReminders();
   return (
     <HashRouter>
       <Shell />

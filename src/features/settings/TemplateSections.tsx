@@ -1,8 +1,10 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { db, Row } from "../../lib/api";
-import { useRows } from "../../lib/hooks";
+import { useRows, useSettingRow } from "../../lib/hooks";
+import { askNotifyPermission, parseTimes, remindKey } from "../daily/reminders";
+import { isAndroid } from "../../lib/platform";
 import { WEEKDAYS } from "../../lib/date";
-import { confirmDialog, Empty, Field, Fold, HeaderActions, Modal, onEnter } from "../../components/ui";
+import { confirmDialog, Empty, Field, Fold, HeaderActions, Modal, onEnter, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import arrowUpIcon from "@material-symbols/svg-400/rounded/arrow_upward.svg?raw";
 import arrowDownIcon from "@material-symbols/svg-400/rounded/arrow_downward.svg?raw";
@@ -11,74 +13,158 @@ import closeIcon from "@material-symbols/svg-400/rounded/close.svg?raw";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 import { EmojiPicker, PresetIcon } from "../../components/EmojiPicker";
 import { ColorField } from "../../components/ColorField";
-import { DiaryField, parseFields } from "../diary/Diary";
+import { archivedFields, isArchived, templateFields, templateText } from "../diary/template";
+import { retrying, useTemplateRepair } from "../diary/repair";
+
+type BulkOps = Parameters<typeof db.bulk>[0];
+
+/**
+ * Changes the diary templates (`plan` gives the writes, worked out from the
+ * templates as read). Only templates are written, never a diary entry: a
+ * template only fills a new day, and a written day never changes with one
+ * (see deleteTemplate). Every row written must still be as read (`expect`);
+ * if one changed meanwhile (a sync), it all starts again from a fresh read
+ * (see retrying).
+ */
+function changeTemplates(plan: (before: Row[]) => { ops: BulkOps }) {
+  return retrying(async () => {
+    const before = await db.list("diary_templates");
+    const { ops } = plan(before);
+    const asRead = new Map(before.map((t) => [t.id, { name: t.name, fields_json: t.fields_json, is_default: t.is_default, sort: t.sort }]));
+    const checked = ops.map((o) => {
+      const id = o.delete ?? (o.row?.id as number | undefined);
+      const was = id === undefined ? undefined : asRead.get(id);
+      return was ? { ...o, expect: was } : o;
+    });
+    await db.bulk(checked);
+  });
+}
+
+/**
+ * "Deletes" template `t`: archives it (see template.ts isArchived) - no
+ * longer listed or offered, but kept, so every day written with it shows as
+ * it did: one here, and one another device wrote with it and syncs later
+ * (which this device cannot know of now). No diary entry is written.
+ */
+function deleteTemplate(t: Row) {
+  return changeTemplates((before) => {
+    const cur = before.find((x) => x.id === t.id);
+    if (!cur) return { ops: [] };
+    return { ops: [{ table: "diary_templates", row: { id: cur.id, fields_json: archivedFields(cur), is_default: 0 } }] };
+  });
+}
+import { RichText } from "../../components/RichText";
 import { nthColor, usePalette } from "../../lib/colors";
-import { HideButton, moveRow, saveLabel, swapped } from "./listEdit";
+import { HideButton, moveRow, saveLabel } from "./listEdit";
 
 // Two settings tabs that edit "templates" used by other pages:
 //   - DiarySection (일기 템플릿): diary templates (`diary_templates`), each a
-//     list of fields (name + type) stored as JSON in fields_json; read by
-//     features/diary/Diary (parseFields).
+//     text a new diary day starts from (stored as in features/diary/template).
 //   - DailySection (일일 관리 항목): the items of the daily tracker
 //     (`daily_presets`) with an icon, color, kind (check / memo) and an
 //     optional "must do on" rule (`daily_rules`).
 // Shown by: Settings.
 
-/** Field types a diary template can use, with their Korean labels. */
-const TYPES: [DiaryField["type"], string][] = [["text", "한 줄 글"], ["longtext", "긴 글"], ["rating", "별점 (1~5)"], ["number", "숫자"], ["checkbox", "체크"], ["select", "선택지"]];
-
 /**
  * One diary template as a foldable card: rename, make default, delete, and
- * edit its fields (label, type, choices for "select", order). Unlike most of
- * the app this does not autosave: edits stay local until 저장 appears and is
- * pressed (`dirty`). Fields left without a label are dropped on save.
+ * write its text like a memo (headings, checkboxes, toggles, ...). Unlike
+ * most of the app this does not autosave: edits stay local until 저장
+ * appears and is pressed (`dirty`). An older template made of fields shows
+ * as text here and is stored as text when saved.
  */
 function TemplateEditor({ t }: { t: Row }) {
   const [name, setName] = useState(t.name);
-  const [fields, setFields] = useState<DiaryField[]>(parseFields(t));
+  const [body, setBody] = useState(() => templateText(t));
   const [dirty, setDirty] = useState(false);
-  const upd = (f: DiaryField[]) => {
-    setFields(f);
+  const [saving, setSaving] = useState(false);
+  // Counts edits: one made while a save runs keeps the card unsaved.
+  const rev = useRef(0);
+  // The name and text as shown now: a save (or the save again after the
+  // conflict question) writes what is there then, not what was there when
+  // 저장 was pressed.
+  const latest = useRef({ name, body, t });
+  latest.current = { name, body, t };
+  const edited = () => {
+    rev.current++;
     setDirty(true);
   };
-  const save = async () => {
-    await db.upsert("diary_templates", { id: t.id, name, fields_json: JSON.stringify(fields.filter((f) => f.label.trim())) });
+  // The stored name and text the edits here started from: a save finding
+  // something else stored (changed on another device meanwhile) asks first.
+  const base = useRef({ name: t.name, fields_json: t.fields_json });
+  // A change saved elsewhere (another device, 기본으로) is shown unless there are unsaved edits here.
+  useEffect(() => {
+    if (dirty) return;
+    setName(t.name);
+    setBody(templateText(t));
+    base.current = { name: t.name, fields_json: t.fields_json };
+  }, [t.name, t.fields_json]); // eslint-disable-line react-hooks/exhaustive-deps
+  const save = async (): Promise<void> => {
+    const at = rev.current;
+    const now = latest.current;
+    let row = { id: t.id, name: now.name, fields_json: templateFields(now.body, now.t) };
+    const found: { row: Row | null } = { row: null };
+    setSaving(true);
+    try {
+      await changeTemplates((before) => {
+        const cur = before.find((x) => x.id === t.id);
+        // Deleted (archived) meanwhile, in another window or on another
+        // device: a save here must not bring it back.
+        if (!cur || isArchived(cur)) throw new Error("이 템플릿은 다른 곳에서 삭제되었습니다.");
+        // From the template as stored now (an older field kept by it, see
+        // templateFields), not as this card last showed it.
+        row = { id: t.id, name: now.name, fields_json: templateFields(now.body, cur) };
+        const same = (x: Record<string, unknown>, y: Record<string, unknown>) => x.name === y.name && x.fields_json === y.fields_json;
+        if (!same(cur, base.current) && !same(cur, row)) {
+          found.row = cur;
+          throw new Error("changed elsewhere");
+        }
+        return { ops: [{ table: "diary_templates", row }] };
+      });
+      base.current = { name: row.name, fields_json: row.fields_json };
+      if (rev.current === at) setDirty(false);
+    } catch (e) {
+      if (!found.row) toast(String(e), "error");
+    } finally {
+      setSaving(false);
+    }
+    const theirs = found.row;
+    if (!theirs) return;
+    // Saved on another device since the edits here began: never overwritten unasked.
+    base.current = { name: theirs.name, fields_json: theirs.fields_json };
+    if (await confirmDialog("다른 기기에서 이 템플릿이 먼저 바뀌었습니다. 지금 적은 내용으로 덮어쓸까요? 취소하면 다른 기기에서 바꾼 내용을 불러오고 여기서 고친 내용은 버립니다.", true)) return save();
+    setName(theirs.name);
+    setBody(templateText(theirs));
     setDirty(false);
   };
-  // Swap field i with its neighbour (d = -1 up, +1 down).
-  const move = (i: number, d: number) => {
-    const a = swapped(fields, i, d);
-    if (a) upd(a);
-  };
   return (
-    <Fold head={<><b>{t.name || "이름 없는 템플릿"}</b> {t.is_default ? <span className="badge ok">기본</span> : null} <span className="faint small">항목 {fields.length}개</span></>}>
+    <Fold head={<><b>{t.name || "이름 없는 템플릿"}</b> {t.is_default ? <span className="badge ok">기본</span> : null}</>}>
       <div className="row" style={{ marginBottom: 8 }}>
-        <input className="grow" style={{ fontWeight: 650 }} value={name} onChange={(e) => { setName(e.target.value); setDirty(true); }} />
-        {/* "기본으로" (make default) rewrites is_default on every template in one write, so exactly one is default. */}
-        {t.is_default ? <span className="badge ok">기본</span> : <button className="btn sm" onClick={async () => { const all = await db.list("diary_templates"); await db.bulk(all.map((x) => ({ table: "diary_templates" as const, row: { id: x.id, is_default: x.id === t.id ? 1 : 0 } }))); }}>기본으로</button>}
-        <button className="icon-btn" aria-label="템플릿 삭제" title="템플릿 삭제" onClick={async () => (await confirmDialog(`'${t.name}' 템플릿을 삭제할까요? 이미 쓴 일기 내용은 남습니다.`, true)) && db.remove("diary_templates", t.id)}><Icon svg={deleteIcon} size={20} /></button>
+        <input className="grow" style={{ fontWeight: 650 }} value={name} aria-label="템플릿 이름" onChange={(e) => { setName(e.target.value); latest.current = { ...latest.current, name: e.target.value }; edited(); }} />
+        {/* "기본으로" (make default) rewrites is_default, in one write, on the templates where it changes, so exactly one is default. */}
+        {t.is_default ? <span className="badge ok">기본</span> : <button className="btn sm" onClick={() => changeTemplates((before) => {
+          // Deleted (archived) meanwhile: never made default again.
+          if (!before.some((x) => x.id === t.id && !isArchived(x))) throw new Error("이 템플릿은 다른 곳에서 삭제되었습니다.");
+          return { ops: before.filter((x) => !!x.is_default !== (x.id === t.id)).map((x) => ({ table: "diary_templates" as const, row: { id: x.id, is_default: x.id === t.id ? 1 : 0 } })) };
+        }).catch((e) => toast(String(e), "error"))}>기본으로</button>}
+        <button className="icon-btn" aria-label="템플릿 삭제" title="템플릿 삭제" onClick={async () => (await confirmDialog(`'${t.name}' 템플릿을 삭제할까요? 이미 쓴 일기 내용은 남습니다.`, true)) && deleteTemplate(t).catch((e) => toast(String(e), "error"))}><Icon svg={deleteIcon} size={20} /></button>
       </div>
-      {fields.map((f, i) => (
-        <div key={f.key} className="row nowrap" style={{ marginBottom: 6 }}>
-          <input className="grow" value={f.label} placeholder="항목 이름" onChange={(e) => upd(fields.map((x, k) => (k === i ? { ...x, label: e.target.value } : x)))} />
-          <select value={f.type} onChange={(e) => upd(fields.map((x, k) => (k === i ? { ...x, type: e.target.value as DiaryField["type"] } : x)))} style={{ width: 120 }}>
-            {TYPES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-          </select>
-          {f.type === "select" && <input placeholder="선택지 (쉼표)" value={f.options ?? ""} onChange={(e) => upd(fields.map((x, k) => (k === i ? { ...x, options: e.target.value } : x)))} style={{ width: 160 }} />}
-          <button className="icon-btn" onClick={() => move(i, -1)} aria-label="위로" title="위로"><Icon svg={arrowUpIcon} size={20} /></button>
-          <button className="icon-btn" onClick={() => move(i, 1)} aria-label="아래로" title="아래로"><Icon svg={arrowDownIcon} size={20} /></button>
-          <button className="icon-btn" onClick={() => upd(fields.filter((_, k) => k !== i))} aria-label="항목 빼기" title="항목 빼기"><Icon svg={closeIcon} size={20} /></button>
-        </div>
-      ))}
-      <div className="row">
-        {/* A new field gets a unique key from the current time; diary entries store answers under that key, so renaming a field keeps them. */}
-        <button className="btn sm" onClick={() => upd([...fields, { key: `f${Date.now().toString(36)}`, label: "", type: "text" }])}><Icon svg={addIcon} /> 항목</button>
+      {/* No owner: a template holds text only (a file would belong to no diary day). */}
+      <RichText value={body} onChange={(v) => { setBody(v); latest.current = { ...latest.current, body: v }; edited(); }} placeholder="새 일기에 미리 채워 둘 내용을 적으세요" toolbar />
+      <div className="row" style={{ marginTop: 8 }}>
         <span className="spacer" />
-        {dirty && <button className="btn sm primary" onClick={save}>저장</button>}
+        {dirty && <button className="btn sm primary" onClick={save} disabled={saving}>{saving ? "저장 중…" : "저장"}</button>}
       </div>
     </Fold>
   );
 }
+
+/** The text a new template starts with: headings to write under and a checkbox (editor blocks, see lib/rich). */
+const NEW_TEMPLATE = (() => {
+  const text = (s: string) => [{ type: "text", text: s, styles: {} }];
+  const h = (s: string) => ({ type: "heading", props: { level: 3 }, content: text(s) });
+  const p = { type: "paragraph", content: [] };
+  return JSON.stringify([h("오늘 있었던 일"), p, h("감사한 일"), p, h("내일 할 일"), { type: "checkListItem", props: { checked: false }, content: [] }]);
+})();
 
 /**
  * The 일기 템플릿 tab: every diary template, and "템플릿 추가" in the app
@@ -86,17 +172,25 @@ function TemplateEditor({ t }: { t: Row }) {
  * template made becomes the default).
  */
 export function DiarySection() {
-  const { rows } = useRows("diary_templates", { order: [["sort", "asc"], ["id", "asc"]] });
-  // The key includes updated_at: when a template is saved (here or synced in),
-  // React builds a fresh editor, dropping its local copy for the new data.
+  const { rows: all } = useRows("diary_templates", { order: [["sort", "asc"], ["id", "asc"]] });
+  useTemplateRepair(all);
+  // Archived ones (deleted, kept for the days written with them) are not listed.
+  const rows = all.filter((t) => !isArchived(t));
+  // Keyed by id only: a save elsewhere updates the open card in place (see
+  // TemplateEditor), so unsaved edits in the other cards survive it.
   return (
     <div>
       <HeaderActions>
-        <button className="btn primary" onClick={() => db.upsert("diary_templates", { name: "새 템플릿", fields_json: JSON.stringify([{ key: "f1", label: "오늘의 기록", type: "longtext" }]), is_default: rows.length ? 0 : 1, sort: rows.length })} aria-label="템플릿 추가" title="템플릿 추가"><Icon svg={addIcon} /> <span className="btn-label">템플릿 추가</span></button>
+        <button className="btn primary" onClick={() =>
+            changeTemplates((before) => {
+              // Last in the list order (sort), so it never becomes the one an older app falls back to.
+              const row = { name: "새 템플릿", fields_json: templateFields(NEW_TEMPLATE), is_default: before.some((t) => !isArchived(t)) ? 0 : 1, sort: before.reduce((m, r) => Math.max(m, Number(r.sort) || 0), -1) + 1 };              return { ops: [{ table: "diary_templates", row }] };
+            }).catch((e) => toast(String(e), "error"))
+          } aria-label="템플릿 추가" title="템플릿 추가"><Icon svg={addIcon} /> <span className="btn-label">템플릿 추가</span></button>
       </HeaderActions>
-      <p className="muted" style={{ marginTop: 0 }}>일기에 쓸 항목을 원하는 대로 구성하세요. 날마다 다른 템플릿을 골라 쓸 수도 있습니다.</p>
-      {rows.length === 0 && <Empty>템플릿이 없습니다</Empty>}
-      {rows.map((t) => <TemplateEditor key={`${t.id}-${t.updated_at}`} t={t} />)}
+      <p className="muted" style={{ marginTop: 0 }}>새 일기를 쓸 때 미리 채워 둘 글 양식입니다. 메모처럼 제목, 체크박스, 토글 등을 넣어 자유롭게 꾸미세요. 기본 템플릿이 새 날짜에 채워지고, 일기 화면에서 다른 템플릿을 고를 수도 있습니다.</p>
+      {rows.length === 0 && <Empty>템플릿이 없습니다. 일기는 빈 페이지로 시작합니다</Empty>}
+      {rows.map((t) => <TemplateEditor key={t.id} t={t} />)}
     </div>
   );
 }
@@ -109,6 +203,35 @@ export function DiarySection() {
  * date = "YYYY-MM-DD,..."; daily has none.
  */
 type RuleType = "" | "daily" | "weekday" | "monthday" | "date";
+
+/**
+ * The reminder times of a daily item with a "must do on" rule (none by
+ * default): each time is a chip that removes itself when pressed, and a time
+ * box adds one. Stored and fired as described in features/daily/reminders.
+ */
+function RemindRow({ presetId }: { presetId: number }) {
+  const { value, save } = useSettingRow(remindKey(presetId));
+  const times = parseTimes(value);
+  const [time, setTime] = useState("09:00");
+  const add = async () => {
+    if (!parseTimes(time).length) return;
+    if (!(await askNotifyPermission())) toast("알림 권한이 꺼져 있어 이 폰에서는 울리지 않습니다. 휴대폰 설정에서 Self Manager 알림을 허용해 주세요.", "error");
+    await save((stored) => parseTimes([...parseTimes(stored), time].join(",")).join(","));
+  };
+  return (
+    <div className="row" style={{ marginTop: 8 }}>
+      <span className="muted small">알림</span>
+      {times.length === 0 && <span className="faint small">알림 없음</span>}
+      {times.map((x) => (
+        <button key={x} className="btn sm" onClick={() => save((stored) => parseTimes(stored).filter((y) => y !== x).join(","))} aria-label={`${x} 알림 빼기`} title="빼기">
+          {x} <Icon svg={closeIcon} />
+        </button>
+      ))}
+      <input type="time" value={time} onChange={(e) => setTime(e.target.value)} aria-label="알림 시각" style={{ width: 120 }} />
+      <button className="btn sm" onClick={add}><Icon svg={addIcon} /> 알림 추가</button>
+    </div>
+  );
+}
 
 /** Emoji + background colour of a daily item. Without an emoji the colour is a dot, as before. */
 function IconModal({ p, onClose }: { p: Row; onClose: () => void }) {
@@ -194,6 +317,7 @@ function PresetRow({ p, rules, i, list }: { p: Row; rules: Row[]; i: number; lis
           </>
         )}
       </div>
+      {type && <RemindRow presetId={p.id} />}
     </Fold>
   );
 }
@@ -216,6 +340,8 @@ export function DailySection() {
     <div>
       <p className="muted" style={{ marginTop: 0 }}>
         일일 관리에서 날짜를 눌러 추가할 항목입니다. <b>꼭 해야 하는 날</b>을 정해 두면 그날 칸에 흐리게 미리 나타나고, 실제로 하면 진하게 바뀝니다.
+        {" "}꼭 해야 하는 날에는 <b>알림</b>을 받을 수도 있습니다(기본은 알림 없음, 그날 이미 기록했으면 울리지 않음).
+        {isAndroid ? " 앱을 닫아 두어도 진동과 함께 울립니다." : " PC에서는 앱이 켜져 있는 동안 울립니다."}
       </p>
       <Field label="새 항목">
         <div className="row nowrap">

@@ -49,6 +49,18 @@ if (!m.includes(MARK)) {
   m = m.replace(/(\s*<\/application>)/, `${service}$1`);
   fs.writeFileSync(manifestPath, m);
 }
+// Exact alarms for reminders (daily items, events): without them Android 12+
+// may deliver a reminder up to an hour late. USE_EXACT_ALARM (Android 13+) is
+// granted at install to reminder/calendar apps; SCHEDULE_EXACT_ALARM covers
+// Android 12, where it is granted at install too. Checked on its own so a
+// project set up before this was added gets it as well.
+if (!m.includes("USE_EXACT_ALARM")) {
+  const exact = `<uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+    `;
+  m = m.replace(/(<queries>)/, `${exact}$1`);
+  fs.writeFileSync(manifestPath, m);
+}
 
 // 3. Google Identity (AuthorizationClient) dependency
 const gradlePath = path.join(gen, "build.gradle.kts");

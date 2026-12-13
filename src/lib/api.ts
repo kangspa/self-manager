@@ -50,6 +50,10 @@ async function invoke<T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions
   });
 }
 
+/** Rust db.rs ROW_CHANGED: a `db.bulk` step's `expect` no longer held. */
+const ROW_CHANGED = "다른 곳에서 먼저 바뀐 내용이 있어 저장하지 않았습니다.";
+export const isRowChanged = (e: unknown) => String(e).includes(ROW_CHANGED);
+
 /** One DB row as a loose dictionary (column name -> value); every table has an `id`. */
 export type Row = Record<string, any> & { id: number };
 
@@ -141,8 +145,27 @@ export const db = {
     await tracked(invoke("db_delete", { table, id }));
     notifyChange(table);
   },
-  /** Several upserts (`row`) and deletes (`delete: id`) in one transaction; all or nothing. */
-  async bulk(ops: { table: Table; row?: Record<string, unknown>; delete?: number }[]) {
+  /** Every row of `table` (a list stops at 5000): read in pages by id. */
+  async listAll<T extends Row = Row>(table: Table): Promise<T[]> {
+    const all: T[] = [];
+    for (;;) {
+      const last = all.length ? all[all.length - 1].id : null;
+      const page = await db.list<T>(table, {
+        filters: last === null ? [] : [{ col: "id", op: ">", value: last }],
+        order: [["id", "asc"]],
+        limit: 5000,
+      });
+      all.push(...page);
+      if (page.length < 5000) return all;
+    }
+  },
+  /**
+   * Several upserts (`row`) and deletes (`delete: id`) in one transaction; all
+   * or nothing. `expect` (column -> value): that step's row must still hold
+   * these values, else nothing is written and it throws ROW_CHANGED (see
+   * isRowChanged) - for writes computed from an earlier read.
+   */
+  async bulk(ops: { table: Table; row?: Record<string, unknown>; delete?: number; expect?: Record<string, unknown> }[]) {
     const r = await tracked(invoke<Row[]>("db_bulk", { ops }));
     new Set(ops.map((o) => o.table)).forEach((t) => notifyChange(t));
     return r;

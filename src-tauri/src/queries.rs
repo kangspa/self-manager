@@ -214,6 +214,22 @@ pub fn expense_dashboard(conn: &Connection, from: &str, to: &str, by_paid: bool)
     }))
 }
 
+/// Whether a daily rule plans its item on day `d`: "daily", "weekday" (comma
+/// list, 0 = Sunday), "monthday" (comma list of days) or "date" (comma list
+/// of 'YYYY-MM-DD'). The same matching runs in TS for Android reminders
+/// (src/features/daily/reminders.ts `ruleHits`).
+/// Used by: `daily_view`, calendar.rs (desktop daily reminders).
+pub fn rule_hits(rule_type: &str, value: &str, d: NaiveDate) -> bool {
+    let has = |want: &str| value.split(',').any(|x| x.trim() == want);
+    match rule_type {
+        "daily" => true,
+        "weekday" => has(&d.weekday().num_days_from_sunday().to_string()),
+        "monthday" => has(&d.day().to_string()),
+        "date" => has(&format_date(d)),
+        _ => false,
+    }
+}
+
 /// For each date in range: presets that are *planned* by rules and logs the user added.
 ///
 /// Returns `{ "YYYY-MM-DD": { "planned": [preset_id, ...], "logs": [row, ...] } }`.
@@ -229,18 +245,9 @@ pub fn daily_view(conn: &Connection, from: &str, to: &str) -> Result<Value> {
     let mut d = f;
     while d <= t && (d - f).num_days() <= 400 {
         let key = format_date(d);
-        let wd = d.weekday().num_days_from_sunday().to_string();
-        let md = d.day().to_string();
         let mut planned: Vec<Value> = Vec::new();
         for r in &rules {
-            let v = r["value"].as_str().unwrap_or("");
-            let hit = match r["rule_type"].as_str().unwrap_or("") {
-                "daily" => true,
-                "weekday" => v.split(',').any(|x| x.trim() == wd),
-                "monthday" => v.split(',').any(|x| x.trim() == md),
-                "date" => v.split(',').any(|x| x.trim() == key),
-                _ => false,
-            };
+            let hit = rule_hits(r["rule_type"].as_str().unwrap_or(""), r["value"].as_str().unwrap_or(""), d);
             if hit && !planned.contains(&r["preset_id"]) {
                 planned.push(r["preset_id"].clone());
             }

@@ -18,14 +18,22 @@ export const ATT_SCHEME = "sm-att://";
 /** One editor (BlockNote) block as stored: `type` like "paragraph"/"heading", nested `children`. */
 export type RichBlock = { type?: string; props?: Record<string, unknown>; content?: unknown; children?: RichBlock[] };
 
+// A block as stored: an object with a string `type`, and children (if any)
+// blocks too, at every depth. Text that only looks like blocks (typed into a
+// one-line field of an older diary template) fails and is read as text.
+const isBlock = (b: unknown): b is RichBlock =>
+  !!b && typeof b === "object" && !Array.isArray(b) && typeof (b as RichBlock).type === "string" &&
+  ((b as RichBlock).children == null || (Array.isArray((b as RichBlock).children) && (b as RichBlock).children!.every(isBlock)));
+
 /** The blocks of a stored value, or null when it is plain text / markdown.
  * Used by: components/RichEditor (initial content) and the helpers below. */
 export function parseBlocks(value: string | null | undefined): RichBlock[] | null {
-  const v = (value ?? "").trim();
+  // Not text (a number or true/false left by another version): nothing to read.
+  const v = typeof value === "string" ? value.trim() : "";
   if (!v.startsWith("[")) return null;
   try {
     const blocks = JSON.parse(v);
-    return Array.isArray(blocks) && blocks.every((b) => b && typeof b === "object" && typeof b.type === "string") ? blocks : null;
+    return Array.isArray(blocks) && blocks.every(isBlock) ? blocks : null;
   } catch {
     return null;
   }
@@ -53,7 +61,7 @@ function inlineText(content: unknown): string {
  */
 export function richPlain(value: string | null | undefined): string {
   const blocks = parseBlocks(value);
-  if (!blocks) return value ?? "";
+  if (!blocks) return typeof value === "string" ? value : "";
   const out: string[] = [];
   const walk = (bs: RichBlock[], depth: number) => {
     for (const b of bs) {
@@ -84,7 +92,7 @@ export const richFirstLine = (value: string | null | undefined) =>
 /** A stored value as simple markdown (blocks converted; text returned as is). Used by: features/work/AiNote. */
 export function richToMarkdown(value: string | null | undefined): string {
   const blocks = parseBlocks(value);
-  if (!blocks) return value ?? "";
+  if (!blocks) return typeof value === "string" ? value : "";
   const out: string[] = [];
   const walk = (bs: RichBlock[], depth: number) => {
     // Running number of a numbered list; restarts after any other block.
@@ -93,7 +101,7 @@ export function richToMarkdown(value: string | null | undefined): string {
       const pad = "  ".repeat(depth);
       const t = inlineText(b.content);
       switch (b.type) {
-        case "heading": out.push(`${"#".repeat(Number(b.props?.level) || 1)} ${t}`); break;
+        case "heading": out.push(`${"#".repeat(Math.min(6, Math.max(1, Math.trunc(Number(b.props?.level)) || 1)))} ${t}`); break;
         case "checkListItem": out.push(`${pad}- [${b.props?.checked ? "x" : " "}] ${t}`); break;
         case "bulletListItem": case "toggleListItem": out.push(`${pad}- ${t}`); break;
         case "numberedListItem": out.push(`${pad}${++n}. ${t}`); break;
@@ -182,16 +190,59 @@ function markdownToBlocks(md: string): RichBlock[] {
   });
 }
 
+/** A new block id (BlockNote's own are UUIDs too). */
+export const newBlockId = () =>
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+
+/**
+ * `blocks` (at any depth) with every id already in `taken`, or repeated, given
+ * a new one; the ids kept are added to `taken`. A text holding one id twice
+ * breaks the editor: putting a new value in place of it removes blocks by id,
+ * one per id, so the other copies stay and get saved again on the next edit -
+ * as happens when the same template text is added to a diary day twice.
+ * Nothing that is not a block object is touched.
+ * Used by: appendRich, components/RichEditor.
+ */
+export function uniqueIds<T>(blocks: T[], taken: Set<string> = new Set()): T[] {
+  return blocks.map((b) => {
+    if (!b || typeof b !== "object" || Array.isArray(b)) return b;
+    const o = b as Record<string, unknown>;
+    let id = o.id;
+    if (typeof id === "string") {
+      if (taken.has(id)) id = newBlockId();
+      taken.add(id as string);
+    }
+    const kids = Array.isArray(o.children) ? uniqueIds(o.children as unknown[], taken) : o.children;
+    return id === o.id && kids === o.children ? b : ({ ...o, id, children: kids } as T);
+  });
+}
+
+/** Every block id in `blocks`, at any depth. */
+export function blockIds(blocks: unknown[], into: Set<string> = new Set()): Set<string> {
+  for (const b of blocks) {
+    if (!b || typeof b !== "object") continue;
+    const o = b as { id?: unknown; children?: unknown };
+    if (typeof o.id === "string") into.add(o.id);
+    if (Array.isArray(o.children)) blockIds(o.children, into);
+  }
+  return into;
+}
+
 /**
  * `base` with `addition` after it. Both may be blocks or text; once either is
  * blocks the result is blocks (the text side converted), so nothing turns
  * into a JSON string inside plain text. An empty paragraph separates the two.
- * Used by: features/work/AiNote (adds an AI summary to a note).
+ * Ids of the addition already in `base` get new ones (see uniqueIds).
+ * Used by: features/work/AiNote (adds an AI summary to a note), features/diary.
  */
 export function appendRich(base: string | null | undefined, addition: string): string {
   if (!(base ?? "").trim()) return addition;
   const a = parseBlocks(base);
   const b = parseBlocks(addition);
   if (!a && !b) return `${base}\n\n${addition}`;
-  return JSON.stringify([...(a ?? markdownToBlocks(base ?? "")), { type: "paragraph", content: [] }, ...(b ?? markdownToBlocks(addition))]);
+  const taken = new Set<string>();
+  const head = uniqueIds(a ?? markdownToBlocks(base ?? ""), taken);
+  return JSON.stringify([...head, { type: "paragraph", content: [] }, ...uniqueIds(b ?? markdownToBlocks(addition), taken)]);
 }

@@ -36,7 +36,7 @@ function DiaryView() {
       {rows.filter((r) => r.date !== t).map((r) => (
         <div key={r.id} className="w-row" tabIndex={0} data-go={link.diaryDay(r.date)}>
           <span className="meta">{fmtDate(r.date)}</span>
-          <span className="ellipsis grow">{r.mood ? `${moodStars(r)} ` : ""}{previewOf(r) || "내용 없음"}</span>
+          <span className="ellipsis grow">{moodStars(r) && `${moodStars(r)} `}{previewOf(r) || "내용 없음"}</span>
         </div>
       ))}
     </>

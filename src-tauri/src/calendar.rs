@@ -19,7 +19,7 @@
 //!
 //! The REST calls live in google.rs (`calendar_put/list/delete`).
 
-use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, TimeZone};
+use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
@@ -27,7 +27,7 @@ use tauri::{AppHandle, Manager};
 use crate::db::{now_ms, query_json};
 use crate::error::Result;
 use crate::google;
-use crate::queries::{format_date, parse_date};
+use crate::queries::{format_date, parse_date, rule_hits};
 use crate::AppState;
 
 /// `meta` key holding a JSON array of Google event ids still to delete there.
@@ -225,12 +225,56 @@ pub async fn sync(app: &AppHandle) -> Result<SyncReport> {
     Ok(rep)
 }
 
+/// The text under a daily reminder (the title is the item).
+/// The Android one is in src/features/daily/reminders.ts.
+#[cfg_attr(not(desktop), allow(dead_code))]
+const DAILY_BODY: &str = "오늘 꼭 해야 하는 일입니다. 아직 기록하지 않았어요.";
+
+/// Daily-item reminders due at `now` (their time passed less than 5 minutes
+/// ago), as (key for `fired`, notification title). An item reminds when it
+/// has times in its app_settings row "daily.remind:<id>" ("HH:MM,..."; see
+/// src/features/daily/reminders.ts), a rule plans it today (`rule_hits`), it
+/// is not hidden, and nothing is logged for it today.
+/// Used by: `spawn_reminder_loop` (desktop; Android hands them to the OS from TS).
+#[cfg_attr(not(desktop), allow(dead_code))]
+pub fn daily_reminders_due(conn: &Connection, now: NaiveDateTime) -> Result<Vec<(String, String)>> {
+    let today = now.date();
+    let items = query_json(
+        conn,
+        "SELECT s.value AS times, p.id, p.label, p.emoji FROM app_settings s JOIN daily_presets p ON s.key = 'daily.remind:' || p.id
+         WHERE p.archived = 0 AND NOT EXISTS (SELECT 1 FROM daily_logs l WHERE l.date = ?1 AND l.preset_id = p.id)",
+        &[format_date(today).into()],
+    )?;
+    let rules = query_json(conn, "SELECT preset_id, rule_type, value FROM daily_rules", &[])?;
+    let mut due = Vec::new();
+    for it in items {
+        let id = it["id"].as_i64().unwrap_or(0);
+        let planned = rules.iter().any(|r| r["preset_id"].as_i64() == Some(id) && rule_hits(r["rule_type"].as_str().unwrap_or(""), r["value"].as_str().unwrap_or(""), today));
+        if !planned {
+            continue;
+        }
+        let label = it["label"].as_str().unwrap_or("일일 관리");
+        let title = match it["emoji"].as_str() {
+            Some(e) if !e.is_empty() => format!("{e} {label}"),
+            _ => label.to_string(),
+        };
+        for t in it["times"].as_str().unwrap_or("").split(',') {
+            let Ok(time) = NaiveTime::parse_from_str(t.trim(), "%H:%M") else { continue };
+            let fire = today.and_time(time);
+            if fire <= now && now - fire < Duration::minutes(5) {
+                due.push((format!("daily:{id}@{fire}"), title.clone()));
+            }
+        }
+    }
+    Ok(due)
+}
+
 /// Desktop only: fires reminder notifications while the app is running.
 /// A background task (started once from lib.rs at startup) wakes every 30 s,
 /// reads events with a reminder, and shows a notification once the reminder
 /// time has passed by less than 5 minutes. All-day events count as starting at
-/// 09:00. `fired` remembers "id@time" keys so each reminder shows only once
-/// per app run.
+/// 09:00. Daily items remind the same way (`daily_reminders_due`). `fired`
+/// remembers "id@time" keys so each reminder shows only once per app run.
 #[cfg(desktop)]
 pub fn spawn_reminder_loop(app: AppHandle) {
     use std::collections::HashSet;
@@ -263,6 +307,13 @@ pub fn spawn_reminder_loop(app: AppHandle) {
                     let _ = app.notification().builder().title(ev["title"].as_str().unwrap_or("일정")).body(body.trim()).show();
                 }
             }
+            if let Ok(due) = state.db.with(|c| daily_reminders_due(c, now)) {
+                for (key, title) in due {
+                    if fired.insert(key) {
+                        let _ = app.notification().builder().title(&title).body(DAILY_BODY).show();
+                    }
+                }
+            }
         }
     });
 }
@@ -271,6 +322,37 @@ pub fn spawn_reminder_loop(app: AppHandle) {
 mod tests {
     use super::*;
     use crate::db::{test_dir, Db};
+
+    /// A daily reminder fires in the 5 minutes after its time, only on a day
+    /// the rule plans, and not once the item is logged that day or hidden.
+    #[test]
+    fn daily_reminders_follow_rule_time_and_log() {
+        let db = Db::open(test_dir("cal", "daily-remind").join("live.db")).unwrap();
+        db.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO daily_presets(id,label,kind,sort,archived,emoji) VALUES (9001,'영양제','check',0,0,'💊'),(9002,'숨김','check',1,1,NULL),(9003,'알림없음','check',2,0,NULL);
+                 INSERT INTO daily_rules(preset_id,rule_type,value) VALUES (9001,'weekday','1,3'),(9002,'daily',''),(9003,'daily','');
+                 INSERT INTO app_settings(key,value) VALUES ('daily.remind:9001','09:00, 21:30,bad'),('daily.remind:9002','09:00'),('daily.remind:9003','');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let at = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").unwrap();
+        let due = |s: &str| db.with(|c| daily_reminders_due(c, at(s))).unwrap();
+        // 2026-12-14 is a Monday (weekday 1).
+        assert_eq!(due("2026-12-14T09:03"), vec![("daily:9001@2026-12-14 09:00:00".to_string(), "💊 영양제".to_string())]);
+        assert!(due("2026-12-14T08:59").is_empty(), "not before its time");
+        assert!(due("2026-12-14T09:05").is_empty(), "not 5 minutes after");
+        assert_eq!(due("2026-12-14T21:30").len(), 1, "second time of the day");
+        assert!(due("2026-12-15T09:01").is_empty(), "Tuesday is not planned");
+        db.write(|tx| {
+            tx.execute("INSERT INTO daily_logs(date,preset_id,done) VALUES ('2026-12-14',9001,1)", [])?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(due("2026-12-14T21:31").is_empty(), "already logged today");
+        assert_eq!(due("2026-12-16T09:00").len(), 1, "Wednesday again");
+    }
 
     /// Deletions queued at the same moment are all kept (each reads and writes
     /// the list in one transaction), and a sync removes only what it deleted.

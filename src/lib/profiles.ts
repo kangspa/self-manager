@@ -1,6 +1,6 @@
 import { writeStore } from "./storage";
 import { api, dbPending, ProfileInfo, settleDb } from "./api";
-import { flushAllSaves, savesPending } from "./hooks";
+import { flushAllSaves, savesFailed, savesPending } from "./hooks";
 import { flushPrefs, nextProfile, prefsPending } from "./uiPrefs";
 
 /*
@@ -32,6 +32,9 @@ async function drainSaves() {
     await flushPrefs();
     await settleDb();
   } while (savesPending() || prefsPending() || dbPending());
+  // An edit whose save failed again just now: switching would lose it (it
+  // would be refused in the other profile), so stay here.
+  if (savesFailed()) throw new Error("저장하지 못한 내용이 있어 계정을 바꾸지 않았습니다. 잠시 후 다시 시도해 주세요");
 }
 
 /**

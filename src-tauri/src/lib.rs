@@ -243,6 +243,10 @@ async fn db_delete(state: State<'_, AppState>, table: String, id: i64, profile_t
 }
 
 /// One step of `db_bulk`: `{table, delete: id}` deletes, `{table, row}` upserts.
+/// `expect` (column -> value): the step runs only if the row (`delete` id or
+/// `row.id`) still holds these values; otherwise the whole bulk fails with
+/// `db::ROW_CHANGED`, so a value computed from an earlier read never
+/// overwrites a newer edit.
 #[derive(Deserialize)]
 struct BulkOp {
     table: String,
@@ -250,6 +254,8 @@ struct BulkOp {
     row: Option<Map<String, Value>>,
     #[serde(default)]
     delete: Option<i64>,
+    #[serde(default)]
+    expect: Option<Map<String, Value>>,
 }
 
 /// Several writes in one transaction (reordering, template saves, ...).
@@ -258,18 +264,24 @@ struct BulkOp {
 #[tauri::command]
 async fn db_bulk(state: State<'_, AppState>, ops: Vec<BulkOp>, profile_token: String) -> Result<Vec<Value>> {
     let _profile = hold(&state, Some(&profile_token))?;
-    state.db.write(|tx| {
-        let mut out = Vec::new();
-        for op in &ops {
-            if let Some(id) = op.delete {
-                db::delete(tx, &op.table, id)?;
-                out.push(Value::Null);
-            } else if let Some(row) = &op.row {
-                out.push(db::upsert(tx, &op.table, row)?);
-            }
+    state.db.write(|tx| bulk(tx, &ops))
+}
+
+fn bulk(tx: &rusqlite::Connection, ops: &[BulkOp]) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for op in ops {
+        if let Some(expect) = &op.expect {
+            let id = op.delete.or_else(|| op.row.as_ref().and_then(|r| r.get("id")).and_then(Value::as_i64));
+            db::check_unchanged(tx, &op.table, id, expect)?;
         }
-        Ok(out)
-    })
+        if let Some(id) = op.delete {
+            db::delete(tx, &op.table, id)?;
+            out.push(Value::Null);
+        } else if let Some(row) = &op.row {
+            out.push(db::upsert(tx, &op.table, row)?);
+        }
+    }
+    Ok(out)
 }
 
 /// Move a work item (with its sub-items and AI notes) to another project, atomically.

@@ -697,20 +697,31 @@ fn describe(src: &Source, r: &Value) -> String {
             add("요약", clip(&rich_plain(&s(r, "summary_md")), 500));
         }
         "diary" => {
-            // Diary values are keyed by field; the template gives each key
-            // its label.
-            let labels: Vec<Value> = serde_json::from_str(&s(r, "fields_json")).unwrap_or_default();
+            // An entry is one text under "body" (src/features/diary/template.ts).
+            // Older entries keep a value per template field; the template
+            // gives each key its label.
+            // A template saved as text keeps its older fields under "legacy".
+            let top: Vec<Value> = serde_json::from_str(&s(r, "fields_json")).unwrap_or_default();
+            let labels: Vec<Value> = top.iter().cloned().chain(top.iter().filter_map(|f| f["legacy"].as_array()).flatten().cloned()).collect();
             let vals: serde_json::Map<String, Value> = serde_json::from_str(&s(r, "values_json")).unwrap_or_default();
             add("기분", s(r, "mood"));
             for (k, v) in vals {
-                let label = labels.iter().find(|f| f["key"] == k.as_str()).and_then(|f| f["label"].as_str()).unwrap_or(&k).to_string();
+                // The stars (a copy of the mood column) are already shown.
+                if k == "mood" && v.is_number() {
+                    continue;
+                }
+                let (label, max) = if k == "body" {
+                    ("내용".to_string(), 1000)
+                } else {
+                    (labels.iter().find(|f| f["key"] == k.as_str()).and_then(|f| f["label"].as_str()).unwrap_or(&k).to_string(), 300)
+                };
                 let text = match &v {
                     Value::String(t) => rich_plain(t),
                     Value::Bool(b) => if *b { "예".into() } else { "아니오".into() },
                     Value::Null => String::new(),
                     o => o.to_string(),
                 };
-                add(&label, clip(&text, 300));
+                add(&label, clip(&text, max));
             }
         }
         "goals" => {

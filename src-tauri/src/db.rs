@@ -899,6 +899,24 @@ pub fn get(conn: &Connection, table: &str, id: i64) -> Result<Option<Value>> {
     Ok(query_json(conn, &format!("SELECT * FROM {} WHERE id=?", t.name), &[SqlValue::Integer(id)])?.into_iter().next())
 }
 
+/// The error `check_unchanged` fails with (the frontend looks for this text).
+pub const ROW_CHANGED: &str = "다른 곳에서 먼저 바뀐 내용이 있어 저장하지 않았습니다.";
+
+/// Fails with [`ROW_CHANGED`] unless row `id` exists and holds every value of
+/// `expect` (numbers compare by value: 1 == 1.0). A missing id fails too.
+/// Used by: lib.rs (`db_bulk`).
+pub fn check_unchanged(conn: &Connection, table: &str, id: Option<i64>, expect: &Map<String, Value>) -> Result<()> {
+    let row = match id {
+        Some(id) => get(conn, table, id)?,
+        None => None,
+    };
+    let same = |a: &Value, b: &Value| a == b || matches!((a.as_f64(), b.as_f64()), (Some(x), Some(y)) if x == y);
+    match row {
+        Some(row) if expect.iter().all(|(k, v)| same(row.get(k).unwrap_or(&Value::Null), v)) => Ok(()),
+        _ => Err(Error::msg(ROW_CHANGED)),
+    }
+}
+
 /// Insert when `row.id` is absent, otherwise update only the provided columns.
 /// Every key of `row` must be a writable column (else an error, nothing
 /// written); `id` / `created_at` / `updated_at` in it are ignored and set
@@ -1060,6 +1078,25 @@ mod tests {
 
     fn row(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
+    }
+
+    /// `check_unchanged` passes only while the row still holds the expected values.
+    #[test]
+    fn check_unchanged_refuses_a_row_edited_since_it_was_read() {
+        let dir = test_dir("test", "unchanged");
+        let db = Db::open(dir.join("live.db")).unwrap();
+        let id = db
+            .write(|tx| upsert(tx, "diary_entries", &row(serde_json::json!({ "date": "2026-01-02", "values_json": "{\"a\":1}", "mood": 3 }))))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let check = |e: Value, id: Option<i64>| db.with(|c| check_unchanged(c, "diary_entries", id, &row(e)));
+        assert!(check(serde_json::json!({ "values_json": "{\"a\":1}", "mood": 3.0 }), Some(id)).is_ok());
+        let err = check(serde_json::json!({ "values_json": "{\"a\":2}" }), Some(id)).unwrap_err();
+        assert!(err.to_string().contains(ROW_CHANGED));
+        assert!(check(serde_json::json!({ "mood": null }), Some(id)).is_err());
+        assert!(check(serde_json::json!({ "mood": 3 }), Some(id + 1)).is_err(), "a missing row fails");
+        assert!(check(serde_json::json!({ "mood": 3 }), None).is_err(), "no id fails");
     }
 
     #[test]

@@ -1,11 +1,11 @@
 import { lazy, Suspense } from "react";
-import type { RichOwner } from "./RichEditor";
+import type { RichHandle, RichOwner } from "./RichEditor";
 import { richPlain } from "../lib/rich";
 
 // The editor is large; it loads the first time a note is opened, not at start.
 const RichEditor = lazy(() => import("./RichEditor"));
 
-export type { RichOwner };
+export type { RichHandle, RichOwner };
 
 /**
  * Notion-style text field (see RichEditor). This thin wrapper is what pages
@@ -23,6 +23,7 @@ export function RichText(props: {
   placeholder?: string;
   editable?: boolean;
   autoFocus?: boolean;
+  handle?: (h: RichHandle | null) => void;
 }) {
   return (
     <Suspense fallback={<div className="rich rich-loading">{richPlain(props.value) || <span className="faint">{props.placeholder ?? ""}</span>}</div>}>
