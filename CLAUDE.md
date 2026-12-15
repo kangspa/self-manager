@@ -32,7 +32,9 @@ General rules (coding principles, tools) come from ~/.claude/CLAUDE.md; this fil
 - Errors: return `Result` and use `?`. No `unwrap()` or `expect()` outside tests, examples and cases that truly cannot fail (then leave a one-line reason). Use the error crate the project already uses (`thiserror`).
 - No `unsafe` unless asked. If it is needed, add a `// SAFETY:` comment explaining why it is sound.
 - Do not clone just to quiet the borrow checker when borrowing works. If a clone is the simplest correct fix, say so in the reply.
-- Keep public APIs small: `pub` only what other modules need. Tauri commands go through the table and column whitelist in `schema.rs`.
+- Keep public APIs small: `pub` only what other modules need.
+- Table and column names that come from the frontend reach SQL text only after a check against `schema::TABLES` (see `db::table`). A new column needs both a migration and a `TABLES` entry. Commands with fixed SQL bind every value as `?`.
+- `src-tauri/crates/whisper-lite` (FFI to whisper.cpp) is formatted by `cargo fmt --all` but not linted or tested by the checks below. When editing it, follow the same rules by hand, including `// SAFETY:` comments on `unsafe` blocks.
 - Unit tests go in a `#[cfg(test)] mod tests` block in the same file; integration tests go in `tests/`.
 - Do not silence clippy with `#[allow(...)]` unless you add a one-line reason.
 
@@ -57,7 +59,7 @@ npm run build
 
 - If formatting fails, run `cargo fmt --all` and re-check.
 - `npm run build` runs `tsc --noEmit` and `vite build`.
-- For visible UI changes, also check the screen in the running app (`npm run app`) and say which screens you looked at.
+- For visible UI changes, say which screens a person should look at. `npm run app` (dev) and the built exe use the same app id, so they open the real data folder, can run migrations on it, and back it up to Drive on close. Ask the user before running either; if they agree, switch to the test profile first.
 - Before a release, also run `cargo audit` and report any advisories.
 
 ## Release

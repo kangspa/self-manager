@@ -663,10 +663,9 @@ async fn sync_files_with(app: &AppHandle, downloads: bool, wait: bool) -> Result
                 let _ = app.emit("files-progress", json!({ "stage": "download", "name": name, "done": done, "total": total }));
                 state.file_sync.downloading.locked().insert(sha.clone());
                 // Unmarked however this ends, also when the pass is dropped mid-download.
+                // Same lock handling as the insert above, so a mark is never left behind.
                 let _unmark = OnDrop(|| {
-                    if let Ok(mut d) = state.file_sync.downloading.lock() {
-                        d.remove(sha);
-                    }
+                    state.file_sync.downloading.locked().remove(sha);
                 });
                 let r = crate::google::download_file(app, epoch, &remote[sha], &local, sha).await;
                 match r {
