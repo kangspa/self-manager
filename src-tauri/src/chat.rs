@@ -5928,6 +5928,33 @@ const NOT_NAMES: &[&str] = &[
     "부조금",
     "생신",
     "기념일",
+    "카페",
+    "영화",
+    "맛집",
+    "여행",
+    "노래",
+    "공연",
+    "전시",
+    "게임",
+    "쇼핑",
+    "데이트",
+    "술집",
+    "식당",
+    "호텔",
+    "숙소",
+    "콘서트",
+    "뮤지컬",
+    "드라마",
+    "운동",
+    "등산",
+    "캠핑",
+    "신메뉴",
+    "메뉴",
+    "커피",
+    "점심",
+    "저녁",
+    "약속",
+    "모임",
 ];
 
 /// A copula or quoting ending on a name or a relation word ("김민준이야",
@@ -6061,6 +6088,15 @@ fn joined_next(text: &str, words: &[String], i: usize) -> Option<usize> {
     (by_particle || by_comma || next == i + 2).then_some(next)
 }
 
+/// A word shaped like a person's name: two or three Hangul syllables
+/// ("민호", "김민준") or one Latin word ("alice"). Brands and longer
+/// words ("스타벅스") are not taken for a name joined to another.
+fn name_shaped(n: &str) -> bool {
+    let count = n.chars().count();
+    (n.chars().all(|c| ('가'..='힣').contains(&c)) && (2..=3).contains(&count))
+        || (n.chars().all(|c| c.is_ascii_alphabetic()) && (2..=12).contains(&count))
+}
+
 /// Names the user gave their people in `text`, particle, copula and
 /// honorific off, so `Mine::named` keeps them out of a web query:
 /// - the word after a relation word: "남편 김민준", "남편이 김민준인데",
@@ -6074,6 +6110,10 @@ fn joined_next(text: &str, words: &[String], i: usize) -> Option<usize> {
 /// personal word (dropped anyway) or a common thing asked about
 /// (`NOT_NAMES`); "김철수 교수님 논문" (no owner) stays searchable.
 fn relation_names(text: &str) -> Vec<String> {
+    // Words come lowercased; the comma and bracket checks look at the
+    // same case ("친구 Alice, 민호").
+    let text = text.to_lowercase();
+    let text = text.as_str();
     let words = words_of(text);
     let name_of = |w: &str| unhonored(without_copula(w).unwrap_or(w));
     let is_name = |n: &String| {
@@ -6128,10 +6168,19 @@ fn relation_names(text: &str) -> Vec<String> {
         }
         // The name, and the names joined to it ("친구 지수랑 민호",
         // "친구 지수, 민호 그리고 수아").
-        let mut j = Some(j);
-        while let Some(n) = j.and_then(|j| words.get(j)) {
+        // A joined word counts only when shaped like a name, so "친구
+        // 지수랑 스타벅스 신메뉴" keeps 스타벅스.
+        if let Some(n) = words.get(j) {
             found.push(name_of(n));
-            j = j.and_then(|j| joined_next(text, &words, j));
+        }
+        let mut at = j;
+        while let Some(next) = joined_next(text, &words, at) {
+            let n = name_of(&words[next]);
+            if !name_shaped(&n) || !is_name(&n) {
+                break;
+            }
+            found.push(n);
+            at = next;
         }
         // Before: past the owner words, when the relation is the user's
         // own (an owner word), said with a copula, or in brackets.
@@ -6151,7 +6200,11 @@ fn relation_names(text: &str) -> Vec<String> {
                     .rev()
                     .find(|&b| joined_next(text, &words, b) == Some(at))
                 {
-                    found.push(name_of(&words[b]));
+                    let n = name_of(&words[b]);
+                    if !name_shaped(&n) || !is_name(&n) {
+                        break;
+                    }
+                    found.push(n);
                     at = b;
                 }
             }
@@ -10011,11 +10064,21 @@ mod tests {
                 "민호 결혼 소식",
             ),
             ("동생 민호하고 지수 학교 소식", "지수 학교 소식"),
+            ("친구 Alice, 민호 결혼 소식", "민호 결혼 소식"),
+            ("친구 Alice, 민호 결혼 소식", "Alice 결혼 소식"),
         ] {
             let sent = ready(q, typed);
-            let name = q.split_whitespace().next().unwrap_or_default();
+            let name = q
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_lowercase();
             assert!(
-                !sent.as_deref().unwrap_or_default().contains(name),
+                !sent
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains(&name),
                 "{typed} -> {sent:?}"
             );
         }
@@ -10028,6 +10091,17 @@ mod tests {
             ("자기계발 책 추천", "자기계발 책", "자기계발"),
             ("모형 비행기 가게", "모형 비행기", "모형"),
             ("엄마 서울 날씨 알려줘", "서울 날씨", "서울"),
+            (
+                "친구 지수랑 스타벅스 신메뉴 찾아줘",
+                "스타벅스 신메뉴",
+                "스타벅스",
+            ),
+            ("친구 지수랑 카페 추천해줘", "카페 추천", "카페"),
+            (
+                "남편 김민준이랑 제주도 여행 코스",
+                "제주도 여행 코스",
+                "제주도",
+            ),
         ] {
             let sent = ready(q, typed);
             assert!(
