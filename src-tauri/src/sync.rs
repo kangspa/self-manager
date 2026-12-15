@@ -5,6 +5,11 @@
 //! - manual DB (`manual.db`): written only by the "수동 저장" button
 //! - Drive backup           : `SelfManager/selfmanager-backup.db`
 //! - base DB (`base.db`)    : what live and Drive last agreed on; the merge base
+//! - conversations          : `chat-sync.db` <-> `SelfManager/selfmanager-chat.db`,
+//!   a separate file synced by chat_sync.rs at the end of every `reconcile`,
+//!   and last (after the files) in the automatic backups (`backup_chat`)
+//!   (union merge, never asks); manual save/load and "드라이브 백업 불러오기"
+//!   leave it out
 //!
 //! Every DB stamps `meta.last_modified` on each write, and the Drive file
 //! carries that stamp as an appProperty. Comparing those stamps with the one
@@ -319,13 +324,28 @@ fn drive_saved_ms(f: &DriveFile) -> Option<i64> {
 /// - `prefer`: the side the user picked for a conflict (then it is resolved).
 ///
 /// After a DB sync (not in Backup mode) the attachments follow in the background.
+/// Then the conversations sync (chat_sync.rs), whatever the DB's result was:
+/// they are a file of their own, and their errors are only logged. (The
+/// automatic backups leave them out here and run [`backup_chat`] after their
+/// files instead.)
 /// Used by: lib.rs commands (`sync_now`, `sync_drive_backup`, `files_sync`),
-/// `auto_load`, `auto_backup`, `backup_db`.
+/// `auto_load`.
 pub async fn reconcile(
     app: &AppHandle,
     mode: Mode,
     interactive: bool,
     prefer: Option<Prefer>,
+) -> Result<Outcome> {
+    reconcile_inner(app, mode, interactive, prefer, true).await
+}
+
+/// `reconcile`; `chat`: whether the conversations sync follows the DB.
+async fn reconcile_inner(
+    app: &AppHandle,
+    mode: Mode,
+    interactive: bool,
+    prefer: Option<Prefer>,
+    chat: bool,
 ) -> Result<Outcome> {
     // Overlapping syncs would share upload/merge temp files; run them in turn
     // (the second one then simply sees the first one's result).
@@ -333,26 +353,35 @@ pub async fn reconcile(
     // Bound to the active profile: no switch while this runs (see profiles.rs).
     let _profile = crate::hold(&state, None)?;
     let _one_at_a_time = state.sync_lock.lock().await;
-    // A pass returns None when the user edited during it; the next pass then
-    // sees the edit and takes the merge path instead of overwriting it.
-    for _ in 0..3 {
-        if let Some(o) = reconcile_once(app, mode, interactive, prefer).await? {
-            // Files follow the DB: move only the attachments that differ, in the
-            // background so the UI never waits for large files.
-            if !matches!(o, Outcome::NeedsChoice { .. }) && mode != Mode::Backup {
-                let app2 = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(e) = crate::attachments::sync_files(&app2).await {
-                        eprintln!("file sync: {e}");
-                    }
-                });
+    let r: Result<Outcome> = async {
+        // A pass returns None when the user edited during it; the next pass then
+        // sees the edit and takes the merge path instead of overwriting it.
+        for _ in 0..3 {
+            if let Some(o) = reconcile_once(app, mode, interactive, prefer).await? {
+                // Files follow the DB: move only the attachments that differ, in the
+                // background so the UI never waits for large files.
+                if !matches!(o, Outcome::NeedsChoice { .. }) && mode != Mode::Backup {
+                    let app2 = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(e) = crate::attachments::sync_files(&app2).await {
+                            eprintln!("file sync: {e}");
+                        }
+                    });
+                }
+                return Ok(o);
             }
-            return Ok(o);
+        }
+        Err(Error::msg(
+            "편집 중이라 동기화를 마치지 못했습니다. 잠시 후 다시 시도하세요",
+        ))
+    }
+    .await;
+    if chat && logged_in(app) {
+        if let Err(e) = crate::chat_sync::run(app, mode).await {
+            eprintln!("chat sync: {e}");
         }
     }
-    Err(Error::msg(
-        "편집 중이라 동기화를 마치지 못했습니다. 잠시 후 다시 시도하세요",
-    ))
+    r
 }
 
 /// One sync attempt. `Ok(None)` = the user edited during it, try again.
@@ -525,15 +554,39 @@ async fn reconcile_once(
 /// conflict waits for the next start.
 #[cfg_attr(desktop, allow(dead_code))]
 pub async fn auto_backup(app: &AppHandle) -> Result<bool> {
-    let Some(o) = backup_if_on(app).await? else {
-        return Ok(false);
-    };
-    // Closing / going to background: push new files now (the caller bounds the time;
-    // an interrupted upload simply happens again next time).
-    if files_may_follow(&o) {
-        crate::attachments::upload_files(app).await?;
+    let r = async {
+        let Some(o) = backup_if_on(app).await? else {
+            return Ok(false);
+        };
+        // Closing / going to background: push new files now (the caller bounds the time;
+        // an interrupted upload simply happens again next time).
+        if files_may_follow(&o) {
+            crate::attachments::upload_files(app).await?;
+        }
+        Ok(matches!(o, Outcome::Uploaded | Outcome::Merged { .. }))
     }
-    Ok(matches!(o, Outcome::Uploaded | Outcome::Merged { .. }))
+    .await;
+    // The conversations last, so a slow transfer of theirs never keeps the
+    // DB or its files from going up in the time the app is given.
+    if let Err(e) = backup_chat(app).await {
+        eprintln!("chat sync: {e}");
+    }
+    r
+}
+
+/// The conversations part of an automatic backup (chat_sync.rs), run after
+/// the DB and its files. Does nothing unless auto backup is on and the
+/// profile is logged in.
+/// Used by: `auto_backup`, lib.rs (window close, `backup_before_leaving`).
+pub async fn backup_chat(app: &AppHandle) -> Result<()> {
+    let state = app.state::<AppState>();
+    if !state.device.get().auto_backup || !logged_in(app) {
+        return Ok(());
+    }
+    // The same locks as `reconcile`, which `chat_sync::run` expects.
+    let _profile = crate::hold(&state, None)?;
+    let _one_at_a_time = state.sync_lock.lock().await;
+    crate::chat_sync::run(app, Mode::Backup).await
 }
 
 /// The DB part of an automatic backup; true when its files may be pushed next
@@ -546,14 +599,17 @@ pub async fn backup_db(app: &AppHandle) -> Result<bool> {
 }
 
 /// The DB backup of an automatic backup, never prompting: `None` (nothing
-/// done) unless auto backup is on and the profile is logged in.
+/// done) unless auto backup is on and the profile is logged in. Without the
+/// conversations: the callers run `backup_chat` after the files.
 /// Used by: `auto_backup`, `backup_db`.
 async fn backup_if_on(app: &AppHandle) -> Result<Option<Outcome>> {
     let cfg = app.state::<AppState>().device.get();
     if !cfg.auto_backup || !logged_in(app) {
         return Ok(None);
     }
-    Ok(Some(reconcile(app, Mode::Backup, false, None).await?))
+    Ok(Some(
+        reconcile_inner(app, Mode::Backup, false, None, false).await?,
+    ))
 }
 
 /// Whether attachments may be uploaded after this outcome: not while a

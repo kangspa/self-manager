@@ -7,7 +7,7 @@ General rules (coding principles, tools) come from ~/.claude/CLAUDE.md; this fil
 
 ## About
 
-- What it is: a personal manager app (memos, checklists, a ledger that reads payment notifications, goals, diary, daily tracker, calendar, timetable, work notes with on-device meeting transcription and summaries). No server: each profile is one SQLite file, synced through Google Drive with a row/column three-way merge (`src-tauri/src/merge.rs`).
+- What it is: a personal manager app (memos, checklists, a ledger that reads payment notifications, goals, diary, daily tracker, calendar, timetable, work notes with on-device meeting transcription and summaries). No server: each profile is one SQLite file, synced through Google Drive with a row/column three-way merge (`src-tauri/src/merge.rs`). Chatbot conversations are a separate per-profile file (`chat-sync.db`) synced as `selfmanager-chat.db` with a union merge where deletes win (`src-tauri/src/chat_sync.rs`); keep them out of `live.db`, which older app versions rewrite without unknown tables.
 - Crate type: Tauri 2 app. `src-tauri/` is one crate (`self-manager`, lib `self_manager_lib`) plus the path crate `src-tauri/crates/whisper-lite`; it is not a workspace. The UI is React 19 + TypeScript + Vite in `src/`. Code maps: `README.md`, `src/README.md`.
 - Targets: Windows exe and Android APK from the same code.
 - Not in scope: a backend server or account system, the marketing site in `site/` (unless asked), generated files in `src-tauri/gen/schemas/`.

@@ -4,8 +4,10 @@
 //! search, a page read. Nothing goes to an AI service; only a web search
 //! sends its words to the search engine, and a page read fetches that page.
 //!
-//! Conversations are kept per profile in their own `chat.db` next to the
-//! records: on this device only (not synced, not merged).
+//! Conversations are kept per profile in `chat-sync.db` and synced through
+//! Drive (`selfmanager-chat.db`, union merge, delete wins; see chat_sync.rs).
+//! The old `chat.db` is only read, to import (again, new rows only, when it
+//! changed).
 //!
 //! History: the newest turns that fit a token budget go to the model as they
 //! were; older ones are left out. Tool calls and results are not kept in the
@@ -34,48 +36,28 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::{Error, Result};
-use crate::{db, llm, models, AppState};
+use crate::{chat_sync, db, llm, models, AppState};
 
 // ---------------- Storage ----------------
 
-/// The active profile's `chat.db`.
-fn path(app: &AppHandle) -> PathBuf {
-    app.state::<AppState>().profile_dir().join("chat.db")
-}
-
-/// Opens (creating if needed) a chat database and its two tables. Each
-/// function below opens its own short-lived connection (chat traffic is
-/// light); the main DB's `Db` wrapper is not used here.
-fn open_at(p: &std::path::Path) -> Result<Connection> {
-    let c = Connection::open(p)?;
-    c.execute_batch(
-        "PRAGMA journal_mode=WAL;
-         CREATE TABLE IF NOT EXISTS chat_sessions (
-           id INTEGER PRIMARY KEY, title TEXT NOT NULL DEFAULT '새 대화',
-           created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-         CREATE TABLE IF NOT EXISTS chat_messages (
-           id INTEGER PRIMARY KEY, session_id INTEGER NOT NULL,
-           role TEXT NOT NULL, content TEXT NOT NULL, tools_json TEXT,
-           created_at INTEGER NOT NULL);
-         CREATE INDEX IF NOT EXISTS idx_chat_msg ON chat_messages(session_id, id);",
-    )?;
-    Ok(c)
-}
-
+/// Opens the active profile's conversations (chat_sync.rs). Each function
+/// below opens its own short-lived connection (chat traffic is light); the
+/// main DB's `Db` wrapper is not used here. Writes go through chat_sync.rs.
 fn open(app: &AppHandle) -> Result<Connection> {
-    open_at(&path(app))
+    chat_sync::open(&app.state::<AppState>().profile_dir())
 }
 
-/// All conversations, most recently active first (JSON array).
+/// All conversations, most recently active first (JSON array). Deleted ones
+/// (kept as tombstones for sync) are left out.
 pub fn sessions(app: &AppHandle) -> Result<Value> {
     let c = open(app)?;
     let mut st = c.prepare(
-        "SELECT id, title, created_at, updated_at FROM chat_sessions ORDER BY updated_at DESC",
+        "SELECT id, title, created_at, updated_at FROM chat_sessions WHERE deleted_at IS NULL ORDER BY updated_at DESC, id DESC",
     )?;
     let rows = st
         .query_map([], |r| Ok(json!({ "id": r.get::<_, i64>(0)?, "title": r.get::<_, String>(1)?, "created_at": r.get::<_, i64>(2)?, "updated_at": r.get::<_, i64>(3)? })))?
@@ -92,10 +74,15 @@ fn message_json(id: i64, role: &str, content: &str, tools: Option<&str>, at: i64
     json!({ "id": id, "role": role, "content": content, "tools": tools, "created_at": at })
 }
 
-/// The messages of one conversation, oldest first.
+/// The messages of one conversation, oldest first (by time: ids made on two
+/// devices say nothing about order). None for a deleted conversation.
 pub fn messages(app: &AppHandle, session: i64) -> Result<Value> {
     let c = open(app)?;
-    let mut st = c.prepare("SELECT id, role, content, tools_json, created_at FROM chat_messages WHERE session_id=?1 ORDER BY id")?;
+    let mut st = c.prepare(
+        "SELECT m.id, m.role, m.content, m.tools_json, m.created_at FROM chat_messages m
+         JOIN chat_sessions s ON s.id=m.session_id AND s.deleted_at IS NULL
+         WHERE m.session_id=?1 ORDER BY m.created_at, m.id",
+    )?;
     let rows = st
         .query_map([session], |r| {
             let tools: Option<String> = r.get(3)?;
@@ -115,32 +102,24 @@ pub fn messages(app: &AppHandle, session: i64) -> Result<Value> {
 pub fn rename(app: &AppHandle, session: i64, title: &str) -> Result<()> {
     let t = title.trim();
     let t = if t.is_empty() { "새 대화" } else { t };
-    open(app)?.execute(
-        "UPDATE chat_sessions SET title=?1 WHERE id=?2",
-        params![t, session],
-    )?;
-    Ok(())
+    chat_sync::rename(&mut open(app)?, session, t, db::now_ms())
 }
 
-/// Deletes a conversation and its messages (one transaction). Refused while
-/// an answer is being made in it.
+/// Deletes a conversation and its messages (one transaction; the row stays
+/// as a tombstone so the deletion syncs). Refused while an answer is being
+/// made in it.
 pub fn delete(app: &AppHandle, session: i64) -> Result<()> {
     if running_session() == Some(session) {
         return Err(Error::msg(
             "답변을 만드는 중인 대화입니다. 멈춘 뒤 지워 주세요.",
         ));
     }
-    let mut c = open(app)?;
-    let tx = c.transaction()?;
-    tx.execute("DELETE FROM chat_messages WHERE session_id=?1", [session])?;
-    tx.execute("DELETE FROM chat_sessions WHERE id=?1", [session])?;
-    tx.commit()?;
-    Ok(())
+    chat_sync::delete(&mut open(app)?, session, db::now_ms())
 }
 
 /// A conversation title from its first message: whitespace collapsed, at
-/// most 40 characters plus "…".
-fn title_of(text: &str) -> String {
+/// most 40 characters plus "…". Used by: chat_sync.rs (new conversations).
+pub(crate) fn title_of(text: &str) -> String {
     let one = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut t: String = one.chars().take(40).collect();
     if one.chars().count() > 40 {
@@ -5660,8 +5639,10 @@ fn emit(app: &AppHandle, session: i64, text: &str, tools: &[Value], status: Opti
 /// and the saved answer.
 /// `web`: the 🌐 switch as the message was sent. The model runs on a
 /// blocking worker thread (`spawn_blocking`) so the async runtime stays free.
-/// The chat DB path is taken once at the start, so the answer is saved in
-/// the profile the question was asked in.
+/// The profile folder is taken once at the start, so the answer is saved in
+/// the profile the question was asked in. If a sync brought in the deletion
+/// of the conversation meanwhile, the question and answer are saved in a new
+/// one (chat_sync.rs `store_answer`); the returned session says which.
 pub async fn send(app: &AppHandle, session: Option<i64>, text: String, web: bool) -> Result<Value> {
     let text = text.trim().to_string();
     if text.is_empty() {
@@ -5672,50 +5653,19 @@ pub async fn send(app: &AppHandle, session: Option<i64>, text: String, web: bool
         Error::msg("AI 모델이 없습니다. 설정 › AI 모델에서 텍스트 모델을 내려받고 선택하세요.")
     })?;
     let threads = cfg.stt.threads;
-    let chat_path = path(app);
+    let dir = app.state::<AppState>().profile_dir();
     let now = db::now_ms();
 
     // The session and the question are saved first: they stay even if answering fails.
-    let (sid, history) = {
-        let mut c = open_at(&chat_path)?;
-        let tx = c.transaction()?;
-        let sid = match session {
-            Some(id)
-                if tx
-                    .query_row("SELECT 1 FROM chat_sessions WHERE id=?1", [id], |_| Ok(()))
-                    .optional()?
-                    .is_some() =>
-            {
-                id
-            }
-            _ => {
-                tx.execute(
-                    "INSERT INTO chat_sessions(title, created_at, updated_at) VALUES (?1, ?2, ?2)",
-                    params![title_of(&text), now],
-                )?;
-                tx.last_insert_rowid()
-            }
-        };
-        let mut st =
-            tx.prepare("SELECT role, content FROM chat_messages WHERE session_id=?1 ORDER BY id")?;
-        let history: Vec<(String, String)> = st
-            .query_map([sid], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<std::result::Result<_, _>>()?;
-        // The prepared statement borrows `tx`; drop it before `tx` is used again.
-        drop(st);
-        tx.execute("INSERT INTO chat_messages(session_id, role, content, created_at) VALUES (?1, 'user', ?2, ?3)", params![sid, text, now])?;
-        tx.execute(
-            "UPDATE chat_sessions SET updated_at=?2 WHERE id=?1",
-            params![sid, now],
-        )?;
-        tx.commit()?;
-        (sid, history)
-    };
+    let (sid, history) =
+        chat_sync::store_question(&mut chat_sync::open(&dir)?, session, &text, now)?;
     let (_guard, cancel) = begin(sid)?;
     RUN_WEB.store(web, Ordering::SeqCst);
     emit(app, sid, "", &[], Some("모델 준비 중"));
 
     let app2 = app.clone();
+    // The worker thread takes `text`; the question is kept for saving the answer.
+    let question = text.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
         answer(&app2, sid, &model, threads, &history, &text, &cancel)
     })
@@ -5727,15 +5677,16 @@ pub async fn send(app: &AppHandle, session: Option<i64>, text: String, web: bool
     };
     let at = db::now_ms();
     let tools_json = serde_json::to_string(&tools)?;
-    let c = open_at(&chat_path)?;
-    c.execute("INSERT INTO chat_messages(session_id, role, content, tools_json, created_at) VALUES (?1, 'assistant', ?2, ?3, ?4)", params![sid, content, tools_json, at])?;
-    let id = c.last_insert_rowid();
-    c.execute(
-        "UPDATE chat_sessions SET updated_at=?2 WHERE id=?1",
-        params![sid, at],
+    let saved = chat_sync::store_answer(
+        &mut chat_sync::open(&dir)?,
+        sid,
+        &question,
+        &content,
+        &tools_json,
+        at,
     )?;
     Ok(
-        json!({ "session": sid, "message": message_json(id, "assistant", &content, Some(&tools_json), at) }),
+        json!({ "session": saved.session, "message": message_json(saved.id, "assistant", &content, Some(&tools_json), saved.at) }),
     )
 }
 
@@ -5786,7 +5737,7 @@ fn before(app: &AppHandle, sid: i64) -> Before {
 /// question that answer replied to.
 fn before_in(c: &Connection, sid: i64) -> Before {
     let mut b = Before::default();
-    let Ok(mut st) = c.prepare("SELECT role, content, tools_json FROM chat_messages WHERE session_id=?1 ORDER BY id DESC LIMIT 3") else {
+    let Ok(mut st) = c.prepare("SELECT role, content, tools_json FROM chat_messages WHERE session_id=?1 ORDER BY created_at DESC, id DESC LIMIT 3") else {
         return b;
     };
     let last: Vec<(String, String, Option<String>)> = st
@@ -5846,7 +5797,9 @@ struct Past {
 fn past_in(c: &Connection, sid: i64) -> Past {
     let mut p = Past::default();
     let Ok(mut st) = c.prepare(
-        "SELECT content, tools_json FROM chat_messages WHERE session_id=?1 AND role='assistant'",
+        "SELECT m.content, m.tools_json FROM chat_messages m
+         JOIN chat_sessions s ON s.id=m.session_id AND s.deleted_at IS NULL
+         WHERE m.session_id=?1 AND m.role='assistant'",
     ) else {
         return p;
     };
@@ -6290,6 +6243,7 @@ fn feed_tool_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::params;
 
     #[test]
     fn parses_tool_calls() {
@@ -8579,11 +8533,19 @@ mod tests {
 
     #[test]
     fn agreement_answers_only_the_ask_right_before() {
-        let dir = std::env::temp_dir().join(format!("sm-chat-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let c = open_at(&dir.join("chat.db")).unwrap();
+        let dir = crate::db::test_dir("chat", "agreement");
+        let c = chat_sync::open(&dir).unwrap();
+        c.execute(
+            "INSERT INTO chat_sessions(id, title, title_at, created_at, updated_at) VALUES (1, 't', 0, 0, 0)",
+            [],
+        )
+        .unwrap();
+        // Ids count down while time goes up: the order is the time's (ids
+        // made on two devices say nothing about order).
+        let n = std::cell::Cell::new(0i64);
         let add = |role: &str, content: &str, tools: Option<&str>| {
-            c.execute("INSERT INTO chat_messages(session_id, role, content, tools_json, created_at) VALUES (1, ?1, ?2, ?3, 0)", params![role, content, tools]).unwrap();
+            n.set(n.get() + 1);
+            c.execute("INSERT INTO chat_messages(id, session_id, role, content, tools_json, created_at) VALUES (?1, 1, ?2, ?3, ?4, ?5)", params![1000 - n.get(), role, content, tools, n.get()]).unwrap();
         };
         add("user", "김철수 생일 선물 찾아줘", None);
         add(

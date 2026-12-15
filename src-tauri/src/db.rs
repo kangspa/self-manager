@@ -60,7 +60,7 @@ pub fn now_ms() -> i64 {
 /// Stays below 2^53 (JavaScript-safe) until the year ~2255.
 /// `LAST` is a process-wide atomic (a thread-safe integer): if two calls land
 /// on the same or a smaller candidate, the second takes `LAST + 1` instead.
-/// Used by: `upsert`, attachments.rs, calendar.rs.
+/// Used by: `upsert`, attachments.rs, calendar.rs, chat_sync.rs.
 pub fn new_id() -> i64 {
     use rand::Rng;
     use std::sync::atomic::{AtomicI64, Ordering};
@@ -134,7 +134,8 @@ fn user_version(conn: &Connection) -> Result<i64> {
 }
 
 /// The schema version a DB file was written with, read without migrating it.
-/// Used by: merge.rs, sync.rs (is this a copy from an older app?).
+/// Used by: merge.rs, sync.rs (is this a copy from an older app?),
+/// chat_sync.rs (is a Drive conversations copy of a newer format?).
 pub fn schema_version(path: &Path) -> Result<i64> {
     user_version(&open_read_only(path)?)
 }
@@ -146,7 +147,7 @@ pub fn hex_id() -> String {
 }
 
 /// Sets one key of the `meta` table (insert or replace).
-/// Used by: db.rs (`touch`, staged loads), merge.rs, calendar.rs.
+/// Used by: db.rs (`touch`, staged loads), merge.rs, calendar.rs, chat_sync.rs.
 pub fn set_meta(conn: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
     conn.execute("INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [key, value])?;
     Ok(())
@@ -169,7 +170,8 @@ pub fn mark_writer(conn: &Connection) -> Result<()> {
 /// One value of the `meta` table of an open connection (None if the key is
 /// absent). The one place a `meta` value is read; [`set_meta`] writes one.
 /// Used by: `meta_of`, `writer_knows_bookings`, `open_live`, `validate_db_file`,
-/// `read_stamp`, `open_at`, `Db::meta_get`, `pending_before_load`, calendar.rs.
+/// `read_stamp`, `open_at`, `Db::meta_get`, `pending_before_load`, calendar.rs,
+/// chat_sync.rs.
 pub fn meta_value(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| {
@@ -202,7 +204,8 @@ pub fn writer_knows_bookings(path: &Path) -> Result<bool> {
 
 /// Opens (or creates) a DB file read-write, configured and migrated, without
 /// the live-file repairs of `open_live`. Used for throwaway copies.
-/// Used by: merge.rs (the files being merged), chat.rs.
+/// Used by: merge.rs (the files being merged), the tests of chat.rs.
+/// (Conversations are a file of their own, opened by chat_sync.rs.)
 pub fn open_conn(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
     configure(&conn)?;
@@ -291,7 +294,7 @@ pub fn move_work_item(conn: &Connection, id: i64, project_id: Option<i64>) -> Re
 /// behind it (a device whose clock ran fast once keeps counting from there).
 /// Never smaller, never equal; `None` only once `old` has reached the limit.
 /// (`checked_add` returns `None` instead of overflowing; `?` then returns
-/// `None` from the function.) Used by: `touch`, merge.rs.
+/// `None` from the function.) Used by: `touch`, merge.rs, chat_sync.rs.
 pub fn next_stamp(old: i64, now: i64) -> Option<i64> {
     let next = now.max(old.checked_add(1)?);
     (next <= MAX_STAMP).then_some(next)
@@ -369,7 +372,7 @@ pub fn checkpoint_fully(conn: &Connection) -> Result<()> {
 }
 
 /// The `last_modified` stamp of an open connection; 0 when missing or invalid.
-/// Used by: `touch`, `replace_inner`, `Db::last_modified`, merge.rs.
+/// Used by: `touch`, `replace_inner`, `Db::last_modified`, merge.rs, chat_sync.rs.
 pub fn read_stamp(conn: &Connection) -> Result<i64> {
     Ok(meta_value(conn, "last_modified")?
         .and_then(|v| parse_stamp(&v))
@@ -1201,7 +1204,8 @@ pub fn delete(conn: &Connection, table: &str, id: i64) -> Result<()> {
 /// Tests only: a fresh, empty temp folder `sm-<area>-<pid>-<name>`. `area`
 /// keeps the modules' folders apart (tests run in parallel), `name` the tests'
 /// within one module; whatever an earlier run left there is removed first.
-/// Used by: the tests of db.rs, merge.rs, profiles.rs, device.rs, calendar.rs.
+/// Used by: the tests of db.rs, merge.rs, profiles.rs, device.rs, calendar.rs,
+/// chat_sync.rs, chat.rs.
 #[cfg(test)]
 pub(crate) fn test_dir(area: &str, name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("sm-{area}-{}-{name}", std::process::id()));

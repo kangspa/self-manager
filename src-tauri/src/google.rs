@@ -14,6 +14,9 @@
 //!   dropped - on Android from Play services' cache too - and the call made
 //!   once more with a fresh one.
 //! - Drive backup (sync.rs): `find_backup`, `upload_backup`, `download_backup`.
+//! - Conversations (chat_sync.rs): `find_chat`, `upload_chat`, `download_to`,
+//!   `delete_file`, for `SelfManager/selfmanager-chat.db` (in the folder
+//!   itself, never under `files/`, whose unused files are cleaned up).
 //! - Calendar (calendar.rs): `calendar_list`, `calendar_put`, `calendar_delete`.
 //! - Attachment files (attachments.rs): `list_files`, `upload_file`,
 //!   `download_file`, `delete_file`, under `SelfManager/files/<sha256>`.
@@ -50,6 +53,9 @@ use crate::AppState;
 pub const SCOPES: &str = "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const BACKUP_NAME: &str = "selfmanager-backup.db";
+/// The conversations file (chat_sync.rs), next to the backup. Older versions
+/// look only for `BACKUP_NAME` and never touch it.
+const CHAT_NAME: &str = "selfmanager-chat.db";
 const FOLDER_NAME: &str = "SelfManager";
 /// Drive files endpoint (search, create, delete, `/<id>?alt=media` download).
 const DRIVE_FILES: &str = "https://www.googleapis.com/drive/v3/files";
@@ -1126,7 +1132,27 @@ fn parse_drive_file(v: &Value) -> DriveFile {
 /// its id. Used by: sync.rs, attachments.rs.
 pub async fn find_backup(app: &AppHandle) -> Result<Option<DriveFile>> {
     let epoch = app.state::<AppState>().device.get().drive_epoch;
-    let q = format!("name='{BACKUP_NAME}' and trashed=false");
+    let file = find_named(app, epoch, BACKUP_NAME)
+        .await?
+        .into_iter()
+        .next();
+    if let Some(f) = &file {
+        record_drive(app, epoch, |d| d.drive_file_id = Some(f.id.clone()))?;
+    }
+    Ok(file)
+}
+
+/// Every copy of the conversations file, newest first (normally one; two
+/// devices uploading their first one at once make two). Remembers nothing.
+/// Used by: chat_sync.rs.
+pub async fn find_chat(app: &AppHandle, epoch: u64) -> Result<Vec<DriveFile>> {
+    find_named(app, epoch, CHAT_NAME).await
+}
+
+/// The app's Drive files called `name` (not trashed), newest first.
+/// Used by: `find_backup`, `find_chat`.
+async fn find_named(app: &AppHandle, epoch: u64, name: &str) -> Result<Vec<DriveFile>> {
+    let q = format!("name='{name}' and trashed=false");
     let v: Value = authed(
         app,
         || session_at(app, epoch),
@@ -1149,14 +1175,10 @@ pub async fn find_backup(app: &AppHandle) -> Result<Option<DriveFile>> {
         },
     )
     .await?;
-    let file = v["files"]
+    Ok(v["files"]
         .as_array()
-        .and_then(|a| a.first())
-        .map(parse_drive_file);
-    if let Some(f) = &file {
-        record_drive(app, epoch, |d| d.drive_file_id = Some(f.id.clone()))?;
-    }
-    Ok(file)
+        .map(|a| a.iter().map(parse_drive_file).collect())
+        .unwrap_or_default())
 }
 
 /// Id of the `SelfManager` folder on Drive: the remembered id, else found
@@ -1274,6 +1296,53 @@ pub async fn upload_backup(
     let f = parse_drive_file(&v);
     record_drive(app, epoch, |d| d.drive_file_id = Some(f.id.clone()))?;
     Ok(f)
+}
+
+/// Uploads the conversations snapshot at `path` onto the Drive file
+/// `existing`, or (None, or that file is gone) as a new
+/// `SelfManager/selfmanager-chat.db`. `stamp` goes with it as the
+/// `localModified` appProperty, like the backup's. Refused if the account
+/// changed since `epoch`. Used by: chat_sync.rs.
+pub async fn upload_chat(
+    app: &AppHandle,
+    epoch: u64,
+    path: &std::path::Path,
+    stamp: i64,
+    existing: Option<String>,
+) -> Result<DriveFile> {
+    let size = tokio::fs::metadata(path).await?.len();
+    let device = if cfg!(target_os = "android") {
+        "android"
+    } else {
+        "desktop"
+    };
+    let meta = json!({ "appProperties": { "localModified": stamp.to_string(), "device": device } });
+    let mut existing = existing;
+    loop {
+        let upload = authed(
+            app,
+            || session_at(app, epoch),
+            |token| {
+                let (mut meta, existing) = (meta.clone(), existing.clone());
+                async move {
+                    if existing.is_none() {
+                        // The SelfManager folder itself, not files/.
+                        let folder = ensure_folder(app, &token, epoch).await?;
+                        meta["name"] = json!(CHAT_NAME);
+                        meta["parents"] = json!([folder]);
+                    }
+                    resumable_upload(app, &token, path, size, meta, existing.as_deref()).await
+                }
+            },
+        );
+        match upload.await {
+            // Deleted from Drive meanwhile: make a new one.
+            Err(Error::Msg(m)) if m == "drive-file-missing" && existing.is_some() => {
+                existing = None;
+            }
+            r => return Ok(parse_drive_file(&r?)),
+        }
+    }
 }
 
 /// The whole backup file's bytes, in memory (the DB is small; attachments
@@ -1518,6 +1587,20 @@ pub async fn download_file(
     dest: &std::path::Path,
     sha: &str,
 ) -> Result<()> {
+    download_to(app, epoch, id, dest, Some(sha)).await
+}
+
+/// Streams Drive file `id` to `<dest>.part` (never whole in memory), checks
+/// its sha256 when `sha` is given, then moves it into place. Refused if the
+/// account changed since `epoch`.
+/// Used by: `download_file`, chat_sync.rs (no hash: the file has no fixed content).
+pub async fn download_to(
+    app: &AppHandle,
+    epoch: u64,
+    id: &str,
+    dest: &std::path::Path,
+    sha: Option<&str>,
+) -> Result<()> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
     // Only the request is retried on a refused token; the body streams once.
@@ -1525,12 +1608,16 @@ pub async fn download_file(
         app,
         || session_at(app, epoch),
         |token| async move {
-            let req = app
+            let mut req = app
                 .state::<AppState>()
                 .http
                 .get(format!("{DRIVE_FILES}/{id}?alt=media"))
-                .timeout(std::time::Duration::from_secs(6 * 3600))
                 .bearer_auth(&token);
+            // Large attachments get hours; the conversations file (run under
+            // the sync lock) keeps the client's default limit.
+            if sha.is_some() {
+                req = req.timeout(std::time::Duration::from_secs(6 * 3600));
+            }
             check(req.send().await?).await
         },
     )
@@ -1549,7 +1636,7 @@ pub async fn download_file(
     }
     f.flush().await?;
     drop(f);
-    if format!("{:x}", h.finalize()) != sha {
+    if sha.is_some_and(|sha| format!("{:x}", h.finalize()) != sha) {
         let _ = tokio::fs::remove_file(&part).await;
         return Err(Error::msg("받은 파일이 손상됐습니다 (해시 불일치)"));
     }
@@ -1557,7 +1644,9 @@ pub async fn download_file(
     Ok(())
 }
 
-/// Deletes one attachment file on Drive; already gone (404) counts as success.
+/// Deletes one file of the app on Drive; already gone (404) counts as success.
+/// Used by: attachments.rs (attachment files), chat_sync.rs (an extra
+/// conversations copy, after it was merged and uploaded).
 pub async fn delete_file(app: &AppHandle, epoch: u64, id: &str) -> Result<()> {
     let url = format!("{DRIVE_FILES}/{id}");
     authed(
@@ -1614,6 +1703,14 @@ mod tests {
             built_in(&legacy).client_id,
             option_env!("SM_GOOGLE_CLIENT_ID").unwrap_or("")
         );
+    }
+
+    /// The conversations file must never be taken for the backup (older
+    /// versions find the backup by this name and would overwrite it).
+    #[test]
+    fn chat_file_is_not_the_backup() {
+        assert_ne!(CHAT_NAME, BACKUP_NAME);
+        assert!(!CHAT_NAME.contains('/') && !CHAT_NAME.contains('\''));
     }
 
     #[test]

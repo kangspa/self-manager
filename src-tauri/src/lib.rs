@@ -25,6 +25,7 @@
 mod attachments;
 mod calendar;
 mod chat;
+mod chat_sync;
 mod db;
 mod device;
 mod error;
@@ -1371,20 +1372,45 @@ async fn backup_before_leaving(app: &AppHandle) -> Result<()> {
             "첨부 파일을 드라이브와 주고받는 중입니다. 끝난 뒤 다시 계정을 바꿔 주세요.",
         ));
     }
-    if cfg.synced_local_modified == state.db.last_modified().ok() {
+    // Nothing new in the DB nor in the conversations (their own file).
+    let db_new = cfg.synced_local_modified != state.db.last_modified().ok();
+    let chat_new = chat_sync::unsynced(&state.profile_dir());
+    if !db_new && !chat_new {
         return Ok(());
     }
     let _ = app.emit("switch-backup", ());
+    if db_new && !db_and_files_before_leaving(app).await {
+        // The DB backup timed out (a stuck network): the conversations wait
+        // for the next backup too. After a DB error they are still tried
+        // below, as their own file may go up when the DB's could not.
+        return Ok(());
+    }
+    // The conversations last, on a clock of their own: a slow transfer of
+    // theirs never cuts the DB backup or the files above short.
+    if chat_new {
+        match tokio::time::timeout(std::time::Duration::from_secs(20), sync::backup_chat(app)).await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("chats before switch: {e}"),
+            Err(_) => eprintln!("chats before switch: timed out"),
+        }
+    }
+    Ok(())
+}
+
+/// The DB part of `backup_before_leaving`, then the profile's new files.
+/// False only when the DB backup timed out.
+async fn db_and_files_before_leaving(app: &AppHandle) -> bool {
     match tokio::time::timeout(std::time::Duration::from_secs(20), sync::backup_db(app)).await {
         Ok(Ok(true)) => {}
-        Ok(Ok(false)) => return Ok(()),
+        Ok(Ok(false)) => return true,
         Ok(Err(e)) => {
             eprintln!("backup before switch: {e}");
-            return Ok(());
+            return true;
         }
         Err(_) => {
             eprintln!("backup before switch: timed out");
-            return Ok(());
+            return false;
         }
     }
     // The profile's new files: nothing uploads them once it is no longer in
@@ -1400,7 +1426,7 @@ async fn backup_before_leaving(app: &AppHandle) -> Result<()> {
         Ok(Err(e)) => eprintln!("files before switch: {e}"),
         Err(_) => eprintln!("files before switch: timed out"),
     }
-    Ok(())
+    true
 }
 
 /// Builds and runs the app (main.rs on desktop; the Android entry point on
@@ -1497,11 +1523,13 @@ pub fn run() {
                 // now: quitting would cut its upload off.
                 // Or a file being added from the screen: its record is written
                 // when it finishes, after which the DB must still go up.
+                // Or only the conversations changed (their own file, chat_sync.rs).
                 let syncing_files = state.file_sync.busy() || state.uploads.busy();
                 let needs = cfg.auto_backup
                     && sync::logged_in(&app)
                     && (cfg.synced_local_modified != state.db.last_modified().ok()
-                        || syncing_files);
+                        || syncing_files
+                        || chat_sync::unsynced(&state.profile_dir()));
                 if !needs {
                     return;
                 }
@@ -1522,11 +1550,19 @@ pub fn run() {
                         }
                         // Files only when the DB went up cleanly (no conflict
                         // waiting, Drive not newer), as in every backup.
-                        let files_ok = sync::backup_db(&app).await?;
-                        if files_ok {
-                            attachments::upload_files_before_exit(&app).await?;
+                        let r = async {
+                            let files_ok = sync::backup_db(&app).await?;
+                            if files_ok {
+                                attachments::upload_files_before_exit(&app).await?;
+                            }
+                            Ok::<bool, Error>(files_ok)
                         }
-                        Ok::<bool, Error>(files_ok)
+                        .await;
+                        // The conversations last, whatever the DB's result was.
+                        if let Err(e) = sync::backup_chat(&app).await {
+                            eprintln!("chat backup on close: {e}");
+                        }
+                        r
                     })
                     .await;
                     if !matches!(r, Ok(Ok(_))) {

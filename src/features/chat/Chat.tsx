@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, ChatMessage, ChatSession, ChatStream, ChatTool } from "../../lib/api";
 import { getPref, onPref, setPref } from "../../lib/uiPrefs";
+import { useTauriEvent } from "../../lib/events";
 import { confirmDialog, PageHeader, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 // The same icon as the sidebar's 챗봇 menu (app/nav).
@@ -261,10 +262,27 @@ export default function Chat() {
   // The view a new conversation was started from (it follows that one only).
   const newFrom = useRef<number | null>(null);
 
-  const loadSessions = useCallback(() => api.chatSessions().then(setSessions).catch(() => {}), []);
+  // Bumps when a Drive sync brought conversations in (Rust chat_sync.rs):
+  // the lists below reload then too.
+  const [rev, setRev] = useState(0);
+  useTauriEvent("chat-synced", () => setRev((r) => r + 1));
+
+  // Also leaves a conversation that is gone (deleted here or on another
+  // device), unless an answer is still being made in it.
+  const loadSessions = useCallback(
+    () =>
+      api
+        .chatSessions()
+        .then((list) => {
+          setSessions(list);
+          setSid((s) => (s !== null && !list.some((x) => x.id === s) && live?.session !== s ? null : s));
+        })
+        .catch(() => {}),
+    [],
+  );
   useEffect(() => {
     loadSessions();
-  }, [loadSessions, done]);
+  }, [loadSessions, done, rev]);
   // Back on the page while an answer is being made: show that conversation.
   useEffect(() => {
     if (live?.session != null) setSid(live.session);
@@ -274,11 +292,24 @@ export default function Chat() {
   useEffect(() => {
     if (cur?.fresh && cur.session != null && sid === null && newFrom.current === view.current) setSid(cur.session);
   }, [cur?.session, sid]);
-  // Load the open conversation's messages (again after each answer).
+  // Load the open conversation's messages (again after each answer and sync).
+  // A reply that arrives after another load started is dropped, so a slow
+  // load of the conversation left behind never replaces the one now open.
   useEffect(() => {
     if (sid === null) return setMsgs([]);
-    api.chatMessages(sid).then(setMsgs).catch(() => setMsgs([]));
-  }, [sid, done]);
+    let stale = false;
+    api
+      .chatMessages(sid)
+      .then((m) => {
+        if (!stale) setMsgs(m);
+      })
+      .catch(() => {
+        if (!stale) setMsgs([]);
+      });
+    return () => {
+      stale = true;
+    };
+  }, [sid, done, rev]);
   // Is the text model chosen in this device's settings downloaded?
   useEffect(() => {
     Promise.all([api.deviceSettings(), api.models()])
@@ -352,11 +383,11 @@ export default function Chat() {
       <aside className="chat-side">
         <div className="chat-sessions">
           {sessions.map((s) => (
-            <SessionItem key={s.id} s={s} on={s.id === sid} onPick={() => pick(s.id)} onChanged={() => { loadSessions(); if (!sessions.some((x) => x.id === sid)) setSid(null); }} />
+            <SessionItem key={s.id} s={s} on={s.id === sid} onPick={() => pick(s.id)} onChanged={loadSessions} />
           ))}
           {!sessions.length && <div className="faint small" style={{ padding: 8 }}>아직 대화가 없습니다</div>}
         </div>
-        <div className="faint small chat-privacy">대화는 이 기기에만 저장되고, 답변은 이 기기의 AI 모델이 만듭니다. 인터넷 검색을 할 때만 검색어가 검색 서비스(DuckDuckGo 또는 Brave)로 보내지며, 입력창의 <Icon svg={webIcon} /> 버튼으로 끌 수 있습니다.</div>
+        <div className="faint small chat-privacy">대화는 이 프로필의 구글 드라이브(SelfManager 폴더)를 통해 다른 기기와 동기화되고, 답변은 이 기기의 AI 모델이 만듭니다. 인터넷 검색을 할 때만 검색어가 검색 서비스(DuckDuckGo 또는 Brave)로 보내지며, 입력창의 <Icon svg={webIcon} /> 버튼으로 끌 수 있습니다.</div>
       </aside>
       <section className="chat-main">
         <div className="chat-log" ref={logRef}>

@@ -476,3 +476,18 @@ INSERT INTO diary_templates(name,fields_json,is_default,sort) VALUES
 INSERT INTO daily_presets(label,kind,color,sort) VALUES
  ('운동','check','#3bb273',0),('독서','check','#b06cf5',1),('물 2L','check','#4b8bf5',2),('한 줄 메모','memo','#f5a623',3);
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Conversations sync as a file of their own (chat_sync.rs), so the main
+    /// DB keeps the format 0.4.4 reads: no new migration, no chat table in
+    /// the merged / generic-CRUD list.
+    #[test]
+    fn live_db_format_unchanged_by_chat_sync() {
+        assert_eq!(MIGRATIONS.len(), 6);
+        assert!(TABLES.iter().all(|t| !t.name.starts_with("chat_")));
+        assert!(MIGRATIONS.iter().all(|m| !m.contains("chat_")));
+    }
+}
