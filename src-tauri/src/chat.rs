@@ -1701,9 +1701,10 @@ fn digit_runs(w: &str) -> Vec<String> {
 
 /// Whole endings a typed word may carry after a word it names
 /// (`Privacy::said_word`): copulas, quoting, honorifics and 하다/되다 forms.
+/// One letter only for 씨 and 님: any other one letter may be part of
+/// another name ("김해인" is not "김해" with 인).
 const SAID_ENDINGS: &[&str] = &[
     "이야",
-    "야",
     "이에요",
     "예요",
     "이었어",
@@ -1715,12 +1716,9 @@ const SAID_ENDINGS: &[&str] = &[
     "이라고",
     "라고",
     "이래",
-    "래",
     "인데",
     "이고",
     "이다",
-    "임",
-    "인",
     "씨",
     "님",
     "씨가",
@@ -1736,19 +1734,12 @@ const SAID_ENDINGS: &[&str] = &[
     "했어",
     "했는데",
     "한다",
-    "해",
     "해서",
     "하는",
-    "한",
-    "할",
-    "함",
     "합니다",
     "된대",
     "됐어",
     "되는",
-    "된",
-    "될",
-    "돼",
 ];
 
 impl Privacy {
@@ -9775,13 +9766,16 @@ mod tests {
     fn a_record_word_is_typed_only_with_a_whole_ending() {
         let leaks = |typed: &str, query: &str| {
             let mut p = Privacy::default();
-            p.read("서연이랑 김민준 저녁 약속");
+            p.read("서연이랑 김민준 김해 저녁 약속");
             p.typed(typed);
             p.leaks(query)
         };
         // Only the start of another typed word: still the records'.
         assert!(leaks("서연이화 뉴스 찾아줘", "서연 뉴스").contains(&"서연".to_string()));
         assert!(leaks("김민준호 근황", "김민준 근황").contains(&"김민준".to_string()));
+        // One letter after it may be part of another name or place.
+        assert!(leaks("김해인 뉴스", "김해 날씨").contains(&"김해".to_string()));
+        assert!(leaks("서연한 소식", "서연 소식").contains(&"서연".to_string()));
         // Typed with a whole ending: the user's.
         assert!(leaks("친구가 서연이야 뉴스 찾아줘", "서연 뉴스").is_empty());
         assert!(leaks("김민준씨 근황 알려줘", "김민준 근황").is_empty());
