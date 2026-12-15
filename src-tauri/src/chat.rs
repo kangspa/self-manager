@@ -6041,6 +6041,26 @@ fn relation_form(w: &str) -> Option<bool> {
         .then_some(true)
 }
 
+/// The index of the word joined to `words[i]` as one more of a list of
+/// people: by a particle ("지수랑 민호", "지수와", "지수하고"), a comma
+/// ("지수, 민호") or a joining word ("지수 그리고 민호", "지수 및 민호").
+fn joined_next(text: &str, words: &[String], i: usize) -> Option<usize> {
+    let w = words.get(i)?;
+    let and_word =
+        |x: &String| ["그리고", "및", "또는", "이랑", "랑", "하고"].contains(&x.as_str());
+    let next = if words.get(i + 1).is_some_and(and_word) {
+        i + 2
+    } else {
+        i + 1
+    };
+    words.get(next)?;
+    let by_particle = ["이랑", "랑", "와", "과", "하고", "하구"]
+        .iter()
+        .any(|p| w.strip_suffix(p).is_some_and(|b| b.chars().count() >= 2));
+    let by_comma = text.contains(&format!("{w},")) || text.contains(&format!("{w} ,"));
+    (by_particle || by_comma || next == i + 2).then_some(next)
+}
+
 /// Names the user gave their people in `text`, particle, copula and
 /// honorific off, so `Mine::named` keeps them out of a web query:
 /// - the word after a relation word: "남편 김민준", "남편이 김민준인데",
@@ -6106,8 +6126,12 @@ fn relation_names(text: &str) -> Vec<String> {
             }
             j += 1;
         }
-        if let Some(n) = words.get(j) {
+        // The name, and the names joined to it ("친구 지수랑 민호",
+        // "친구 지수, 민호 그리고 수아").
+        let mut j = Some(j);
+        while let Some(n) = j.and_then(|j| words.get(j)) {
             found.push(name_of(n));
+            j = j.and_then(|j| joined_next(text, &words, j));
         }
         // Before: past the owner words, when the relation is the user's
         // own (an owner word), said with a copula, or in brackets.
@@ -6121,6 +6145,15 @@ fn relation_names(text: &str) -> Vec<String> {
             let bracketed = text.contains(&format!("{p}(")) || text.contains(&format!("{p} ("));
             if owned || copula || bracketed {
                 found.push(name_of(p));
+                // And the names joined before it ("지수랑 민호는 내 친구").
+                let mut at = k - 1;
+                while let Some(b) = (0..at)
+                    .rev()
+                    .find(|&b| joined_next(text, &words, b) == Some(at))
+                {
+                    found.push(name_of(&words[b]));
+                    at = b;
+                }
             }
         }
     }
@@ -9965,6 +9998,19 @@ mod tests {
             ("김대리가 우리 팀 동료인데 회사 검색해줘", "김대리 회사"),
             ("형부 정우 결혼식장 찾아줘", "정우 결혼식장"),
             ("베프 민지 근황", "민지 근황"),
+            ("친구 지수랑 민호 결혼 소식 찾아줘", "민호 결혼 소식"),
+            ("친구 지수와 민호 결혼 소식", "민호 결혼 소식"),
+            ("친구 지수, 민호 결혼 소식", "민호 결혼 소식"),
+            ("친구 지수 그리고 민호 결혼 소식", "민호 결혼 소식"),
+            (
+                "지수랑 민호는 내 친구인데 결혼 소식 찾아줘",
+                "민호 결혼 소식",
+            ),
+            (
+                "민호랑 지수는 내 친구인데 결혼 소식 찾아줘",
+                "민호 결혼 소식",
+            ),
+            ("동생 민호하고 지수 학교 소식", "지수 학교 소식"),
         ] {
             let sent = ready(q, typed);
             let name = q.split_whitespace().next().unwrap_or_default();
