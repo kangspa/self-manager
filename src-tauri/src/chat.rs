@@ -1699,6 +1699,58 @@ fn digit_runs(w: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whole endings a typed word may carry after a word it names
+/// (`Privacy::said_word`): copulas, quoting, honorifics and 하다/되다 forms.
+const SAID_ENDINGS: &[&str] = &[
+    "이야",
+    "야",
+    "이에요",
+    "예요",
+    "이었어",
+    "였어",
+    "이었는데",
+    "였는데",
+    "이라는",
+    "라는",
+    "이라고",
+    "라고",
+    "이래",
+    "래",
+    "인데",
+    "이고",
+    "이다",
+    "임",
+    "인",
+    "씨",
+    "님",
+    "씨가",
+    "씨는",
+    "씨랑",
+    "씨한테",
+    "님이",
+    "님은",
+    "님이랑",
+    "님한테",
+    "한대",
+    "했대",
+    "했어",
+    "했는데",
+    "한다",
+    "해",
+    "해서",
+    "하는",
+    "한",
+    "할",
+    "함",
+    "합니다",
+    "된대",
+    "됐어",
+    "되는",
+    "된",
+    "될",
+    "돼",
+];
+
 impl Privacy {
     /// Marks the words of record text the model saw (a search_records result,
     /// an earlier answer) as private.
@@ -1872,30 +1924,29 @@ impl Privacy {
     }
 
     /// The user typed `w`: as written, without its particle (`bare`,
-    /// `said_person`), or with a copula or verb ending on it ("김민준이야",
-    /// "지수라는", "결혼한대").
+    /// `said_person`), or with a whole copula or verb ending from
+    /// `SAID_ENDINGS` on it ("김민준이야", "지수라는", "결혼한대"). The rest
+    /// after `w` must be one of those endings exactly: a record's "서연" is
+    /// not typed by "서연이화".
     fn said_word(&self, w: &str) -> bool {
-        const ENDS: &[char] = &[
-            '이', '인', '임', '야', '였', '라', '하', '한', '했', '할', '해', '함', '합', '되',
-            '된', '됐', '될', '돼', '씨', '님',
-        ];
         self.said.contains(w)
             || self.said.contains(&bare(w))
             || self.said_person(w)
             || (w.chars().count() >= 2
                 && self.said.iter().any(|s| {
                     s.strip_prefix(w)
-                        .and_then(|r| r.chars().next())
-                        .is_some_and(|c| ENDS.contains(&c))
+                        .is_some_and(|rest| SAID_ENDINGS.contains(&rest))
                 }))
     }
 
     /// The user typed `w`, a word for one of their people, perhaps with a
     /// particle `bare` leaves on ("딸" of "딸이", "엄마" of "엄마랑").
     fn said_person(&self, w: &str) -> bool {
-        self.said
-            .iter()
-            .any(|s| s == w || (s.starts_with(w) && people_word(s)))
+        people_word(w)
+            && self
+                .said
+                .iter()
+                .any(|s| s == w || (s.starts_with(w) && people_word(s)))
     }
 }
 
@@ -9718,6 +9769,22 @@ mod tests {
         for same in ["010-1234-5678", "12.5도", "2026-13-01", "1/2/3/4", "v1.2"] {
             assert_eq!(spell_dates(same), same);
         }
+    }
+
+    #[test]
+    fn a_record_word_is_typed_only_with_a_whole_ending() {
+        let leaks = |typed: &str, query: &str| {
+            let mut p = Privacy::default();
+            p.read("서연이랑 김민준 저녁 약속");
+            p.typed(typed);
+            p.leaks(query)
+        };
+        // Only the start of another typed word: still the records'.
+        assert!(leaks("서연이화 뉴스 찾아줘", "서연 뉴스").contains(&"서연".to_string()));
+        assert!(leaks("김민준호 근황", "김민준 근황").contains(&"김민준".to_string()));
+        // Typed with a whole ending: the user's.
+        assert!(leaks("친구가 서연이야 뉴스 찾아줘", "서연 뉴스").is_empty());
+        assert!(leaks("김민준씨 근황 알려줘", "김민준 근황").is_empty());
     }
 
     #[test]
