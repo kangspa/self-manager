@@ -5874,6 +5874,27 @@ const RELATIONS: &[&str] = &[
     "큰아빠",
     "작은엄마",
     "작은아빠",
+    "시누",
+    "형수",
+    "제수씨",
+    "처남",
+    "큰형",
+    "작은형",
+    "친형",
+    "입사동기",
+    "회사동기",
+    "대학동기",
+    "어머님",
+    "아버님",
+    "시어머님",
+    "시아버님",
+    "이모부",
+    "고모부",
+    "손주",
+    "딸아이",
+    "막내",
+    "짝꿍",
+    "팀원",
 ];
 
 /// Relation words a slightly longer word may end with ("남동생",
@@ -5883,6 +5904,7 @@ const RELATION_TAILS: &[&str] = &[
     "동생",
     "친구",
     "아들",
+    "딸",
     "할머니",
     "할아버지",
     "어머니",
@@ -5955,10 +5977,20 @@ const NOT_NAMES: &[&str] = &[
     "저녁",
     "약속",
     "모임",
+    "졸업",
+    "환갑",
+    "칠순",
+    "팔순",
+    "노트북",
+    "휴대폰",
+    "핸드폰",
+    "골프",
+    "등산화",
+    "논문",
 ];
 
 /// A copula or quoting ending on a name or a relation word ("김민준이야",
-/// "지수인데", "남편인데", "김민준이라는").
+/// "지수인데", "남편인데", "김민준이라는", "남동생입니다", "베프임").
 const COPULAS: &[&str] = &[
     "이라는",
     "라는",
@@ -5973,12 +6005,22 @@ const COPULAS: &[&str] = &[
     "였어",
     "이라서",
     "라서",
+    "이라",
+    "인데요",
     "인데",
+    "이신데",
+    "신데",
+    "입니다",
+    "이세요",
+    "세요",
+    "이셔",
+    "셔",
     "이야",
     "이고",
     "이래",
     "이다",
     "인",
+    "임",
     "야",
     "고",
     "래",
@@ -6020,7 +6062,7 @@ fn without_copula(w: &str) -> Option<&str> {
 /// "친구야": then the word before it is the person's name).
 fn relation_form(w: &str) -> Option<bool> {
     let known = |b: &str| {
-        let core = ["님들", "들", "님", "분"]
+        let core = ["님들", "들", "님", "분", "놈"]
             .iter()
             .find_map(|t| b.strip_suffix(t).filter(|x| !x.is_empty()))
             .unwrap_or(b);
@@ -6071,7 +6113,9 @@ fn relation_form(w: &str) -> Option<bool> {
 /// The index of the word joined to `words[i]` as one more of a list of
 /// people: by a particle ("지수랑 민호", "지수와", "지수하고"), a comma
 /// ("지수, 민호") or a joining word ("지수 그리고 민호", "지수 및 민호").
-fn joined_next(text: &str, words: &[String], i: usize) -> Option<usize> {
+/// `true` with it for a comma or a joining word: a plain list, where any
+/// word is one more item ("지수, 남궁민준, 민호").
+fn joined_next(text: &str, words: &[String], i: usize) -> Option<(usize, bool)> {
     let w = words.get(i)?;
     let and_word =
         |x: &String| ["그리고", "및", "또는", "이랑", "랑", "하고"].contains(&x.as_str());
@@ -6085,41 +6129,82 @@ fn joined_next(text: &str, words: &[String], i: usize) -> Option<usize> {
         .iter()
         .any(|p| w.strip_suffix(p).is_some_and(|b| b.chars().count() >= 2));
     let by_comma = text.contains(&format!("{w},")) || text.contains(&format!("{w} ,"));
-    (by_particle || by_comma || next == i + 2).then_some(next)
+    let listed = by_comma || next == i + 2;
+    (by_particle || listed).then_some((next, listed))
 }
 
 /// A word shaped like a person's name: two or three Hangul syllables
-/// ("민호", "김민준") or one Latin word ("alice"). Brands and longer
-/// words ("스타벅스") are not taken for a name joined to another.
+/// ("민호", "김민준"), four after a two-letter surname ("남궁민준"), or
+/// one Latin word ("alice"). Brands and longer words ("스타벅스") are not
+/// taken for a name joined to another by a particle.
 fn name_shaped(n: &str) -> bool {
+    const SURNAMES: &[&str] = &[
+        "남궁", "제갈", "선우", "황보", "독고", "사공", "서문", "동방", "을지", "어금", "망절",
+    ];
     let count = n.chars().count();
-    (n.chars().all(|c| ('가'..='힣').contains(&c)) && (2..=3).contains(&count))
+    let hangul = n.chars().all(|c| ('가'..='힣').contains(&c));
+    (hangul && (2..=3).contains(&count))
+        || (hangul && count == 4 && SURNAMES.iter().any(|s| n.starts_with(s)))
         || (n.chars().all(|c| c.is_ascii_alphabetic()) && (2..=12).contains(&count))
 }
+
+/// Common one-letter surnames, for a name written apart ("남편 김 민준")
+/// or run into the relation word ("남편김민준").
+const ONE_LETTER_SURNAMES: &[&str] = &[
+    "김", "이", "박", "최", "정", "강", "조", "윤", "장", "임", "한", "오", "서", "신", "권", "황",
+    "안", "송", "류", "유", "홍", "전", "고", "문", "양", "손", "배", "백", "허", "남", "심", "노",
+    "하", "곽", "성", "차", "주", "우", "구", "민", "진", "나", "지", "엄", "채", "원", "천", "방",
+    "공", "현", "함", "변", "염", "여", "추", "도", "소", "석", "선", "설", "마", "길", "연", "위",
+];
 
 /// Names the user gave their people in `text`, particle, copula and
 /// honorific off, so `Mine::named` keeps them out of a web query:
 /// - the word after a relation word: "남편 김민준", "남편이 김민준인데",
 ///   "남편 이름이 김민준이야", "남편 되는 김민준", "친구들 중에 지수가",
-///   "시어머니께서 박영희 씨";
+///   "시어머니께서 박영희 씨", "남편 김 민준", "남편김민준";
 /// - the word before one the user owns: "김민준이 우리 남편인데",
-///   "지수는 내 친구야", "김민준은 남편이야", "김민준(남편)";
-/// - a word "…라는" before 이름/사람: "김민준이라는 이름".
+///   "지수는 내 친구야", "김민준은 남편이야", "김민준(남편)",
+///   "우리 박서준 팀장님";
+/// - a word "…라는" before 이름/사람: "김민준이라는 이름";
+/// - "이름은 …" opening a sentence about them: "친구 만났어. 이름은 지수야".
 ///
 /// Not when that word is whitelisted ("엄마 서울 날씨"), a date, a
 /// personal word (dropped anyway) or a common thing asked about
 /// (`NOT_NAMES`); "김철수 교수님 논문" (no owner) stays searchable.
 fn relation_names(text: &str) -> Vec<String> {
+    // Capitals only tell an acronym ("동생이 BTS 좋아해"): not a name.
+    let acronyms: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .map(|w| w.trim_end_matches(|c: char| !c.is_ascii()))
+        .filter(|w| w.len() >= 2 && w.chars().all(|c| c.is_ascii_uppercase()))
+        .map(str::to_lowercase)
+        .collect();
     // Words come lowercased; the comma and bracket checks look at the
     // same case ("친구 Alice, 민호").
     let text = text.to_lowercase();
     let text = text.as_str();
     let words = words_of(text);
-    let name_of = |w: &str| unhonored(without_copula(w).unwrap_or(w));
+    // Copula and honorific off, and the friendly 이 after a name with a
+    // final consonant ("하은이가", "민준이는"); a common thing whole
+    // ("집들이" is not "집들" + 이).
+    let name_of = |w: &str| {
+        let w = without_copula(w).unwrap_or(w);
+        if NOT_NAMES.contains(&w) {
+            return w.to_string();
+        }
+        let n = unhonored(w);
+        match n.strip_suffix('이') {
+            _ if NOT_NAMES.contains(&n.as_str()) => n,
+            Some(b) if b.chars().count() >= 2 && batchim(b) == Some(true) => b.to_string(),
+            _ => n,
+        }
+    };
+    let latin = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphabetic());
     let is_name = |n: &String| {
         n.chars().count() >= 2
             && classify(n, true).is_none()
             && !place_form(n)
+            && !(n.ends_with('역') && n.chars().count() >= 3)
             && date_term(n).is_none()
             && !date_word(n)
             && !n.chars().any(|c| c.is_ascii_digit())
@@ -6128,6 +6213,7 @@ fn relation_names(text: &str) -> Vec<String> {
             && !OWNERS.contains(&n.as_str())
             && !QUERY_NOISE.contains(&n.as_str())
             && !NOT_NAMES.contains(&n.as_str())
+            && !acronyms.contains(n)
     };
     let mut found: Vec<String> = Vec::new();
     for (i, w) in words.iter().enumerate() {
@@ -6139,7 +6225,43 @@ fn relation_names(text: &str) -> Vec<String> {
             found.push(name_of(w));
             continue;
         }
+        // "이름은 지수야" starting a sentence in a message about the user's
+        // people, or after an owner word ("친구 만났어. 이름은 지수야",
+        // "내 이름은 지수야"); not "영화 이름이 기생충이야".
+        // So does a clause about the relation word just before it ("남편은
+        // 의사고 이름은 한도현이에요", not "친구랑 영화 봤는데 이름이
+        // 기생충이야"), and an owner word up to two words before it ("우리
+        // 애 이름이 도윤이에요").
+        let starts_sentence = || {
+            i == 0
+                || [".", "!", "?", ","].iter().any(|m| {
+                    text.contains(&format!("{m} {w}")) || text.contains(&format!("{m}{w}"))
+                })
+        };
+        let after_clause = i >= 2
+            && words[i - 1].ends_with(['고', '데', '요'])
+            && relation_form(&words[i - 2]).is_some();
+        if ["이름", "성함"].contains(&bare(w).as_str())
+            && ((starts_sentence() && words.iter().any(|x| relation_form(x).is_some()))
+                || after_clause
+                || (i.saturating_sub(2)..i).any(|p| OWNERS[..7].contains(&words[p].as_str())))
+        {
+            let n = words.get(i + 1).filter(|n| without_copula(n).is_some());
+            found.extend(n.map(|n| name_of(n)));
+        }
         let Some(copula) = relation_form(w) else {
+            // A full name run into the relation word ("남편김민준").
+            let run_in = RELATIONS
+                .iter()
+                .filter(|r| r.chars().count() >= 2)
+                .filter_map(|r| w.strip_prefix(r))
+                .map(name_of)
+                .find(|n| {
+                    n.chars().count() == 3
+                        && name_shaped(n)
+                        && ONE_LETTER_SURNAMES.iter().any(|s| n.starts_with(s))
+                });
+            found.extend(run_in);
             continue;
         };
         // After: skip "이름", "되는", "중에" and the like.
@@ -6158,6 +6280,7 @@ fn relation_names(text: &str) -> Vec<String> {
                 "분",
                 "씨",
                 "님",
+                "바로",
             ]
             .iter()
             .any(|s| n == s || bare(n) == *s);
@@ -6171,15 +6294,36 @@ fn relation_names(text: &str) -> Vec<String> {
         // A joined word counts only when shaped like a name, so "친구
         // 지수랑 스타벅스 신메뉴" keeps 스타벅스.
         if let Some(n) = words.get(j) {
-            found.push(name_of(n));
-        }
-        let mut at = j;
-        while let Some(next) = joined_next(text, &words, at) {
-            let n = name_of(&words[next]);
-            if !name_shaped(&n) || !is_name(&n) {
-                break;
+            let name = name_of(n);
+            let latin_name = latin(&name);
+            found.push(name);
+            if let Some(next) = words.get(j + 1) {
+                let rest = name_of(next);
+                // A surname written apart ("남편 김 민준"): the full name, and
+                // the given name after a surname that is not also a common
+                // word ("남편 전 직장" keeps 직장); or a Latin full name
+                // ("친구 Alice Smith").
+                if ONE_LETTER_SURNAMES.contains(&n.as_str()) && name_shaped(&rest) {
+                    found.push(format!("{n}{rest}"));
+                    if ["김", "박", "최", "윤", "권", "황", "송", "홍", "곽", "허"]
+                        .contains(&n.as_str())
+                        && rest.chars().count() == 2
+                    {
+                        found.push(rest);
+                    }
+                } else if latin_name && latin(&rest) {
+                    found.push(rest);
+                }
             }
-            found.push(n);
+        }
+        // The whole list is read: a word that is not a name is left out,
+        // not taken for its end ("친구 지수, 남궁민준, 민호").
+        let mut at = j;
+        while let Some((next, listed)) = joined_next(text, &words, at) {
+            let n = name_of(&words[next]);
+            if (listed || name_shaped(&n)) && is_name(&n) {
+                found.push(n);
+            }
             at = next;
         }
         // Before: past the owner words, when the relation is the user's
@@ -6191,20 +6335,32 @@ fn relation_names(text: &str) -> Vec<String> {
             k -= 1;
         }
         if let Some(p) = k.checked_sub(1).and_then(|k| words.get(k)) {
-            let bracketed = text.contains(&format!("{p}(")) || text.contains(&format!("{p} ("));
+            let bracketed = ["(", " (", "[", " ["]
+                .iter()
+                .any(|b| text.contains(&format!("{p}{b}")));
+            // An owner word before the name counts too ("우리 박서준
+            // 팀장님", "우리 회사 박서준 팀장님").
+            let mut m = k - 1;
+            while m > 0 && OWNERS.contains(&words[m - 1].as_str()) && k - 1 - m < 2 {
+                owned |= OWNERS[..7].contains(&words[m - 1].as_str());
+                m -= 1;
+            }
             if owned || copula || bracketed {
                 found.push(name_of(p));
+                // A Latin full name ("Alice Smith는 내 친구").
+                let first = (k - 1).checked_sub(1).map(|f| name_of(&words[f]));
+                found.extend(first.filter(|f| latin(f) && latin(&name_of(p))));
                 // And the names joined before it ("지수랑 민호는 내 친구").
                 let mut at = k - 1;
-                while let Some(b) = (0..at)
-                    .rev()
-                    .find(|&b| joined_next(text, &words, b) == Some(at))
-                {
+                while let Some((b, listed)) = (0..at).rev().find_map(|b| {
+                    joined_next(text, &words, b)
+                        .filter(|(next, _)| *next == at)
+                        .map(|(_, listed)| (b, listed))
+                }) {
                     let n = name_of(&words[b]);
-                    if !name_shaped(&n) || !is_name(&n) {
-                        break;
+                    if (listed || name_shaped(&n)) && is_name(&n) {
+                        found.push(n);
                     }
-                    found.push(n);
                     at = b;
                 }
             }
@@ -10066,6 +10222,75 @@ mod tests {
             ("동생 민호하고 지수 학교 소식", "지수 학교 소식"),
             ("친구 Alice, 민호 결혼 소식", "민호 결혼 소식"),
             ("친구 Alice, 민호 결혼 소식", "Alice 결혼 소식"),
+            ("친구 지수, 남궁민준, 민호 결혼 소식", "남궁민준 결혼 소식"),
+            ("친구 지수, 남궁민준, 민호 결혼 소식", "민호 결혼 소식"),
+            ("친구 지수랑 남궁민준 결혼 소식", "남궁민준 결혼 소식"),
+            ("친구 지수랑 스타벅스, 민호 결혼 소식", "민호 결혼 소식"),
+            (
+                "지수, 남궁민준, 민호는 내 친구인데 결혼 소식",
+                "남궁민준 결혼 소식",
+            ),
+            (
+                "지수, 남궁민준, 민호는 내 친구인데 결혼 소식",
+                "지수 결혼 소식",
+            ),
+            (
+                "알렉산드라, 민호는 내 친구인데 결혼 소식",
+                "알렉산드라 결혼 소식",
+            ),
+            // Copulas and endings, square brackets, an owner word before the
+            // name, the friendly 이, a surname written apart or run in, a
+            // Latin full name, "이름은 …" in a later sentence, and more
+            // relation words.
+            ("남친은 박지훈임 뉴스", "박지훈 뉴스"),
+            ("박지훈 남친임 인스타", "박지훈 인스타"),
+            ("박지훈 내 남친임 뉴스", "박지훈 뉴스"),
+            ("지수가 내 베프임 결혼 기사", "지수 결혼 기사"),
+            ("박지훈[남친] 뉴스", "박지훈 뉴스"),
+            ("박서준 우리 팀장님이셔 뉴스", "박서준 뉴스"),
+            ("박영희 씨가 우리 시어머니세요 가게", "박영희 가게"),
+            ("민호는 제 남동생입니다 학교", "민호 학교"),
+            ("민호가 제 남동생인데요 학교", "민호 학교"),
+            ("와이프가 이수진이라 회사 찾아줘", "이수진 회사"),
+            ("우리 박서준 팀장님 뉴스", "박서준 뉴스"),
+            ("우리 회사 박서준 팀장님 뉴스", "박서준 뉴스"),
+            ("딸 하은이가 다니는 학교", "하은 학교"),
+            ("남친 지훈이가 좋아하는 브랜드", "지훈 브랜드"),
+            ("남친 박지훈이한테 선물 줄건데 박지훈 취향", "박지훈 취향"),
+            ("민준이는 우리 남편 뉴스", "민준 뉴스"),
+            ("민준이가 우리 남편이야 뉴스", "민준 뉴스"),
+            ("남편 김 민준 뉴스", "김민준 뉴스"),
+            ("남편 김 민준 뉴스", "민준 뉴스"),
+            ("남친 박 지훈 인스타", "박지훈 인스타"),
+            ("남편김민준 뉴스", "김민준 뉴스"),
+            ("친구 jisoo kim 인스타", "kim 인스타"),
+            ("친구 Alice Smith 근황", "Smith 근황"),
+            ("Alice Smith는 내 친구야 근황", "Smith 근황"),
+            (
+                "어제 친구 만났어. 이름은 지수야. 지수 결혼 기사 찾아줘",
+                "지수 결혼 기사",
+            ),
+            ("시누 미경씨 가게", "미경 가게"),
+            ("형수 지은 가게", "지은 가게"),
+            ("제수씨 지은 가게", "지은 가게"),
+            ("큰형 태현 군대", "태현 군대"),
+            ("입사동기 이도윤 대회", "이도윤 대회"),
+            // An honorific copula, "이름" after an owner word two back or
+            // after a clause, more relation words, and "바로" before the name.
+            ("팀장님이 김동현이신데 평판 찾아줘", "김동현 평판"),
+            ("우리 애 이름이 도윤이에요", "도윤 어린이집"),
+            ("제 남편은 의사고 이름은 한도현이에요", "한도현 병원"),
+            ("어머님 성함이 정말순이세요", "정말순 가게"),
+            ("시아버님 김정호 가게", "김정호 가게"),
+            ("이모부 김태수 가게", "김태수 가게"),
+            ("딸아이 지유 피아노 대회", "지유 피아노 대회"),
+            ("우리 큰딸 예린이 졸업해", "예린 졸업"),
+            ("손주 하준이 돌잔치", "하준 돌잔치"),
+            ("친구놈 영철이 결혼한대", "영철 결혼"),
+            ("내 짝꿍 서하 생일 선물", "서하 선물"),
+            ("팀원 최수빈 퇴사했어", "최수빈 퇴사"),
+            ("우리 팀 막내 이서윤 결혼", "이서윤 결혼"),
+            ("내 베프는 바로 김지원", "김지원 인스타"),
         ] {
             let sent = ready(q, typed);
             let name = q
@@ -10101,6 +10326,28 @@ mod tests {
                 "남편 김민준이랑 제주도 여행 코스",
                 "제주도 여행 코스",
                 "제주도",
+            ),
+            // Things asked about a person, a station, an acronym, a thing's
+            // name, and a word after a surname that is also a common word.
+            ("김철수 교수님 논문 찾아줘", "김철수 교수 논문", "논문"),
+            ("친구 졸업 선물 추천", "졸업 선물 추천", "졸업"),
+            ("아빠 골프 클럽 추천", "골프 클럽 추천", "골프"),
+            ("아내 노트북 추천", "노트북 추천", "노트북"),
+            ("남편 등산화 추천", "등산화 추천", "등산화"),
+            ("엄마 칠순 잔치 장소", "칠순 잔치 장소", "칠순"),
+            ("친구 강남역 맛집", "강남역 맛집", "강남역"),
+            ("동생이 BTS 좋아해 콘서트 일정", "BTS 콘서트 일정", "BTS"),
+            ("남편 전 직장 연봉", "직장 연봉", "직장"),
+            ("친구 집들이 휴지 선물", "집들이 휴지", "집들이"),
+            (
+                "친구랑 영화 봤는데 이름이 기생충이야 평점",
+                "기생충 평점",
+                "기생충",
+            ),
+            (
+                "친구가 추천한 영화 이름이 기생충이야 평점",
+                "기생충 평점",
+                "기생충",
             ),
         ] {
             let sent = ready(q, typed);
