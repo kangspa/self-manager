@@ -14,8 +14,9 @@
 //!   dropped - on Android from Play services' cache too - and the call made
 //!   once more with a fresh one.
 //! - Drive backup (sync.rs): `find_backup`, `upload_backup`, `download_backup`.
-//! - Conversations (chat_sync.rs): `find_chat`, `upload_chat`, `download_to`,
-//!   `delete_file`, for `SelfManager/selfmanager-chat.db` (in the folder
+//! - Conversations (chat_sync.rs): `find_chat`, `find_chat_trashed`,
+//!   `upload_chat`, `download_to`, `retire_chat_copy`, `delete_file`, for
+//!   `SelfManager/selfmanager-chat.db` (in the folder
 //!   itself, never under `files/`, whose unused files are cleaned up).
 //! - Calendar (calendar.rs): `calendar_list`, `calendar_put`, `calendar_delete`.
 //! - Attachment files (attachments.rs): `list_files`, `upload_file`,
@@ -1110,6 +1111,15 @@ pub struct DriveFile {
     /// `last_modified` of the uploaded DB contents (ms), stored as appProperty.
     pub local_modified: Option<i64>,
     pub device: Option<String>,
+    /// Conversations copies only (chat_sync.rs): `appProperties.mergedAs`,
+    /// the stamp a device had merged when it moved the copy to the trash.
+    #[serde(skip_serializing)]
+    pub merged_as: Option<String>,
+    /// Conversations copies only: `appProperties.retiredAt`, when (ms) that
+    /// device moved it to the trash. (Drive's own `trashedTime` is only
+    /// filled in on shared drives.)
+    #[serde(skip_serializing)]
+    pub retired_at: Option<i64>,
 }
 
 /// Drive API file JSON -> `DriveFile` (missing fields become None / "").
@@ -1122,6 +1132,10 @@ fn parse_drive_file(v: &Value) -> DriveFile {
             .as_str()
             .and_then(|s| s.parse().ok()),
         device: v["appProperties"]["device"].as_str().map(String::from),
+        merged_as: v["appProperties"]["mergedAs"].as_str().map(String::from),
+        retired_at: v["appProperties"]["retiredAt"]
+            .as_str()
+            .and_then(|s| s.parse().ok()),
     }
 }
 
@@ -1132,7 +1146,7 @@ fn parse_drive_file(v: &Value) -> DriveFile {
 /// its id. Used by: sync.rs, attachments.rs.
 pub async fn find_backup(app: &AppHandle) -> Result<Option<DriveFile>> {
     let epoch = app.state::<AppState>().device.get().drive_epoch;
-    let file = find_named(app, epoch, BACKUP_NAME)
+    let file = find_named(app, epoch, BACKUP_NAME, false)
         .await?
         .into_iter()
         .next();
@@ -1146,13 +1160,24 @@ pub async fn find_backup(app: &AppHandle) -> Result<Option<DriveFile>> {
 /// devices uploading their first one at once make two). Remembers nothing.
 /// Used by: chat_sync.rs.
 pub async fn find_chat(app: &AppHandle, epoch: u64) -> Result<Vec<DriveFile>> {
-    find_named(app, epoch, CHAT_NAME).await
+    find_named(app, epoch, CHAT_NAME, false).await
 }
 
-/// The app's Drive files called `name` (not trashed), newest first.
-/// Used by: `find_backup`, `find_chat`.
-async fn find_named(app: &AppHandle, epoch: u64, name: &str) -> Result<Vec<DriveFile>> {
-    let q = format!("name='{name}' and trashed=false");
+/// The copies of the conversations file in the trash (`retire_chat_copy`),
+/// newest first. Used by: chat_sync.rs.
+pub async fn find_chat_trashed(app: &AppHandle, epoch: u64) -> Result<Vec<DriveFile>> {
+    find_named(app, epoch, CHAT_NAME, true).await
+}
+
+/// The app's Drive files called `name`, in the trash or not, newest first.
+/// Used by: `find_backup`, `find_chat`, `find_chat_trashed`.
+async fn find_named(
+    app: &AppHandle,
+    epoch: u64,
+    name: &str,
+    trashed: bool,
+) -> Result<Vec<DriveFile>> {
+    let q = format!("name='{name}' and trashed={trashed}");
     let v: Value = authed(
         app,
         || session_at(app, epoch),
@@ -1169,6 +1194,7 @@ async fn find_named(app: &AppHandle, epoch: u64, name: &str) -> Result<Vec<Drive
                         ("spaces", "drive"),
                         ("fields", "files(id,name,modifiedTime,size,appProperties)"),
                         ("orderBy", "modifiedTime desc"),
+                        ("pageSize", "1000"),
                     ]);
                 Ok(check(req.send().await?).await?.json().await?)
             }
@@ -1298,17 +1324,17 @@ pub async fn upload_backup(
     Ok(f)
 }
 
-/// Uploads the conversations snapshot at `path` onto the Drive file
-/// `existing`, or (None, or that file is gone) as a new
-/// `SelfManager/selfmanager-chat.db`. `stamp` goes with it as the
-/// `localModified` appProperty, like the backup's. Refused if the account
+/// Uploads the conversations snapshot at `path` as a new
+/// `SelfManager/selfmanager-chat.db`, never onto an existing copy: Drive has
+/// no conditional update, so overwriting could replace another device's
+/// upload unmerged (chat_sync.rs moves the old copies to the trash). `stamp`
+/// goes with it as the `localModified` appProperty, like the backup's. Refused if the account
 /// changed since `epoch`. Used by: chat_sync.rs.
 pub async fn upload_chat(
     app: &AppHandle,
     epoch: u64,
     path: &std::path::Path,
     stamp: i64,
-    existing: Option<String>,
 ) -> Result<DriveFile> {
     let size = tokio::fs::metadata(path).await?.len();
     let device = if cfg!(target_os = "android") {
@@ -1317,32 +1343,75 @@ pub async fn upload_chat(
         "desktop"
     };
     let meta = json!({ "appProperties": { "localModified": stamp.to_string(), "device": device } });
-    let mut existing = existing;
-    loop {
-        let upload = authed(
-            app,
-            || session_at(app, epoch),
-            |token| {
-                let (mut meta, existing) = (meta.clone(), existing.clone());
-                async move {
-                    if existing.is_none() {
-                        // The SelfManager folder itself, not files/.
-                        let folder = ensure_folder(app, &token, epoch).await?;
-                        meta["name"] = json!(CHAT_NAME);
-                        meta["parents"] = json!([folder]);
-                    }
-                    resumable_upload(app, &token, path, size, meta, existing.as_deref()).await
-                }
-            },
-        );
-        match upload.await {
-            // Deleted from Drive meanwhile: make a new one.
-            Err(Error::Msg(m)) if m == "drive-file-missing" && existing.is_some() => {
-                existing = None;
+    let file = authed(
+        app,
+        || session_at(app, epoch),
+        |token| {
+            let mut meta = meta.clone();
+            async move {
+                // The SelfManager folder itself, not files/.
+                let folder = ensure_folder(app, &token, epoch).await?;
+                meta["name"] = json!(CHAT_NAME);
+                meta["parents"] = json!([folder]);
+                resumable_upload(app, &token, path, size, meta, None).await
             }
-            r => return Ok(parse_drive_file(&r?)),
-        }
-    }
+        },
+    )
+    .await?;
+    Ok(parse_drive_file(&file))
+}
+
+/// Moves conversations copy `id` to the trash, marked with the stamp this
+/// device merged from it (`merged`, its `localModified` when listed). The
+/// first 0.4.5 build writes its upload onto the copy it listed, maybe this one
+/// meanwhile; that write changes `localModified`, so the mark tells it was
+/// not merged (chat_sync.rs). Also marks again a copy already in the trash.
+/// `retiredAt` (now) starts the day after which it may be removed for good.
+/// Gone already counts as done. Used by: chat_sync.rs.
+pub async fn retire_chat_copy(
+    app: &AppHandle,
+    epoch: u64,
+    id: &str,
+    merged: Option<i64>,
+) -> Result<()> {
+    let url = format!("{DRIVE_FILES}/{id}");
+    let body = json!({
+        "trashed": true,
+        "appProperties": {
+            "mergedAs": chat_mark(merged),
+            "retiredAt": crate::db::now_ms().to_string(),
+        },
+    });
+    authed(
+        app,
+        || session_at(app, epoch),
+        |token| {
+            let (url, body) = (url.clone(), body.clone());
+            async move {
+                let resp = app
+                    .state::<AppState>()
+                    .http
+                    .patch(&url)
+                    .bearer_auth(&token)
+                    .query(&[("fields", "id")])
+                    .json(&body)
+                    .send()
+                    .await?;
+                if resp.status().as_u16() == 404 {
+                    return Ok(());
+                }
+                check(resp).await?;
+                Ok(())
+            }
+        },
+    )
+    .await
+}
+
+/// The `mergedAs` mark for a copy whose `localModified` was `stamp`.
+/// Used by: `retire_chat_copy`, chat_sync.rs.
+pub fn chat_mark(stamp: Option<i64>) -> String {
+    stamp.map_or_else(|| "-".to_string(), |s| s.to_string())
 }
 
 /// The whole backup file's bytes, in memory (the DB is small; attachments
@@ -1645,8 +1714,8 @@ pub async fn download_to(
 }
 
 /// Deletes one file of the app on Drive; already gone (404) counts as success.
-/// Used by: attachments.rs (attachment files), chat_sync.rs (an extra
-/// conversations copy, after it was merged and uploaded).
+/// Used by: attachments.rs (attachment files), chat_sync.rs (a
+/// conversations copy left in the trash a day after it was merged).
 pub async fn delete_file(app: &AppHandle, epoch: u64, id: &str) -> Result<()> {
     let url = format!("{DRIVE_FILES}/{id}");
     authed(

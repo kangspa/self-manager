@@ -654,13 +654,25 @@ fn blocked_key(f: &DriveFile) -> String {
     format!("{FORMAT}:{}:{stamp}", f.id)
 }
 
-/// Whether two listings of the Drive copies show the same files in the same
-/// state (same ids, same stamps).
-fn same_listing(a: &[DriveFile], b: &[DriveFile]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(x, y)| x.id == y.id && x.local_modified == y.local_modified)
+/// Whether conversations copy `f`, moved to the trash by a device that had
+/// merged it (`mergedAs`), was written onto since: the first 0.4.5 build
+/// (replaced in its release; call it "an older build") writes its upload
+/// onto the copy it listed, also one moved to the trash meanwhile.
+/// Then it holds rows Drive's other copies may lack, and is merged again.
+/// (Should such a write be missed - the copy removed for good meanwhile,
+/// see `merged_before` - the older build's device still holds what it sent,
+/// and its own next sync finds a newest copy it did not agree on, merges
+/// it, holds more than it and uploads again.)
+fn written_since_merged(f: &DriveFile) -> bool {
+    f.merged_as
+        .as_deref()
+        .is_some_and(|m| m != google::chat_mark(f.local_modified))
+}
+
+/// Whether conversations copy `f` was moved to the trash, merged, before
+/// `before` (ms) and not written onto since: safe to remove for good.
+fn merged_before(f: &DriveFile, before: i64) -> bool {
+    f.merged_as.is_some() && !written_since_merged(f) && f.retired_at.is_some_and(|t| t < before)
 }
 
 /// Tells the user that the conversations sync stopped, once per run of the
@@ -713,6 +725,19 @@ fn plan(
     let upload =
         !epoch_ok || synced_local != Some(local_lm) || (!file_exists && synced_remote.is_some());
     (download, upload)
+}
+
+/// Fails (as a passing network error, not as a damaged copy) when the file
+/// at `path` is not `expected` bytes long, as Drive listed it: a download cut
+/// short must not block the sync until Drive's copy changes.
+fn check_size(path: &Path, expected: Option<&str>) -> Result<()> {
+    let Some(want) = expected.and_then(|s| s.parse::<u64>().ok()) else {
+        return Ok(());
+    };
+    if std::fs::metadata(path)?.len() != want {
+        return Err(Error::msg("대화 파일을 끝까지 받지 못했습니다"));
+    }
+    Ok(())
 }
 
 /// Removes a temp DB file with its side files (`-wal`, `-shm`): a side file
@@ -783,8 +808,10 @@ fn record_empty(c: &mut Connection, epoch: u64) -> Result<bool> {
 /// - Every Drive copy (normally one; two devices may have created one each)
 ///   is downloaded and merged when Drive changed - also in Backup mode: the
 ///   merge loses nothing, and uploading without it would drop Drive's rows.
-/// - Then this device's file goes up if it holds anything Drive lacks, onto
-///   the newest copy; the other copies, already merged, are removed.
+/// - Then this device's file goes up if it holds anything Drive lacks, as a
+///   new copy; the copies it holds, already merged, are removed after it.
+///   (Drive has no conditional update: writing onto a copy could replace
+///   another device's upload unmerged.)
 /// - Load mode uploads only with auto-backup on, like the main DB.
 /// - A newest copy this app can't merge (newer format, or damaged) is never
 ///   overwritten: the sync stops, the user is told once per run, and it is
@@ -810,14 +837,28 @@ pub async fn run(app: &AppHandle, mode: Mode) -> Result<()> {
         // Drive's copy changed (or the app was updated): try again.
         set_blocked(&mut c, None)?;
     }
+    // Load mode without auto-backup never uploads, so it never marks a copy
+    // in the trash as merged: it would fetch the same ones on every start.
+    let may_upload = mode != Mode::Load || cfg.auto_backup;
+    let trashed = if may_upload {
+        google::find_chat_trashed(app, epoch).await?
+    } else {
+        Vec::new()
+    };
     // Extra copies found unmergeable earlier in this run are left out.
     let skipped = SKIPPED.lock().map(|s| s.clone()).unwrap_or_default();
-    let files: Vec<DriveFile> = listed
+    let keep = |f: &&DriveFile| !skipped.contains(&blocked_key(f));
+    // In merge order, with whether each is the newest copy: copies in the
+    // trash written onto since they were merged, the extra copies, and the
+    // newest last (its merge records what this device agrees on).
+    let mut files: Vec<(DriveFile, bool)> = trashed
         .iter()
-        .enumerate()
-        .filter(|(i, f)| *i == 0 || !skipped.contains(&blocked_key(f)))
-        .map(|(_, f)| f.clone())
+        .filter(|f| written_since_merged(f))
+        .filter(keep)
+        .chain(listed.iter().skip(1).filter(keep))
+        .map(|f| (f.clone(), false))
         .collect();
+    files.extend(newest.clone().map(|f| (f, true)));
     let (mut download, mut upload) = plan(
         db::read_stamp(&c)?,
         meta_num(&c, "synced_local")?,
@@ -827,20 +868,22 @@ pub async fn run(app: &AppHandle, mode: Mode) -> Result<()> {
         newest.as_ref().and_then(|f| f.local_modified),
         newest.is_some(),
     );
-    if files.len() > 1 {
-        // Copies made by two devices at once: fold them into one (uploaded
-        // below once an extra copy did merge, so it can be removed).
+    if files.iter().any(|(_, is_newest)| !is_newest) {
+        // Copies made by two devices at once, or written onto after they
+        // were merged: fold them into one (uploaded below once one did
+        // merge, so it can be removed).
         download = true;
     }
     let mut merged_extra: Vec<DriveFile> = Vec::new();
     if download {
         let mut changed = false;
-        // The newest last: its merge records what this device agrees on.
-        for (i, f) in files.iter().enumerate().rev() {
+        for (i, (f, is_newest)) in files.iter().enumerate() {
             let tmp = TempDb::new(state.cache_dir.join(format!("chat-download-{i}.db")));
-            let got = google::download_to(app, epoch, &f.id, &tmp.0, None).await;
+            let got = google::download_to(app, epoch, &f.id, &tmp.0, None)
+                .await
+                .and_then(|_| check_size(&tmp.0, f.size.as_deref()));
             let merged = got.and_then(|_| {
-                if i > 0 {
+                if !is_newest {
                     return merge_with(&mut c, &tmp.0, |_, _| Ok(()));
                 }
                 merge_with(&mut c, &tmp.0, |tx, rep| {
@@ -856,7 +899,7 @@ pub async fn run(app: &AppHandle, mode: Mode) -> Result<()> {
             match merged {
                 Ok(rep) => {
                     changed |= rep.changed_local;
-                    if i == 0 {
+                    if *is_newest {
                         upload |= rep.local_ahead;
                     } else {
                         merged_extra.push(f.clone());
@@ -871,7 +914,7 @@ pub async fn run(app: &AppHandle, mode: Mode) -> Result<()> {
                         BAD_REMOTE_STOPPED
                     };
                     let key = blocked_key(f);
-                    if i == 0 {
+                    if *is_newest {
                         set_blocked(&mut c, Some((&key, msg)))?;
                         tell_blocked(app, mode, &dir, &key, msg);
                         if changed {
@@ -890,7 +933,7 @@ pub async fn run(app: &AppHandle, mode: Mode) -> Result<()> {
                 }
                 // The newest copy could not be fetched or merged this time:
                 // never overwrite it; the next sync tries again.
-                Err(e) if i == 0 => {
+                Err(e) if *is_newest => {
                     if changed {
                         let _ = app.emit("chat-synced", ());
                     }
@@ -912,7 +955,7 @@ pub async fn run(app: &AppHandle, mode: Mode) -> Result<()> {
     if newest.is_none() && record_empty(&mut c, epoch)? {
         return Ok(());
     }
-    if mode == Mode::Load && !cfg.auto_backup {
+    if !may_upload {
         return Ok(());
     }
     let snap = TempDb::new(state.cache_dir.join("chat-upload.db"));
@@ -923,24 +966,43 @@ pub async fn run(app: &AppHandle, mode: Mode) -> Result<()> {
         &snap.0,
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?)?;
-    // Another device may have uploaded since the listing above; this upload
-    // would replace its copy unmerged. Then leave it for the next sync, which
-    // merges it first. (Drive has no conditional update: this only narrows
-    // the window to one request.)
-    if !same_listing(&listed, &google::find_chat(app, epoch).await?) {
-        return Ok(());
-    }
-    // Unique per upload: equal stamps mean the very same upload.
+    // Unique per upload: equal stamps mean the very same upload. Always a
+    // new copy: another device uploading at the same time makes its own,
+    // and the next sync merges the two.
     let stamp = db::new_id();
-    google::upload_chat(app, epoch, &snap.0, stamp, newest.map(|f| f.id)).await?;
+    let up = google::upload_chat(app, epoch, &snap.0, stamp).await?;
     drop(snap);
     // Still the account the file went to.
     google::drive_state(app, epoch)?;
     record_sync(&mut c, lm, stamp, epoch)?;
-    // Only now: the uploaded file holds what the extra copies had.
-    for f in merged_extra {
+    // Only now, the new copy holding them: the copies this device merged
+    // (the newest one, merged now or agreed on before, and the extra ones)
+    // go to the trash, marked with what was merged from them. A failed one
+    // stays an extra copy, merged and removed by the next sync.
+    let mut held = merged_extra;
+    held.extend(newest);
+    for f in held.iter().filter(|f| f.id != up.id) {
+        if let Err(e) = google::retire_chat_copy(app, epoch, &f.id, f.local_modified).await {
+            eprintln!("chat sync: move old copy to the trash: {e}");
+        }
+    }
+    // Copies a day in the trash and not written onto since they were merged:
+    // removed for good, so they don't fill the account's storage for 30
+    // days. Listed again just before, to keep a late write from an older
+    // build out of the way (one still landing meanwhile stays with its
+    // device, whose next sync sends it again; one onto a copy already
+    // removed makes a new copy).
+    let day_ago = db::now_ms().saturating_sub(24 * 3600 * 1000);
+    let trashed = match google::find_chat_trashed(app, epoch).await {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("chat sync: list the trash: {e}");
+            return Ok(());
+        }
+    };
+    for f in trashed.iter().filter(|f| merged_before(f, day_ago)) {
         if let Err(e) = google::delete_file(app, epoch, &f.id).await {
-            eprintln!("chat sync: remove extra copy: {e}");
+            eprintln!("chat sync: remove old copy: {e}");
         }
     }
     Ok(())
@@ -1610,23 +1672,49 @@ mod tests {
     }
 
     #[test]
-    fn same_listing_sees_any_change() {
-        let f = |id: &str, lm: Option<i64>| DriveFile {
-            id: id.into(),
+    fn trashed_copies_written_onto_are_merged_again() {
+        let f = |lm: Option<i64>, mark: Option<&str>| DriveFile {
+            id: "x".into(),
             modified_time: None,
             size: None,
             local_modified: lm,
             device: None,
+            merged_as: mark.map(String::from),
+            retired_at: Some(100),
         };
-        let a = [f("x", Some(1)), f("y", Some(2))];
-        assert!(same_listing(&a, &[f("x", Some(1)), f("y", Some(2))]));
-        assert!(!same_listing(&a, &[f("x", Some(3)), f("y", Some(2))]));
-        assert!(!same_listing(&a, &[f("x", Some(1))]));
-        assert!(!same_listing(
-            &a,
-            &[f("z", Some(5)), f("x", Some(1)), f("y", Some(2))]
-        ));
-        assert!(same_listing(&[], &[]));
+        // Merged and untouched since.
+        assert!(!written_since_merged(&f(Some(5), Some("5"))));
+        assert!(!written_since_merged(&f(None, Some("-"))));
+        // An older build's upload landed on it after it was merged: merged again.
+        assert!(written_since_merged(&f(Some(9), Some("5"))));
+        assert!(written_since_merged(&f(None, Some("5"))));
+        // Trashed by someone else (no mark): left alone.
+        assert!(!written_since_merged(&f(Some(5), None)));
+        // Removed for good only when merged, untouched since and a day old.
+        assert!(merged_before(&f(Some(5), Some("5")), 101));
+        assert!(!merged_before(&f(Some(5), Some("5")), 100));
+        assert!(!merged_before(&f(Some(9), Some("5")), 101));
+        assert!(!merged_before(&f(Some(5), None), 101));
+        let unknown = DriveFile {
+            retired_at: None,
+            ..f(Some(5), Some("5"))
+        };
+        assert!(!merged_before(&unknown, 101));
+    }
+
+    #[test]
+    fn a_short_download_is_a_passing_error_not_a_damaged_copy() {
+        let root = db::test_dir("chatsync", "size");
+        let p = root.join("got.db");
+        std::fs::write(&p, b"12345").unwrap();
+        assert!(check_size(&p, Some("5")).is_ok());
+        assert!(check_size(&p, None).is_ok());
+        assert!(check_size(&p, Some("not a number")).is_ok());
+        match check_size(&p, Some("4096")) {
+            Err(Error::Msg(m)) => assert!(m != BAD_REMOTE && m != TOO_NEW),
+            other => panic!("expected a passing error, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
