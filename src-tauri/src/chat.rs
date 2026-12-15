@@ -6133,6 +6133,14 @@ fn joined_next(text: &str, words: &[String], i: usize) -> Option<(usize, bool)> 
     (by_particle || listed).then_some((next, listed))
 }
 
+/// Acronyms asked about after a relation word ("동생이 BTS 좋아해",
+/// "아빠 LG 냉장고"), lowercased: not taken for a name.
+const ACRONYMS: &[&str] = &[
+    "bts", "nct", "exo", "ive", "lg", "sk", "kt", "gs", "cj", "ibm", "bmw", "kbs", "mbc", "sbs",
+    "jtbc", "ebs", "tvn", "ktx", "srt", "ai", "tv", "pc", "it", "usb", "ssd", "gpu", "cpu", "ott",
+    "nba", "mlb", "kbo", "epl", "ufc", "suv", "atm", "sns",
+];
+
 /// A word shaped like a person's name: two or three Hangul syllables
 /// ("민호", "김민준"), four after a two-letter surname ("남궁민준"), or
 /// one Latin word ("alice"). Brands and longer words ("스타벅스") are not
@@ -6172,13 +6180,9 @@ const ONE_LETTER_SURNAMES: &[&str] = &[
 /// personal word (dropped anyway) or a common thing asked about
 /// (`NOT_NAMES`); "김철수 교수님 논문" (no owner) stays searchable.
 fn relation_names(text: &str) -> Vec<String> {
-    // Capitals only tell an acronym ("동생이 BTS 좋아해"): not a name.
-    let acronyms: Vec<String> = text
-        .split(|c: char| !c.is_alphanumeric())
-        .map(|w| w.trim_end_matches(|c: char| !c.is_ascii()))
-        .filter(|w| w.len() >= 2 && w.chars().all(|c| c.is_ascii_uppercase()))
-        .map(str::to_lowercase)
-        .collect();
+    // Known acronyms ("동생이 BTS 좋아해") are not names. Capitals alone
+    // tell nothing: "친구 ALICE 근황" is a name.
+    let is_acronym = |n: &str| ACRONYMS.contains(&n);
     // Words come lowercased; the comma and bracket checks look at the
     // same case ("친구 Alice, 민호").
     let text = text.to_lowercase();
@@ -6213,7 +6217,7 @@ fn relation_names(text: &str) -> Vec<String> {
             && !OWNERS.contains(&n.as_str())
             && !QUERY_NOISE.contains(&n.as_str())
             && !NOT_NAMES.contains(&n.as_str())
-            && !acronyms.contains(n)
+            && !is_acronym(n)
     };
     let mut found: Vec<String> = Vec::new();
     for (i, w) in words.iter().enumerate() {
@@ -10222,6 +10226,8 @@ mod tests {
             ("동생 민호하고 지수 학교 소식", "지수 학교 소식"),
             ("친구 Alice, 민호 결혼 소식", "민호 결혼 소식"),
             ("친구 Alice, 민호 결혼 소식", "Alice 결혼 소식"),
+            ("친구 ALICE 근황 알려줘", "ALICE 근황"),
+            ("동생 JOY 근황", "JOY 근황"),
             ("친구 지수, 남궁민준, 민호 결혼 소식", "남궁민준 결혼 소식"),
             ("친구 지수, 남궁민준, 민호 결혼 소식", "민호 결혼 소식"),
             ("친구 지수랑 남궁민준 결혼 소식", "남궁민준 결혼 소식"),
