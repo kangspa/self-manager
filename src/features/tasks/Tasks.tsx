@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { useChoice } from "../../lib/uiPrefs";
 import { db, Row } from "../../lib/api";
-import { useAutosave, useRows } from "../../lib/hooks";
+import { useAutosave, useMediaQuery, useRows } from "../../lib/hooks";
 import { daysUntil } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
 import { confirmDialog, Empty, Field, Modal, PageHeader, SearchBox, Tabs, toast, useDebounced } from "../../components/ui";
@@ -49,7 +49,7 @@ function TaskMemo({ task, focusTitle }: { task: Row; focusTitle?: boolean }) {
   return (
     // stopPropagation: clicks while editing stay in the editor (not passed to the list around it).
     <div className="task-memo" onClick={(e) => e.stopPropagation()}>
-      <input className="bare task-title-edit" value={d.title} onChange={(e) => setD((x) => ({ ...x, title: e.target.value }))} placeholder="할 일" autoFocus={focusTitle} />
+      <input className="bare task-title-edit" aria-label="할 일 제목" value={d.title} onChange={(e) => setD((x) => ({ ...x, title: e.target.value }))} placeholder="할 일" autoFocus={focusTitle} />
       <RichText value={d.note} onChange={(v) => setD((x) => ({ ...x, note: v }))} placeholder="메모를 적어 두세요" autoFocus={!focusTitle} owner={{ table: "tasks", id: task.id }} />
       <div className="row">
         <label className="row small muted">
@@ -154,6 +154,8 @@ export default function Tasks() {
   // A task added with no title opens with its title field focused.
   const [freshId, setFreshId] = useState<number | null>(null);
   const search = useDebounced(q);
+  // The phone layout (styles.css .task-row, max-width 760px) puts each row on two lines.
+  const narrow = useMediaQuery("(max-width: 760px)");
   // A task is done when it has a done_at time (null = still open).
   const filters = tab === "open" ? [{ col: "done_at", op: "null" as const }] : tab === "done" ? [{ col: "done_at", op: "notnull" as const }] : [];
   const { rows } = useRows("tasks", { filters, search, order: [["done_at", "asc"], ["due_at", "asc"], ["id", "desc"]], limit: 2000 });
@@ -193,7 +195,9 @@ export default function Tasks() {
       {adding && <AddTask onClose={() => setAdding(false)} onAdded={added} />}
       <Tabs value={tab} onChange={setTab} items={[["open", "진행 중"], ["done", "완료"], ["all", "전체"]]} />
       {sorted.length === 0 ? (
-        <Empty>할 일이 없습니다</Empty>
+        <Empty action={!search && tab !== "done" && <button className="btn primary" onClick={() => setAdding(true)}>할 일 추가</button>}>
+          {search ? "검색 결과가 없습니다" : tab === "done" ? "완료한 할 일이 없습니다" : "할 일이 없습니다"}
+        </Empty>
       ) : (
         <div className="task-list">
           <div className="task-row task-head">
@@ -208,12 +212,17 @@ export default function Tasks() {
             return (
               <div key={t.id} className={`task-item ${opened ? "open" : ""}`}>
                 <div className="task-row click" onClick={() => setOpenId(opened ? null : t.id)}>
-                  {/* Ticking the box must not also unfold the row (stopPropagation). */}
-                  <input type="checkbox" checked={done} aria-label="완료" onClick={(e) => e.stopPropagation()} onChange={() => db.upsert("tasks", { id: t.id, done_at: done ? null : Date.now() })} />
-                  <div className="task-main">
+                  {/* A 36px tap area around the box (a near miss must not unfold the row);
+                      ticking it must not also unfold the row (stopPropagation). On a phone
+                      it spans the row's two lines, as the bare checkbox did (styles.css .task-row > input). */}
+                  <label onClick={(e) => e.stopPropagation()} style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 36, height: 36, margin: "-4px -5px", cursor: "pointer", gridRow: narrow ? "1 / span 2" : undefined }}>
+                    <input type="checkbox" checked={done} aria-label={`${t.title || "제목 없음"} 완료`} onChange={() => db.upsert("tasks", { id: t.id, done_at: done ? null : Date.now() })} />
+                  </label>
+                  {/* The keyboard way to unfold: a real button (its click bubbles to the row's). */}
+                  <button type="button" className="row-btn task-main" aria-expanded={opened}>
                     <span className={done ? "done-text" : ""}>{t.title || <span className="faint">제목 없음</span>}</span>
                     {t.note && !opened && <span className="faint small ellipsis task-note"><Icon svg={noteIcon} size={14} />{richFirstLine(t.note)}</span>}
-                  </div>
+                  </button>
                   <span className="task-date" data-label="생성">{created(t.created_at)}</span>
                   <span className="task-date" data-label="마감"><Due due={t.due_at} done={done} /></span>
                 </div>

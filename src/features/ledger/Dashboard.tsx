@@ -166,7 +166,7 @@ function Bars({ data }: { data: BarDatum[] }) {
   const unhover = (key: string) => setTip((t) => (t && !t.held && t.key === key ? null : t));
 
   const max = Math.max(1, ...data.map((d) => d.total));
-  if (!data.length) return <Empty>데이터 없음</Empty>;
+  if (!data.length) return <Empty>이 기간에 지출이 없습니다</Empty>;
   const daily = data[0]?.key.length === 10;
   // Months of different years need the year to tell them apart.
   const years = !daily && data[0].key.slice(0, 4) !== data[data.length - 1].key.slice(0, 4);
@@ -246,7 +246,7 @@ function Bars({ data }: { data: BarDatum[] }) {
  * the option's color through the CSS variable --c.
  */
 function HBars({ rows, total }: { rows: { label: string | null; color: string | null; total: number; count: number }[]; total: number }) {
-  if (!rows.length) return <Empty>데이터 없음</Empty>;
+  if (!rows.length) return <Empty>이 기간에 지출이 없습니다</Empty>;
   return (
     <div>
       {rows.map((r, i) => (
@@ -298,12 +298,21 @@ export default function Dashboard() {
   return (
     <div>
       <div className="row" style={{ marginBottom: 14 }}>
-        <Seg value={p} items={[...DASH_PERIODS, ["custom", "직접 지정"]] as [Period, string][]} onChange={setP} />
+        <Seg title="기간" value={p} items={[...DASH_PERIODS, ["custom", "기간 지정"]] as [Period, string][]} onChange={setP} />
+        {/* The same labelled ends as 지출 내역's 기간 지정. A cleared field is ignored
+            (the saved pair needs two days), and an end moved past the other one
+            takes the other along, so the range is never backwards. */}
         {p === "custom" && (
           <>
-            <input type="date" value={custom[0]} onChange={(e) => setCustom([e.target.value, custom[1]])} />
-            <span>~</span>
-            <input type="date" value={custom[1]} onChange={(e) => setCustom([custom[0], e.target.value])} />
+            <label className="range-end">
+              <span className="muted small">시작일</span>
+              <input type="date" value={custom[0]} max={custom[1]} onChange={(e) => { const v = e.target.value; if (isDay(v)) setCustom([v, v > custom[1] ? v : custom[1]]); }} />
+            </label>
+            <span className="faint">~</span>
+            <label className="range-end">
+              <span className="muted small">종료일</span>
+              <input type="date" value={custom[1]} min={custom[0]} onChange={(e) => { const v = e.target.value; if (isDay(v)) setCustom([v < custom[0] ? v : custom[0], v]); }} />
+            </label>
           </>
         )}
         <span className="muted small">{from} ~ {to}</span>
@@ -330,7 +339,7 @@ export default function Dashboard() {
             <div className="card"><div className="section-title">상태별</div><HBars rows={data.by_status} total={data.total} /></div>
             <div className="card">
               <div className="section-title">큰 지출 TOP 5</div>
-              {data.top.length === 0 && <Empty>없음</Empty>}
+              {data.top.length === 0 && <Empty>이 기간에 지출이 없습니다</Empty>}
               {data.top.map((t: any) => (
                 <div key={t.id} className="row nowrap" style={{ padding: "4px 0" }}>
                   <span className="meta" style={{ width: 70 }}>{fmtDate(t.day)}</span>
@@ -342,7 +351,7 @@ export default function Dashboard() {
           </div>
           <div className="card section">
             <div className="section-title">앞으로 30일 정기 결제 <span className="muted small">{won(data.upcoming.reduce((s: number, u: any) => s + (u.amount ?? 0), 0))}</span></div>
-            {data.upcoming.length === 0 && <Empty>예정된 정기 결제 없음</Empty>}
+            {data.upcoming.length === 0 && <Empty>앞으로 30일 안에 나갈 정기 결제가 없습니다</Empty>}
             {data.upcoming.map((u: any, i: number) => (
               <div key={i} className="row nowrap" style={{ padding: "4px 0" }}>
                 <span className="meta" style={{ width: 70 }}>{fmtDate(u.date)}</span>

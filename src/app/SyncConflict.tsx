@@ -51,26 +51,32 @@ export function SyncConflictHost() {
   // No pending conflict: draw nothing. "나중에" (later) just closes; until a choice is made this device keeps its own content.
   if (!c) return null;
   return (
-    <Modal open onClose={() => !busy && setC(null)} title="동기화: 어느 쪽을 우선할까요?">
+    <Modal
+      open
+      onClose={() => !busy && setC(null)}
+      title="동기화: 어느 쪽을 우선할까요?"
+      footer={
+        <>
+          <span className="faint small grow">{busy ? "합치는 중…" : "나중에 고르면 그때까지는 이 기기 내용을 그대로 씁니다."}</span>
+          <button className="btn" disabled={busy} onClick={() => setC(null)}>나중에</button>
+        </>
+      }
+    >
       <p style={{ marginTop: 0 }}>
         이 기기와 구글 드라이브 양쪽에서 <b>같은 항목이 서로 다르게</b> 바뀌었습니다 ({c.conflicts}건).
         겹치지 않는 변경은 양쪽 모두 합쳐지고, 겹치는 {c.conflicts}건만 고른 쪽 내용으로 저장됩니다.
       </p>
       <div className="grid2" style={{ gap: 10 }}>
-        <button className="card click" style={{ textAlign: "left", font: "inherit" }} disabled={busy} onClick={() => pick("local")}>
+        <button className="card click" disabled={busy} onClick={() => pick("local")}>
           <b>로컬 DB 우선</b>
           <div className="muted small">이 기기에 자동 저장된 내용</div>
           <div className="small" style={{ marginTop: 6 }}>최근 저장: {fmtTs(c.local_saved_at)}</div>
         </button>
-        <button className="card click" style={{ textAlign: "left", font: "inherit" }} disabled={busy} onClick={() => pick("remote")}>
+        <button className="card click" disabled={busy} onClick={() => pick("remote")}>
           <b>구글 드라이브 우선</b>
           <div className="muted small">드라이브에 백업된 내용</div>
           <div className="small" style={{ marginTop: 6 }}>최근 저장: {fmtTs(c.drive_saved_at)}</div>
         </button>
-      </div>
-      <div className="row" style={{ marginTop: 12 }}>
-        <span className="faint small grow">{busy ? "합치는 중…" : "나중에 고르면 그때까지는 이 기기 내용을 그대로 씁니다."}</span>
-        <button className="btn sm" disabled={busy} onClick={() => setC(null)}>나중에</button>
       </div>
     </Modal>
   );

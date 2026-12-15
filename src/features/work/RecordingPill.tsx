@@ -18,8 +18,11 @@ export function RecordingPill() {
   if (!recs.length) return null;
   const r = recs[0];
   if (loc.pathname === `/work/meeting/${r.id}`) return null;
+  // Pages with a control along the bottom edge (챗봇's message box, 타임테이블's
+  // "예약 추가" bar, 홈's layout bar): sit above it instead of covering its buttons.
+  const lifted = ["/chat", "/timetable", "/"].some((p) => (p === "/" ? loc.pathname === "/" : loc.pathname.startsWith(p)));
   return (
-    <button className="rec-pill" onClick={() => nav(`/work/meeting/${r.id}`)} title="녹음 중인 AI 노트 열기">
+    <button className="rec-pill" style={lifted ? { bottom: "calc(112px + env(safe-area-inset-bottom))" } : undefined} onClick={() => nav(`/work/meeting/${r.id}`)} title="녹음 중인 AI 노트 열기">
       {!r.paused && <span className="rec-dot" />}
       <b>{r.paused ? "녹음 일시정지" : "녹음 중"}</b>
       <span className="tabnum">{fmtClock(r.seconds)}</span>

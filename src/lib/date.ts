@@ -23,6 +23,26 @@ export const hm = (d: Date) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 export const today = () => ymd(new Date());
 export const nowLocal = () => `${ymd(new Date())}T${hm(new Date())}`;
 
+/**
+ * This device's local time with its UTC offset, RFC 3339
+ * ('2026-12-14T00:51:23+09:00'), and its IANA zone name ('Asia/Seoul', or
+ * undefined when the runtime does not say). The chatbot uses them for
+ * "today" and "now": the Rust side's own zone can be wrong (UTC on some phones).
+ */
+export function clientClock(d: Date = new Date()): { now: string; zone: string | undefined } {
+  const off = -d.getTimezoneOffset();
+  const sign = off < 0 ? "-" : "+";
+  const abs = Math.abs(off);
+  const now = `${ymd(d)}T${hm(d)}:${pad(d.getSeconds())}${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+  let zone: string | undefined;
+  try {
+    zone = Intl.DateTimeFormat().resolvedOptions().timeZone || undefined;
+  } catch {
+    zone = undefined;
+  }
+  return { now, zone };
+}
+
 /** 'YYYY-MM-DD...' (anything after the day is ignored) -> Date at local midnight. A bare 'YYYY-MM' gives day 1. */
 export function parseYmd(s: string): Date {
   const [y, m, d] = s.slice(0, 10).split("-").map(Number);

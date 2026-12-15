@@ -1,12 +1,12 @@
 import { useState } from "react";
 import { richFirstLine } from "../../lib/rich";
 import { api, db, Row } from "../../lib/api";
-import { useRows } from "../../lib/hooks";
+import { useMediaQuery, useRows } from "../../lib/hooks";
 import { isDay, isHm, useLinkQuery } from "../../lib/links";
 import { addDays, daysBetween, fmtDate, monthSpan, nowLocal, overlaps, today } from "../../lib/date";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
 import { scheduleReminder, cancelReminder } from "./reminders";
-import { confirmDialog, Empty, Field, Modal, PageHeader, run, toast } from "../../components/ui";
+import { confirmDialog, Empty, Field, Modal, PageHeader, pressable, run, toast } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { ColorField } from "../../components/ColorField";
 import { Icon } from "../../components/Icon";
@@ -115,7 +115,7 @@ function EventRows({ events, day, onOpen }: { events: Row[]; day: string; onOpen
   return (
     <div className="list">
       {events.map((e) => (
-        <div key={e.id} className="list-row click" onClick={() => onOpen(e)}>
+        <div key={e.id} className="list-row click" {...pressable(() => onOpen(e))}>
           <span className="dot" style={{ ["--c" as any]: e.color || "var(--accent)" }} />
           <span className="meta" style={{ width: 96 }}>{timeText(e, day)}</span>
           <div className="grow">
@@ -134,6 +134,8 @@ function EventRows({ events, day, onOpen }: { events: Row[]; day: string; onOpen
 /** The calendar page. No props. */
 export default function Calendar() {
   const p = usePeriod("calendar", "month");
+  // Phone layout (styles.css switches at 760px).
+  const narrow = useMediaQuery("(max-width: 760px)");
   // The day picked in the month grid (its events list below the grid).
   const [sel, setSel] = useState(today());
   const [edit, setEditState] = useState<Partial<Row> | null>(null);
@@ -196,7 +198,7 @@ export default function Calendar() {
           action={(d) => <button className="icon-btn" aria-label="일정 추가" title="일정 추가" onClick={() => newAt(d)}><Icon svg={addIcon} size={20} /></button>}
           render={(d) =>
             onDay(d).map((e) => (
-              <div key={e.id} className="cal-ev click" style={{ ["--c" as any]: e.color || undefined, whiteSpace: "normal" }} onClick={() => setEdit(e)}>
+              <div key={e.id} className="cal-ev click" style={{ ["--c" as any]: e.color || undefined, whiteSpace: "normal" }} {...pressable(() => setEdit(e))}>
                 <span className="faint">{timeText(e, d)}</span> {e.title}
               </div>
             ))
@@ -214,9 +216,12 @@ export default function Calendar() {
               const evs = onDay(d);
               return (
                 <>
-                  {/* At most three events per cell, then "+N"; the time shows only on the start day. */}
+                  {/* At most three events per cell, then "+N"; the time shows only on the start day.
+                      A chip opens its event with a mouse; on a phone the cell is too small to aim
+                      at a chip, so a tap anywhere picks the day (its list below opens events).
+                      The chips are not Tab stops: the cell is the button, the list has them. */}
                   {evs.slice(0, 3).map((e) => (
-                    <div key={e.id} className="cal-ev" style={{ ["--c" as any]: e.color || undefined }} onClick={(x) => { x.stopPropagation(); setEdit(e); }}>
+                    <div key={e.id} className="cal-ev" style={{ ["--c" as any]: e.color || undefined }} onClick={narrow ? undefined : (x) => { x.stopPropagation(); setEdit(e); }}>
                       {!e.all_day && e.start_at.slice(0, 10) === d ? `${e.start_at.slice(11, 16)} ` : ""}{e.title}
                     </div>
                   ))}

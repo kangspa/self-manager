@@ -3,7 +3,7 @@ import { useLinkQuery } from "../../lib/links";
 import { addTextMemo, memoPreview, memoTitle } from "./memoText";
 import { useRows } from "../../lib/hooks";
 import { relTs } from "../../lib/date";
-import { Empty, PageHeader, SearchBox, toast, useDebounced } from "../../components/ui";
+import { Empty, PageHeader, pressable, SearchBox, toast, useDebounced } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import { MemoEditor } from "./MemoEditor";
 import memoIcon from "@material-symbols/svg-400/rounded/sticky_note_2.svg?raw";
@@ -68,11 +68,11 @@ export default function Memos() {
         }
       />
       {rows.length === 0 ? (
-        <Empty>{search ? "검색 결과가 없습니다" : "아직 메모가 없습니다"}</Empty>
+        <Empty action={!search && <button className="btn primary" onClick={addEmpty}>새 메모</button>}>{search ? "검색 결과가 없습니다" : "아직 메모가 없습니다"}</Empty>
       ) : (
         <div className="memo-grid">
           {rows.map((m) => (
-            <div key={m.id} className="memo-card" style={{ ["--mc" as any]: m.color || "transparent" }} onClick={() => setOpenId(m.id)}>
+            <div key={m.id} className="memo-card" style={{ ["--mc" as any]: m.color || "transparent" }} {...pressable(() => setOpenId(m.id))}>
               <div className="row nowrap">
                 <b className="ellipsis grow">{memoTitle(m)}</b>
                 {m.pinned ? <Icon svg={pinnedIcon} size={18} label="고정됨" style={{ color: "var(--accent)" }} /> : null}

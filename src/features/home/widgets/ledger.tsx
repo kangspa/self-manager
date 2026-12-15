@@ -99,7 +99,7 @@ function ExpensesConfig({ cfg, set }: ConfigProps) {
   return (
     <div className="stack">
       <F label="템플릿">
-        <select value={id} onChange={(e) => e.target.value && set({ template: e.target.value })}>
+        <select aria-label="템플릿" value={id} onChange={(e) => e.target.value && set({ template: e.target.value })}>
           {legacy && <option value="">이전 설정 그대로 ({legacyLabel(cfg)})</option>}
           {!legacy && !id && <option value="">{list.length ? `첫 템플릿 (자동: ${list[0].name})` : "템플릿 없음"}</option>}
           {gone && <option value={id}>지워진 템플릿 (다시 고르세요)</option>}

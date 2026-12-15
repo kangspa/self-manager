@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { NavLink } from "react-router-dom";
 import { AppLogo } from "../components/icons";
 import ProfileSwitcher from "./ProfileSwitcher";
@@ -17,8 +18,19 @@ export function Sidebar({ open, onNavigate }: { open: boolean; onNavigate: () =>
   // Menus hidden or reordered in 설정 › 일반 (hidden pages stay reachable by link).
   const { hidden } = useHiddenNav();
   const [order] = useNavOrder();
+  const box = useRef<HTMLElement>(null);
+  // Phone drawer: focus moves into it when it opens (the current menu), and
+  // back to the header's menu button when it closes with focus inside.
+  const wasOpen = useRef(open);
+  useEffect(() => {
+    const el = box.current;
+    // Two queries: one selector list would return the first .nav-item in the page, not the current one.
+    if (open && !wasOpen.current) (el?.querySelector<HTMLElement>(".nav-item.on") ?? el?.querySelector<HTMLElement>(".nav-item"))?.focus({ preventScroll: true });
+    if (!open && wasOpen.current && el?.contains(document.activeElement)) document.querySelector<HTMLElement>(".menu-btn")?.focus();
+    wasOpen.current = open;
+  }, [open]);
   return (
-    <aside className={`sidebar ${open ? "open" : ""}`}>
+    <aside ref={box} id="app-sidebar" className={`sidebar ${open ? "open" : ""}`} aria-label="메뉴">
       <div className="brand"><AppLogo size={22} /> Self Manager</div>
       <nav>
         {orderNav(NAV, order).filter(([to]) => !hidden.includes(to)).map(([to, icon, label]) => (

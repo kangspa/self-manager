@@ -43,8 +43,9 @@ export function ColorDialog({ title = "색 선택", value, onApply, onClose, pal
 }
 
 // One round colour button. `color` "" = paint it with `fill` (the "no colour" look).
-function Dot({ color, on, onClick, fill, title }: { color: string; on: boolean; onClick: () => void; fill?: string; title?: string }) {
-  return <span role="button" tabIndex={0} title={title ?? color} aria-label={title ?? color} className={`color-dot ${on ? "on" : ""}`} style={{ background: color || fill }} onClick={onClick} onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), onClick())} />;
+// `opener`: the dot only opens the picker (no chosen / not chosen state to announce).
+function Dot({ color, on, onClick, fill, title, opener }: { color: string; on: boolean; onClick: () => void; fill?: string; title?: string; opener?: boolean }) {
+  return <button type="button" title={title ?? color} aria-label={title ?? color} aria-pressed={opener ? undefined : on} className={`color-dot ${on ? "on" : ""}`} style={{ background: color || fill }} onClick={onClick} />;
 }
 
 /**
@@ -52,9 +53,10 @@ function Dot({ color, on, onClick, fill, title }: { color: string; on: boolean; 
  * `none`: a CSS colour; when given, a first dot means "no colour" and shows
  * what the item looks like without one (e.g. "var(--accent)").
  * `compact`: one dot with the colour; a press opens the dialog (palette +
- * picker), for lists with a colour on every row.
+ * picker), for lists with a colour on every row. `label`: the compact dot's
+ * name (default "색 바꾸기"; e.g. "카드 색 바꾸기" so each row's dot is distinct).
  */
-export function ColorField({ value, onChange, none, compact }: { value: string | null | undefined; onChange: (hex: string | null) => void; none?: string; compact?: boolean }) {
+export function ColorField({ value, onChange, none, compact, label }: { value: string | null | undefined; onChange: (hex: string | null) => void; none?: string; compact?: boolean; label?: string }) {
   const [palette] = usePalette();
   const [open, setOpen] = useState(false);
   const cur = isHex(value) ? value.toLowerCase() : null;
@@ -70,7 +72,7 @@ export function ColorField({ value, onChange, none, compact }: { value: string |
   if (compact) {
     return (
       <>
-        <Dot color={cur ?? ""} fill={none ?? "var(--bg-hover)"} on={false} title="색 바꾸기" onClick={() => setOpen(true)} />
+        <Dot color={cur ?? ""} fill={none ?? "var(--bg-hover)"} on={false} opener title={label ?? "색 바꾸기"} onClick={() => setOpen(true)} />
         {dialog}
       </>
     );
@@ -81,7 +83,7 @@ export function ColorField({ value, onChange, none, compact }: { value: string |
     <div className="colors wrap">
       {none !== undefined && <Dot color="" fill={none} on={!cur} title="색 없음" onClick={() => onChange(null)} />}
       {palette.map((c) => <Dot key={c} color={c} on={cur === c} onClick={() => onChange(c)} />)}
-      {custom && <Dot color={custom} on onClick={() => setOpen(true)} />}
+      {custom && <Dot color={custom} on title={`${custom} (다른 색)`} onClick={() => setOpen(true)} />}
       <button type="button" className="color-more" onClick={() => setOpen(true)} title="팔레트에 없는 색을 고릅니다">
         <span className="color-more-dot" />다른 색
       </button>

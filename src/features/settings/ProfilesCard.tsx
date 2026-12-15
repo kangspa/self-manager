@@ -43,7 +43,7 @@ export default function ProfilesCard() {
   return (
     <div className="card section">
       <div className="section-title">계정</div>
-      <div className="faint small" style={{ marginTop: -6, marginBottom: 10 }}>
+      <div className="section-hint">
         구글 계정마다 기록·첨부 파일·드라이브 백업이 따로 있습니다. 사이드바 맨 위에서 바로 바꿀 수 있고, 다시 로그인하지 않아도 됩니다.
       </div>
       <div className="list">

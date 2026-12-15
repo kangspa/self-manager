@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { isDay, useLinkQuery } from "../../lib/links";
 import { writeStore } from "../../lib/storage";
-import { useRows } from "../../lib/hooks";
+import { useMediaQuery, useRows } from "../../lib/hooks";
 import { setPref, usePref } from "../../lib/uiPrefs";
 import { PageHeader, SearchBox, Tabs, useDebounced } from "../../components/ui";
 import { Icon } from "../../components/Icon";
@@ -32,6 +32,7 @@ export default function Work() {
   const view = (savedView as View) || "project";
   const [q, setQ] = useState("");
   const search = useDebounced(q).trim();
+  const narrow = useMediaQuery("(max-width: 760px)");
   // One table holds every kind of work; each view asks the database only for
   // the rows it shows (a project, a period, or a search).
   const projects = useRows("projects", { order: [["archived", "asc"], ["sort", "asc"], ["id", "asc"]] });
@@ -70,9 +71,13 @@ export default function Work() {
     } else return false;
     setQ("");
   });
+  const searchBox = (className?: string) => <SearchBox value={q} onChange={setQ} placeholder="업무·AI 노트 검색" className={className} />;
   return (
     <div>
-      <PageHeader title="업무 관리" icon={<Icon svg={workIcon} />} actions={<SearchBox value={q} onChange={setQ} placeholder="업무·AI 노트 검색" />} />
+      {/* A phone's one-row header has no room for the search beside the title
+          and the tab's add buttons: there it takes its own line in the page. */}
+      <PageHeader title="업무 관리" icon={<Icon svg={workIcon} />} actions={narrow ? undefined : searchBox()} />
+      {narrow && searchBox("search-full")}
       <Tabs<View> value={view} onChange={change} items={[["project", "프로젝트별"], ["date", "날짜별"]]} />
       {search ? <SearchResults q={search} projects={projects.rows} /> : view === "project" ? <ByProject projects={projects.rows} /> : <ByDate key={jump} projects={projects.rows} focus={focus} onLeave={() => setFocus(null)} />}
     </div>

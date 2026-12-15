@@ -116,9 +116,11 @@ export default function SyncSection() {
   const android = dev.platform === "android";
 
   return (
-    <div>
-      <div className="section-title">저장 상태</div>
-      <div className="card tbl-wrap">
+    // .stack: every card 10px apart, as on the other settings tabs.
+    <div className="stack">
+      <div className="card">
+        <div className="section-title">저장 상태</div>
+        <div className="tbl-wrap">
         <table className="sync-table">
           <thead>
             <tr><th>구분</th><th>저장 시각</th><th>담긴 내용의 시각</th></tr>
@@ -141,6 +143,7 @@ export default function SyncSection() {
             </tr>
           </tbody>
         </table>
+        </div>
         {st.drive_error && <div className="small" style={{ color: "var(--danger)", marginTop: 6 }}>{st.drive_error}</div>}
         {st.logged_in && st.unsynced && <div className="small muted" style={{ marginTop: 6 }}>이 기기에 드라이브로 아직 백업하지 않은 변경이 있습니다.</div>}
         <div className="row" style={{ marginTop: 10 }}>
@@ -174,11 +177,11 @@ export default function SyncSection() {
 
       <div className={`card section ${st.logged_in ? "" : "is-disabled"}`} aria-disabled={!st.logged_in}>
         <div className="section-title">자동 백업·로드 {!st.logged_in && <span className="badge">구글 로그인 후 사용 가능</span>}</div>
-        <label className="row" style={{ marginBottom: 8 }}>
+        <label className="row nowrap check-line" style={{ marginBottom: 8 }}>
           <input type="checkbox" disabled={!st.logged_in || !!busy} checked={st.logged_in && st.auto_backup} onChange={(e) => act("auto", () => api.setAuto(e.target.checked, st.auto_load), "")} />
           <span><b>자동 백업</b> — {android ? "앱이 백그라운드로 갈 때(뒤로 가기·홈 버튼)" : "창의 X 버튼으로 닫을 때"} 바뀐 내용이 있으면 드라이브에 올립니다</span>
         </label>
-        <label className="row">
+        <label className="row nowrap check-line">
           <input type="checkbox" disabled={!st.logged_in || !!busy} checked={st.logged_in && st.auto_load} onChange={(e) => act("auto", () => api.setAuto(st.auto_backup, e.target.checked), "")} />
           <span><b>자동 로드</b> — {android ? "앱을 켤 때와 다시 돌아올 때" : "프로그램을 켤 때"} 드라이브의 최신 내용을 가져옵니다</span>
         </label>

@@ -26,21 +26,24 @@ export function EmojiPicker({ value, onChange }: { value: string | null; onChang
   const [typed, setTyped] = useState("");
   return (
     <div className="epick">
-      <div className="epick-tabs">
+      <div className="epick-tabs" role="group" aria-label="이모지 묶음">
         {GROUPS.map(([name], i) => (
-          <button key={name} className={i === group ? "on" : ""} onClick={() => setGroup(i)}>{name}</button>
+          <button key={name} type="button" className={i === group ? "on" : ""} aria-pressed={i === group} onClick={() => setGroup(i)}>{name}</button>
         ))}
       </div>
       <div className="epick-grid">
         {GROUPS[group][1].split(" ").map((e) => (
-          <button key={e} className={value === e ? "on" : ""} onClick={() => onChange(e)} aria-label={e}>{e}</button>
+          <button key={e} type="button" className={value === e ? "on" : ""} aria-pressed={value === e} onClick={() => onChange(e)} aria-label={e}>{e}</button>
         ))}
       </div>
-      <div className="row nowrap">
+      <div className="row">
         <input
           className="grow"
+          style={{ flexBasis: 180 }}
           value={typed}
-          placeholder={isAndroid ? "다른 이모지 붙여넣기 (키보드의 이모지)" : "다른 이모지 붙여넣기 (Win+. 으로 입력)"}
+          aria-label="다른 이모지"
+          title={isAndroid ? "키보드의 이모지를 붙여넣으세요" : "Win+. 으로 이모지를 입력하세요"}
+          placeholder="다른 이모지 붙여넣기"
           onChange={(e) => {
             setTyped(e.target.value);
             // Keep one emoji (a grapheme, so flags and skin tones stay whole).
@@ -49,7 +52,7 @@ export function EmojiPicker({ value, onChange }: { value: string | null; onChang
             if (first && /\p{Extended_Pictographic}|\p{Regional_Indicator}/u.test(first)) onChange(first);
           }}
         />
-        <button className="btn sm" onClick={() => onChange(null)} disabled={!value}>이모지 없음</button>
+        <button type="button" className="btn sm" onClick={() => onChange(null)} disabled={!value}>이모지 없음</button>
       </div>
     </div>
   );

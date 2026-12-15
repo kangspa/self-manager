@@ -60,7 +60,7 @@ function GoalsConfig({ cfg, set }: ConfigProps) {
         </div>
       </F>
       <F label="정렬">
-        <select value={pick<GoalSort>(cfg.sort, GOAL_SORTS, "manual")} onChange={(e) => set({ sort: e.target.value })}>
+        <select aria-label="정렬" value={pick<GoalSort>(cfg.sort, GOAL_SORTS, "manual")} onChange={(e) => set({ sort: e.target.value })}>
           {GOAL_SORTS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
         </select>
       </F>

@@ -1,4 +1,4 @@
-import { ReactNode } from "react";
+import { ReactNode, useId } from "react";
 import { Seg as SegButtons } from "../../../components/ui";
 import { useOptionSet } from "../../../lib/hooks";
 
@@ -31,11 +31,15 @@ export const labelOf = <T,>(items: readonly (readonly [T, string])[], v: T) => i
 /** The faint one-line message a widget shows when it has nothing to list. */
 export const Note = ({ children }: { children: ReactNode }) => <div className="w-empty">{children}</div>;
 
-/** A labelled block in a settings dialog (not a <label>: it holds buttons). */
+/**
+ * A labelled block in a settings dialog (not a <label>: it holds buttons).
+ * The caption names the block as a group, so a lone select inside is named too.
+ */
 export function F({ label, children }: { label: string; children: ReactNode }) {
+  const id = useId();
   return (
-    <div className="field">
-      <span className="field-label">{label}</span>
+    <div className="field" role="group" aria-labelledby={id}>
+      <span className="field-label" id={id}>{label}</span>
       {children}
     </div>
   );

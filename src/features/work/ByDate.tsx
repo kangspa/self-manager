@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
 import { daysBetween, fmtDate, monthSpan, overlaps } from "../../lib/date";
-import { Empty, HeaderActions } from "../../components/ui";
+import { Empty, HeaderActions, pressable } from "../../components/ui";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
 import { Icon } from "../../components/Icon";
 import { addAiNote, addItem, AddMenu, AiNote, KIND, kindOf, WorkItem } from "./WorkItem";
@@ -56,7 +56,7 @@ export function ByDate({ projects, focus, onLeave }: { projects: Row[]; focus: {
   // One item as a small calendar chip (week view); an item that started before
   // the period opens the period's first day instead.
   const chip = (i: Row) => (
-    <div key={i.id} className="cal-ev click" style={{ ["--c" as any]: projOf(i)?.color || undefined, whiteSpace: "normal" }} onClick={() => p.openDay(i.date < from ? from : i.date)}>
+    <div key={i.id} className="cal-ev click" style={{ ["--c" as any]: projOf(i)?.color || undefined, whiteSpace: "normal" }} {...pressable(() => p.openDay(i.date < from ? from : i.date))}>
       <Icon svg={KIND[kindOf(i)].icon} /> {i.title || "제목 없음"}{projOf(i) ? <span className="faint"> · {projOf(i)!.name}</span> : null}
     </div>
   );
@@ -64,13 +64,12 @@ export function ByDate({ projects, focus, onLeave }: { projects: Row[]; focus: {
   // Notes inside an item shown today appear in that card; list only the rest.
   const shownIds = new Set(onDay(day).map((i) => i.id));
   const looseNotes = notesOn(day).filter((n) => !(n.work_log_id && shownIds.has(n.work_log_id)));
+  const addMenu = <AddMenu className="btn primary" kinds={["log", "schedule", "ai"]} onPick={async (k) => (k === "ai" ? addAiNote({ date: day }) : addItem(k, { date: day }))} />;
 
   return (
     <div>
       {p.mode === "day" && (
-        <HeaderActions>
-          <AddMenu className="btn primary" kinds={["log", "schedule", "ai"]} onPick={async (k) => (k === "ai" ? addAiNote({ date: day }) : addItem(k, { date: day }))} />
-        </HeaderActions>
+        <HeaderActions>{addMenu}</HeaderActions>
       )}
       <PeriodNav p={p} />
       <Capped on={capped} />
@@ -85,7 +84,7 @@ export function ByDate({ projects, focus, onLeave }: { projects: Row[]; focus: {
       )}
       {p.mode === "day" && (
         <>
-          {onDay(day).length === 0 && looseNotes.length === 0 && <Empty>이 날의 업무가 없습니다. 위의 ‘추가’로 기록이나 일정을 만들어 보세요</Empty>}
+          {onDay(day).length === 0 && looseNotes.length === 0 && <Empty action={addMenu}>이 날의 업무가 없습니다. 기록이나 일정을 만들어 보세요</Empty>}
           {onDay(day).map((i) => <WorkItem key={i.id} item={i} projects={projects} phases={allPhases} notes={notes} showProject focus={i.id === wanted} />)}
           {looseNotes.map((m) => <AiNote key={m.id} m={m} />)}
         </>
@@ -97,7 +96,7 @@ export function ByDate({ projects, focus, onLeave }: { projects: Row[]; focus: {
           render={(d) => (
             <>
               {onDay(d).map(chip)}
-              {notesOn(d).map((n) => <div key={`m${n.id}`} className="cal-ev click" onClick={() => p.openDay(d)}><Icon svg={micIcon} /> {n.title || "AI 노트"}</div>)}
+              {notesOn(d).map((n) => <div key={`m${n.id}`} className="cal-ev click" {...pressable(() => p.openDay(d))}><Icon svg={micIcon} /> {n.title || "AI 노트"}</div>)}
             </>
           )}
         />

@@ -124,36 +124,46 @@ export default function Expenses({ onEdit }: { onEdit: (r: Row) => void }) {
     <div>
       <div className="row" style={{ marginBottom: 12 }}>
         {/* Range picker; switching to "기간 지정" starts from the range shown now. */}
-        <div className="seg" title="조회 기간">
-          <button className={range.mode === "month" ? "on" : ""} onClick={() => setRange({ mode: "month" })}>월별</button>
-          {LAST.map((n) => (
-            <button key={n} className={range.mode === "last" && range.months === n ? "on" : ""} onClick={() => setRange({ mode: "last", months: n })}>{n === 12 ? "1년" : `${n}개월`}</button>
-          ))}
-          <button className={range.mode === "custom" ? "on" : ""} onClick={() => range.mode !== "custom" && setRange({ mode: "custom", from, to })}>기간 지정</button>
-        </div>
+        <Seg
+          title="조회 기간"
+          value={range.mode === "last" ? range.months : range.mode}
+          items={[["month", "월별"], ...LAST.map((n) => [n, n === 12 ? "1년" : `${n}개월`] as const), ["custom", "기간 지정"]]}
+          onChange={(k) => {
+            if (k === "month") setRange({ mode: "month" });
+            else if (k === "custom") range.mode !== "custom" && setRange({ mode: "custom", from, to });
+            else setRange({ mode: "last", months: k });
+          }}
+        />
         <SearchBox value={q} onChange={setQ} placeholder="전체 기간 검색" />
       </div>
       <div className="row" style={{ marginBottom: 12 }}>
         {range.mode === "month" && (
           <>
             <button className="icon-btn" aria-label="이전 달" title="이전 달" onClick={() => shift(-1)} disabled={!!search}><Icon svg={prevIcon} size={20} /></button>
-            <input type="month" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} disabled={!!search} />
+            <input type="month" aria-label="조회할 달" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} disabled={!!search} />
             <button className="icon-btn" aria-label="다음 달" title="다음 달" onClick={() => shift(1)} disabled={!!search}><Icon svg={nextIcon} size={20} /></button>
+            {/* Back to now, like PeriodNav's "오늘". */}
+            <button className="btn sm" onClick={() => setMonth(ym(new Date()))} disabled={!!search || month === ym(new Date())}>이번 달</button>
           </>
         )}
+        {/* Each end: a <label> for the date only; "미정으로" sits after it (a button inside a label is invalid). */}
         {range.mode === "custom" && (
           <>
-            <label className="range-end">
-              <span className="muted small">시작일</span>
-              <input type="date" value={range.from ?? ""} max={range.to ?? undefined} onChange={(e) => setRange({ ...range, from: e.target.value || null })} disabled={!!search} />
+            <span className="range-end">
+              <label className="label-pair">
+                <span className="muted small">시작일</span>
+                <input type="date" value={range.from ?? ""} max={range.to ?? undefined} onChange={(e) => setRange({ ...range, from: e.target.value || null })} disabled={!!search} />
+              </label>
               {range.from ? <button className="link-btn small" onClick={() => setRange({ ...range, from: null })}>미정으로</button> : <span className="faint small">미정 (처음부터)</span>}
-            </label>
+            </span>
             <span className="faint">~</span>
-            <label className="range-end">
-              <span className="muted small">종료일</span>
-              <input type="date" value={range.to ?? ""} min={range.from ?? undefined} onChange={(e) => setRange({ ...range, to: e.target.value || null })} disabled={!!search} />
+            <span className="range-end">
+              <label className="label-pair">
+                <span className="muted small">종료일</span>
+                <input type="date" value={range.to ?? ""} min={range.from ?? undefined} onChange={(e) => setRange({ ...range, to: e.target.value || null })} disabled={!!search} />
+              </label>
               {range.to ? <button className="link-btn small" onClick={() => setRange({ ...range, to: null })}>미정으로</button> : <span className="faint small">미정 (마지막까지)</span>}
-            </label>
+            </span>
           </>
         )}
         <span className="muted small">{shown}</span>

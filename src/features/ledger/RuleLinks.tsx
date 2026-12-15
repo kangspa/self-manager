@@ -96,7 +96,8 @@ export function RuleLinks({ icon, onStop, busy }: { icon?: (pkg: string) => stri
             <div key={a.id} className="list-row">
               {icon && <AppIcon src={icon(a.package)} />}
               <div className="grow" style={{ minWidth: 0 }}>
-                <b className="ellipsis">{a.label || a.package}</b>
+                {/* display:block, or the inline <b> would ignore the ellipsis and run under the button. */}
+                <b className="ellipsis" style={{ display: "block" }}>{a.label || a.package}</b>
                 <div className="faint small">{startText(a)}</div>
               </div>
               <button className="btn sm" onClick={() => setEdit(a)}>설정값 연결</button>

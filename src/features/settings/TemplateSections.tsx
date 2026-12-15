@@ -4,11 +4,8 @@ import { useRows, useSettingRow } from "../../lib/hooks";
 import { askNotifyPermission, parseTimes, remindKey } from "../daily/reminders";
 import { isAndroid } from "../../lib/platform";
 import { WEEKDAYS } from "../../lib/date";
-import { confirmDialog, Empty, Field, Fold, HeaderActions, Modal, onEnter, toast } from "../../components/ui";
+import { confirmDialog, Empty, Fold, HeaderActions, Modal, MoveButtons, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
-import arrowUpIcon from "@material-symbols/svg-400/rounded/arrow_upward.svg?raw";
-import arrowDownIcon from "@material-symbols/svg-400/rounded/arrow_downward.svg?raw";
-import deleteIcon from "@material-symbols/svg-400/rounded/delete.svg?raw";
 import closeIcon from "@material-symbols/svg-400/rounded/close.svg?raw";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 import { EmojiPicker, PresetIcon } from "../../components/EmojiPicker";
@@ -55,7 +52,7 @@ function deleteTemplate(t: Row) {
 }
 import { RichText } from "../../components/RichText";
 import { nthColor, usePalette } from "../../lib/colors";
-import { HideButton, moveRow, saveLabel } from "./listEdit";
+import { AddRow, DeleteButton, HideButton, moveRow, saveLabel } from "./listEdit";
 
 // Two settings tabs that edit "templates" used by other pages:
 //   - DiarySection (일기 템플릿): diary templates (`diary_templates`), each a
@@ -138,15 +135,17 @@ function TemplateEditor({ t }: { t: Row }) {
   };
   return (
     <Fold head={<><b>{t.name || "이름 없는 템플릿"}</b> {t.is_default ? <span className="badge ok">기본</span> : null}</>}>
-      <div className="row" style={{ marginBottom: 8 }}>
+      <div className="edit-row" style={{ marginBottom: 8 }}>
         <input className="grow" style={{ fontWeight: 650 }} value={name} aria-label="템플릿 이름" onChange={(e) => { setName(e.target.value); latest.current = { ...latest.current, name: e.target.value }; edited(); }} />
+        <div className="edit-tools">
         {/* "기본으로" (make default) rewrites is_default, in one write, on the templates where it changes, so exactly one is default. */}
         {t.is_default ? <span className="badge ok">기본</span> : <button className="btn sm" onClick={() => changeTemplates((before) => {
           // Deleted (archived) meanwhile: never made default again.
           if (!before.some((x) => x.id === t.id && !isArchived(x))) throw new Error("이 템플릿은 다른 곳에서 삭제되었습니다.");
           return { ops: before.filter((x) => !!x.is_default !== (x.id === t.id)).map((x) => ({ table: "diary_templates" as const, row: { id: x.id, is_default: x.id === t.id ? 1 : 0 } })) };
         }).catch((e) => toast(String(e), "error"))}>기본으로</button>}
-        <button className="icon-btn" aria-label="템플릿 삭제" title="템플릿 삭제" onClick={async () => (await confirmDialog(`'${t.name}' 템플릿을 삭제할까요? 이미 쓴 일기 내용은 남습니다.`, true)) && deleteTemplate(t).catch((e) => toast(String(e), "error"))}><Icon svg={deleteIcon} size={20} /></button>
+        <DeleteButton label={`${t.name || "이름 없는"} 템플릿`} onDelete={async () => (await confirmDialog(`'${t.name}' 템플릿을 삭제할까요? 이미 쓴 일기 내용은 남습니다.`, true)) && deleteTemplate(t).catch((e) => toast(String(e), "error"))} />
+        </div>
       </div>
       {/* No owner: a template holds text only (a file would belong to no diary day). */}
       <RichText value={body} onChange={(v) => { setBody(v); latest.current = { ...latest.current, body: v }; edited(); }} placeholder="새 일기에 미리 채워 둘 내용을 적으세요" toolbar />
@@ -188,7 +187,7 @@ export function DiarySection() {
             }).catch((e) => toast(String(e), "error"))
           } aria-label="템플릿 추가" title="템플릿 추가"><Icon svg={addIcon} /> <span className="btn-label">템플릿 추가</span></button>
       </HeaderActions>
-      <p className="muted" style={{ marginTop: 0 }}>새 일기를 쓸 때 미리 채워 둘 글 양식입니다. 메모처럼 제목, 체크박스, 토글 등을 넣어 자유롭게 꾸미세요. 기본 템플릿이 새 날짜에 채워지고, 일기 화면에서 다른 템플릿을 고를 수도 있습니다.</p>
+      <p className="tab-intro">새 일기를 쓸 때 미리 채워 둘 글 양식입니다. 메모처럼 제목, 체크박스, 토글 등을 넣어 자유롭게 꾸미세요. 기본 템플릿이 새 날짜에 채워지고, 일기 화면에서 다른 템플릿을 고를 수도 있습니다.</p>
       {rows.length === 0 && <Empty>템플릿이 없습니다. 일기는 빈 페이지로 시작합니다</Empty>}
       {rows.map((t) => <TemplateEditor key={t.id} t={t} />)}
     </div>
@@ -227,8 +226,11 @@ function RemindRow({ presetId }: { presetId: number }) {
           {x} <Icon svg={closeIcon} />
         </button>
       ))}
-      <input type="time" value={time} onChange={(e) => setTime(e.target.value)} aria-label="알림 시각" style={{ width: 120 }} />
-      <button className="btn sm" onClick={add}><Icon svg={addIcon} /> 알림 추가</button>
+      {/* Its own width (no fixed one): Android shows "오전 09:00" plus a clock icon, wider than on a PC. */}
+      <span className="row nowrap" style={{ gap: 6 }}>
+        <input type="time" value={time} onChange={(e) => setTime(e.target.value)} aria-label="알림 시각" style={{ flex: "none", minWidth: 130 }} />
+        <button type="button" className="btn sm" onClick={add}><Icon svg={addIcon} /> 알림 추가</button>
+      </span>
     </div>
   );
 }
@@ -280,40 +282,44 @@ function PresetRow({ p, rules, i, list }: { p: Row; rules: Row[]; i: number; lis
   const move = (d: number) => moveRow("daily_presets", list, i, d);
   return (
     <Fold faded={!!p.archived} head={<><PresetIcon emoji={p.emoji} color={p.color} /> <b>{p.label}</b> <span className="faint small">{p.kind === "memo" ? "메모형" : "체크형"}{p.archived ? " · 숨김" : ""}</span></>}>
-      <div className="row">
-        <button className="btn icon-pick" onClick={() => setIconOpen(true)} title="이모지·배경색"><PresetIcon emoji={p.emoji} color={p.color} /></button>
+      {/* .edit-row: on a phone the icon + name take the first line and the controls wrap below (see styles.css). */}
+      <div className="edit-row">
+        <button type="button" className="btn icon-pick" onClick={() => setIconOpen(true)} aria-label={`${p.label} 이모지·배경색`} title="이모지·배경색"><PresetIcon emoji={p.emoji} color={p.color} /></button>
         {iconOpen && <IconModal p={p} onClose={() => setIconOpen(false)} />}
-        <input className="grow" value={label} onChange={(e) => setLabel(e.target.value)} onBlur={() => saveLabel("daily_presets", p, label)} />
-        <select value={p.kind} onChange={(e) => db.upsert("daily_presets", { id: p.id, kind: e.target.value })} style={{ width: 110 }}>
-          <option value="check">체크형</option>
-          <option value="memo">메모형</option>
-        </select>
-        <button className="icon-btn" onClick={() => move(-1)} aria-label="위로" title="위로"><Icon svg={arrowUpIcon} size={20} /></button>
-        <button className="icon-btn" onClick={() => move(1)} aria-label="아래로" title="아래로"><Icon svg={arrowDownIcon} size={20} /></button>
-        <HideButton table="daily_presets" row={p} />
-        <button className="icon-btn" aria-label="삭제" title="삭제" onClick={async () => (await confirmDialog(`'${p.label}' 항목을 삭제할까요? 이미 남긴 기록은 '메모'로 표시됩니다.`, true)) && db.remove("daily_presets", p.id)}><Icon svg={deleteIcon} size={20} /></button>
+        <input className="grow" value={label} aria-label="항목 이름" onChange={(e) => setLabel(e.target.value)} onBlur={() => saveLabel("daily_presets", p, label)} />
+        <div className="edit-tools">
+          <select value={p.kind} aria-label="종류" onChange={(e) => db.upsert("daily_presets", { id: p.id, kind: e.target.value })} style={{ width: 110 }}>
+            <option value="check">체크형</option>
+            <option value="memo">메모형</option>
+          </select>
+          <MoveButtons index={i} count={list.length} label={p.label} onMove={move} />
+          <HideButton table="daily_presets" row={p} />
+          <DeleteButton label={p.label} onDelete={async () => (await confirmDialog(`'${p.label}' 항목을 삭제할까요? 이미 남긴 기록은 '메모'로 표시됩니다.`, true)) && db.remove("daily_presets", p.id)} />
+        </div>
       </div>
-      <div className="row" style={{ marginTop: 8 }}>
-        <span className="muted small">꼭 해야 하는 날</span>
-        <select value={type} onChange={(e) => { const t = e.target.value as RuleType; setRule(t, t === "weekday" ? "1,2,3,4,5" : t === "monthday" ? "1" : t === "date" ? "" : ""); }} style={{ width: 130 }}>
-          <option value="">지정 안 함</option>
-          <option value="daily">매일</option>
-          <option value="weekday">요일마다</option>
-          <option value="monthday">매월 며칠</option>
-          <option value="date">특정 날짜</option>
-        </select>
+      <div className="row" style={{ marginTop: 10 }}>
+        <label className="label-pair">
+          <span className="muted small">꼭 해야 하는 날</span>
+          <select value={type} onChange={(e) => { const t = e.target.value as RuleType; setRule(t, t === "weekday" ? "1,2,3,4,5" : t === "monthday" ? "1" : t === "date" ? "" : ""); }} style={{ width: 130 }}>
+            <option value="">지정 안 함</option>
+            <option value="daily">매일</option>
+            <option value="weekday">요일마다</option>
+            <option value="monthday">매월 며칠</option>
+            <option value="date">특정 날짜</option>
+          </select>
+        </label>
         {type === "weekday" && (
-          <div className="row" style={{ gap: 4 }}>
+          <div className="row" role="group" aria-label="요일" style={{ gap: 4 }}>
             {WEEKDAYS.map((w, k) => (
-              <button key={k} className={`btn sm ${days.has(String(k)) ? "primary" : ""}`} onClick={() => { const n = new Set(days); n.has(String(k)) ? n.delete(String(k)) : n.add(String(k)); setRule("weekday", [...n].sort().join(",")); }}>{w}</button>
+              <button key={k} type="button" aria-pressed={days.has(String(k))} className={`btn sm ${days.has(String(k)) ? "primary" : ""}`} onClick={() => { const n = new Set(days); n.has(String(k)) ? n.delete(String(k)) : n.add(String(k)); setRule("weekday", [...n].sort().join(",")); }}>{w}</button>
             ))}
           </div>
         )}
-        {type === "monthday" && <input defaultValue={value} placeholder="예: 1,15" onBlur={(e) => setRule("monthday", e.target.value.replace(/\s/g, ""))} style={{ width: 120 }} />}
+        {type === "monthday" && <input defaultValue={value} aria-label="매월 며칠 (쉼표로 구분)" placeholder="예: 1,15" onBlur={(e) => setRule("monthday", e.target.value.replace(/\s/g, ""))} style={{ width: 120 }} />}
         {type === "date" && (
           <>
-            <input type="date" onChange={(e) => e.target.value && setRule("date", [...new Set([...value.split(",").filter(Boolean), e.target.value])].sort().join(","))} />
-            {value.split(",").filter(Boolean).map((d) => <button key={d} className="btn sm" onClick={() => setRule("date", value.split(",").filter((x) => x && x !== d).join(","))} aria-label={`${d} 빼기`} title="빼기">{d} <Icon svg={closeIcon} /></button>)}
+            <input type="date" aria-label="날짜 추가" onChange={(e) => e.target.value && setRule("date", [...new Set([...value.split(",").filter(Boolean), e.target.value])].sort().join(","))} />
+            {value.split(",").filter(Boolean).map((d) => <button key={d} type="button" className="btn sm" onClick={() => setRule("date", value.split(",").filter((x) => x && x !== d).join(","))} aria-label={`${d} 빼기`} title="빼기">{d} <Icon svg={closeIcon} /></button>)}
           </>
         )}
       </div>
@@ -330,26 +336,18 @@ export function DailySection() {
   const presets = useRows("daily_presets", { order: [["sort", "asc"], ["id", "asc"]] });
   const rules = useRows("daily_rules");
   const [palette] = usePalette();
-  const [label, setLabel] = useState("");
-  const add = async () => {
-    if (!label.trim()) return;
-    await db.upsert("daily_presets", { label: label.trim(), kind: "check", sort: presets.rows.length, color: nthColor(palette, presets.rows.length) });
-    setLabel("");
-  };
+  const add = (label: string) => db.upsert("daily_presets", { label, kind: "check", sort: presets.rows.length, color: nthColor(palette, presets.rows.length) });
   return (
     <div>
-      <p className="muted" style={{ marginTop: 0 }}>
+      <p className="tab-intro">
         일일 관리에서 날짜를 눌러 추가할 항목입니다. <b>꼭 해야 하는 날</b>을 정해 두면 그날 칸에 흐리게 미리 나타나고, 실제로 하면 진하게 바뀝니다.
         {" "}꼭 해야 하는 날에는 <b>알림</b>을 받을 수도 있습니다(기본은 알림 없음, 그날 이미 기록했으면 울리지 않음).
         {isAndroid ? " 앱을 닫아 두어도 진동과 함께 울립니다." : " PC에서는 앱이 켜져 있는 동안 울립니다."}
       </p>
-      <Field label="새 항목">
-        <div className="row nowrap">
-          <input className="grow" value={label} placeholder="예: 영양제, 스트레칭, 가계부 정리" onChange={(e) => setLabel(e.target.value)} onKeyDown={onEnter(add)} />
-          <button className="btn primary" onClick={add}>추가</button>
-        </div>
-      </Field>
-      {presets.rows.length === 0 && <Empty>항목이 없습니다</Empty>}
+      <div style={{ marginBottom: 12 }}>
+        <AddRow label="새 항목" placeholder="새 항목 (예: 영양제, 스트레칭)" onAdd={add} />
+      </div>
+      {presets.rows.length === 0 && <Empty>아직 항목이 없습니다. 위에서 추가하세요</Empty>}
       {presets.rows.map((p, i) => <PresetRow key={p.id} p={p} i={i} list={presets.rows} rules={rules.rows.filter((r) => r.preset_id === p.id)} />)}
     </div>
   );

@@ -40,7 +40,7 @@ function QuickMemo() {
   // `isComposing`: an Enter that only finishes a Korean syllable is not a save.
   return (
     <div className="w-quick">
-      <input placeholder="빠른 메모… (Enter로 저장)" value={v} onChange={(e) => setV(e.target.value)} onKeyDown={onEnter(save)} />
+      <input aria-label="빠른 메모" placeholder="빠른 메모… (Enter로 저장)" value={v} onChange={(e) => setV(e.target.value)} onKeyDown={onEnter(save)} />
       <button className="btn" onClick={save}>저장</button>
     </div>
   );
@@ -90,7 +90,7 @@ function MemoConfig({ cfg, set }: ConfigProps) {
   const id = num(cfg.memoId, 0);
   return (
     <F label="보여 줄 메모">
-      <select value={id} onChange={(e) => set({ memoId: Number(e.target.value) || null })}>
+      <select aria-label="보여 줄 메모" value={id} onChange={(e) => set({ memoId: Number(e.target.value) || null })}>
         <option value={0}>최근 메모 목록</option>
         {id > 0 && !rows.some((m) => m.id === id) && <option value={id}>지금 고른 메모</option>}
         {rows.map((m) => (

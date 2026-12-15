@@ -2,7 +2,7 @@ import { useState } from "react";
 import { api, db, Row } from "../../lib/api";
 import { useLoad, useRows } from "../../lib/hooks";
 import { addDays, daysUntil, fmtDate, monthRange, today, WEEKDAYS, won } from "../../lib/date";
-import { confirmDialog, Empty, Field, Modal, MoneyInput, OptionChip, OptionSelect, run } from "../../components/ui";
+import { confirmDialog, Empty, Field, Modal, MoneyInput, OptionChip, OptionSelect, pressable, run, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 import { RichText } from "../../components/RichText";
@@ -38,11 +38,27 @@ function SubEditor({ row, onClose }: { row: Partial<Row>; onClose: () => void })
   const o = useLedgerOptions();
   const [d, setD] = useState<Partial<Row>>({ cycle: "monthly", day: new Date().getDate(), active: 1, ...row });
   const set = (k: string, v: unknown) => setD((x) => ({ ...x, [k]: v }));
-  const save = async () => {
+  // One write at a time: a double tap on 저장 must not add the subscription twice.
+  const [busy, setBusy] = useState(false);
+  /** Runs `fn` (save or delete) once; closes on success, keeps the dialog open with a message on failure. */
+  const write = async (fn: () => Promise<unknown>) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await fn();
+      onClose();
+    } catch (e) {
+      toast(String(e), "error");
+      setBusy(false);
+    }
+  };
+  const save = () => {
     // Drop the timestamp columns (the backend sets them) and send id only when editing.
     const { id, created_at, updated_at, ...rest } = d;
-    await db.upsert("subscriptions", { ...rest, ...(id ? { id } : {}), amount: Number(d.amount) || 0 });
-    onClose();
+    return write(() => db.upsert("subscriptions", { ...rest, ...(id ? { id } : {}), amount: Number(d.amount) || 0 }));
+  };
+  const del = async () => {
+    if (row.id && (await confirmDialog("삭제할까요?", true))) await write(() => db.remove("subscriptions", row.id!));
   };
   return (
     <Modal
@@ -51,10 +67,10 @@ function SubEditor({ row, onClose }: { row: Partial<Row>; onClose: () => void })
       title={row.id ? "정기 결제 수정" : "정기 결제 추가"}
       footer={
         <>
-          {row.id && <button className="btn danger" onClick={async () => (await confirmDialog("삭제할까요?", true)) && (await db.remove("subscriptions", row.id!), onClose())}>삭제</button>}
+          {row.id && <button className="btn danger" onClick={del} disabled={busy}>삭제</button>}
           <span className="spacer" />
           <button className="btn" onClick={onClose}>취소</button>
-          <button className="btn primary" onClick={save}>저장</button>
+          <button className="btn primary" onClick={save} disabled={busy}>저장</button>
         </>
       }
     >
@@ -130,12 +146,12 @@ export default function Subscriptions() {
       <div className="grid2">
         <div>
           <div className="section-title">등록된 정기 결제</div>
-          {rows.length === 0 && <Empty>매달 나가는 구독·통신비·보험료 등을 등록해 두세요</Empty>}
-          <div className="list">
+          {rows.length === 0 && <Empty action={<button className="btn primary" onClick={() => setEdit({})}>정기 결제 추가</button>}>매달 나가는 구독·통신비·보험료 등을 등록해 두세요</Empty>}
+          {rows.length > 0 && <div className="list">
             {rows.map((s) => {
               const n = nextOf(s.id);
               return (
-                <div key={s.id} className="list-row click" onClick={() => setEdit(s)} style={{ opacity: s.active ? 1 : 0.5 }}>
+                <div key={s.id} className="list-row click" {...pressable(() => setEdit(s))} style={{ opacity: s.active ? 1 : 0.5 }}>
                   <div className="grow">
                     <div className="row nowrap"><b className="ellipsis">{s.name}</b><OptionChip options={o.item} id={s.item_id} /></div>
                     <div className="faint small">{cycleText(s)}{n ? ` · 다음 결제 ${fmtDate(n)} (D-${daysUntil(n)})` : ""}</div>
@@ -144,12 +160,12 @@ export default function Subscriptions() {
                 </div>
               );
             })}
-          </div>
+          </div>}
         </div>
         <div>
           <div className="section-title">이번 달 결제 일정</div>
-          {(month.data ?? []).length === 0 && <Empty>없음</Empty>}
-          <div className="list">
+          {(month.data ?? []).length === 0 && <Empty>이번 달 결제 일정이 없습니다</Empty>}
+          {(month.data ?? []).length > 0 && <div className="list">
             {(month.data ?? []).map((s, i) => {
               const done = isRecorded(s.subscription_id, s.date);
               const past = s.date <= t;
@@ -162,7 +178,7 @@ export default function Subscriptions() {
                 </div>
               );
             })}
-          </div>
+          </div>}
         </div>
       </div>
       {edit && <SubEditor row={edit} onClose={() => setEdit(null)} />}

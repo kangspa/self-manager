@@ -45,17 +45,20 @@ export function usePeriod(key: string, def: ViewMode = "day") {
 /** What usePeriod returns (the type is derived from the function itself). */
 export type Period = ReturnType<typeof usePeriod>;
 
-/** The header bar: 일/주/월 switch, previous / label / next, "오늘" (today), and optional `extra` at the right. */
-export function PeriodNav({ p, extra }: { p: Period; extra?: ReactNode }) {
+/**
+ * The header bar: 일/주/월 switch, previous / label / next, "오늘" (today), and optional `extra` at the right.
+ * `modes`: the views offered (default all three; e.g. ["week", "month"]).
+ */
+export function PeriodNav({ p, extra, modes = ["day", "week", "month"] }: { p: Period; extra?: ReactNode; modes?: readonly ViewMode[] }) {
   return (
     <div className="period-nav">
-      <Seg value={p.mode} items={(["day", "week", "month"] as ViewMode[]).map((m) => [m, VIEW_LABEL[m]] as const)} onChange={p.setMode} />
+      {modes.length > 1 && <Seg value={p.mode} title="보기" items={modes.map((m) => [m, VIEW_LABEL[m]] as const)} onChange={p.setMode} />}
       <div className="row nowrap period-move">
         <button className="icon-btn" onClick={() => p.setAnchor(shiftPeriod(p.mode, p.anchor, -1))} aria-label="이전" title="이전"><Icon svg={prevIcon} size={20} /></button>
         <b className="period-label">{periodLabel(p.mode, p.anchor)}</b>
         <button className="icon-btn" onClick={() => p.setAnchor(shiftPeriod(p.mode, p.anchor, 1))} aria-label="다음" title="다음"><Icon svg={nextIcon} size={20} /></button>
       </div>
-      <button className="btn sm" onClick={() => p.setAnchor(today())} disabled={p.anchor === today()}>오늘</button>
+      <button className="btn sm period-today" onClick={() => p.setAnchor(today())} disabled={p.anchor === today()}>오늘</button>
       {extra && (
         <>
           <span className="spacer" />
@@ -86,7 +89,22 @@ export function MonthGrid({ anchor, selected, onPick, onDouble, render }: { anch
     <div className="cal">
       {weekHead().map((w) => <div key={w} className={`cal-h ${w === "일" ? "sun" : w === "토" ? "sat" : ""}`}>{w}</div>)}
       {monthGrid(anchor).map((d) => (
-        <div key={d} className={`cal-d ${parseYmd(d).getMonth() !== month ? "other" : ""} ${d === t ? "today" : ""} ${d === selected ? "sel" : ""}`} onClick={() => onPick(d)} onDoubleClick={onDouble && (() => onDouble(d))}>
+        <div
+          key={d}
+          className={`cal-d ${parseYmd(d).getMonth() !== month ? "other" : ""} ${d === t ? "today" : ""} ${d === selected ? "sel" : ""}`}
+          role="button"
+          tabIndex={0}
+          aria-current={d === t ? "date" : undefined}
+          onClick={() => onPick(d)}
+          onDoubleClick={onDouble && (() => onDouble(d))}
+          // Keyboard: Enter / Space = click; Shift+Enter = double-click (create on that day).
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+            e.preventDefault();
+            if (e.shiftKey && e.key === "Enter" && onDouble) onDouble(d);
+            else onPick(d);
+          }}
+        >
           <span className={`cal-n ${dayClass(d)}`}>{parseYmd(d).getDate()}</span>
           {render(d)}
         </div>

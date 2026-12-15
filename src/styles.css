@@ -96,7 +96,11 @@
 
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; margin: 0; }
-body { background: var(--app-bg); color: var(--text); font: 14.5px/1.55 var(--font); -webkit-font-smoothing: antialiased; }
+/* keep-all: Korean wraps between words (at spaces), never inside one
+   ("꾸미세요", not "꾸/미세요"). break-word only breaks a word that is longer
+   than the whole line (a URL), and unlike "anywhere" it does not let tables
+   and flex rows squeeze a column below its longest word. */
+body { background: var(--app-bg); color: var(--text); font: 14.5px/1.55 var(--font); -webkit-font-smoothing: antialiased; word-break: keep-all; overflow-wrap: break-word; }
 button, input, select, textarea { font: inherit; color: inherit; }
 a { color: var(--accent); }
 h1, h2, h3, h4 { margin: 0; font-weight: 650; }
@@ -137,9 +141,11 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; }
 .drawer-back { display: none; }
 
 @media (max-width: 760px) {
-  .sidebar { position: fixed; z-index: 30; top: 0; bottom: 0; left: 0; transform: translateX(-100%); transition: transform 0.18s ease, box-shadow 0.18s ease; padding-top: calc(14px + env(safe-area-inset-top)); padding-bottom: calc(14px + env(safe-area-inset-bottom)); }
+  /* visibility: the closed drawer's links leave the Tab order (it turns hidden
+     only after the slide-out ends, and visible at once when opening). */
+  .sidebar { position: fixed; z-index: 30; top: 0; bottom: 0; left: 0; transform: translateX(-100%); visibility: hidden; transition: transform 0.18s ease, box-shadow 0.18s ease, visibility 0s linear 0.18s; padding-top: calc(14px + env(safe-area-inset-top)); padding-bottom: calc(14px + env(safe-area-inset-bottom)); }
   /* The shadow only while open: off-screen it would still bleed a faint strip onto the page's left edge. */
-  .sidebar.open { transform: none; box-shadow: var(--shadow); }
+  .sidebar.open { transform: none; box-shadow: var(--shadow); visibility: visible; transition-delay: 0s; }
   .drawer-back { display: block; position: fixed; inset: 0; background: var(--scrim); z-index: 25; }
   /* The phone header is ONE row of a fixed height on every page (switching
      pages or tabs never moves the content): menu button, title (+ one-line sub,
@@ -185,9 +191,45 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; }
 .row.nowrap { flex-wrap: nowrap; }
 .grow { flex: 1; min-width: 0; }
 .spacer { flex: 1; }
-.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
-.grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+/* min(..., 100%): one column inside anything narrower than a column (a dialog on a 320px phone). */
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 14px; }
+.grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 12px; }
 .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Read by screen readers, not drawn (e.g. the "정렬:" before ChoiceMenu's value). */
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+/* A card's hint line right under its .section-title. */
+.section-hint { margin: -6px 0 10px; font-size: 12.5px; color: var(--text-faint); }
+/* The explanation at the top of a tab (settings tabs and the like). */
+.tab-intro { margin: 0 0 12px; color: var(--text-soft); }
+
+/*
+ * An editable "item name + controls" row (settings lists; any list where a
+ * row has a name box and buttons): <div className="edit-row">[leading icon or
+ * colour dot] <input className="grow" aria-label="…"/> <div className="edit-tools">
+ * [select] [MoveButtons] [HideButton] [delete]</div></div>.
+ * Why: a plain .grow is flex-basis 0, so in a wrapping row the name box counts
+ * as 0px and the fixed controls squeeze it to nothing. Here it has a real basis,
+ * so the controls group wraps to the next line as a whole instead.
+ * Phones: the name always takes the first line (beside at most one leading
+ * icon / dot, up to 52px wide) and the controls sit on the line below.
+ * Works on a .row or a .list-row (add the class next to it).
+ */
+.edit-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.edit-row > .grow { flex: 1 1 160px; min-width: 0; }
+.edit-tools { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin-left: auto; }
+@media (max-width: 760px) {
+  .edit-row { row-gap: 6px; }
+  .edit-row > .grow { flex-basis: calc(100% - 60px); }
+  .edit-tools { flex: 1 1 100%; justify-content: flex-end; }
+  /* A select first in the tools (e.g. 체크형/메모형) stays at the left. */
+  .edit-tools > select:first-child { margin-right: auto; }
+}
+/* A label + control pair that must not be split or squeezed (e.g. "꼭 해야 하는 날" + its select). */
+.label-pair { display: inline-flex; align-items: center; gap: 8px; flex-wrap: nowrap; max-width: 100%; }
+.label-pair > :first-child { white-space: nowrap; }
+/* A checkbox (or radio) with a long text beside it: the box stays at the first line's left, the text wraps next to it. */
+.check-line { align-items: flex-start; }
+.check-line > input { margin-top: 3px; }
 
 /* ---------- controls ---------- */
 .btn { border: 1px solid var(--btn-line); background: var(--btn); padding: 6px 12px; border-radius: 6px; cursor: pointer; white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
@@ -203,6 +245,34 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; }
 /* inline-flex centres the icon (an inline svg would sit on the text baseline, 2-3px high). */
 .icon-btn { border: 0; background: transparent; width: 30px; height: 30px; border-radius: 6px; cursor: pointer; color: var(--text-soft); flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; padding: 0; }
 .icon-btn:hover { background: var(--hover); color: var(--text); }
+.icon-btn:disabled { opacity: 0.35; cursor: default; background: transparent; color: var(--text-soft); }
+/* A delete (trash) icon button: neutral until pointed at. */
+.icon-btn.danger:hover:not(:disabled) { color: var(--danger); }
+/* A toggle icon button that is on (e.g. aria-pressed), or the current page's link. */
+.icon-btn.on, .icon-btn[aria-pressed="true"] { color: var(--accent); }
+/* A <button> that looks like plain content: turn a clickable row or card
+   (<div onClick>) into a real button with this class, it keeps its own layout. */
+.row-btn { display: block; width: 100%; padding: 0; margin: 0; border: 0; background: none; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+
+/*
+ * Keyboard focus, one look everywhere: a 2px accent ring, only for keyboard
+ * focus (:focus-visible), never for a mouse or touch press.
+ * Elements inside a scroller or a card edge draw it inside (offset -2px) so it is never clipped.
+ * Clickable non-buttons: spread pressable() (components/ui) to get role="button" + Tab + Enter/Space.
+ */
+.btn:focus-visible, .icon-btn:focus-visible, .chip-btn:focus-visible, .preset-btn:focus-visible, .color-dot:focus-visible,
+.color-more:focus-visible, .link-btn:focus-visible, .profile-current:focus-visible, .chip.clickable:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}
+[role="button"]:focus-visible, .click:focus-visible, .row-btn:focus-visible, .memo-card:focus-visible, .daily-day:focus-visible,
+.tab:focus-visible, .seg button:focus-visible, .fold-head:focus-visible, .nav-item:focus-visible, .profile-item:focus-visible,
+.opt-item:focus-visible, .add-menu-pop button:focus-visible, .chat-session:focus-visible, .widget-pick:focus-visible, .w-day:focus-visible, tr.click:focus-visible,
+.epick-tabs button:focus-visible, .epick-grid button:focus-visible, .tb-btn:focus-visible, .tt-row.free:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: -2px;
+}
+.cal-d:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--accent); }
+/* The dialog box itself takes focus when it opens (components/ui Modal); no ring for that. */
+.modal:focus { outline: none; }
 /* Diary rating stars: faded when off, the lists' .diary-stars colour when on. */
 .star-btn { opacity: 0.45; }
 .star-btn.on, .star-btn.on:hover { color: #f5a623; opacity: 1; }
@@ -223,12 +293,16 @@ svg.icon { flex-shrink: 0; vertical-align: -0.25em; }
   --btn-line: var(--btn-raised-line);
 }
 
-input[type="text"], input[type="search"], input[type="number"], input[type="date"], input[type="datetime-local"], input[type="time"], input[type="password"], input[type="url"], input:not([type]), select, textarea {
+input[type="text"], input[type="search"], input[type="number"], input[type="date"], input[type="datetime-local"], input[type="month"], input[type="time"], input[type="password"], input[type="url"], input:not([type]), select, textarea {
   border: 1px solid var(--line); background: var(--input); border-radius: 6px; padding: 6px 9px; min-width: 0; outline: none;
 }
-input:focus, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+/* :focus-within too: in a date / month box, Tab moves on to the month and day
+   fields inside it, where Chromium no longer matches :focus on the input. */
+input:focus, input:focus-within, select:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--accent); cursor: pointer; flex-shrink: 0; margin: 0; }
 .search { width: 220px; }
+/* A search box over a list in the page body: full width (SearchBox className="search-full"). */
+.search.search-full { width: 100%; margin-bottom: 8px; }
 @media (max-width: 760px) { .search { width: 100%; } }
 
 .bare { border: 0 !important; background: transparent !important; box-shadow: none !important; padding: 2px 0 !important; }
@@ -245,6 +319,14 @@ input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--accent);
 .tab { border: 0; background: transparent; padding: 8px 12px; cursor: pointer; color: var(--text-soft); border-bottom: 2px solid transparent; margin-bottom: -1px; white-space: nowrap; font-weight: 500; }
 .tab:hover { color: var(--text); }
 .tab.on { color: var(--accent-text); border-bottom-color: var(--accent); font-weight: 600; }
+/* A tab bar wider than the screen scrolls sideways (no scrollbar): Tabs (components/ui)
+   adds .more-left / .more-right while tabs are hidden that way, and the edge fades out. */
+/* .seg (Seg) does the same with a shorter fade. */
+.tabs.more-right, .seg.more-right { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - var(--fade, 44px)), transparent); mask-image: linear-gradient(to right, #000 calc(100% - var(--fade, 44px)), transparent); }
+.tabs.more-left, .seg.more-left { -webkit-mask-image: linear-gradient(to left, #000 calc(100% - var(--fade, 44px)), transparent); mask-image: linear-gradient(to left, #000 calc(100% - var(--fade, 44px)), transparent); }
+.seg.more-left.more-right { -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--fade), #000 calc(100% - var(--fade)), transparent); mask-image: linear-gradient(to right, transparent, #000 var(--fade), #000 calc(100% - var(--fade)), transparent); }
+.tabs.more-left.more-right { -webkit-mask-image: linear-gradient(to right, transparent, #000 44px, #000 calc(100% - 44px), transparent); mask-image: linear-gradient(to right, transparent, #000 44px, #000 calc(100% - 44px), transparent); }
+.tab { flex-shrink: 0; }
 /* 가계부 > 리스트: the template row under the ledger tabs (features/ledger/Lists);
    every template has its edit (pencil) button right after its name (faint
    unless it is the chosen one or pointed at). */
@@ -260,8 +342,10 @@ input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--accent);
   .btn.ledger-icon-m .btn-label { display: none; }
 }
 
-.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
-.seg button { border: 0; background: transparent; padding: 4px 10px; cursor: pointer; color: var(--text-soft); }
+/* Never wider than its container: on a narrow screen it scrolls sideways (no scrollbar) instead of overflowing the page. */
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; overflow-y: hidden; max-width: 100%; scrollbar-width: none; --fade: 32px; }
+.seg::-webkit-scrollbar { display: none; }
+.seg button { border: 0; background: transparent; padding: 4px 10px; cursor: pointer; color: var(--text-soft); white-space: nowrap; flex-shrink: 0; }
 .seg button.on { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
 
 .chip { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 4px; font-size: 12.5px; white-space: nowrap; background: color-mix(in srgb, var(--c) 18%, transparent); color: color-mix(in srgb, var(--c) var(--chip-ink), var(--text)); font-weight: 550; }
@@ -287,6 +371,9 @@ input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--accent);
 .card { border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; background: var(--surface); box-shadow: var(--shadow-sm); }
 .card.click { cursor: pointer; transition: background 0.1s; }
 .card.click:hover { background: var(--bg-soft); }
+.card.click:disabled { opacity: 0.55; cursor: default; background: var(--surface); }
+/* A <button className="card click">: keeps the card's text look, not a button's. */
+button.card { font: inherit; color: inherit; text-align: left; }
 .stat { display: flex; flex-direction: column; gap: 2px; }
 .stat-label { font-size: 12.5px; color: var(--text-soft); }
 .stat-value { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
@@ -307,6 +394,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .tbl-wrap { overflow-x: auto; }
 
 .empty { color: var(--text-faint); padding: 28px 8px; text-align: center; }
+.empty-action { margin-top: 10px; display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; }
 
 /* ---------- modal ---------- */
 .modal-back { position: fixed; inset: 0; background: var(--scrim); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
@@ -347,7 +435,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
   .memo-edit, .modal:has(.memo-edit) { --memo-inset: 24px; }
 }
 .colors { display: flex; gap: 6px; }
-.color-dot { width: 20px; height: 20px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; }
+.color-dot { width: 20px; height: 20px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; padding: 0; flex-shrink: 0; display: inline-block; }
 .color-dot.on { border-color: var(--text); }
 
 /* ---------- calendar ---------- */
@@ -366,6 +454,8 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .sat { color: var(--accent) !important; }
 @media (max-width: 760px) {
   .cal-d { min-height: 62px; padding: 2px; }
+  /* Up to 5 stars must stay on one line in a ~45px phone day cell. */
+  .cal-d .diary-stars { font-size: 8.5px; letter-spacing: -1.5px; white-space: nowrap; overflow: hidden; }
   .cal-ev { font-size: 10px; padding: 0 3px; }
 }
 
@@ -437,7 +527,8 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 :root[data-theme="dark"] .badge.warn { background: #3d2c1b; color: #f0a35e; }
 :root[data-theme="dark"] .badge.ok { background: #1b3325; color: #6fcf97; }
 .notice { background: color-mix(in srgb, var(--accent) 6%, var(--surface)); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; font-size: 13px; color: var(--text-soft); }
-code { background: var(--bg-hover); padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
+/* overflow-wrap: a long path (데이터 폴더) breaks instead of widening the page. */
+code { background: var(--bg-hover); padding: 1px 5px; border-radius: 4px; font-size: 12.5px; overflow-wrap: anywhere; }
 .split { display: grid; grid-template-columns: minmax(0, 1fr) 250px; gap: 24px; align-items: start; }
 @media (max-width: 760px) { .split { grid-template-columns: 1fr; } }
 .title-input { border: 0 !important; box-shadow: none !important; padding: 0 !important; background: transparent !important; }
@@ -483,6 +574,11 @@ a.btn { text-decoration: none; color: inherit; }
   .week-cols { grid-template-columns: 1fr; }
   .week-day { min-height: 56px; }
   .period-label { min-width: 0; font-size: 15px; }
+  /* One layout for every view (switching 일/주/월 never moves the page):
+     line 1 = the view switch and "오늘" (at the right), line 2 = ‹ label ›. */
+  .period-nav .period-today { margin-left: auto; }
+  .period-nav .period-move { order: 1; flex: 1 1 100%; justify-content: space-between; }
+  .period-nav .period-label { flex: 1; overflow: hidden; text-overflow: ellipsis; }
 }
 
 /* ---------- checklist ---------- */
@@ -518,7 +614,9 @@ a.btn { text-decoration: none; color: inherit; }
 .work-children { margin-top: 4px; }
 .work-children .work-item { background: var(--surface); box-shadow: none; }
 .date-range input { width: 136px; }
-.nowrap { white-space: nowrap; }
+/* Text on one line. On a .row it only keeps the items on one line (.row.nowrap):
+   the text inside them may still wrap (a checkbox label beside its box). */
+.nowrap:not(.row) { white-space: nowrap; }
 .phase-strip { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
 .add-menu { position: relative; display: inline-flex; }
 .add-menu-back { position: fixed; inset: 0; z-index: 20; }
@@ -610,6 +708,10 @@ a.btn { text-decoration: none; color: inherit; }
 .profile { position: relative; margin: auto 2px 0; padding-top: 12px; }
 .profile-current, .profile-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 7px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; text-align: left; cursor: pointer; }
 .profile-current:hover { background: var(--btn-hover); }
+/* The account button and the 설정 (gear) link beside it. */
+.profile-bar { display: flex; align-items: center; gap: 4px; }
+.profile-bar .profile-current { flex: 1; min-width: 0; }
+.profile-bar .icon-btn { width: 36px; height: 36px; }
 .profile-item:hover { background: var(--hover); }
 .profile-current:disabled, .profile-item:disabled { opacity: 0.6; cursor: default; }
 .profile-avatar { width: 26px; height: 26px; border-radius: 50%; background: var(--accent); color: var(--on-accent); display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 13px; flex-shrink: 0; }
@@ -635,11 +737,9 @@ a.btn { text-decoration: none; color: inherit; }
 .profile-avatar.img { object-fit: cover; background: var(--bg-hover); }
 .profile-sep { height: 1px; background: var(--line); margin: 2px 4px; }
 a.profile-item { text-decoration: none; }
-@media (max-width: 760px) {
-  /* Settings rows on a phone: the text field gets its own full line. */
-  .fold-body .list-row { flex-wrap: wrap; }
-  .fold-body .list-row > input.grow { flex: 1 1 100%; order: -1; }
-}
+/* Cards in a .stack are 10px apart (the stack's gap), not 10px + .section's margin. */
+.stack > .section { margin-top: 0; }
+/* (Settings rows on a phone: see .edit-row near the top.) */
 
 /* Notion-style text fields (BlockNote; see components/RichEditor.tsx). */
 .rich { min-height: 72px; border-radius: 8px; }
@@ -798,7 +898,13 @@ a.profile-item { text-decoration: none; }
 .tt-swatch { display: inline-block; width: 14px; height: 10px; vertical-align: middle; border: 1px solid var(--line); border-radius: 2px; }
 .tt-swatch.on { background: var(--accent); border-color: var(--accent); }
 /* Month: a full day (no slot left) against a day with free slots. */
-.tt-day { display: inline-block; align-self: flex-start; margin-top: 2px; padding: 0 6px; border-radius: 4px; font-size: 11.5px; white-space: nowrap; }
+.tt-day { display: inline-block; align-self: flex-start; margin-top: 2px; padding: 0 6px; border-radius: 4px; font-size: 11.5px; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 760px) {
+  /* A phone's month cell (~45px) holds only the number of "빈 N타임"
+     (Timetable FreeChip); the words stay for screen readers. */
+  .tt-day { padding: 0 5px; }
+  .tt-day .tt-long { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
 .tt-day.full { background: var(--danger-solid); color: #fff; }
 .tt-day.some { background: var(--ok-solid); color: #fff; }
 .tt-day.open { border: 1px solid var(--ok); color: var(--ok); }
@@ -858,6 +964,17 @@ a.profile-item { text-decoration: none; }
 .widget-handle.h-nw::after, .widget-handle.h-ne::after, .widget-handle.h-sw::after, .widget-handle.h-se::after { width: 9px; height: 9px; }
 .widget.selected .widget-handle::after { opacity: 1; }
 @media (pointer: coarse) { .widget-handle { --hs: 18px; --hc: 26px; } }
+/* Touch screens: small controls get a finger-sized target (about 34-36px). */
+@media (pointer: coarse) {
+  .icon-btn { width: 36px; height: 36px; }
+  .tpl-tab .icon-btn { width: 32px; height: 32px; }
+  .btn.sm { min-height: 34px; }
+  .seg button { min-height: 34px; }
+  .color-dot { width: 28px; height: 28px; }
+  .colors { gap: 8px; }
+  .color-more { height: 30px; }
+  .tt-cellw { height: 26px; }
+}
 .w-empty { color: var(--text-faint); font-size: 13px; padding: 2px 0; }
 .w-row { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 3px 0; font-size: 13.5px; }
 .w-row[data-go]:hover { color: var(--accent); }

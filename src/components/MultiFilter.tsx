@@ -1,32 +1,24 @@
-import { CSSProperties, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { CSSProperties, KeyboardEvent as RKeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { OptionItem } from "../lib/hooks";
 import { safeInsets } from "../lib/safeArea";
-import { Chip } from "./ui";
+import { Chip, useEscLayer } from "./ui";
 import { Icon } from "./Icon";
 import caretDownIcon from "@material-symbols/svg-400/rounded/keyboard_arrow_down.svg?raw";
+import checkIcon from "@material-symbols/svg-400/rounded/check.svg?raw";
 
 /**
- * A filter button that picks several options of one set at once; none picked = no filter.
- * `value` holds the picked option ids and `onChange` gets the new list (the
- * caller stores it, usually with useIdList). Archived options only show while
- * picked. The pop-up closes when the transparent backdrop behind it is clicked.
- * The pop-up is drawn into <body> with fixed coordinates (like OptionSelect),
- * so a dialog's scrolling body cannot cut it off; it opens above the button
- * when there is more room there.
- * Used by: features/goals/Goals, features/ledger/Expenses, features/ledger/Lists, home widgets (goals).
+ * The pop-up of a filter-row button (MultiFilter, ChoiceMenu): drawn into
+ * <body> with fixed coordinates (like OptionSelect), so a dialog's scrolling
+ * body cannot cut it off. It goes under the button, or above it when there is
+ * more room there, clear of the status and navigation bars, and follows the
+ * button while the page scrolls or the window resizes. `height` = the list's
+ * expected height; `follow` = values that can move the button while open.
  */
-export function MultiFilter({ options, value, onChange, label }: { options: OptionItem[]; value: number[]; onChange: (v: number[]) => void; label: string }) {
-  const [open, setOpen] = useState(false);
-  const [pos, setPos] = useState<CSSProperties>({});
+function usePopup(open: boolean, height: number, follow: unknown) {
   const btn = useRef<HTMLButtonElement>(null);
   const pop = useRef<HTMLDivElement>(null);
-  const picked = options.filter((o) => value.includes(o.id));
-  const visible = options.filter((o) => !o.archived || value.includes(o.id));
-  const toggle = (id: number) => onChange(value.includes(id) ? value.filter((x) => x !== id) : [...value, id]);
-
-  // Place the pop-up under the button, or above it when there is more room
-  // there, keeping it clear of the status and navigation bars.
+  const [pos, setPos] = useState<CSSProperties>({});
   const place = () => {
     const r = btn.current?.getBoundingClientRect();
     if (!r) return;
@@ -34,18 +26,18 @@ export function MultiFilter({ options, value, onChange, label }: { options: Opti
     const below = window.innerHeight - ins.bottom - r.bottom - 8, above = r.top - ins.top - 8;
     const width = 220;
     const left = Math.min(Math.max(8, r.left), window.innerWidth - width - 8);
-    const down = below >= Math.min(260, visible.length * 36 + 50) || below >= above;
+    const down = below >= Math.min(260, height) || below >= above;
     setPos(down ? { left, minWidth: width, top: r.bottom + 4, maxHeight: Math.min(320, below) } : { left, minWidth: width, bottom: window.innerHeight - r.top + 4, maxHeight: Math.min(320, above) });
   };
-  // Picking a value renames the button, which can move it (the filter row
-  // wraps differently): follow it.
+  // Before the first paint of the open pop-up, and again when `follow` changes.
   useLayoutEffect(() => {
     if (open) place();
-  }, [open, value]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [open, follow]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!open) return;
     // Scrolling the page (not the list itself) or resizing moves it along.
-    const move = (e: Event) => !pop.current?.contains(e.target as Node) && place();
+    // A resize's target is the window (not a Node), which contains() rejects.
+    const move = (e: Event) => !(e.target instanceof Node && pop.current?.contains(e.target)) && place();
     window.addEventListener("scroll", move, true);
     window.addEventListener("resize", move);
     return () => {
@@ -53,6 +45,24 @@ export function MultiFilter({ options, value, onChange, label }: { options: Opti
       window.removeEventListener("resize", move);
     };
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  return { btn, pop, pos };
+}
+
+/**
+ * A filter button that picks several options of one set at once; none picked = no filter.
+ * `value` holds the picked option ids and `onChange` gets the new list (the
+ * caller stores it, usually with useIdList). Archived options only show while
+ * picked. The pop-up closes when the transparent backdrop behind it is clicked.
+ * Used by: features/goals/Goals, features/ledger/Expenses, features/ledger/Lists, home widgets (goals).
+ */
+export function MultiFilter({ options, value, onChange, label }: { options: OptionItem[]; value: number[]; onChange: (v: number[]) => void; label: string }) {
+  const [open, setOpen] = useState(false);
+  const picked = options.filter((o) => value.includes(o.id));
+  const visible = options.filter((o) => !o.archived || value.includes(o.id));
+  const toggle = (id: number) => onChange(value.includes(id) ? value.filter((x) => x !== id) : [...value, id]);
+  // Picking a value renames the button, which can move it (the filter row
+  // wraps differently): the pop-up follows it.
+  const { btn, pop, pos } = usePopup(open, visible.length * 36 + 50, value.join());
 
   return (
     <div className="add-menu multi-filter">
@@ -60,10 +70,7 @@ export function MultiFilter({ options, value, onChange, label }: { options: Opti
         ref={btn}
         type="button"
         className={`btn ${picked.length ? "on" : ""}`}
-        onClick={() => {
-          if (!open) place();
-          setOpen(!open);
-        }}
+        onClick={() => setOpen(!open)}
       >
         {picked.length === 0 ? `${label} 전체` : picked.length === 1 ? picked[0].label : `${label} ${picked.length}개`}
         <Icon svg={caretDownIcon} size={18} />
@@ -81,6 +88,89 @@ export function MultiFilter({ options, value, onChange, label }: { options: Opti
                 </label>
               ))}
               {value.length > 0 && <button type="button" onClick={() => onChange([])}>모두 해제</button>}
+            </div>
+          </>,
+          document.body,
+        )}
+    </div>
+  );
+}
+
+/**
+ * A filter-row button that picks one of a few fixed choices (e.g. the sort),
+ * with the same look and pop-up as MultiFilter beside it (a native <select>
+ * looks different on every system). `items` = [key, label] pairs.
+ * Keys: Enter/Space/↓ open it on the chosen entry; ↓/↑/Home/End move;
+ * Enter/Space choose; Esc or Tab close it and focus goes back to the button.
+ * Used by: features/goals/Goals.
+ */
+export function ChoiceMenu<T extends string>({ value, items, onChange, label }: { value: T; items: readonly (readonly [T, string])[]; onChange: (v: T) => void; label: string }) {
+  const [open, setOpen] = useState(false);
+  const { btn, pop, pos } = usePopup(open, items.length * 38 + 10, null);
+  const close = () => {
+    setOpen(false);
+    btn.current?.focus();
+  };
+  useEscLayer(open, close);
+  // Focus starts on the chosen entry.
+  useEffect(() => {
+    if (open) pop.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus({ preventScroll: true });
+  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  const onKey = (e: RKeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Tab") {
+      e.preventDefault();
+      close();
+      return;
+    }
+    const list = [...(pop.current?.querySelectorAll<HTMLElement>('[role="menuitemradio"]') ?? [])];
+    const i = list.findIndex((x) => x === document.activeElement);
+    const to = { ArrowDown: Math.min(list.length - 1, i + 1), ArrowUp: Math.max(0, i - 1), Home: 0, End: list.length - 1 }[e.key];
+    if (to === undefined) return;
+    e.preventDefault();
+    list[to]?.focus();
+  };
+  const cur = items.find(([k]) => k === value);
+  return (
+    <div className="add-menu multi-filter">
+      <button
+        ref={btn}
+        type="button"
+        className="btn"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        title={label}
+        onClick={() => setOpen(!open)}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowDown" && !open) {
+            e.preventDefault();
+            setOpen(true);
+          }
+        }}
+      >
+        <span className="sr-only">{label}: </span>
+        {cur?.[1] ?? label}
+        <Icon svg={caretDownIcon} size={18} />
+      </button>
+      {open &&
+        createPortal(
+          <>
+            <div className="multi-filter-back" onClick={() => setOpen(false)} />
+            <div ref={pop} className="add-menu-pop multi-filter-pop" role="menu" aria-label={label} style={pos} onKeyDown={onKey}>
+              {items.map(([k, l]) => (
+                <button
+                  key={k}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={k === value}
+                  onClick={() => {
+                    close();
+                    if (k !== value) onChange(k);
+                  }}
+                >
+                  <span className="grow">{l}</span>
+                  {k === value && <span className="opt-check" aria-hidden><Icon svg={checkIcon} size={16} /></span>}
+                </button>
+              ))}
             </div>
           </>,
           document.body,

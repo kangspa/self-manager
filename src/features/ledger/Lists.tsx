@@ -1,7 +1,7 @@
-import { type ReactNode, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import type { Row } from "../../lib/api";
-import { useRows, useStats } from "../../lib/hooks";
+import { useMediaQuery, useRows, useStats } from "../../lib/hooks";
 import { usePref } from "../../lib/uiPrefs";
 import { won } from "../../lib/date";
 import { liveIds } from "../../lib/filters";
@@ -10,7 +10,7 @@ import { confirmDialog, Empty, Field, Modal, Seg } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 import editIcon from "@material-symbols/svg-400/rounded/edit.svg?raw";
-import { BasisToggle, useLedgerOptions } from "./ledgerShared";
+import { BasisToggle, Block, useLedgerOptions } from "./ledgerShared";
 import { ExpenseTable } from "./ExpenseTable";
 import { LIST_CAP } from "./Expenses";
 import { DEFAULT_TEMPLATE, ListTemplate, listPath, newTemplateId, ORDERS, PASTS, templateQuery, templateSummary, useTemplates } from "./ledgerTemplates";
@@ -33,6 +33,7 @@ export default function Lists({ tid, onEdit }: { tid?: string; onEdit: (r: Row) 
   const [templates, save] = useTemplates();
   const [last, setLast] = usePref("ledger.lists.last");
   const [edit, setEdit] = useState<{ t: ListTemplate; isNew: boolean } | null>(null);
+  const touch = useMediaQuery("(pointer: coarse)");
   const cur = templates.find((t) => t.id === tid) ?? templates.find((t) => t.id === last) ?? templates[0];
   // A template opened by its address (a home widget row, a link) counts as
   // seen too, so a later bare /ledger/lists comes back to it.
@@ -55,7 +56,8 @@ export default function Lists({ tid, onEdit }: { tid?: string; onEdit: (r: Row) 
           return (
             <span key={t.id} className={`tpl-tab ${on ? "on" : ""}`}>
               <button aria-current={on ? "page" : undefined} className={`tab ${on ? "on" : ""}`} onClick={() => open(t.id)}>{t.name}</button>
-              <button className="icon-btn" aria-label={`${t.name} 템플릿 편집`} title="템플릿 편집 (이름, 기간, 필터, 정렬, 삭제)" onClick={() => setEdit({ t, isNew: false })}>
+              {/* A touch screen has no hover to bring the faded pencil up, so it stays clearer there. */}
+              <button className="icon-btn" style={touch && !on ? { opacity: 0.75 } : undefined} aria-label={`${t.name} 템플릿 편집`} title="템플릿 편집 (이름, 기간, 필터, 정렬, 삭제)" onClick={() => setEdit({ t, isNew: false })}>
                 <Icon svg={editIcon} size={18} />
               </button>
             </span>
@@ -168,16 +170,5 @@ function TemplateEditor({ tpl, isNew, onSave, onDelete, onClose }: { tpl: ListTe
         </div>
       </Block>
     </Modal>
-  );
-}
-
-/** Like Field, but not a <label>: it holds buttons (a label would press the first one when its text is clicked). */
-function Block({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
-  return (
-    <div className="field">
-      <span className="field-label">{label}</span>
-      {children}
-      {hint && <span className="field-hint">{hint}</span>}
-    </div>
   );
 }

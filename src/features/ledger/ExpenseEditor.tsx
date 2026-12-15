@@ -8,7 +8,7 @@ import { confirmDialog, toast, Field, Modal, MoneyInput, OptionSelect } from "..
 import { RichText } from "../../components/RichText";
 import { Icon } from "../../components/Icon";
 import openIcon from "@material-symbols/svg-400/rounded/open_in_new.svg?raw";
-import { paidDay, useLedgerOptions } from "./ledgerShared";
+import { Block, paidDay, useLedgerOptions } from "./ledgerShared";
 
 /**
  * The expense dialog (지출 추가 / 지출 상세): name, amount, purchase and
@@ -101,18 +101,19 @@ export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onC
         <Field label="구매 날짜">
           <input type="date" value={(d.purchased_at ?? "").slice(0, 10)} onChange={(e) => e.target.value && set("purchased_at", e.target.value)} />
         </Field>
-        <Field
+        {/* Block, not Field (a <label>): its hint holds a button. */}
+        <Block
           label="출금 날짜"
           hint={
             d.paid_at ? (
-              <button type="button" className="link-btn" onClick={(e) => (e.preventDefault(), set("paid_at", null))}>구매 날짜와 같게</button>
+              <button type="button" className="link-btn" onClick={() => set("paid_at", null)}>구매 날짜와 같게</button>
             ) : (
               "구매 날짜를 따라갑니다"
             )
           }
         >
-          <input type="date" value={paidDay(d)} onChange={(e) => e.target.value && set("paid_at", e.target.value)} />
-        </Field>
+          <input type="date" aria-label="출금 날짜" value={paidDay(d)} onChange={(e) => e.target.value && set("paid_at", e.target.value)} />
+        </Block>
         <Field label="결제 위치">
           <OptionSelect options={o.loc} value={d.location_id} onChange={(v) => set("location_id", v)} setKey="expense.location" />
         </Field>
@@ -125,14 +126,14 @@ export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onC
         <Field label="예상 배송일">
           <input type="date" value={d.expected_delivery ?? ""} onChange={(e) => set("expected_delivery", e.target.value || null)} />
         </Field>
-        <Field label="URL">
+        <Block label="URL">
           <div className="row nowrap" style={{ gap: 6 }}>
-            <input type="url" value={d.url ?? ""} placeholder="https://" onChange={(e) => set("url", e.target.value)} style={{ flex: 1, minWidth: 0 }} />
+            <input type="url" aria-label="URL" value={d.url ?? ""} placeholder="https://" onChange={(e) => set("url", e.target.value)} style={{ flex: 1, minWidth: 0 }} />
             {webUrl(d.url) && (
               <button type="button" className="btn sm" title="브라우저에서 열기" onClick={() => openUrl(webUrl(d.url)!).catch((e) => toast(`열 수 없습니다: ${e}`, "error"))}><Icon svg={openIcon} /> 열기</button>
             )}
           </div>
-        </Field>
+        </Block>
       </div>
       <Field label="메모">
         <RichText value={d.memo ?? ""} onChange={(v) => set("memo", v)} placeholder="구매 이유, 옵션, 교환/환불 메모 등 자유롭게" owner={row.id ? { table: "expenses", id: row.id } : undefined} />

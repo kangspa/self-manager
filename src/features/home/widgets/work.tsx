@@ -61,7 +61,7 @@ function WorkConfig({ cfg, set }: ConfigProps) {
   return (
     <div className="stack">
       <F label="프로젝트">
-        <select value={pid} onChange={(e) => set({ project: Number(e.target.value) || null })}>
+        <select aria-label="프로젝트" value={pid} onChange={(e) => set({ project: Number(e.target.value) || null })}>
           <option value={0}>모든 프로젝트</option>
           {projects.filter((p) => !p.archived || p.id === pid).map((p) => <option key={p.id} value={p.id}>{p.name || "이름 없음"}</option>)}
         </select>

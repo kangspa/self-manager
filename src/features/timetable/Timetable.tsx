@@ -3,7 +3,7 @@ import { db, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
 import { daysBetween, fmtDate, monthSpan, parseYmd, today, WEEKDAYS } from "../../lib/date";
 import { MonthGrid, PeriodNav, usePeriod } from "../../components/Period";
-import { confirmDialog, Empty, Field, Modal, PageHeader, toast } from "../../components/ui";
+import { confirmDialog, Empty, Field, Modal, PageHeader, pressable, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import scheduleIcon from "@material-symbols/svg-400/rounded/schedule.svg?raw";
 import settingsIcon from "@material-symbols/svg-400/rounded/settings.svg?raw";
@@ -68,19 +68,35 @@ export default function Timetable() {
               if (!slots.length || (d < today() && !byDay[d]?.length)) return null;
               const free = freeCount(d);
               const used = slots.length - free;
-              return free === 0 ? <span className="tt-day full">마감</span> : <span className={`tt-day ${used ? "some" : "open"}`}>빈 {free}타임</span>;
+              return free === 0 ? <span className="tt-day full">마감</span> : <FreeChip kind={used ? "some" : "open"} n={free} />;
             }}
           />
-          <div className="row small muted" style={{ marginTop: 8 }}>
-            <span className="tt-day full">마감</span> 더 넣을 수 없는 날
-            <span className="tt-day some">빈 N타임</span> 예약이 있고 빈 타임도 있는 날
-            <span className="tt-day open">빈 N타임</span> 예약이 없는 날
+          {/* Each sample stays with its text when the line wraps. */}
+          <div className="row small muted" style={{ marginTop: 8, columnGap: 14 }}>
+            <span className="label-pair"><span className="tt-day full">마감</span><span>더 넣을 수 없는 날</span></span>
+            <span className="label-pair"><FreeChip kind="some" n="N" /><span>예약이 있고 빈 타임도 있는 날</span></span>
+            <span className="label-pair"><FreeChip kind="open" n="N" /><span>예약이 없는 날</span></span>
           </div>
         </>
       )}
       {setup && <SetupModal config={config} onSave={save} onClose={() => setSetup(false)} />}
       {draft && <BookingModal draft={draft} onClose={() => setDraft(null)} />}
     </div>
+  );
+}
+
+/**
+ * A month cell's "빈 N타임" chip (`some` = booked too, `open` = nothing booked).
+ * A phone's cell is too narrow for the words: it shows only the number there,
+ * and the words stay for screen readers (styles.css .tt-long).
+ */
+function FreeChip({ kind, n }: { kind: "some" | "open"; n: number | string }) {
+  return (
+    <span className={`tt-day ${kind}`} title={`빈 ${n}타임`}>
+      <span className="tt-long">빈 </span>
+      {n}
+      <span className="tt-long">타임</span>
+    </span>
   );
 }
 
@@ -134,7 +150,7 @@ function DayView({ day, slots, list, onNew, onOpen }: { day: string; slots: Slot
                 <div className="tt-cell tt-cell-list">
                   {here.length ? (
                     here.map((x) => (
-                      <div key={x.id} className="tt-entry" onClick={(e) => (e.stopPropagation(), onOpen(x))}>
+                      <div key={x.id} className="tt-entry" {...pressable((e) => (e.stopPropagation(), onOpen(x)))}>
                         <span className="tt-range">{x.start_time}~{endLabel(x.end_time)}</span>
                         <span className="tt-memo">{x.memo || <span className="faint">(메모 없음)</span>}</span>
                       </div>
@@ -148,7 +164,8 @@ function DayView({ day, slots, list, onNew, onOpen }: { day: string; slots: Slot
           }
           const on = sel.includes(s.start);
           return (
-            <div key={s.start} className={`tt-row free ${on ? "on" : ""}`} onClick={() => toggle(s.start)} role="checkbox" aria-checked={on}>
+            // pressable gives the Tab stop and Enter / Space; the role is then a checkbox.
+            <div key={s.start} className={`tt-row free ${on ? "on" : ""}`} {...pressable(() => toggle(s.start))} role="checkbox" aria-checked={on}>
               <span className="tt-time">{toHm(s.start)}</span>
               <div className="tt-cell">
                 <span className="tt-check">{on && <Icon svg={checkIcon} size={14} />}</span>
@@ -162,7 +179,7 @@ function DayView({ day, slots, list, onNew, onOpen }: { day: string; slots: Slot
         <div className="notice" style={{ marginTop: 10 }}>
           설정한 시간 밖의 예약
           {outside.map((b) => (
-            <div key={b.id} className="click" style={{ padding: "4px 0" }} onClick={() => onOpen(b)}>
+            <div key={b.id} className="click" style={{ padding: "4px 0" }} {...pressable(() => onOpen(b))}>
               <b>{b.start_time}~{endLabel(b.end_time)}</b> {b.memo}
             </div>
           ))}
@@ -196,8 +213,12 @@ function WeekGrid({ days, slots, byDay, onPick }: { days: string[]; slots: Slot[
               const dd = parseYmd(d);
               const w = dd.getDay();
               return (
+                // The button is the keyboard way in (Enter opens the day); its click
+                // bubbles to the th, which also takes mouse clicks around it.
                 <th key={d} className={`click ${d === t ? "today" : ""} ${w === 0 ? "sun" : w === 6 ? "sat" : ""}`} onClick={() => onPick(d)}>
-                  {dd.getMonth() + 1}/{dd.getDate()} {WEEKDAYS[w]}
+                  <button type="button" className="link-btn" title={`${fmtDate(d)} 하루 보기`}>
+                    {dd.getMonth() + 1}/{dd.getDate()} {WEEKDAYS[w]}
+                  </button>
                 </th>
               );
             })}

@@ -4,11 +4,11 @@ import { db, Row } from "../../lib/api";
 import { OptionItem, useOptions, useRows } from "../../lib/hooks";
 import { today } from "../../lib/date";
 import { OptionSetsButton } from "../settings/OptionsSection";
-import { Chip, Empty, OptionChip, PageHeader, SearchBox, Seg, useDebounced } from "../../components/ui";
-import { MultiFilter } from "../../components/MultiFilter";
+import { Chip, Empty, OptionChip, PageHeader, pressable, SearchBox, Seg, useDebounced } from "../../components/ui";
+import { ChoiceMenu, MultiFilter } from "../../components/MultiFilter";
 import { firstLive, liveIds } from "../../lib/filters";
 import { useChoice, useIdList } from "../../lib/uiPrefs";
-import { GOAL_ORDER, GoalSort as Sort, GOAL_SORTS as SORTS, sortGoals as sorted } from "./goalSort";
+import { GOAL_ORDER, GOAL_SORTS as SORTS, sortGoals as sorted } from "./goalSort";
 import { Icon } from "../../components/Icon";
 import flagIcon from "@material-symbols/svg-400/rounded/flag.svg?raw";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
@@ -44,7 +44,7 @@ function timeProgress(g: Row) {
 function GoalCard({ g, status, cat, onClick }: { g: Row; status: OptionItem[]; cat: OptionItem[]; onClick: () => void }) {
   const p = timeProgress(g);
   return (
-    <div className="card click" onClick={onClick} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+    <div className="card click" {...pressable(onClick)} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
       <div className="row nowrap">
         <b className="ellipsis grow">{g.title || "제목 없음"}</b>
         <OptionChip options={status} id={g.status_id} />
@@ -119,20 +119,23 @@ export default function Goals() {
         <MultiFilter label="카테고리" options={cat} value={fCat} onChange={setFCat} />
         <MultiFilter label="상태" options={status} value={fStatus} onChange={setFStatus} />
         {lCat.length + lStatus.length > 0 && <button className="link-btn small" onClick={() => (setFCat([]), setFStatus([]))}>필터 해제</button>}
-        <select value={sort} onChange={(e) => setSort(e.target.value as Sort)} title="정렬" style={{ width: "auto" }}>
-          {SORTS.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
-        </select>
+        <ChoiceMenu label="정렬" value={sort} items={SORTS} onChange={setSort} />
         <span className="faint small">{rows.length}개</span>
       </div>
       {rows.length === 0 && <Empty>{filters.length || search ? "조건에 맞는 목표가 없습니다" : "이루고 싶은 목표를 기록하고, 분기·월·주 단위로 진행 상황을 남겨 보세요"}</Empty>}
       {view === "list" ? (
-        <div className="list">
+        rows.length > 0 && <div className="list">
           {rows.map((g) => (
-            <div key={g.id} className="list-row click" onClick={() => nav(`/goals/${g.id}`)}>
-              <b className="grow ellipsis">{g.title || "제목 없음"}</b>
-              <OptionChip options={cat} id={g.category_id} />
-              <OptionChip options={status} id={g.status_id} />
-              <span className="meta">{period(g)}</span>
+            // Two lines (title, then chips and period), so a phone row never squeezes the title to nothing.
+            <div key={g.id} className="list-row click" {...pressable(() => nav(`/goals/${g.id}`))}>
+              <div className="grow">
+                <b className="ellipsis" style={{ display: "block" }}>{g.title || "제목 없음"}</b>
+                <div className="row small" style={{ gap: 6, marginTop: 2 }}>
+                  <OptionChip options={cat} id={g.category_id} />
+                  <OptionChip options={status} id={g.status_id} />
+                  <span className="faint">{period(g)}</span>
+                </div>
+              </div>
             </div>
           ))}
         </div>

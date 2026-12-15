@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import { HashRouter, Route, Routes, useLocation } from "react-router-dom";
-import { ConfirmHost, HeaderSlots, Toasts } from "../components/ui";
+import { ConfirmHost, HeaderSlots, Toasts, useEscLayer } from "../components/ui";
 import { SyncConflictHost } from "./SyncConflict";
 import { PageGuard } from "./PageGuard";
 import { useDailyReminders } from "../features/daily/reminders";
@@ -54,6 +54,8 @@ const Chat = lazy(() => import("../features/chat/Chat"));
  */
 function Shell() {
   const [drawer, setDrawer] = useState(false);
+  // Esc closes the phone drawer (as the topmost layer, so a dialog above it closes first).
+  useEscLayer(drawer, () => setDrawer(false));
   const loc = useLocation();
   // Apply the synced week start (changed in 설정 or on another device); week
   // views subscribe to it and re-render in place.
@@ -81,7 +83,7 @@ function Shell() {
       <div className="main">
         <header className={`app-header ${wide ? "wide" : ""}`}>
           <div className="app-header-inner">
-            <button className="icon-btn menu-btn" onClick={() => setDrawer(true)} aria-label="메뉴">{MENU_ICON}</button>
+            <button className="icon-btn menu-btn" onClick={() => setDrawer(true)} aria-label="메뉴" aria-expanded={drawer} aria-controls="app-sidebar">{MENU_ICON}</button>
             <div className="app-head-title">
               {claimed === 0 && (
                 <div className="head-title">

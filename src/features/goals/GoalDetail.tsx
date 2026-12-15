@@ -6,7 +6,7 @@ import { useAutosave, useLoad, useOptions, useRows } from "../../lib/hooks";
 import { usePref } from "../../lib/uiPrefs";
 import { addDays, isoWeek, mmdd, parseYmd, quarterKey, today, weekRange, ym, ymd } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
-import { confirmDialog, Empty, Field, OptionSelect, PageHeader, Tabs } from "../../components/ui";
+import { confirmDialog, Empty, Field, Fold, OptionSelect, PageHeader, Tabs } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { Icon } from "../../components/Icon";
 import flagIcon from "@material-symbols/svg-400/rounded/flag.svg?raw";
@@ -105,14 +105,16 @@ function PeriodNote({ goalId, type, pkey, label, note, isCurrent }: { goalId: nu
   };
   return (
     <div className="card" style={{ marginBottom: 8, borderColor: isCurrent ? "var(--accent)" : undefined }}>
-      <div className="row" style={{ cursor: "pointer" }} onClick={() => setOpen(!open)}>
-        <Icon svg={open ? openIcon : foldedIcon} size={20} />
-        <b>{label}</b>
-        {isCurrent && <span className="badge ok">현재</span>}
-        {/* Folded: a one-line plain-text preview (markdown marks and line breaks flattened). */}
-        {!open && body && <span className="faint small ellipsis grow">{richPlain(body).replace(/[#\-\n]+/g, " ").trim()}</span>}
-        <span className="spacer" />
-        {open && !body && <button className="btn sm" onClick={(e) => { e.stopPropagation(); setBody(TEMPLATES[type]); }}>템플릿 넣기</button>}
+      {/* The fold head is a real button (keyboard, aria-expanded); "템플릿 넣기" sits beside it, since a button cannot hold a button. */}
+      <div className="row nowrap">
+        <button type="button" className="row-btn grow" aria-expanded={open} onClick={() => setOpen(!open)} style={{ display: "flex", alignItems: "center", gap: 8, minHeight: 30 }}>
+          <Icon svg={open ? openIcon : foldedIcon} size={20} />
+          <b style={{ flexShrink: 0 }}>{label}</b>
+          {isCurrent && <span className="badge ok">현재</span>}
+          {/* Folded: a one-line plain-text preview (markdown marks and line breaks flattened). */}
+          {!open && body && <span className="faint small ellipsis grow">{richPlain(body).replace(/[#\-\n]+/g, " ").trim()}</span>}
+        </button>
+        {open && !body && <button className="btn sm" onClick={() => setBody(TEMPLATES[type])}>템플릿 넣기</button>}
       </div>
       {open && <RichText value={body} onChange={setBody} placeholder="이 기간의 계획, 진행, 회고를 적어 보세요" owner={note?.id ? { table: "goal_notes", id: note.id } : undefined} ensureOwner={ensureNote} />}
     </div>
@@ -154,11 +156,11 @@ export default function GoalDetail() {
         actions={
           <>
             <button className="btn ghost" aria-label="목표 목록" title="목표 목록" onClick={() => nav("/goals")}><Icon svg={backIcon} /> <span className="btn-label">목표 목록</span></button>
-            <button className="btn danger" aria-label="목표 삭제" title="목표 삭제" onClick={async () => { if (await confirmDialog("이 목표와 기간별 기록을 모두 삭제할까요?", true)) { await db.remove("goals", gid); nav("/goals"); } }}><Icon svg={deleteIcon} /></button>
+            <button className="btn danger" aria-label="목표 삭제" title="목표 삭제" onClick={async () => { if (await confirmDialog("이 목표와 기간별 기록을 모두 삭제할까요?", true)) { await db.remove("goals", gid); nav("/goals"); } }}><Icon svg={deleteIcon} /> <span className="btn-label">삭제</span></button>
           </>
         }
       />
-      <input className="title-input" placeholder="목표 이름" value={d.title} onChange={(e) => setD((x) => ({ ...x, title: e.target.value }))} autoFocus={!goal.title} />
+      <input className="title-input" placeholder="목표 이름" aria-label="목표 이름" value={d.title} onChange={(e) => setD((x) => ({ ...x, title: e.target.value }))} autoFocus={!goal.title} />
       <div className="grid3" style={{ marginTop: 14 }}>
         <Field label="상태"><OptionSelect options={status} value={goal.status_id} onChange={(v) => set("status_id", v)} setKey="goal.status" /></Field>
         <Field label="카테고리"><OptionSelect options={cat} value={goal.category_id} onChange={(v) => set("category_id", v)} setKey="goal.category" /></Field>
@@ -181,14 +183,13 @@ export default function GoalDetail() {
           <PeriodNote key={`${ptype}-${k.key}`} goalId={gid} type={ptype} pkey={k.key} label={k.label} note={notes.rows.find((n) => n.period_key === k.key)} isCurrent={k.key === cur} />
         ))}
         {keys.some((k) => k.key > cur) && (
-          <details style={{ marginTop: 8 }}>
-            <summary className="muted small" style={{ cursor: "pointer" }}>앞으로의 기간 {keys.filter((k) => k.key > cur).length}개</summary>
-            <div style={{ marginTop: 8 }}>
+          <div style={{ marginTop: 8 }}>
+            <Fold head={<span className="muted">앞으로의 기간 {keys.filter((k) => k.key > cur).length}개</span>}>
               {keys.filter((k) => k.key > cur).reverse().map((k) => (
                 <PeriodNote key={`${ptype}-${k.key}`} goalId={gid} type={ptype} pkey={k.key} label={k.label} note={notes.rows.find((n) => n.period_key === k.key)} isCurrent={false} />
               ))}
-            </div>
-          </details>
+            </Fold>
+          </div>
         )}
       </div>
     </div>

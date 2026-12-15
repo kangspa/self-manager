@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { api, db } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
 import { isAndroid } from "../../lib/platform";
-import { Empty, toast } from "../../components/ui";
+import { Empty, SearchBox, toast } from "../../components/ui";
 import { useLedgerOptions } from "../ledger/ledgerShared";
 import { AppIcon, RuleLinks } from "../ledger/RuleLinks";
 
@@ -122,7 +122,7 @@ function PhoneApps() {
       </div>
       <div className="card section">
         <div className="section-title">이 휴대폰의 앱</div>
-        <input placeholder="앱 이름 검색" value={filter} onChange={(e) => setFilter(e.target.value)} style={{ width: "100%", marginBottom: 8 }} />
+        <SearchBox value={filter} onChange={setFilter} placeholder="앱 이름 검색" className="search-full" />
         {installed === null ? (
           <div className="faint small">앱 목록을 읽는 중…</div>
         ) : (

@@ -2,16 +2,15 @@ import { useState } from "react";
 import { useChoice } from "../../lib/uiPrefs";
 import { richPlain } from "../../lib/rich";
 import { Link } from "react-router-dom";
-import { api } from "../../lib/api";
-import { useLoad, useRows } from "../../lib/hooks";
-import { addDays, daysBetween, mmdd, monthRange, parseYmd, today, WEEKDAYS, weekHead, weekRange, ym } from "../../lib/date";
+import { api, Row } from "../../lib/api";
+import { useLoad, useMediaQuery, useRows } from "../../lib/hooks";
+import { daysBetween, monthRange, parseYmd, today, ViewMode, WEEKDAYS, weekHead, weekRange } from "../../lib/date";
 import { useWeekStart } from "../../lib/weekStart";
-import { Empty, PageHeader, Seg } from "../../components/ui";
+import { Empty, PageHeader, pressable } from "../../components/ui";
+import { Period, PeriodNav } from "../../components/Period";
 import { DailyIcon } from "../../components/icons";
 import { DayModal, EMPTY_DAY, PresetChip } from "./DayModal";
 import { Icon } from "../../components/Icon";
-import prevIcon from "@material-symbols/svg-400/rounded/chevron_left.svg?raw";
-import nextIcon from "@material-symbols/svg-400/rounded/chevron_right.svg?raw";
 import noteIcon from "@material-symbols/svg-400/rounded/edit_note.svg?raw";
 import tuneIcon from "@material-symbols/svg-400/rounded/tune.svg?raw";
 
@@ -32,6 +31,8 @@ export default function Daily() {
   const [mode, setMode] = useChoice("daily.mode", ["week", "month"] as const, "week");
   const [anchor, setAnchor] = useState(today());
   const [open, setOpen] = useState<string | null>(null);
+  // Phone layout (styles.css switches at 760px).
+  const narrow = useMediaQuery("(max-width: 760px)");
   const presets = useRows("daily_presets", { filters: [{ col: "archived", op: "=", value: 0 }], order: [["sort", "asc"], ["id", "asc"]] });
   // The days drawn: the week, or the month padded out to whole weeks.
   const [from, to] = mode === "week" ? weekRange(anchor) : (() => { const [a, b] = monthRange(parseYmd(anchor)); return [weekRange(a)[0], weekRange(b)[1]] as const; })();
@@ -39,14 +40,15 @@ export default function Daily() {
   const days = daysBetween(from, to);
   const pmap = new Map(presets.rows.map((p) => [p.id, p]));
   const t = today();
-  // Previous / next buttons: n weeks, or n months (to the 1st, so e.g. Jan 31 + 1 never skips February).
-  const shift = (n: number) => {
-    if (mode === "week") setAnchor(addDays(anchor, 7 * n));
-    else {
-      const d = parseYmd(anchor);
-      d.setMonth(d.getMonth() + n, 1);
-      setAnchor(`${ym(d)}-01`);
-    }
+  // The shared period bar (as in 일정, 타임테이블, 업무). The mode stays in the
+  // "daily.mode" preference this page has always used (the home widget sets it too).
+  const period: Period = {
+    mode,
+    setMode: (m: ViewMode) => setMode(m === "month" ? "month" : "week"),
+    anchor,
+    setAnchor,
+    openDay: setOpen,
+    range: [from, to] as const,
   };
   const a = parseYmd(anchor);
 
@@ -60,15 +62,31 @@ export default function Daily() {
     const checks = day.logs.filter((l) => !l.note);
     const notes = day.logs.filter((l) => l.note);
     const dd = parseYmd(d);
+    // In a phone's month cell an item without an emoji is a colour dot (its
+    // label would run into the next day); the label stays as its name.
+    const item = (p: Row, key: string | number, faded?: boolean) =>
+      compact && narrow && !p.emoji ? (
+        <span key={key} role="img" aria-label={faded ? `${p.label} (남음)` : p.label} title={p.label} className={`w-dot ${faded ? "faded" : ""}`} style={{ ["--c" as any]: p.color || "#9b9b9b" }} />
+      ) : (
+        <PresetChip key={key} p={p} hideLabel={compact} faded={faded} />
+      );
     return (
-      <div key={d} className={`daily-day ${d === t ? "today" : ""}`} onClick={() => setOpen(d)} style={compact ? { minHeight: 96, opacity: mode === "month" && dd.getMonth() !== a.getMonth() ? 0.45 : 1 } : undefined}>
+      // A div with pressable (not a <button>): the box holds block content (notes).
+      <div
+        key={d}
+        className={`daily-day ${d === t ? "today" : ""}`}
+        {...pressable(() => setOpen(d))}
+        title={compact && narrow && pending.length > 0 ? `${pending.length}개 남음` : undefined}
+        style={compact ? { minHeight: 96, minWidth: 0, overflow: "hidden", opacity: mode === "month" && dd.getMonth() !== a.getMonth() ? 0.45 : 1 } : undefined}
+      >
         <div className="daily-day-h">
           <span className={dd.getDay() === 0 ? "sun" : dd.getDay() === 6 ? "sat" : ""}>{compact ? dd.getDate() : `${dd.getMonth() + 1}/${dd.getDate()} ${WEEKDAYS[dd.getDay()]}`}</span>
-          {pending.length > 0 && <span className="faint small">{pending.length} 남음</span>}
+          {/* A phone's month cell is too narrow for this text; it is in the cell's title there. */}
+          {!(compact && narrow) && pending.length > 0 && <span className="faint small">{pending.length} 남음</span>}
         </div>
         <div className="row" style={{ gap: 4 }}>
-          {checks.map((l) => { const p = pmap.get(l.preset_id); return p ? <PresetChip key={l.id} p={p} hideLabel={compact} /> : null; })}
-          {pending.map((id) => { const p = pmap.get(id); return p ? <PresetChip key={`p${id}`} p={p} hideLabel={compact} faded /> : null; })}
+          {checks.map((l) => { const p = pmap.get(l.preset_id); return p ? item(p, l.id) : null; })}
+          {pending.map((id) => { const p = pmap.get(id); return p ? item(p, `p${id}`, true) : null; })}
         </div>
         {!compact && notes.map((l) => (
           <div key={l.id} className="daily-note" style={{ ["--c" as any]: pmap.get(l.preset_id)?.color }}>{richPlain(l.note)}</div>
@@ -81,18 +99,15 @@ export default function Daily() {
   return (
     <div>
       <PageHeader title="일일 관리" icon={<DailyIcon size="1.25em" />} sub="매일 할 일과 한 일을 한눈에" actions={<Link to="/settings#daily" className="btn" aria-label="항목·반복 설정" title="항목·반복 설정"><Icon svg={tuneIcon} /> <span className="btn-label">항목·반복 설정</span></Link>} />
-      <div className="row" style={{ marginBottom: 14 }}>
-        <Seg value={mode} items={[["week", "주"], ["month", "월"]]} onChange={setMode} />
-        <button className="icon-btn" onClick={() => shift(-1)} aria-label={mode === "week" ? "이전 주" : "이전 달"} title={mode === "week" ? "이전 주" : "이전 달"}><Icon svg={prevIcon} size={20} /></button>
-        <b>{mode === "week" ? `${mmdd(from)} ~ ${mmdd(to)}` : `${a.getFullYear()}년 ${a.getMonth() + 1}월`}</b>
-        <button className="icon-btn" onClick={() => shift(1)} aria-label={mode === "week" ? "다음 주" : "다음 달"} title={mode === "week" ? "다음 주" : "다음 달"}><Icon svg={nextIcon} size={20} /></button>
-        <button className="btn sm" onClick={() => setAnchor(today())}>오늘</button>
-      </div>
-      {presets.rows.length === 0 && <Empty>설정에서 매일 체크할 항목(운동, 독서 등)을 먼저 만들어 주세요</Empty>}
+      <PeriodNav p={period} modes={["week", "month"]} />
+      {presets.rows.length === 0 && (
+        <Empty action={<Link to="/settings#daily" className="btn primary"><Icon svg={tuneIcon} /> 항목 만들기</Link>}>매일 체크할 항목(운동, 독서 등)을 먼저 만들어 주세요</Empty>
+      )}
       {mode === "week" ? (
         <div className="daily-week">{days.map((d) => cell(d, false))}</div>
       ) : (
-        <div className="daily-week month" style={{ gridTemplateColumns: "repeat(7, minmax(44px, 1fr))", gap: 4 }}>
+        // minmax(0, 1fr): seven columns always fit a phone (44px minimums did not at 360px).
+        <div className="daily-week month" style={{ gridTemplateColumns: "repeat(7, minmax(0, 1fr))", gap: 4 }}>
           {weekHead().map((w) => <div key={w} className="faint small" style={{ textAlign: "center" }}>{w}</div>)}
           {days.map((d) => cell(d, true))}
         </div>

@@ -1,4 +1,4 @@
-import { createContext, CSSProperties, KeyboardEvent as RKeyboardEvent, lazy, ReactNode, Suspense, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createContext, CSSProperties, KeyboardEvent as RKeyboardEvent, lazy, MouseEvent as RMouseEvent, ReactNode, Suspense, SyntheticEvent, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { OptionItem } from "../lib/hooks";
 import { safeInsets } from "../lib/safeArea";
@@ -8,6 +8,8 @@ import caretDownIcon from "@material-symbols/svg-400/rounded/keyboard_arrow_down
 import caretUpIcon from "@material-symbols/svg-400/rounded/keyboard_arrow_up.svg?raw";
 import checkIcon from "@material-symbols/svg-400/rounded/check.svg?raw";
 import tuneIcon from "@material-symbols/svg-400/rounded/tune.svg?raw";
+import arrowUpIcon from "@material-symbols/svg-400/rounded/arrow_upward.svg?raw";
+import arrowDownIcon from "@material-symbols/svg-400/rounded/arrow_downward.svg?raw";
 
 /*
  * Small building blocks shared by every page: toast messages, dialogs
@@ -75,13 +77,28 @@ export async function run<T>(fn: () => Promise<T>, ok?: string): Promise<T | und
 // the last one: a dialog opened from another (e.g. "값 추가·수정…" over the
 // expense editor) must not take the one below, with its unsaved edits, down with it.
 const openLayers: object[] = [];
+// What Tab can land on inside a dialog.
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
+
+/*
+ * An Esc meant for a menu of the rich-text editor (components/RichEditor,
+ * BlockNote): its "/" suggestion menu is open (focus stays in the text then),
+ * or focus is in one of its menus (the block handle's menu, drawn inside
+ * .bn-root). That menu closes itself on Esc; the memo or dialog around it
+ * must stay open. Class names are BlockNote's (0.57).
+ */
+const editorMenuOpen = (e: KeyboardEvent) =>
+  !!document.querySelector(".bn-suggestion-menu, .bn-grid-suggestion-menu") ||
+  (e.target instanceof Element && !!e.target.closest(".bn-root [role='menu'], .bn-root [role='listbox'], .bn-side-menu"));
 
 /**
  * Esc for a layer over the page while `active`: calls `onEsc` when this layer
  * is the topmost one. A held key repeats: only a fresh press counts, or one
  * long press would close the layer below as soon as the top one is gone.
+ * Use it for every pop-up (menus, drop-downs) so Esc closes only the top one.
+ * Used by: Modal, OptionSelect, and pop-ups in features.
  */
-function useEscLayer(active: boolean, onEsc: () => void) {
+export function useEscLayer(active: boolean, onEsc: () => void) {
   // Latest onEsc without re-registering (callers pass a new arrow each render,
   // and re-registering would move this layer to the top of the stack).
   const cb = useRef(onEsc);
@@ -90,12 +107,20 @@ function useEscLayer(active: boolean, onEsc: () => void) {
     if (!active) return;
     const me = {};
     openLayers.push(me);
+    // Read in the capture phase, before any handler runs: by the time the
+    // press bubbles up to `h`, the editor's menu has already closed itself.
+    let forMenu = false;
+    const pre = (e: KeyboardEvent) => {
+      forMenu = e.key === "Escape" && editorMenuOpen(e);
+    };
     const h = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.repeat || openLayers[openLayers.length - 1] !== me) return;
+      if (e.key !== "Escape" || e.repeat || forMenu || openLayers[openLayers.length - 1] !== me) return;
       cb.current();
     };
+    window.addEventListener("keydown", pre, true);
     window.addEventListener("keydown", h);
     return () => {
+      window.removeEventListener("keydown", pre, true);
       window.removeEventListener("keydown", h);
       openLayers.splice(openLayers.indexOf(me), 1);
     };
@@ -110,12 +135,48 @@ function useEscLayer(active: boolean, onEsc: () => void) {
  */
 export function Modal({ open, onClose, title, children, wide, footer }: { open: boolean; onClose: () => void; title?: ReactNode; children: ReactNode; wide?: boolean; footer?: ReactNode }) {
   useEscLayer(open, onClose);
+  const box = useRef<HTMLDivElement>(null);
+  const tid = useId();
+  // Focus moves into the dialog when it opens (unless a child already took it,
+  // e.g. with autoFocus) and goes back to where it was when it closes.
+  // The opener is read while rendering the open (state set during render), so
+  // before any child mounts: an autoFocus child takes focus at commit, before
+  // an effect could see the opener.
+  const [wasOpen, setWasOpen] = useState(open);
+  const [before, setBefore] = useState<Element | null>(() => (open ? document.activeElement : null));
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) setBefore(document.activeElement);
+  }
+  useEffect(() => {
+    if (!open) return;
+    const el = box.current;
+    if (el && !el.contains(document.activeElement)) el.focus({ preventScroll: true });
+    return () => {
+      if (before instanceof HTMLElement && before.isConnected && before !== document.body) before.focus({ preventScroll: true });
+    };
+  }, [open, before]);
   if (!open) return null;
+  // Tab stays inside the dialog: from the last control it wraps to the first, and back.
+  const trap = (e: RKeyboardEvent<HTMLDivElement>) => {
+    // defaultPrevented: a dialog opened from this one already handled it.
+    if (e.key !== "Tab" || e.defaultPrevented || !box.current) return;
+    const f = [...box.current.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((x) => x.offsetParent !== null || x === document.activeElement);
+    if (f.length === 0) return;
+    const first = f[0], last = f[f.length - 1];
+    if (e.shiftKey && (document.activeElement === first || document.activeElement === box.current)) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
   return createPortal(
     <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className={`modal ${wide ? "wide" : ""}`} role="dialog">
+      <div ref={box} className={`modal ${wide ? "wide" : ""}`} role="dialog" aria-modal="true" aria-labelledby={title ? tid : undefined} tabIndex={-1} onKeyDown={trap}>
         <div className="modal-head">
-          <div className="modal-title">{title}</div>
+          <div className="modal-title" id={tid}>{title}</div>
           <button className="icon-btn" onClick={onClose} aria-label="닫기" title="닫기"><Icon svg={closeIcon} size={20} /></button>
         </div>
         <div className="modal-body">{children}</div>
@@ -221,16 +282,72 @@ export function HeaderActions({ children }: { children: ReactNode }) {
 }
 
 /**
+ * A row that scrolls sideways when it is wider than its box (.tabs, .seg):
+ * returns the ref for the row, the classes "more-left" / "more-right" while
+ * items are hidden that way (styles.css fades that edge out), and the scroll
+ * handler for the row. The chosen child (`.on`) is kept in view whenever
+ * `value` or `count` changes.
+ */
+function useScrollEdges(value: unknown, count: number) {
+  const bar = useRef<HTMLDivElement>(null);
+  const [edges, setEdges] = useState("");
+  // Which sides have items scrolled out of view.
+  const measure = () => {
+    const el = bar.current;
+    if (!el) return;
+    const l = el.scrollLeft > 2, r = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+    const next = `${l ? "more-left" : ""} ${r ? "more-right" : ""}`.trim();
+    setEdges((p) => (p === next ? p : next));
+  };
+  // Scroll the chosen item into view (only the row, never the page).
+  useLayoutEffect(() => {
+    const el = bar.current;
+    const on = el?.querySelector<HTMLElement>(":scope > .on");
+    if (el && on && el.scrollWidth > el.clientWidth) {
+      const b = el.getBoundingClientRect(), t = on.getBoundingClientRect();
+      // Past the faded edge (styles.css .tabs.more-*, .seg.more-*), but never
+      // more than the room there is (a short row keeps its item whole).
+      const pad = Math.min(48, Math.max(0, (b.width - t.width) / 2));
+      if (t.left < b.left + pad) el.scrollLeft += t.left - b.left - pad;
+      else if (t.right > b.right - pad) el.scrollLeft += t.right - b.right + pad;
+    }
+    measure();
+  }, [value, count]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  return { bar, edges, measure };
+}
+
+/**
  * A tab bar; `items` = [key, label] pairs, `value` = the key shown.
  * Only draws the bar: the caller shows the content for `value`.
+ * Keys: ←/→ (and Home/End) move to the neighbouring tab; only the chosen tab
+ * is a Tab stop. When the bar is wider than the screen it scrolls sideways:
+ * the chosen tab is kept in view, and a faded edge (.more-left / .more-right)
+ * shows there are more tabs that way.
  * Used by: features (goals/GoalDetail, ledger, settings, tasks, work).
  */
-export function Tabs<T extends string>({ value, onChange, items }: { value: T; onChange: (v: T) => void; items: [T, string][] }) {
+export function Tabs<T extends string>({ value, onChange, items, label }: { value: T; onChange: (v: T) => void; items: readonly (readonly [T, ReactNode])[]; label?: string }) {
+  const { bar, edges, measure } = useScrollEdges(value, items.length);
+  const onKey = (e: RKeyboardEvent<HTMLDivElement>) => {
+    const i = items.findIndex(([k]) => k === value);
+    const last = items.length - 1;
+    const to = { ArrowRight: Math.min(last, i + 1), ArrowLeft: Math.max(0, i - 1), Home: 0, End: last }[e.key];
+    if (to === undefined || to === i) return;
+    e.preventDefault();
+    // Focus the new tab itself (the bar's children are in `items` order), not
+    // ".tab.on" after a frame: a tab that changes the route (가계부) is drawn
+    // as chosen later than that, and focus would stay one tab behind.
+    bar.current?.querySelectorAll<HTMLElement>(":scope > .tab")[to]?.focus();
+    onChange(items[to][0]);
+  };
   return (
-    <div className="tabs" role="tablist">
-      {items.map(([k, label]) => (
-        <button key={k} role="tab" className={`tab ${value === k ? "on" : ""}`} onClick={() => onChange(k)}>
-          {label}
+    <div ref={bar} className={`tabs ${edges}`} role="tablist" aria-label={label} onScroll={measure} onKeyDown={onKey}>
+      {items.map(([k, text]) => (
+        <button key={k} type="button" role="tab" aria-selected={value === k} tabIndex={value === k ? 0 : -1} className={`tab ${value === k ? "on" : ""}`} onClick={() => onChange(k)}>
+          {text}
         </button>
       ))}
     </div>
@@ -251,10 +368,13 @@ export function Seg<T extends string | number>({ value, items, onChange, title, 
   /** "button" inside forms/dialogs, so a press never submits anything. */
   buttonType?: "button";
 }) {
+  // On a narrow screen the row scrolls sideways: the chosen button stays in
+  // view and a faded edge shows there are more buttons that way.
+  const { bar, edges, measure } = useScrollEdges(value, items.length);
   return (
-    <div className="seg" title={title} style={style}>
+    <div ref={bar} className={`seg ${edges}`} role="group" aria-label={title} title={title} style={style} onScroll={measure}>
       {items.map(([k, label]) => (
-        <button key={String(k)} type={buttonType} className={value === k ? "on" : ""} onClick={() => onChange(k)}>{label}</button>
+        <button key={String(k)} type={buttonType} aria-pressed={value === k} className={value === k ? "on" : ""} onClick={() => onChange(k)}>{label}</button>
       ))}
     </div>
   );
@@ -271,9 +391,60 @@ export function Field({ label, children, hint }: { label: string; children: Reac
   );
 }
 
-/** The grey "nothing here" message of an empty list. */
-export function Empty({ children }: { children: ReactNode }) {
-  return <div className="empty">{children}</div>;
+/**
+ * The grey "nothing here" message of an empty list. `action`: a real button
+ * to start with (e.g. "+ 추가"), shown under the text, so the message never
+ * has to point at a header button that phones show as an icon only.
+ */
+export function Empty({ children, action }: { children: ReactNode; action?: ReactNode }) {
+  return (
+    <div className="empty">
+      {children}
+      {action && <div className="empty-action">{action}</div>}
+    </div>
+  );
+}
+
+/**
+ * Keyboard support for a clickable element that is not a <button> (a list row,
+ * a card, a calendar cell): spread it on the element, `<div className="list-row click" {...pressable(open)}>`.
+ * It adds role="button", a Tab stop, the click, and Enter / Space presses
+ * (only when the element itself has focus, not an input or button inside it).
+ * styles.css draws the focus ring ([role="button"]:focus-visible).
+ * Prefer a real <button className="row-btn"> when the content has no other controls.
+ */
+export function pressable(fn: (e: SyntheticEvent<HTMLElement>) => void, opts?: { label?: string; disabled?: boolean }) {
+  return {
+    role: "button" as const,
+    tabIndex: opts?.disabled ? -1 : 0,
+    "aria-label": opts?.label,
+    "aria-disabled": opts?.disabled || undefined,
+    onClick: (e: RMouseEvent<HTMLElement>) => {
+      if (!opts?.disabled) fn(e);
+    },
+    onKeyDown: (e: RKeyboardEvent<HTMLElement>) => {
+      if (opts?.disabled || e.target !== e.currentTarget || e.nativeEvent.isComposing) return;
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        fn(e);
+      }
+    },
+  };
+}
+
+/**
+ * The ↑ / ↓ buttons that move item `index` of `count` one place (`onMove(-1 | 1)`).
+ * Disabled at the ends; `label` (the item's name) makes each button's name
+ * unique for a screen reader ("영양제 위로").
+ * Used by: features/settings (listEdit rows, sidebar menus); any ordered list.
+ */
+export function MoveButtons({ index, count, label, onMove }: { index: number; count: number; label: string; onMove: (d: -1 | 1) => void }) {
+  return (
+    <>
+      <button type="button" className="icon-btn" disabled={index <= 0} onClick={() => onMove(-1)} aria-label={`${label} 위로`} title="위로"><Icon svg={arrowUpIcon} size={20} /></button>
+      <button type="button" className="icon-btn" disabled={index >= count - 1} onClick={() => onMove(1)} aria-label={`${label} 아래로`} title="아래로"><Icon svg={arrowDownIcon} size={20} /></button>
+    </>
+  );
 }
 
 /**
@@ -283,7 +454,7 @@ export function Empty({ children }: { children: ReactNode }) {
  */
 export function Chip({ label, color, faded, onClick, icon }: { label: string; color?: string | null; faded?: boolean; onClick?: () => void; icon?: ReactNode }) {
   return (
-    <span className={`chip ${faded ? "faded" : ""} ${onClick ? "clickable" : ""} ${icon ? "with-icon" : ""}`} style={{ ["--c" as any]: color || "#9b9b9b" }} onClick={onClick}>
+    <span className={`chip ${faded ? "faded" : ""} ${onClick ? "clickable" : ""} ${icon ? "with-icon" : ""}`} style={{ ["--c" as any]: color || "#9b9b9b" }} {...(onClick ? pressable(onClick) : {})}>
       {icon}
       {label}
     </span>
@@ -361,7 +532,8 @@ export function OptionSelect({ options, value, onChange, placeholder = "선택 �
       const t = e.target as Node;
       if (!btn.current?.contains(t) && !list.current?.contains(t)) setOpen(false);
     };
-    const move = (e: Event) => !list.current?.contains(e.target as Node) && place();
+    // A resize's target is the window (not a Node), which contains() rejects.
+    const move = (e: Event) => !(e.target instanceof Node && list.current?.contains(e.target)) && place();
     document.addEventListener("pointerdown", down, true);
     window.addEventListener("scroll", move, true);
     window.addEventListener("resize", move);
@@ -502,8 +674,8 @@ export function MoneyInput({ value, onChange }: { value: number | string | null 
 }
 
 /** The search input of a list page; pair it with useDebounced so each key press does not query. */
-export function SearchBox({ value, onChange, placeholder = "검색" }: { value: string; onChange: (v: string) => void; placeholder?: string }) {
-  return <input className="search" type="search" value={value} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} />;
+export function SearchBox({ value, onChange, placeholder = "검색", label, className }: { value: string; onChange: (v: string) => void; placeholder?: string; label?: string; className?: string }) {
+  return <input className={`search ${className ?? ""}`} type="search" value={value} placeholder={placeholder} aria-label={label ?? placeholder} onChange={(e) => onChange(e.target.value)} />;
 }
 
 /**
@@ -523,7 +695,7 @@ export function useDebounced<T>(v: T, ms = 250) {
  * A settings card that shows only its title line until clicked, then opens the
  * fields below it full width (narrow screens never squeeze the inputs).
  * `head` must not contain buttons: the whole line is the toggle.
- * The body is not drawn at all while folded. Used by: features/settings (OptionsSection, TemplateSections).
+ * The body is not drawn at all while folded. Used by: features/settings (OptionsSection, TemplateSections), features/goals/GoalDetail.
  */
 export function Fold({ head, children, defaultOpen = false, faded }: { head: ReactNode; children: ReactNode; defaultOpen?: boolean; faded?: boolean }) {
   const [open, setOpen] = useState(defaultOpen);

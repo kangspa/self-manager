@@ -1,6 +1,7 @@
 import { invoke as coreInvoke, InvokeArgs, InvokeOptions } from "@tauri-apps/api/core";
 import { writeStore } from "./storage";
 import { isAndroid } from "./platform";
+import { clientClock } from "./date";
 
 /*
  * The one door from the screen to the Rust backend.
@@ -357,8 +358,13 @@ export const api = {
    * Waits for the whole answer; progress comes as `chat-stream` events.
    * `session` null starts a new conversation.
    * `web`: the chatbot may search and read the internet for this answer.
+   * Also sends this device's local time and zone (lib/date `clientClock`):
+   * the answer's "today" and "now".
    */
-  chatSend: (session: number | null, text: string, web: boolean) => invoke<{ session: number; message: ChatMessage }>("chat_send", { session, text, web }),
+  chatSend: (session: number | null, text: string, web: boolean) => {
+    const clock = clientClock();
+    return invoke<{ session: number; message: ChatMessage }>("chat_send", { session, text, web, clientNow: clock.now, clientTz: clock.zone });
+  },
   chatCancel: () => invoke("chat_cancel"),
   /** The 🌐 switch; takes effect at once, also for the answer being made. */
   chatSetWeb: (on: boolean) => invoke("chat_set_web", { on }),

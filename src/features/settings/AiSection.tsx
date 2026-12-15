@@ -56,7 +56,7 @@ function ModelList({ kind, models, selected, onSelect, progress, reload, android
           const busy = m.downloading || p !== undefined;
           return (
             <div key={m.file} className="list-row">
-              <input type="radio" name={`model-${kind}`} checked={selected === m.file} disabled={!m.installed} onChange={() => onSelect(m.file)} aria-label="사용" />
+              <input type="radio" name={`model-${kind}`} checked={selected === m.file} disabled={!m.installed} onChange={() => onSelect(m.file)} aria-label={`${m.label} 사용`} />
               <div className="grow">
                 <b>{m.label}</b> {selected === m.file && m.installed && <span className="badge ok">사용 중</span>}
                 <div className="faint small">디스크 {gb(m.size)} · 실행 시 메모리 약 {gb(m.ram)} · {m.note}</div>
@@ -84,7 +84,7 @@ function ModelList({ kind, models, selected, onSelect, progress, reload, android
         })}
       </div>
       <div className="row">
-        <input className="grow" placeholder={kind === "llm" ? "다른 모델 추가: https://…/모델.gguf" : "다른 모델 추가: https://…/ggml-….bin"} value={url} onChange={(e) => setUrl(e.target.value)} />
+        <input className="grow" style={{ flexBasis: 200 }} aria-label="추가할 모델 주소" placeholder={kind === "llm" ? "다른 모델 추가: https://…/모델.gguf" : "다른 모델 추가: https://…/ggml-….bin"} value={url} onChange={(e) => setUrl(e.target.value)} />
         <button className="btn sm" disabled={!url.trim()} onClick={() => { download(undefined, url.trim()); setUrl(""); }}>주소로 받기</button>
         {!android && <button className="btn sm" onClick={importFile}>파일에서 추가</button>}
       </div>

@@ -10,7 +10,7 @@ import { flushAllSaves, useAutosave, useKeyedLoad, useRows } from "../../lib/hoo
 import { daysBetween, fmtDate, monthSpan } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
-import { confirmDialog, Empty, PageHeader, SearchBox, toast, useDebounced } from "../../components/ui";
+import { confirmDialog, Empty, PageHeader, pressable, SearchBox, toast, useDebounced } from "../../components/ui";
 import { RichText, type RichHandle } from "../../components/RichText";
 import { appendRich, richPlain } from "../../lib/rich";
 import { Icon } from "../../components/Icon";
@@ -45,7 +45,7 @@ async function entryOf(date: string): Promise<Row | undefined> {
  */
 function DiaryRow({ r, active, onClick }: { r: Row; active?: boolean; onClick: () => void }) {
   return (
-    <div className="list-row click" onClick={onClick} style={{ background: active ? "var(--bg-hover)" : undefined, flexDirection: "column", alignItems: "flex-start", gap: 2 }}>
+    <div className="list-row click" {...pressable(onClick)} aria-current={active ? "date" : undefined} style={{ background: active ? "var(--bg-hover)" : undefined, flexDirection: "column", alignItems: "flex-start", gap: 2 }}>
       <span className="small"><b>{fmtDate(r.date)}</b> {stars(r)}</span>
       <span className="faint small ellipsis" style={{ maxWidth: "100%" }}>{previewOf(r)}</span>
     </div>
@@ -415,7 +415,7 @@ export default function Diary() {
           render={(d) => {
             const r = byDate.get(d);
             return r ? (
-              <div className="click" onClick={() => p.openDay(d)}>
+              <div className="click" {...pressable(() => p.openDay(d))}>
                 {stars(r) && <div className="diary-stars">{stars(r)}</div>}
                 <div className="small diary-preview">{previewOf(r) || <span className="faint">내용 없음</span>}</div>
               </div>

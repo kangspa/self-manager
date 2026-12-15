@@ -38,7 +38,7 @@ export default function Settings() {
   return (
     <div>
       <PageHeader title="설정" icon={<Icon svg={settingsIcon} />} />
-      <Tabs<T> value={tab} onChange={(t) => { setTab(t); nav(`/settings#${t}`, { replace: true }); }} items={TABS} />
+      <Tabs<T> value={tab} onChange={(t) => { setTab(t); nav(`/settings#${t}`, { replace: true }); }} items={TABS} label="설정 항목" />
       {tab === "general" && <GeneralSection />}
       {tab === "sync" && <SyncSection />}
       {tab === "options" && <OptionsSection />}

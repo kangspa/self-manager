@@ -4,7 +4,7 @@ import { useChoice } from "../../lib/uiPrefs";
 import { Link } from "react-router-dom";
 import { api, db, Parsed, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
-import { confirmDialog, Empty, Field, Modal, run, Tabs, toast } from "../../components/ui";
+import { confirmDialog, Empty, Field, Modal, run, Seg, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import syncIcon from "@material-symbols/svg-400/rounded/sync.svg?raw";
 import editNoteIcon from "@material-symbols/svg-400/rounded/edit_note.svg?raw";
@@ -187,8 +187,9 @@ export default function Inbox() {
           </div>
         )}
       </div>
+      {/* A Seg, not a second underlined tab bar under the ledger's own tabs. */}
       <div className="row" style={{ marginBottom: 8 }}>
-        <Tabs value={tab} onChange={setTab} items={[["pending", "확인 필요"], ["parsed", "등록함"], ["ignored", "무시함"]]} />
+        <Seg title="알림 상태" value={tab} onChange={setTab} items={[["pending", "확인 필요"], ["parsed", "등록함"], ["ignored", "무시함"]]} />
         <span className="spacer" />
         {/* The phone's fetch / type-in buttons stay on this tab's own row (the app header
             keeps the ledger-wide buttons, the same on every tab); icons only on a phone. */}
@@ -204,8 +205,8 @@ export default function Inbox() {
         )}
         {/* Belongs to the 무시함 list only, so it stays beside these tabs. */}
         {tab === "ignored" && rows.length > 0 && (
-          <button className="btn danger" onClick={clearIgnored}>
-            <Icon svg={deleteSweepIcon} /> 전체 삭제
+          <button className="btn danger ledger-icon-m" aria-label="무시함 전체 삭제" title="무시함 전체 삭제" onClick={clearIgnored}>
+            <Icon svg={deleteSweepIcon} /> <span className="btn-label">전체 삭제</span>
           </button>
         )}
       </div>
@@ -214,7 +215,8 @@ export default function Inbox() {
       ) : (
         <div className="list">
           {rows.map((n) => (
-            <div key={n.id} className="list-row">
+            // .edit-row: on a phone the buttons drop under the text instead of squeezing it.
+            <div key={n.id} className="list-row edit-row">
               <div className="grow">
                 <div className="row nowrap"><span className="badge">{appLabel(n.package)}</span><b className="ellipsis">{n.title}</b></div>
                 <div className="small muted" style={{ whiteSpace: "pre-wrap" }}>{n.text}</div>
@@ -234,14 +236,16 @@ export default function Inbox() {
                   </div>
                 )}
               </div>
-              {tab === "pending" && (
-                <>
-                  <button className="btn sm primary" onClick={() => convert(n)}>지출로 등록</button>
-                  <button className="btn sm" onClick={() => db.upsert("notif_inbox", { id: n.id, status: "ignored" })}>무시</button>
-                </>
-              )}
-              {tab === "parsed" && n.expense_id && <button className="btn sm" onClick={async () => { const e = await db.get("expenses", n.expense_id); if (e) setEdit({ row: e, inbox: n }); }}>지출 보기</button>}
-              {tab === "ignored" && <button className="btn sm" onClick={() => db.upsert("notif_inbox", { id: n.id, status: "pending" })}>되돌리기</button>}
+              <div className="edit-tools">
+                {tab === "pending" && (
+                  <>
+                    <button className="btn sm primary" onClick={() => convert(n)}>지출로 등록</button>
+                    <button className="btn sm" onClick={() => db.upsert("notif_inbox", { id: n.id, status: "ignored" })}>무시</button>
+                  </>
+                )}
+                {tab === "parsed" && n.expense_id && <button className="btn sm" onClick={async () => { const e = await db.get("expenses", n.expense_id); if (e) setEdit({ row: e, inbox: n }); }}>지출 보기</button>}
+                {tab === "ignored" && <button className="btn sm" onClick={() => db.upsert("notif_inbox", { id: n.id, status: "pending" })}>되돌리기</button>}
+              </div>
             </div>
           ))}
         </div>

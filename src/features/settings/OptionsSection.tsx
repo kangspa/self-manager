@@ -1,14 +1,11 @@
 import { useState } from "react";
 import { db } from "../../lib/api";
 import { OptionItem, useOptions } from "../../lib/hooks";
-import { confirmDialog, Fold, Modal, onEnter } from "../../components/ui";
+import { confirmDialog, Empty, Fold, Modal, MoveButtons } from "../../components/ui";
 import { ColorField } from "../../components/ColorField";
 import { nthColor, usePalette } from "../../lib/colors";
-import { HideButton, moveRow, saveLabel } from "./listEdit";
+import { AddRow, DeleteButton, HideButton, moveRow, saveLabel } from "./listEdit";
 import { Icon } from "../../components/Icon";
-import arrowUpIcon from "@material-symbols/svg-400/rounded/arrow_upward.svg?raw";
-import arrowDownIcon from "@material-symbols/svg-400/rounded/arrow_downward.svg?raw";
-import deleteIcon from "@material-symbols/svg-400/rounded/delete.svg?raw";
 import tuneIcon from "@material-symbols/svg-400/rounded/tune.svg?raw";
 
 // User-editable choice lists ("option sets") such as the ledger's payment
@@ -37,14 +34,16 @@ function OptionRow({ o, list, i }: { o: OptionItem; list: OptionItem[]; i: numbe
   // Swap with the neighbour and save the whole order (see listEdit).
   const move = (dir: -1 | 1) => moveRow("option_items", list, i, dir);
   return (
-    <div className="list-row" style={{ opacity: o.archived ? 0.5 : 1 }}>
+    // .edit-row: on a phone the name gets the first line (beside its dot), the buttons go below.
+    <div className="list-row edit-row" style={{ opacity: o.archived ? 0.5 : 1 }}>
       {/* One dot per row; a press opens the palette and the full picker. */}
-      <ColorField compact value={o.color ?? "#9b9b9b"} onChange={(c) => c && db.upsert("option_items", { id: o.id, color: c })} />
-      <input className="grow" value={label} onChange={(e) => setLabel(e.target.value)} onBlur={() => saveLabel("option_items", o, label)} />
-      <button className="icon-btn" onClick={() => move(-1)} aria-label="위로" title="위로"><Icon svg={arrowUpIcon} size={20} /></button>
-      <button className="icon-btn" onClick={() => move(1)} aria-label="아래로" title="아래로"><Icon svg={arrowDownIcon} size={20} /></button>
-      <HideButton table="option_items" row={o} />
-      <button className="icon-btn" aria-label="삭제" title="삭제" onClick={async () => (await confirmDialog(`'${o.label}'을(를) 삭제할까요?\n이미 이 값을 쓰는 항목은 '선택 안 함'으로 보입니다. 기록을 유지하려면 '숨기기'를 쓰세요.`, true)) && db.remove("option_items", o.id)}><Icon svg={deleteIcon} size={20} /></button>
+      <ColorField compact label={`${o.label} 색 바꾸기`} value={o.color ?? "#9b9b9b"} onChange={(c) => c && db.upsert("option_items", { id: o.id, color: c })} />
+      <input className="grow" value={label} aria-label="값 이름" onChange={(e) => setLabel(e.target.value)} onBlur={() => saveLabel("option_items", o, label)} />
+      <div className="edit-tools">
+        <MoveButtons index={i} count={list.length} label={o.label} onMove={move} />
+        <HideButton table="option_items" row={o} />
+        <DeleteButton label={o.label} onDelete={async () => (await confirmDialog(`'${o.label}'을(를) 삭제할까요?\n이미 이 값을 쓰는 항목은 '선택 안 함'으로 보입니다. 기록을 유지하려면 '숨기기'를 쓰세요.`, true)) && db.remove("option_items", o.id)} />
+      </div>
     </div>
   );
 }
@@ -53,20 +52,13 @@ function OptionRow({ o, list, i }: { o: OptionItem; list: OptionItem[]; i: numbe
 function OptionSetBody({ setKey, hint, autoFocus }: { setKey: string; hint: string; autoFocus?: boolean }) {
   const list = useOptions(setKey);
   const [palette] = usePalette();
-  const [label, setLabel] = useState("");
-  const add = async () => {
-    if (!label.trim()) return;
-    await db.upsert("option_items", { set_key: setKey, label: label.trim(), color: nthColor(palette, list.length), sort: list.length });
-    setLabel("");
-  };
+  const add = (label: string) => db.upsert("option_items", { set_key: setKey, label, color: nthColor(palette, list.length), sort: list.length });
   return (
     <>
       {hint && <div className="faint small" style={{ marginBottom: 8 }}>{hint}</div>}
-      <div className="list">{list.map((o, i) => <OptionRow key={o.id} o={o} list={list} i={i} />)}</div>
-      <div className="row" style={{ marginTop: 8 }}>
-        <input className="grow" placeholder="새 값" value={label} autoFocus={autoFocus} onChange={(e) => setLabel(e.target.value)} onKeyDown={onEnter(add)} />
-        <button className="btn sm" onClick={add}>추가</button>
-      </div>
+      {/* Added above the list, as in 일일 관리 항목. */}
+      <AddRow label="새 값" placeholder="새 값 이름" onAdd={add} autoFocus={autoFocus} />
+      {list.length === 0 ? <Empty>아직 값이 없습니다</Empty> : <div className="list" style={{ marginTop: 10 }}>{list.map((o, i) => <OptionRow key={o.id} o={o} list={list} i={i} />)}</div>}
     </>
   );
 }
@@ -118,7 +110,7 @@ export function OptionSetsButton({ prefix }: { prefix: string }) {
 export default function OptionsSection() {
   return (
     <div>
-      <p className="muted" style={{ marginTop: 0 }}>가계부와 목표에서 고르는 선택형 값을 직접 구성합니다.</p>
+      <p className="tab-intro">가계부와 목표에서 고르는 선택형 값을 직접 구성합니다.</p>
       <div className="stack">{OPTION_SETS.map(([k, t, h]) => <OptionSet key={k} setKey={k} title={t} hint={h} />)}</div>
     </div>
   );

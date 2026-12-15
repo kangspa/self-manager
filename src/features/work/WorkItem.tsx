@@ -1,10 +1,10 @@
-import { ReactNode, useEffect, useRef, useState } from "react";
+import { KeyboardEvent, ReactNode, useEffect, useRef, useState } from "react";
 import { richNoteIds } from "../../lib/rich";
 import { api, db, Row } from "../../lib/api";
 import { useAutosave } from "../../lib/hooks";
 import { fmtDate, today } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
-import { confirmDialog } from "../../components/ui";
+import { confirmDialog, useEscLayer } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { Icon } from "../../components/Icon";
 import { AiNote } from "./AiNote";
@@ -104,14 +104,35 @@ async function changeKind(item: Row, kind: Kind) {
  */
 export function AddMenu({ label = <><Icon svg={addIcon} /> 추가</>, kinds, onPick, className = "btn sm" }: { label?: ReactNode; kinds: (Kind | "ai")[]; onPick: (k: Kind | "ai") => void; className?: string }) {
   const [open, setOpen] = useState(false);
+  const btn = useRef<HTMLButtonElement>(null);
+  const pop = useRef<HTMLSpanElement>(null);
+  // Close and give focus back to the button (Esc, outside click).
+  const close = () => {
+    setOpen(false);
+    btn.current?.focus();
+  };
+  // Esc closes only this list, not a dialog underneath it.
+  useEscLayer(open, close);
+  // Focus the first choice when the list opens, so arrows / Tab start there.
+  useEffect(() => {
+    if (open) pop.current?.querySelector("button")?.focus();
+  }, [open]);
   if (kinds.length === 1) return <button className={className} onClick={() => onPick(kinds[0])}>{label}</button>;
+  // ↑ / ↓ move between the choices.
+  const arrows = (e: KeyboardEvent<HTMLSpanElement>) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    e.preventDefault();
+    const items = [...(pop.current?.querySelectorAll("button") ?? [])];
+    const i = items.indexOf(document.activeElement as HTMLButtonElement);
+    items[(i + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length]?.focus();
+  };
   return (
     <span className="add-menu">
-      <button className={className} onClick={() => setOpen(!open)} aria-expanded={open}>{label}</button>
+      <button ref={btn} className={className} onClick={() => setOpen(!open)} aria-expanded={open} aria-haspopup="true">{label}</button>
       {open && (
         <>
-          <span className="add-menu-back" onClick={() => setOpen(false)} />
-          <span className="add-menu-pop">
+          <span className="add-menu-back" onClick={close} />
+          <span className="add-menu-pop" ref={pop} onKeyDown={arrows}>
             {kinds.map((k) => (
               <button key={k} onClick={() => { setOpen(false); onPick(k); }}>
                 {k === "ai" ? <><Icon svg={micIcon} /> AI 노트 (회의 녹음·요약)</> : <><Icon svg={KIND[k].icon} /> {KIND[k].label}</>}
@@ -134,13 +155,16 @@ function DateRange({ item, single }: { item: Row; single: boolean }) {
     if (k === "end_date" && v && v < item.date) row.end_date = item.date;
     db.upsert("work_logs", row);
   };
+  // The CSS widths (152px on phones) are a preferred size: minWidth 0 lets the
+  // pair shrink to fit a narrow (or nested) card instead of spilling out of it.
+  const fit = { minWidth: 0, flexShrink: 1 };
   return (
-    <span className="row nowrap date-range">
-      <input type="date" value={item.date ?? ""} onChange={(e) => set("date", e.target.value)} aria-label="시작일" />
+    <span className="row nowrap date-range" style={{ minWidth: 0, maxWidth: "100%" }}>
+      <input type="date" style={fit} value={item.date ?? ""} onChange={(e) => set("date", e.target.value)} aria-label="시작일" />
       {!single && (
         <>
           <span className="faint">~</span>
-          <input type="date" value={item.end_date ?? ""} min={item.date} onChange={(e) => set("end_date", e.target.value)} aria-label="종료일" />
+          <input type="date" style={fit} value={item.end_date ?? ""} min={item.date} onChange={(e) => set("end_date", e.target.value)} aria-label="종료일" />
         </>
       )}
     </span>
@@ -204,10 +228,10 @@ export function WorkItem({ item, projects, phases, notes, children, showProject,
   return (
     <div ref={box} className={`work-item kind-${kind} ${open ? "open" : ""}`} style={{ ["--c" as any]: project?.color || "var(--line)" }}>
       <div className="work-item-head">
-        <button className="icon-btn" onClick={() => setOpen(!open)} aria-label={open ? "접기" : "펼치기"}><Icon svg={open ? openIcon : closedIcon} size={20} /></button>
+        <button className="icon-btn" onClick={() => setOpen(!open)} aria-expanded={open} aria-label={open ? "접기" : "펼치기"}><Icon svg={open ? openIcon : closedIcon} size={20} /></button>
         {/* `label` also gives the hover tooltip (an SVG <title>). */}
         <Icon svg={KIND[kind].icon} label={KIND[kind].label} />
-        <input className="bare grow work-item-title" placeholder={`${KIND[kind].label} 제목`} value={d.title} onChange={(e) => setD((x) => ({ ...x, title: e.target.value }))} />
+        <input className="bare grow work-item-title" aria-label={`${KIND[kind].label} 제목`} placeholder={`${KIND[kind].label} 제목`} value={d.title} onChange={(e) => setD((x) => ({ ...x, title: e.target.value }))} />
         {item.status && <span className="chip" style={{ ["--c" as any]: STATUS_COLOR[item.status] ?? "#9b9b9b" }}>{item.status}</span>}
         {!open && <span className="faint small nowrap">{fmtDate(item.date)}{item.end_date && item.end_date !== item.date ? ` ~ ${fmtDate(item.end_date)}` : ""}</span>}
         {!open && myNotes.length > 0 && <span className="faint small nowrap" title={`AI 노트 ${myNotes.length}개`}><Icon svg={micIcon} />{myNotes.length}</span>}
@@ -218,7 +242,7 @@ export function WorkItem({ item, projects, phases, notes, children, showProject,
           <div className="row work-item-meta">
             <DateRange item={item} single={kind === "log"} />
             {kind !== "log" && (
-              <select value={item.status ?? ""} onChange={(e) => db.upsert("work_logs", { id: item.id, status: e.target.value || null })} style={{ width: 90 }}>
+              <select value={item.status ?? ""} onChange={(e) => db.upsert("work_logs", { id: item.id, status: e.target.value || null })} style={{ width: 90 }} aria-label="상태">
                 <option value="">상태</option>
                 {STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
               </select>
@@ -239,10 +263,10 @@ export function WorkItem({ item, projects, phases, notes, children, showProject,
               </select>
             )}
             <span className="spacer" />
-            <button className="icon-btn" aria-label="삭제" title="삭제" onClick={async () => (await confirmDialog(kids.length || myNotes.length ? "이 항목을 삭제할까요? 안에 있던 항목과 AI 노트는 한 단계 위로 옮겨집니다." : "이 항목을 삭제할까요?", true)) && db.remove("work_logs", item.id)}><Icon svg={deleteIcon} size={20} /></button>
+            <button className="icon-btn danger" aria-label={`${d.title || KIND[kind].label} 삭제`} title="삭제" onClick={async () => (await confirmDialog(kids.length || myNotes.length ? "이 항목을 삭제할까요? 안에 있던 항목과 AI 노트는 한 단계 위로 옮겨집니다." : "이 항목을 삭제할까요?", true)) && db.remove("work_logs", item.id)}><Icon svg={deleteIcon} size={20} /></button>
           </div>
           <RichText value={d.body} onChange={(v) => setD((x) => ({ ...x, body: v }))} placeholder={kind === "phase" ? "이 단계의 목표, 범위…" : "한 일, 이슈, 다음 할 일…"} owner={{ table: "work_logs", id: item.id }} onAiNote={async () => (await addAiNote({ item })).id} />
-          <input className="bare small" style={{ width: "100%", color: "var(--text-soft)" }} placeholder="#태그 (쉼표로 구분)" value={d.tags} onChange={(e) => setD((x) => ({ ...x, tags: e.target.value }))} />
+          <input className="bare small" style={{ width: "100%", color: "var(--text-soft)" }} aria-label="태그" placeholder="#태그 (쉼표로 구분)" value={d.tags} onChange={(e) => setD((x) => ({ ...x, tags: e.target.value }))} />
           {listedNotes.map((m) => <AiNote key={m.id} m={m} />)}
           {kind === "phase" && (
             <div className="work-children">

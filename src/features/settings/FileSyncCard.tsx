@@ -52,7 +52,7 @@ export default function FileSyncCard({ loggedIn }: { loggedIn: boolean }) {
       <div className="section-title">첨부 파일 동기화</div>
       <div className="row" style={{ marginBottom: 8 }}>
         <span>이 크기 이하 파일만 드라이브에 동기화</span>
-        <input type="number" min={0} step={1} value={mb} onChange={(e) => setMb(e.target.value)} style={{ width: 90 }} />
+        <input type="number" min={0} step={1} value={mb} onChange={(e) => setMb(e.target.value)} style={{ width: 90 }} aria-label="동기화할 최대 파일 크기(MB)" />
         <span>MB</span>
         <button className="btn sm" onClick={saveLimit} disabled={!sum || Number(mb) === sum.limit_mb}>적용</button>
       </div>

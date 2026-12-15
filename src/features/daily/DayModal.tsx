@@ -1,15 +1,15 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { richPlain } from "../../lib/rich";
 import { db, Row } from "../../lib/api";
 import { fmtDate } from "../../lib/date";
-import { Chip, Empty, Modal } from "../../components/ui";
+import { Chip, confirmDialog, Empty, Modal } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { PresetIcon } from "../../components/EmojiPicker";
 import { Icon } from "../../components/Icon";
 import noteIcon from "@material-symbols/svg-400/rounded/edit_note.svg?raw";
 import checkIcon from "@material-symbols/svg-400/rounded/check.svg?raw";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
-import closeIcon from "@material-symbols/svg-400/rounded/close.svg?raw";
+import deleteIcon from "@material-symbols/svg-400/rounded/delete.svg?raw";
 
 /**
  * The dialog for one day of 일일 관리: tap a check item to log it as done (tap
@@ -55,6 +55,7 @@ export function DayModal({ date, day, presets, onClose }: { date: string; day: D
   // a number = a memo for that preset.
   const [memoFor, setMemoFor] = useState<number | null | undefined>(undefined);
   const [note, setNote] = useState("");
+  const noteLabelId = useId();
   const logsOf = (pid: number) => day.logs.filter((l) => l.preset_id === pid);
 
   // A memo item opens the note box; a check item is checked/unchecked at once.
@@ -82,7 +83,7 @@ export function DayModal({ date, day, presets, onClose }: { date: string; day: D
           const done = logsOf(p.id).length > 0;
           const planned = day.planned.includes(p.id);
           return (
-            <button key={p.id} className={`preset-btn ${done ? "done" : planned ? "planned" : ""}`} style={{ ["--c" as any]: p.color || "var(--accent)" }} onClick={() => toggle(p)}>
+            <button key={p.id} className={`preset-btn ${done ? "done" : planned ? "planned" : ""}`} style={{ ["--c" as any]: p.color || "var(--accent)" }} aria-pressed={p.kind === "memo" ? undefined : done} onClick={() => toggle(p)}>
               <PresetIcon emoji={p.emoji} color={p.color} />
               {p.label}
               {/* Marks: a memo item opens a note box; a done check item shows a check. */}
@@ -95,11 +96,15 @@ export function DayModal({ date, day, presets, onClose }: { date: string; day: D
       </div>
       {memoFor !== undefined && (
         <div className="section" style={{ marginTop: 14 }}>
-          <div className="field-label">{memoFor ? presets.find((p) => p.id === memoFor)?.label : "자유 메모"}</div>
-          <RichText value={note} onChange={setNote} autoFocus placeholder="무엇을 했는지 짧게" owner={undefined} />
-          <div className="row" style={{ marginTop: 6 }}>
-            <button className="btn primary sm" onClick={saveNote}>추가</button>
+          <div className="field-label" id={noteLabelId}>{memoFor ? presets.find((p) => p.id === memoFor)?.label : "자유 메모"}</div>
+          {/* RichText takes no label of its own; the group names it after the caption. */}
+          <div role="group" aria-labelledby={noteLabelId}>
+            <RichText value={note} onChange={setNote} autoFocus placeholder="무엇을 했는지 짧게" owner={undefined} />
+          </div>
+          {/* Same order as the dialog footers: 취소, then the main action on the right. */}
+          <div className="row" style={{ marginTop: 6, justifyContent: "flex-end" }}>
             <button className="btn sm" onClick={() => setMemoFor(undefined)}>취소</button>
+            <button className="btn primary sm" onClick={saveNote}>추가</button>
           </div>
         </div>
       )}
@@ -116,7 +121,18 @@ export function DayModal({ date, day, presets, onClose }: { date: string; day: D
                 {l.note && <div className="small" style={{ whiteSpace: "pre-wrap" }}>{richPlain(l.note)}</div>}
               </div>
               <span className="meta">{new Date(l.created_at).toTimeString().slice(0, 5)}</span>
-              <button className="icon-btn" onClick={() => db.remove("daily_logs", l.id)} aria-label="기록 삭제" title="기록 삭제"><Icon svg={closeIcon} size={20} /></button>
+              {/* A plain check is undone in one tap (tapping the item again restores it); a note asks first. */}
+              <button
+                className="icon-btn danger"
+                onClick={async () => {
+                  if (l.note && !(await confirmDialog("이 메모를 지울까요?", true))) return;
+                  await db.remove("daily_logs", l.id);
+                }}
+                aria-label={`${p?.label ?? "메모"} 기록 삭제`}
+                title="기록 삭제"
+              >
+                <Icon svg={deleteIcon} size={20} />
+              </button>
             </div>
           );
         })}

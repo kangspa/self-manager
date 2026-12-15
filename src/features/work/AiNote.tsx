@@ -9,7 +9,7 @@ import { fmtDate, today } from "../../lib/date";
 import { fmtClock, pauseRecording, startRecording, stopRecording, useRecording } from "./recordings";
 import { fmtSize, LooseFiles, useAttachmentList } from "../../components/Attachments";
 import { RichText } from "../../components/RichText";
-import { confirmDialog, Empty, run, toast } from "../../components/ui";
+import { confirmDialog, Empty, run, Tabs, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import micIcon from "@material-symbols/svg-400/rounded/mic.svg?raw";
 import recordIcon from "@material-symbols/svg-400/rounded/fiber_manual_record.svg?raw";
@@ -123,8 +123,20 @@ export function AiNote({ m, defaultOpen }: { m: Row; defaultOpen?: boolean }) {
   const preview = richToMarkdown(m.summary_md).replace(/^#+\s.*$/gm, "").replace(/[-*]\s+(\[.\]\s+)?/g, "").split("\n").map((s: string) => s.trim()).filter(Boolean)[0];
   return (
     <div className={`ai-note ${open ? "open" : ""}`}>
+      {/* The whole line folds for a mouse; the caret is the keyboard's button (as on WorkItem cards). */}
       <div className="ai-note-head click" onClick={() => setOpen(!open)}>
-        <span className="faint ai-note-caret"><Icon svg={open ? openIcon : closedIcon} size={18} /></span>
+        <button
+          type="button"
+          className="icon-btn faint ai-note-caret"
+          aria-expanded={open}
+          aria-label={open ? "접기" : "펼치기"}
+          onClick={(e) => {
+            stop(e);
+            setOpen(!open);
+          }}
+        >
+          <Icon svg={open ? openIcon : closedIcon} size={18} />
+        </button>
         <Icon svg={micIcon} />
         <input className="bare grow ai-note-title" value={title} placeholder="AI 노트 제목" onClick={stop} onKeyDown={stop} onChange={(e) => setTitle(e.target.value)} aria-label="AI 노트 제목" />
         <span className="faint small nowrap">{fmtDate(m.date)}{m.duration_sec ? ` · ${Math.max(1, Math.round(m.duration_sec / 60))}분` : ""}</span>
@@ -213,7 +225,7 @@ function AiNoteBody({ m }: { m: Row }) {
         <button className="btn sm" onClick={importFile} disabled={busy || working}>오디오 파일 가져오기</button>
         <span className="spacer" />
         <input type="date" value={m.date ?? ""} onChange={(e) => db.upsert("meetings", { id: mid, date: e.target.value })} aria-label="날짜" />
-        <button className="icon-btn" aria-label="AI 노트 삭제" title="AI 노트 삭제" onClick={async () => (await confirmDialog("이 AI 노트와 녹음 파일을 삭제할까요?", true)) && api.meetingDelete(mid)}><Icon svg={deleteIcon} size={20} /></button>
+        <button className="icon-btn danger" aria-label="AI 노트 삭제" title="AI 노트 삭제" onClick={async () => (await confirmDialog("이 AI 노트와 녹음 파일을 삭제할까요?", true)) && api.meetingDelete(mid)}><Icon svg={deleteIcon} size={20} /></button>
       </div>
       {m.status === "transcribing" && (
         <div className="row">
@@ -232,9 +244,18 @@ function AiNoteBody({ m }: { m: Row }) {
       {m.status === "importing" && <div className="muted small">오디오 변환 중…</div>}
       {m.error && <div className="notice" style={{ color: "var(--danger)" }}>{m.error}</div>}
 
-      <div className="tabs ai-note-tabs">
-        <button className={`tab ${tab === "minutes" ? "on" : ""}`} onClick={() => setTab("minutes")}>회의록</button>
-        <button className={`tab ${tab === "transcript" ? "on" : ""}`} onClick={() => setTab("transcript")}>전체 대화{segs.length > 0 && <span className="faint small"> {segs.length}</span>}</button>
+      {/* The shared tab bar (roles, ←/→ keys). Its own 16px bottom margin less 6px
+          gives the 10px gap .ai-note-tabs had. */}
+      <div className="ai-note-tabs" style={{ marginBottom: -6 }}>
+        <Tabs
+          value={tab}
+          onChange={setTab}
+          label="AI 노트 보기"
+          items={[
+            ["minutes", "회의록"],
+            ["transcript", <>전체 대화{segs.length > 0 && <span className="faint small"> {segs.length}</span>}</>],
+          ]}
+        />
       </div>
 
       {tab === "minutes" && (

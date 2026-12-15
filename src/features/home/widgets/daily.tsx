@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { api } from "../../../lib/api";
 import { useLoad, useRows } from "../../../lib/hooks";
 import { daysBetween, fmtDate, parseYmd, today, weekRange, WEEKDAYS } from "../../../lib/date";
@@ -29,11 +29,26 @@ function DailyWeekView({ w, h }: ViewProps) {
   const presets = useRows("daily_presets", { filters: [{ col: "archived", op: "=", value: 0 }], order: [["sort", "asc"], ["id", "asc"]] }).rows;
   const { data } = useLoad(() => api.dailyView(from, to), [from, to], ["daily_logs", "daily_rules", "daily_presets"]);
   const [open, setOpen] = useState<string | null>(null);
-  // Big enough (8+ cells) for labelled, clickable chips; smaller shows color dots.
-  const roomy = w * h >= 8;
-  // A day the data has nothing for (or before it loaded).
+  // One day column's width in px, measured (a grid unit is ~40px on a phone
+  // and much wider on a PC, so the widget's size in units says too little).
+  const box = useRef<HTMLDivElement>(null);
+  const [colW, setColW] = useState(0);
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const read = () => setColW(el.clientWidth / 7);
+    read();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(read);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  // Labelled, clickable chips when the widget is big enough (8+ cells) and a
+  // day column can hold a short label; otherwise colour dots (a chip cut to
+  // "스트레" reads worse than a dot with the name as its tooltip).
+  const roomy = w * h >= 8 && colW >= 72;
   return (
-    <div className="w-week">
+    <div ref={box} className="w-week">
       {daysBetween(from, to).map((d) => {
         const day = data?.[d] ?? EMPTY_DAY;
         const done = new Set(day.logs.map((l) => l.preset_id));

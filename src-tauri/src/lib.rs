@@ -1062,7 +1062,9 @@ async fn chat_messages(app: AppHandle, session: i64, profile_token: String) -> R
 }
 
 /// Sends a user message (to `session`, or a new one) and returns the answer;
-/// `web` allows web search.
+/// `web` allows web search. `client_now` (RFC 3339 with the UTC offset) and
+/// `client_tz` (IANA zone name) are the device's local time and zone, for
+/// "today" and "now" in the answer; an older frontend sends neither.
 #[tauri::command]
 async fn chat_send(
     app: AppHandle,
@@ -1070,11 +1072,14 @@ async fn chat_send(
     text: String,
     web: bool,
     profile_token: String,
+    client_now: Option<String>,
+    client_tz: Option<String>,
 ) -> Result<Value> {
     // Held for the whole answer: it reads this profile's records and saves
     // into its conversations. A profile switch stops the answer first.
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
-    chat::send(&app, session, text, web).await
+    let clock = chat::Clock::from_client(client_now.as_deref(), client_tz.as_deref());
+    chat::send(&app, session, text, web, clock).await
 }
 
 /// The 🌐 switch, also for an answer already being made.
