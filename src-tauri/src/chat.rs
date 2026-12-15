@@ -6255,6 +6255,7 @@ fn relation_names(text: &str) -> Vec<String> {
         let starts_sentence = || {
             i == 0
                 || [".", "!", "?", ","].iter().any(|m| {
+                    let w = w.to_lowercase();
                     text.contains(&format!("{m} {w}")) || text.contains(&format!("{m}{w}"))
                 })
         };
@@ -6355,9 +6356,11 @@ fn relation_names(text: &str) -> Vec<String> {
             k -= 1;
         }
         if let Some(p) = k.checked_sub(1).and_then(|k| words.get(k)) {
+            // `text` is lowercased; an acronym word keeps its capitals.
+            let lower = p.to_lowercase();
             let bracketed = ["(", " (", "[", " ["]
                 .iter()
-                .any(|b| text.contains(&format!("{p}{b}")));
+                .any(|b| text.contains(&format!("{lower}{b}")));
             // An owner word before the name counts too ("우리 박서준
             // 팀장님", "우리 회사 박서준 팀장님").
             let mut m = k - 1;
@@ -10248,6 +10251,8 @@ mod tests {
             ("친구 ott 근황", "ott 근황"),
             ("친구 Ott 근황, OTT 추천도", "Ott 근황"),
             ("친구 BTS, 민호 결혼 소식", "민호 결혼 소식"),
+            ("민호, CJ(친구) 결혼 소식", "민호 결혼 소식"),
+            ("민호, CJ [친구] 결혼 소식", "민호 결혼 소식"),
             ("친구 지수, 남궁민준, 민호 결혼 소식", "남궁민준 결혼 소식"),
             ("친구 지수, 남궁민준, 민호 결혼 소식", "민호 결혼 소식"),
             ("친구 지수랑 남궁민준 결혼 소식", "남궁민준 결혼 소식"),
