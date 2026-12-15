@@ -38,7 +38,10 @@ pub fn format_date(d: NaiveDate) -> String {
 /// 28..=31: the first day of the next month minus one day.
 fn last_day_of_month(y: i32, m: u32) -> u32 {
     let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-    (NaiveDate::from_ymd_opt(ny, nm, 1).unwrap() - Duration::days(1)).day()
+    // 28 only for a year chrono cannot represent, which no caller passes.
+    NaiveDate::from_ymd_opt(ny, nm, 1)
+        .and_then(|d| d.pred_opt())
+        .map_or(28, |d| d.day())
 }
 
 /// Charge dates of one subscription between `from` and `to` inclusive.
@@ -49,7 +52,15 @@ fn last_day_of_month(y: i32, m: u32) -> u32 {
 /// - `start` / `end` (the subscription's own period, optional) narrow the range.
 ///
 /// Pure function (no DB), so it is unit-tested below.
-pub fn subscription_dates(cycle: &str, day: Option<i64>, month: Option<i64>, start: Option<NaiveDate>, end: Option<NaiveDate>, from: NaiveDate, to: NaiveDate) -> Vec<NaiveDate> {
+pub fn subscription_dates(
+    cycle: &str,
+    day: Option<i64>,
+    month: Option<i64>,
+    start: Option<NaiveDate>,
+    end: Option<NaiveDate>,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Vec<NaiveDate> {
     let mut out = Vec::new();
     let lo = start.map_or(from, |s| s.max(from));
     let hi = end.map_or(to, |e| e.min(to));
@@ -85,7 +96,9 @@ pub fn subscription_dates(cycle: &str, day: Option<i64>, month: Option<i64>, sta
             let (mut y, mut m) = (lo.year(), lo.month());
             loop {
                 let dd = (day.unwrap_or(1).max(1) as u32).min(last_day_of_month(y, m));
-                let d = NaiveDate::from_ymd_opt(y, m, dd).unwrap();
+                let Some(d) = NaiveDate::from_ymd_opt(y, m, dd) else {
+                    break; // a year chrono cannot represent: nothing more to list
+                };
                 if d > hi {
                     break;
                 }
@@ -110,7 +123,9 @@ pub fn subscription_dates(cycle: &str, day: Option<i64>, month: Option<i64>, sta
 /// Used by: the `subscription_schedule` command and [`expense_dashboard`]
 /// (next 30 days).
 pub fn subscription_schedule(conn: &Connection, from: &str, to: &str) -> Result<Vec<Value>> {
-    let (Some(f), Some(t)) = (parse_date(from), parse_date(to)) else { return Ok(vec![]) };
+    let (Some(f), Some(t)) = (parse_date(from), parse_date(to)) else {
+        return Ok(vec![]);
+    };
     let subs = query_json(conn, "SELECT * FROM subscriptions WHERE active=1", &[])?;
     let mut out = Vec::new();
     for s in subs {
@@ -138,7 +153,11 @@ pub fn subscription_schedule(conn: &Connection, from: &str, to: &str) -> Result<
 /// Monthly-equivalent cost of all active subscriptions
 /// (yearly / 12, weekly * 52 / 12).
 fn subscription_monthly_total(conn: &Connection) -> Result<f64> {
-    let rows = query_json(conn, "SELECT amount, cycle FROM subscriptions WHERE active=1", &[])?;
+    let rows = query_json(
+        conn,
+        "SELECT amount, cycle FROM subscriptions WHERE active=1",
+        &[],
+    )?;
     Ok(rows
         .iter()
         .map(|r| {
@@ -164,9 +183,15 @@ fn subscription_monthly_total(conn: &Connection) -> Result<f64> {
 /// as `?1`/`?2` parameters.
 pub fn expense_dashboard(conn: &Connection, from: &str, to: &str, by_paid: bool) -> Result<Value> {
     // `to` is inclusive; compare with the next-day bound (older rows may still carry a time).
-    let to_excl = parse_date(to).map(|d| format_date(d + Duration::days(1))).unwrap_or_else(|| to.to_string());
+    let to_excl = parse_date(to)
+        .map(|d| format_date(d + Duration::days(1)))
+        .unwrap_or_else(|| to.to_string());
     let p = [SqlValue::Text(from.to_string()), SqlValue::Text(to_excl)];
-    let day = if by_paid { "COALESCE(paid_at, purchased_at)" } else { "purchased_at" };
+    let day = if by_paid {
+        "COALESCE(paid_at, purchased_at)"
+    } else {
+        "purchased_at"
+    };
     // An empty withdrawal day means "the purchase day" (see schema.rs migration 5).
     let range = format!("{day} >= ?1 AND {day} < ?2");
     let totals = query_json(conn, &format!("SELECT COUNT(*) AS count, COALESCE(SUM(amount),0) AS total FROM expenses WHERE {range}"), &p)?;
@@ -205,7 +230,11 @@ pub fn expense_dashboard(conn: &Connection, from: &str, to: &str, by_paid: bool)
     let by_day_item = split(10)?;
     let top = query_json(conn, &format!("SELECT id, name, amount, {day} AS day FROM expenses WHERE {range} ORDER BY amount DESC LIMIT 5"), &p)?;
     let today = chrono::Local::now().date_naive();
-    let upcoming = subscription_schedule(conn, &format_date(today), &format_date(today + Duration::days(30)))?;
+    let upcoming = subscription_schedule(
+        conn,
+        &format_date(today),
+        &format_date(today + Duration::days(30)),
+    )?;
     Ok(json!({
         "total": totals[0]["total"], "count": totals[0]["count"],
         "by_month": by_month, "by_day": by_day, "by_item": by_item, "by_location": by_location, "by_status": by_status,
@@ -238,21 +267,35 @@ pub fn rule_hits(rule_type: &str, value: &str, d: NaiveDate) -> bool {
 /// "date" (comma list of 'YYYY-MM-DD'). Archived presets plan nothing. The
 /// range is capped at about 400 days.
 pub fn daily_view(conn: &Connection, from: &str, to: &str) -> Result<Value> {
-    let (Some(f), Some(t)) = (parse_date(from), parse_date(to)) else { return Ok(json!({})) };
+    let (Some(f), Some(t)) = (parse_date(from), parse_date(to)) else {
+        return Ok(json!({}));
+    };
     let rules = query_json(conn, "SELECT r.preset_id, r.rule_type, r.value FROM daily_rules r JOIN daily_presets p ON p.id=r.preset_id WHERE p.archived=0", &[])?;
-    let logs = query_json(conn, "SELECT * FROM daily_logs WHERE date >= ?1 AND date <= ?2 ORDER BY created_at", &[SqlValue::Text(from.into()), SqlValue::Text(to.into())])?;
+    let logs = query_json(
+        conn,
+        "SELECT * FROM daily_logs WHERE date >= ?1 AND date <= ?2 ORDER BY created_at",
+        &[SqlValue::Text(from.into()), SqlValue::Text(to.into())],
+    )?;
     let mut days = serde_json::Map::new();
     let mut d = f;
     while d <= t && (d - f).num_days() <= 400 {
         let key = format_date(d);
         let mut planned: Vec<Value> = Vec::new();
         for r in &rules {
-            let hit = rule_hits(r["rule_type"].as_str().unwrap_or(""), r["value"].as_str().unwrap_or(""), d);
+            let hit = rule_hits(
+                r["rule_type"].as_str().unwrap_or(""),
+                r["value"].as_str().unwrap_or(""),
+                d,
+            );
             if hit && !planned.contains(&r["preset_id"]) {
                 planned.push(r["preset_id"].clone());
             }
         }
-        let day_logs: Vec<Value> = logs.iter().filter(|l| l["date"].as_str() == Some(key.as_str())).cloned().collect();
+        let day_logs: Vec<Value> = logs
+            .iter()
+            .filter(|l| l["date"].as_str() == Some(key.as_str()))
+            .cloned()
+            .collect();
         days.insert(key, json!({ "planned": planned, "logs": day_logs }));
         d += Duration::days(1);
     }
@@ -269,17 +312,41 @@ mod tests {
 
     #[test]
     fn monthly_clamps_to_last_day() {
-        let v = subscription_dates("monthly", Some(31), None, None, None, d("2026-01-01"), d("2026-03-31"));
+        let v = subscription_dates(
+            "monthly",
+            Some(31),
+            None,
+            None,
+            None,
+            d("2026-01-01"),
+            d("2026-03-31"),
+        );
         assert_eq!(v, vec![d("2026-01-31"), d("2026-02-28"), d("2026-03-31")]);
     }
 
     #[test]
     fn weekly_and_yearly() {
         // 2026-11-11 is a Wednesday (3)
-        let w = subscription_dates("weekly", Some(3), None, None, None, d("2026-11-01"), d("2026-11-30"));
+        let w = subscription_dates(
+            "weekly",
+            Some(3),
+            None,
+            None,
+            None,
+            d("2026-11-01"),
+            d("2026-11-30"),
+        );
         assert_eq!(w.len(), 4);
         assert_eq!(w[0], d("2026-11-04"));
-        let y = subscription_dates("yearly", Some(15), Some(2), None, None, d("2026-01-01"), d("2027-12-31"));
+        let y = subscription_dates(
+            "yearly",
+            Some(15),
+            Some(2),
+            None,
+            None,
+            d("2026-01-01"),
+            d("2027-12-31"),
+        );
         assert_eq!(y, vec![d("2026-02-15"), d("2027-02-15")]);
     }
 
@@ -303,10 +370,31 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let v = db.with(|c| expense_dashboard(c, "2026-11-01", "2026-12-31", false)).unwrap();
-        let rows = |k: &str| v[k].as_array().unwrap().iter().map(|r| (r["key"].as_str().unwrap().to_string(), r["label"].as_str().map(String::from), r["total"].as_f64().unwrap())).collect::<Vec<_>>();
+        let v = db
+            .with(|c| expense_dashboard(c, "2026-11-01", "2026-12-31", false))
+            .unwrap();
+        let rows = |k: &str| {
+            v[k].as_array()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    (
+                        r["key"].as_str().unwrap().to_string(),
+                        r["label"].as_str().map(String::from),
+                        r["total"].as_f64().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
         let s = |x: &str| Some(x.to_string());
-        assert_eq!(rows("by_month_item"), vec![("2026-11".into(), s("식비"), 5500.0), ("2026-11".into(), s("교통"), 3000.0), ("2026-11".into(), None, 200.0)]);
+        assert_eq!(
+            rows("by_month_item"),
+            vec![
+                ("2026-11".into(), s("식비"), 5500.0),
+                ("2026-11".into(), s("교통"), 3000.0),
+                ("2026-11".into(), None, 200.0)
+            ]
+        );
         assert_eq!(
             rows("by_day_item"),
             vec![
@@ -318,14 +406,42 @@ mod tests {
             ]
         );
         // By withdrawal day, 'e' moves to December.
-        let v = db.with(|c| expense_dashboard(c, "2026-11-01", "2026-12-31", true)).unwrap();
-        let months: Vec<(String, f64)> = v["by_month_item"].as_array().unwrap().iter().map(|r| (r["key"].as_str().unwrap().to_string(), r["total"].as_f64().unwrap())).collect();
-        assert_eq!(months, vec![("2026-11".into(), 3000.0), ("2026-11".into(), 1500.0), ("2026-11".into(), 200.0), ("2026-12".into(), 4000.0)]);
+        let v = db
+            .with(|c| expense_dashboard(c, "2026-11-01", "2026-12-31", true))
+            .unwrap();
+        let months: Vec<(String, f64)> = v["by_month_item"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["key"].as_str().unwrap().to_string(),
+                    r["total"].as_f64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            months,
+            vec![
+                ("2026-11".into(), 3000.0),
+                ("2026-11".into(), 1500.0),
+                ("2026-11".into(), 200.0),
+                ("2026-12".into(), 4000.0)
+            ]
+        );
     }
 
     #[test]
     fn respects_start_end() {
-        let v = subscription_dates("monthly", Some(10), None, Some(d("2026-02-01")), Some(d("2026-03-15")), d("2026-01-01"), d("2026-12-31"));
+        let v = subscription_dates(
+            "monthly",
+            Some(10),
+            None,
+            Some(d("2026-02-01")),
+            Some(d("2026-03-15")),
+            d("2026-01-01"),
+            d("2026-12-31"),
+        );
         assert_eq!(v, vec![d("2026-02-10"), d("2026-03-10")]);
     }
 }

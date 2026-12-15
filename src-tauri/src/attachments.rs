@@ -36,7 +36,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::db::{self, new_id, now_ms, query_json};
 use crate::error::{Error, Result};
-use crate::AppState;
+use crate::{AppState, LockExt};
 
 /// Sync size limit used when `app_settings.sync_max_mb` is not set.
 pub const DEFAULT_LIMIT_MB: f64 = 10.0;
@@ -67,8 +67,18 @@ fn valid_sha(s: &str) -> bool {
 /// The sync size limit in bytes, from `app_settings.sync_max_mb`. That table
 /// is part of the synced DB, so all devices share the limit.
 pub fn limit_bytes(app: &AppHandle) -> Result<u64> {
-    let v: Option<String> = app.state::<AppState>().db.with(|c| Ok(c.query_row("SELECT value FROM app_settings WHERE key='sync_max_mb'", [], |r| r.get(0)).optional()?))?;
-    let mb = v.and_then(|s| s.parse::<f64>().ok()).unwrap_or(DEFAULT_LIMIT_MB).max(0.0);
+    let v: Option<String> = app.state::<AppState>().db.with(|c| {
+        Ok(c.query_row(
+            "SELECT value FROM app_settings WHERE key='sync_max_mb'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?)
+    })?;
+    let mb = v
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(DEFAULT_LIMIT_MB)
+        .max(0.0);
     Ok((mb * 1024.0 * 1024.0) as u64)
 }
 
@@ -86,7 +96,11 @@ pub fn effective_sync(mode: &str, size: u64, limit: u64) -> bool {
 /// counts as "auto", missing `size` as 0).
 /// Used by: `list`, `summary`, `wanted_files`.
 fn row_syncs(r: &Value, limit: u64) -> bool {
-    effective_sync(r["sync_mode"].as_str().unwrap_or("auto"), r["size"].as_u64().unwrap_or(0), limit)
+    effective_sync(
+        r["sync_mode"].as_str().unwrap_or("auto"),
+        r["size"].as_u64().unwrap_or(0),
+        limit,
+    )
 }
 
 /// A guard object that runs `f` when it is dropped: Rust runs `drop` when
@@ -145,16 +159,30 @@ struct PendingUpload {
 /// Starts an upload for a record (`owner_table` must be a known table) and
 /// returns the token later chunks must carry. The name is cut to 200
 /// characters. Called by the `att_begin` command.
-pub fn begin(app: &AppHandle, owner_table: &str, owner_id: i64, name: &str, mime: Option<String>) -> Result<String> {
+pub fn begin(
+    app: &AppHandle,
+    owner_table: &str,
+    owner_id: i64,
+    name: &str,
+    mime: Option<String>,
+) -> Result<String> {
     crate::schema::table(owner_table).ok_or_else(|| Error::msg("알 수 없는 문서 종류"))?;
     let dir = uploads_dir(app);
     std::fs::create_dir_all(&dir)?;
     let token = format!("{}", new_id());
     let path = dir.join(&token);
     std::fs::File::create(&path)?;
-    app.state::<AppState>().uploads.open.lock().unwrap().insert(
+    app.state::<AppState>().uploads.open.locked().insert(
         token.clone(),
-        PendingUpload { path, owner_table: owner_table.into(), owner_id, name: name.chars().take(200).collect(), mime, hasher: Sha256::new(), size: 0 },
+        PendingUpload {
+            path,
+            owner_table: owner_table.into(),
+            owner_id,
+            name: name.chars().take(200).collect(),
+            mime,
+            hasher: Sha256::new(),
+            size: 0,
+        },
     );
     Ok(token)
 }
@@ -163,8 +191,10 @@ pub fn begin(app: &AppHandle, owner_table: &str, owner_id: i64, name: &str, mime
 /// Chunks must arrive in order (the UI sends them one after another).
 pub fn chunk(app: &AppHandle, token: &str, bytes: &[u8]) -> Result<()> {
     let state = app.state::<AppState>();
-    let mut map = state.uploads.open.lock().unwrap();
-    let up = map.get_mut(token).ok_or_else(|| Error::msg("업로드가 시작되지 않았습니다"))?;
+    let mut map = state.uploads.open.locked();
+    let up = map
+        .get_mut(token)
+        .ok_or_else(|| Error::msg("업로드가 시작되지 않았습니다"))?;
     let mut f = std::fs::OpenOptions::new().append(true).open(&up.path)?;
     f.write_all(bytes)?;
     up.hasher.update(bytes);
@@ -178,20 +208,35 @@ pub fn chunk(app: &AppHandle, token: &str, bytes: &[u8]) -> Result<()> {
 pub fn finish(app: &AppHandle, token: &str) -> Result<Value> {
     let st = app.state::<AppState>();
     let up = {
-        let mut open = st.uploads.open.lock().unwrap();
-        let up = open.remove(token).ok_or_else(|| Error::msg("업로드가 시작되지 않았습니다"))?;
+        let mut open = st.uploads.open.locked();
+        let up = open
+            .remove(token)
+            .ok_or_else(|| Error::msg("업로드가 시작되지 않았습니다"))?;
         // Still busy until the record is in the DB (a backup on closing waits for it).
-        st.uploads.finishing.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        st.uploads
+            .finishing
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         up
     };
     // However this ends (`?` included), the counter comes back down.
     let _done = OnDrop(|| {
-        st.uploads.finishing.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        st.uploads
+            .finishing
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     });
     let sha = format!("{:x}", up.hasher.finalize());
-    let _g = st.uploads.store_lock.lock().unwrap();
+    let _g = st.uploads.store_lock.locked();
     store(app, &up.path, &sha)?;
-    insert_row(app, &up.owner_table, up.owner_id, None, &up.name, up.mime.as_deref(), up.size, &sha)
+    insert_row(
+        app,
+        &up.owner_table,
+        up.owner_id,
+        None,
+        &up.name,
+        up.mime.as_deref(),
+        up.size,
+        &sha,
+    )
 }
 
 /// Temp files of uploads that never finished (app closed mid-upload).
@@ -201,7 +246,7 @@ pub fn clear_stale_uploads(app: &AppHandle) {
 
 /// Abandons an upload and deletes its temp file (no-op for unknown tokens).
 pub fn cancel(app: &AppHandle, token: &str) {
-    if let Some(up) = app.state::<AppState>().uploads.open.lock().unwrap().remove(token) {
+    if let Some(up) = app.state::<AppState>().uploads.open.locked().remove(token) {
         let _ = std::fs::remove_file(up.path);
     }
 }
@@ -211,7 +256,9 @@ pub fn cancel(app: &AppHandle, token: &str) {
 /// file is on another drive). Callers hold `store_lock`.
 fn store(app: &AppHandle, src: &Path, sha: &str) -> Result<()> {
     let dest = local_path(app, sha);
-    std::fs::create_dir_all(dest.parent().unwrap())?;
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     if dest.exists() {
         std::fs::remove_file(src)?;
     } else if std::fs::rename(src, &dest).is_err() {
@@ -248,8 +295,17 @@ pub const NO_OWNER: &str = "첨부할 기록이 이미 지워져 첨부하지 �
 /// is checked against the schema whitelist before it goes into the SQL
 /// (attachments cannot own attachments).
 fn ensure_owner(tx: &rusqlite::Transaction, owner_table: &str, owner_id: i64) -> Result<()> {
-    let t = crate::schema::table(owner_table).filter(|t| t.name != "attachments").ok_or_else(|| Error::msg(format!("unknown table {owner_table}")))?;
-    let found = tx.query_row(&format!("SELECT 1 FROM {} WHERE id=?1", t.name), [owner_id], |_| Ok(())).optional()?.is_some();
+    let t = crate::schema::table(owner_table)
+        .filter(|t| t.name != "attachments")
+        .ok_or_else(|| Error::msg(format!("unknown table {owner_table}")))?;
+    let found = tx
+        .query_row(
+            &format!("SELECT 1 FROM {} WHERE id=?1", t.name),
+            [owner_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
     if !found {
         return Err(Error::msg(NO_OWNER));
     }
@@ -258,7 +314,17 @@ fn ensure_owner(tx: &rusqlite::Transaction, owner_table: &str, owner_id: i64) ->
 
 /// Inserts the `attachments` row (sync mode "auto") in one transaction with
 /// the owner check; returns the saved row.
-fn insert_row(app: &AppHandle, owner_table: &str, owner_id: i64, role: Option<&str>, name: &str, mime: Option<&str>, size: u64, sha: &str) -> Result<Value> {
+#[allow(clippy::too_many_arguments)] // reason: one call site, each value is one column of the row
+fn insert_row(
+    app: &AppHandle,
+    owner_table: &str,
+    owner_id: i64,
+    role: Option<&str>,
+    name: &str,
+    mime: Option<&str>,
+    size: u64,
+    sha: &str,
+) -> Result<Value> {
     let state = app.state::<AppState>();
     let mut row = serde_json::Map::new();
     row.insert("owner_table".into(), json!(owner_table));
@@ -274,7 +340,10 @@ fn insert_row(app: &AppHandle, owner_table: &str, owner_id: i64, role: Option<&s
         // A file with a role (a meeting's recording) replaces the previous one -
         // in this same transaction, so the old one is never dropped without the new.
         if let Some(r) = role {
-            tx.execute("DELETE FROM attachments WHERE owner_table=?1 AND owner_id=?2 AND role=?3", params![owner_table, owner_id, r])?;
+            tx.execute(
+                "DELETE FROM attachments WHERE owner_table=?1 AND owner_id=?2 AND role=?3",
+                params![owner_table, owner_id, r],
+            )?;
         }
         db::upsert(tx, "attachments", &row)
     })
@@ -285,13 +354,30 @@ fn insert_row(app: &AppHandle, owner_table: &str, owner_id: i64, role: Option<&s
 /// `src` is moved into the store (it no longer exists afterwards). Then runs
 /// `gc_local`, which deletes the replaced recording's file if nothing else
 /// uses it. Used by: lib.rs (`meeting_rec_stop`, `meeting_import`).
-pub fn adopt_file(app: &AppHandle, src: &Path, owner_table: &str, owner_id: i64, role: &str, name: &str, mime: &str) -> Result<Value> {
+pub fn adopt_file(
+    app: &AppHandle,
+    src: &Path,
+    owner_table: &str,
+    owner_id: i64,
+    role: &str,
+    name: &str,
+    mime: &str,
+) -> Result<Value> {
     let (sha, size) = hash_file(src)?;
     let v = {
         let st = app.state::<AppState>();
-    let _g = st.uploads.store_lock.lock().unwrap();
+        let _g = st.uploads.store_lock.locked();
         store(app, src, &sha)?;
-        insert_row(app, owner_table, owner_id, Some(role), name, Some(mime), size, &sha)?
+        insert_row(
+            app,
+            owner_table,
+            owner_id,
+            Some(role),
+            name,
+            Some(mime),
+            size,
+            &sha,
+        )?
     };
     gc_local(app)?;
     Ok(v)
@@ -300,7 +386,12 @@ pub fn adopt_file(app: &AppHandle, src: &Path, owner_table: &str, owner_id: i64,
 /// Local file of the attachment with `role` on a record, if this device has it.
 /// None also when the row exists but the file was not synced here.
 /// Used by: lib.rs (meeting status, `meeting_transcribe`).
-pub fn role_file(app: &AppHandle, owner_table: &str, owner_id: i64, role: &str) -> Result<Option<PathBuf>> {
+pub fn role_file(
+    app: &AppHandle,
+    owner_table: &str,
+    owner_id: i64,
+    role: &str,
+) -> Result<Option<PathBuf>> {
     let sha: Option<String> = app.state::<AppState>().db.with(|c| {
         Ok(c.query_row("SELECT sha256 FROM attachments WHERE owner_table=?1 AND owner_id=?2 AND role=?3 ORDER BY id DESC LIMIT 1", params![owner_table, owner_id, role], |r| r.get(0)).optional()?)
     })?;
@@ -313,12 +404,17 @@ pub fn role_file(app: &AppHandle, owner_table: &str, owner_id: i64, role: &str) 
 /// views can show "동기화됨 / 업로드 대기" without a network call.
 /// Used by: google.rs (removes it when the Drive state is reset).
 pub fn remote_cache_path(app: &AppHandle) -> PathBuf {
-    app.state::<AppState>().profile_dir().join("remote_files.json")
+    app.state::<AppState>()
+        .profile_dir()
+        .join("remote_files.json")
 }
 
 /// The cached set of hashes on Drive; empty if there is no cache yet.
 pub fn remote_cache(app: &AppHandle) -> HashSet<String> {
-    std::fs::read_to_string(remote_cache_path(app)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    std::fs::read_to_string(remote_cache_path(app))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
 }
 
 /// An attachment row plus its state on this device, for the UI.
@@ -346,7 +442,12 @@ pub fn list(app: &AppHandle, owner_table: &str, owner_id: i64) -> Result<Vec<Att
     })?;
     let limit = limit_bytes(app)?;
     let remote = remote_cache(app);
-    let busy = app.state::<AppState>().file_sync.downloading.lock().unwrap().clone();
+    let busy = app
+        .state::<AppState>()
+        .file_sync
+        .downloading
+        .locked()
+        .clone();
     Ok(rows
         .into_iter()
         .map(|r| {
@@ -354,7 +455,14 @@ pub fn list(app: &AppHandle, owner_table: &str, owner_id: i64) -> Result<Vec<Att
             let p = local_path(app, &sha);
             let local = valid_sha(&sha) && p.exists();
             let sync = row_syncs(&r, limit);
-            AttachmentView { local, path: local.then(|| p.to_string_lossy().to_string()), sync, on_drive: remote.contains(&sha), downloading: busy.contains(&sha), row: r }
+            AttachmentView {
+                local,
+                path: local.then(|| p.to_string_lossy().to_string()),
+                sync,
+                on_drive: remote.contains(&sha),
+                downloading: busy.contains(&sha),
+                row: r,
+            }
         })
         .collect())
 }
@@ -362,7 +470,10 @@ pub fn list(app: &AppHandle, owner_table: &str, owner_id: i64) -> Result<Vec<Att
 /// Totals for the settings screen. Counted per distinct content (hash), so
 /// the same file attached twice counts once.
 pub fn summary(app: &AppHandle) -> Result<Value> {
-    let rows = app.state::<AppState>().db.with(|c| query_json(c, "SELECT sha256, size, sync_mode FROM attachments", &[]))?;
+    let rows = app
+        .state::<AppState>()
+        .db
+        .with(|c| query_json(c, "SELECT sha256, size, sync_mode FROM attachments", &[]))?;
     let limit = limit_bytes(app)?;
     let (mut n, mut synced, mut synced_bytes, mut local_only, mut missing) = (0, 0, 0u64, 0, 0);
     let mut seen = HashSet::new();
@@ -384,7 +495,9 @@ pub fn summary(app: &AppHandle) -> Result<Value> {
             missing += 1;
         }
     }
-    Ok(json!({ "files": n, "synced": synced, "synced_bytes": synced_bytes, "local_only": local_only, "not_here": missing, "limit_mb": limit as f64 / 1024.0 / 1024.0 }))
+    Ok(
+        json!({ "files": n, "synced": synced, "synced_bytes": synced_bytes, "local_only": local_only, "not_here": missing, "limit_mb": limit as f64 / 1024.0 / 1024.0 }),
+    )
 }
 
 /// Saves the shared sync size limit (0 to 100000 MB) in `app_settings`.
@@ -411,10 +524,12 @@ pub fn gc_local(app: &AppHandle) -> Result<usize> {
     let Ok(_profile) = crate::hold(&st, None) else {
         return Ok(0);
     };
-    let _g = st.uploads.store_lock.lock().unwrap();
+    let _g = st.uploads.store_lock.locked();
     let used: HashSet<String> = app.state::<AppState>().db.with(|c| {
         let mut s = c.prepare("SELECT DISTINCT sha256 FROM attachments")?;
-        let v = s.query_map([], |r| r.get::<_, String>(0))?.collect::<std::result::Result<HashSet<_>, _>>()?;
+        let v = s
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<HashSet<_>, _>>()?;
         Ok(v)
     })?;
     let mut removed = 0;
@@ -452,7 +567,13 @@ impl FileSync {
 /// sha256 -> (size, a name) of every content some attachment wants synced.
 fn wanted_files(app: &AppHandle) -> Result<HashMap<String, (u64, String)>> {
     let limit = limit_bytes(app)?;
-    let rows = app.state::<AppState>().db.with(|c| query_json(c, "SELECT sha256, size, sync_mode, name FROM attachments", &[]))?;
+    let rows = app.state::<AppState>().db.with(|c| {
+        query_json(
+            c,
+            "SELECT sha256, size, sync_mode, name FROM attachments",
+            &[],
+        )
+    })?;
     let mut wanted = HashMap::new();
     for r in &rows {
         let sha = r["sha256"].as_str().unwrap_or("").to_string();
@@ -540,7 +661,7 @@ async fn sync_files_with(app: &AppHandle, downloads: bool, wait: bool) -> Result
                 }
             } else if downloads && !local.exists() && remote.contains_key(sha) {
                 let _ = app.emit("files-progress", json!({ "stage": "download", "name": name, "done": done, "total": total }));
-                state.file_sync.downloading.lock().unwrap().insert(sha.clone());
+                state.file_sync.downloading.locked().insert(sha.clone());
                 // Unmarked however this ends, also when the pass is dropped mid-download.
                 let _unmark = OnDrop(|| {
                     if let Ok(mut d) = state.file_sync.downloading.lock() {
@@ -613,21 +734,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = crate::db::Db::open(dir.join("live.db")).unwrap();
-        let memo = db.write(|tx| crate::db::upsert(tx, "memos", serde_json::json!({ "title": "m" }).as_object().unwrap())).unwrap();
+        let memo = db
+            .write(|tx| {
+                crate::db::upsert(
+                    tx,
+                    "memos",
+                    serde_json::json!({ "title": "m" }).as_object().unwrap(),
+                )
+            })
+            .unwrap();
         let id = memo["id"].as_i64().unwrap();
         db.write(|tx| super::ensure_owner(tx, "memos", id)).unwrap();
-        let gone = db.write(|tx| super::ensure_owner(tx, "memos", id + 1)).unwrap_err().to_string();
+        let gone = db
+            .write(|tx| super::ensure_owner(tx, "memos", id + 1))
+            .unwrap_err()
+            .to_string();
         assert_eq!(gone, super::NO_OWNER);
-        assert!(db.write(|tx| super::ensure_owner(tx, "no_such_table", id)).is_err());
-        assert!(db.write(|tx| super::ensure_owner(tx, "attachments", id)).is_err(), "attachments don't own attachments");
+        assert!(db
+            .write(|tx| super::ensure_owner(tx, "no_such_table", id))
+            .is_err());
+        assert!(
+            db.write(|tx| super::ensure_owner(tx, "attachments", id))
+                .is_err(),
+            "attachments don't own attachments"
+        );
     }
 
     #[test]
     fn per_file_override_beats_size_limit() {
         let mb = 1024 * 1024;
-        assert!(effective_sync("auto", 10 * mb, 10 * mb), "exactly at the limit syncs");
+        assert!(
+            effective_sync("auto", 10 * mb, 10 * mb),
+            "exactly at the limit syncs"
+        );
         assert!(!effective_sync("auto", 10 * mb + 1, 10 * mb));
         assert!(effective_sync("on", 500 * mb, 10 * mb), "important big PDF");
-        assert!(!effective_sync("off", 1000, 10 * mb), "small image the user excluded");
+        assert!(
+            !effective_sync("off", 1000, 10 * mb),
+            "small image the user excluded"
+        );
     }
 }

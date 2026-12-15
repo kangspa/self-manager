@@ -81,8 +81,14 @@ pub struct SttConfig {
 
 impl Default for SttConfig {
     fn default() -> Self {
-        let cores = std::thread::available_parallelism().map(|n| n.get() as i32).unwrap_or(4);
-        SttConfig { model: String::new(), language: "ko".into(), threads: cores.clamp(2, 8) }
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get() as i32)
+            .unwrap_or(4);
+        SttConfig {
+            model: String::new(),
+            language: "ko".into(),
+            threads: cores.clamp(2, 8),
+        }
     }
 }
 
@@ -143,7 +149,10 @@ pub struct Device {
 /// new profile) instead of an error. `T` is the type the file holds.
 /// Used by: `Device::load`, `Device::switch_to`, profiles.rs (`load`, `account_of`).
 pub fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
-    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
 }
 
 /// Writes a small JSON file (pretty-printed) via a temp file
@@ -160,13 +169,18 @@ impl Device {
     /// Opens the settings file at `path` (defaults if it does not exist yet).
     pub fn load(path: PathBuf) -> Self {
         let cfg: DeviceConfig = read_json(&path);
-        Device { path: Mutex::new(path), cfg: Mutex::new(cfg) }
+        Device {
+            path: Mutex::new(path),
+            cfg: Mutex::new(cfg),
+        }
     }
 
     /// The in-memory settings, locked (a poisoned lock is an error).
     /// Used by: `switch_to`, `update`.
     fn lock_cfg(&self) -> Result<std::sync::MutexGuard<'_, DeviceConfig>> {
-        self.cfg.lock().map_err(|_| Error::msg("config lock poisoned"))
+        self.cfg
+            .lock()
+            .map_err(|_| Error::msg("config lock poisoned"))
     }
 
     /// Continues with another profile's settings file, carrying over the
@@ -178,7 +192,10 @@ impl Device {
         next.stt = guard.stt.clone();
         write_json(&path, &next)?;
         *guard = next;
-        *self.path.lock().map_err(|_| Error::msg("config path lock poisoned"))? = path;
+        *self
+            .path
+            .lock()
+            .map_err(|_| Error::msg("config path lock poisoned"))? = path;
         Ok(())
     }
 
@@ -194,7 +211,11 @@ impl Device {
     pub fn update(&self, f: impl FnOnce(&mut DeviceConfig)) -> Result<DeviceConfig> {
         let mut guard = self.lock_cfg()?;
         f(&mut guard);
-        let path = self.path.lock().map_err(|_| Error::msg("config path lock poisoned"))?.clone();
+        let path = self
+            .path
+            .lock()
+            .map_err(|_| Error::msg("config path lock poisoned"))?
+            .clone();
         write_json(&path, &*guard)?;
         Ok(guard.clone())
     }
@@ -222,12 +243,18 @@ mod tests {
         assert_eq!(now.google.email, None, "B has no session yet");
         assert_eq!(now.synced_local_modified, None);
         assert_eq!(now.stt.language, "ko", "AI settings follow the device");
-        dev.update(|d| d.google.email = Some("me@example.com".into())).unwrap();
+        dev.update(|d| d.google.email = Some("me@example.com".into()))
+            .unwrap();
         dev.switch_to(a.clone()).unwrap();
         assert_eq!(dev.get().google.email.as_deref(), Some("work@example.com"));
         assert_eq!(dev.get().synced_local_modified, Some(7));
         // Both files hold their own account.
-        let read = |p: &PathBuf| serde_json::from_str::<DeviceConfig>(&std::fs::read_to_string(p).unwrap()).unwrap().google.email;
+        let read = |p: &PathBuf| {
+            serde_json::from_str::<DeviceConfig>(&std::fs::read_to_string(p).unwrap())
+                .unwrap()
+                .google
+                .email
+        };
         assert_eq!(read(&b).as_deref(), Some("me@example.com"));
         assert_eq!(read(&a).as_deref(), Some("work@example.com"));
     }

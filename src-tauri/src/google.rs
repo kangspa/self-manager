@@ -26,6 +26,7 @@
 //!   account and on logout (`forget_drive_ids`); Drive work started earlier
 //!   records nothing (`record_drive`) and stops (`drive_state`, `session_at`)
 //!   with `ACCOUNT_SWITCHED`.
+//!
 //! Such errors are `Error::Session`; `is_stale_session_error` tells callers
 //! when one is not worth showing.
 //!
@@ -68,7 +69,9 @@ struct TokenResp {
 fn built_in(g: &crate::device::GoogleConfig) -> crate::device::GoogleConfig {
     let mut g = g.clone();
     g.client_id = option_env!("SM_GOOGLE_CLIENT_ID").unwrap_or("").to_string();
-    g.client_secret = option_env!("SM_GOOGLE_CLIENT_SECRET").unwrap_or("").to_string();
+    g.client_secret = option_env!("SM_GOOGLE_CLIENT_SECRET")
+        .unwrap_or("")
+        .to_string();
     g
 }
 
@@ -138,7 +141,10 @@ const MIN_TOKEN_LEFT: i64 = 5 * 60;
 /// Used by: `login_mobile`, `access_token` (Android re-authorization).
 #[cfg_attr(desktop, allow(dead_code))]
 fn android_expiry_at(now: i64, expires_in: Option<i64>) -> i64 {
-    now + expires_in.map(|s| (s - 60).max(s.min(60)).max(0)).unwrap_or(ANDROID_UNKNOWN_SECS).min(ANDROID_TOKEN_SECS)
+    now + expires_in
+        .map(|s| (s - 60).max(s.min(60)).max(0))
+        .unwrap_or(ANDROID_UNKNOWN_SECS)
+        .min(ANDROID_TOKEN_SECS)
 }
 
 /// What Google's tokeninfo endpoint says about an access token.
@@ -154,8 +160,14 @@ struct TokenInfo {
 /// tokeninfo JSON -> `TokenInfo` (it sends numbers as strings).
 #[cfg_attr(desktop, allow(dead_code))]
 fn parse_token_info(v: &Value) -> TokenInfo {
-    let expires_in = v["expires_in"].as_i64().or_else(|| v["expires_in"].as_str().and_then(|s| s.trim().parse().ok()));
-    let email = v["email"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let expires_in = v["expires_in"]
+        .as_i64()
+        .or_else(|| v["expires_in"].as_str().and_then(|s| s.trim().parse().ok()));
+    let email = v["email"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     TokenInfo { email, expires_in }
 }
 
@@ -164,7 +176,15 @@ fn parse_token_info(v: &Value) -> TokenInfo {
 /// Used by: `access_token`, `login_mobile` (Android only).
 #[cfg_attr(desktop, allow(dead_code))]
 async fn token_info(http: &reqwest::Client, token: &str) -> Result<TokenInfo> {
-    let v: Value = check(http.get("https://oauth2.googleapis.com/tokeninfo").query(&[("access_token", token)]).send().await?).await?.json().await?;
+    let v: Value = check(
+        http.get("https://oauth2.googleapis.com/tokeninfo")
+            .query(&[("access_token", token)])
+            .send()
+            .await?,
+    )
+    .await?
+    .json()
+    .await?;
     Ok(parse_token_info(&v))
 }
 
@@ -183,7 +203,10 @@ fn stale_token(info: &Result<TokenInfo>) -> bool {
 /// detect 4xx errors. Used by: `check`, `access_token` (desktop refresh,
 /// which reads the body itself first).
 fn api_error(status: reqwest::StatusCode, body: &str) -> Error {
-    Error::msg(format!("Google API {status}: {}", body.chars().take(400).collect::<String>()))
+    Error::msg(format!(
+        "Google API {status}: {}",
+        body.chars().take(400).collect::<String>()
+    ))
 }
 
 /// Passes a successful response through; otherwise `api_error`.
@@ -210,7 +233,8 @@ fn is_refused(e: &Error) -> bool {
 
 /// Google refused even a freshly fetched token: shown instead of its raw 401
 /// reply, which says nothing to the user.
-const REFUSED_AGAIN: &str = "구글이 로그인 권한을 받아들이지 않았습니다. 설정 › 백업·동기화에서 다시 로그인해 주세요.";
+const REFUSED_AGAIN: &str =
+    "구글이 로그인 권한을 받아들이지 않았습니다. 설정 › 백업·동기화에서 다시 로그인해 주세요.";
 
 /// Runs `call` with a token from `get`. A token Google refuses (401) is
 /// dropped by `reject`, and `call` runs once more with a fresh one: one dead
@@ -218,7 +242,12 @@ const REFUSED_AGAIN: &str = "구글이 로그인 권한을 받아들이지 않�
 /// retried; the request was then not carried out, so repeating it is safe.
 /// A second 401 drops that token too and fails with `REFUSED_AGAIN`.
 /// Used by: `authed` (the real calls), the tests.
-async fn retry_unauthorized<T, GF, CF, RF>(get: impl Fn() -> GF, call: impl Fn(String) -> CF, reject: impl Fn(String) -> RF, same: impl Fn() -> bool) -> Result<T>
+async fn retry_unauthorized<T, GF, CF, RF>(
+    get: impl Fn() -> GF,
+    call: impl Fn(String) -> CF,
+    reject: impl Fn(String) -> RF,
+    same: impl Fn() -> bool,
+) -> Result<T>
 where
     GF: std::future::Future<Output = Result<String>>,
     CF: std::future::Future<Output = Result<T>>,
@@ -256,7 +285,11 @@ where
 
 /// `retry_unauthorized` with this app's token store (`reject_token`).
 /// Every Drive / Calendar call below goes through it.
-async fn authed<T, GF, CF>(app: &AppHandle, get: impl Fn() -> GF, call: impl Fn(String) -> CF) -> Result<T>
+async fn authed<T, GF, CF>(
+    app: &AppHandle,
+    get: impl Fn() -> GF,
+    call: impl Fn(String) -> CF,
+) -> Result<T>
 where
     GF: std::future::Future<Output = Result<String>>,
     CF: std::future::Future<Output = Result<T>>,
@@ -300,7 +333,12 @@ async fn reject_token(app: &AppHandle, token: String) {
 /// Sends a DELETE; success, or a status in `gone` ("already deleted"),
 /// counts as done, anything else is a `check` error.
 /// Used by: `calendar_delete` (404/410), `delete_file` (404).
-async fn delete_gone_ok(http: &reqwest::Client, url: &str, token: &str, gone: &[u16]) -> Result<()> {
+async fn delete_gone_ok(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    gone: &[u16],
+) -> Result<()> {
     let resp = http.delete(url).bearer_auth(token).send().await?;
     if resp.status().is_success() || gone.contains(&resp.status().as_u16()) {
         Ok(())
@@ -312,14 +350,23 @@ async fn delete_gone_ok(http: &reqwest::Client, url: &str, token: &str, gone: &[
 /// GETs `url` with `query` page by page (following `nextPageToken`) and
 /// hands every page's JSON to `each`.
 /// Used by: `calendar_list`, `list_files`.
-async fn each_page(http: &reqwest::Client, url: &str, token: &str, query: Vec<(&str, String)>, mut each: impl FnMut(&Value)) -> Result<()> {
+async fn each_page(
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    query: Vec<(&str, String)>,
+    mut each: impl FnMut(&Value),
+) -> Result<()> {
     let mut page: Option<String> = None;
     loop {
         let mut q = query.clone();
         if let Some(p) = &page {
             q.push(("pageToken", p.clone()));
         }
-        let v: Value = check(http.get(url).bearer_auth(token).query(&q).send().await?).await?.json().await?;
+        let v: Value = check(http.get(url).bearer_auth(token).query(&q).send().await?)
+            .await?
+            .json()
+            .await?;
         each(&v);
         match v["nextPageToken"].as_str() {
             Some(p) => page = Some(p.to_string()),
@@ -338,6 +385,7 @@ async fn each_page(http: &reqwest::Client, url: &str, token: &str, query: Vec<(&
 ///    browser; Google redirects back to `http://127.0.0.1:<port>?code=...`.
 /// 3. Exchange the code + verifier for tokens, fetch the email/picture, and
 ///    store them as a new session.
+///
 /// Returns the account's email; fails if it could not be read (`known_email`).
 #[cfg(desktop)]
 pub async fn login_desktop(app: &AppHandle) -> Result<String> {
@@ -347,11 +395,21 @@ pub async fn login_desktop(app: &AppHandle) -> Result<String> {
     // A new login always uses the built-in client.
     let cfg = built_in(&state.device.get().google);
     if cfg.client_id.trim().is_empty() {
-        return Err(Error::msg("이 빌드에는 구글 OAuth 클라이언트 ID가 없습니다 (.env의 GOOGLE_CLIENT_ID)"));
+        return Err(Error::msg(
+            "이 빌드에는 구글 OAuth 클라이언트 ID가 없습니다 (.env의 GOOGLE_CLIENT_ID)",
+        ));
     }
-    let verifier: String = rand::thread_rng().sample_iter(&rand::distributions::Alphanumeric).take(64).map(char::from).collect();
+    let verifier: String = rand::thread_rng()
+        .sample_iter(&rand::distributions::Alphanumeric)
+        .take(64)
+        .map(char::from)
+        .collect();
     let challenge = b64url(&Sha256::digest(verifier.as_bytes()));
-    let csrf: String = rand::thread_rng().sample_iter(&rand::distributions::Alphanumeric).take(24).map(char::from).collect();
+    let csrf: String = rand::thread_rng()
+        .sample_iter(&rand::distributions::Alphanumeric)
+        .take(24)
+        .map(char::from)
+        .collect();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let redirect = format!("http://127.0.0.1:{port}");
@@ -407,7 +465,8 @@ pub async fn login_desktop(app: &AppHandle) -> Result<String> {
             if !ok {
                 return Err(Error::msg("OAuth state 불일치"));
             }
-            return Ok::<String, Error>(code.unwrap());
+            // Reached only with `code` set: no code and no error was skipped above.
+            return code.ok_or_else(|| Error::msg("구글 로그인 응답에 code가 없습니다"));
         }
     })
     .await
@@ -457,7 +516,10 @@ pub async fn login_desktop(app: &AppHandle) -> Result<String> {
 /// every difference as a conflict. Android also needs the address to renew
 /// tokens (`access_token`). Used by: `login_desktop`, `login_mobile`.
 fn known_email(email: Option<String>) -> Result<String> {
-    email.map(|e| e.trim().to_string()).filter(|e| !e.is_empty()).ok_or_else(|| Error::msg(NO_EMAIL))
+    email
+        .map(|e| e.trim().to_string())
+        .filter(|e| !e.is_empty())
+        .ok_or_else(|| Error::msg(NO_EMAIL))
 }
 
 /// The login could not read the account's address (see `known_email`).
@@ -525,24 +587,37 @@ fn remove_if_present(p: &std::path::Path) -> std::io::Result<()> {
 /// mid-way, none starts) the merge base is removed - a login that cannot remove
 /// it fails rather than merge against the other account's data - and then, in
 /// one config update with the new session, the ids, sync point and file list.
-async fn start_session(app: &AppHandle, profile: &str, email: Option<&str>, set: impl FnOnce(&mut crate::device::DeviceConfig)) -> Result<()> {
+async fn start_session(
+    app: &AppHandle,
+    profile: &str,
+    email: Option<&str>,
+    set: impl FnOnce(&mut crate::device::DeviceConfig),
+) -> Result<()> {
     let state = app.state::<AppState>();
     // The login belongs to the profile it was started in: never store it into
     // another one the user switched to meanwhile.
     let _profile = crate::hold(&state, None)?;
     if crate::profiles::active_id(app) != profile {
-        return Err(Error::session("로그인하는 동안 프로필이 바뀌어 로그인을 중단했습니다. 다시 로그인해 주세요."));
+        return Err(Error::session(
+            "로그인하는 동안 프로필이 바뀌어 로그인을 중단했습니다. 다시 로그인해 주세요.",
+        ));
     }
     // One account per profile: its data and Drive backup live in that profile.
     if let Some(e) = email {
         if crate::profiles::profile_with_email(app, e, profile).is_some() {
-            return Err(Error::msg(format!("{e} 계정은 이미 다른 프로필에 있습니다. 계정 목록에서 그 프로필을 고르세요.")));
+            return Err(Error::msg(format!(
+                "{e} 계정은 이미 다른 프로필에 있습니다. 계정 목록에서 그 프로필을 고르세요."
+            )));
         }
     }
     let _no_sync = state.sync_lock.lock().await;
     let switched = !same_account(&state.device.get(), email);
     if switched {
-        remove_if_present(&state.profile_dir().join("base.db")).map_err(|e| Error::msg(format!("이전 계정의 동기화 기준 파일(base.db)을 지우지 못해 로그인을 중단했습니다: {e}")))?;
+        remove_if_present(&state.profile_dir().join("base.db")).map_err(|e| {
+            Error::msg(format!(
+                "이전 계정의 동기화 기준 파일(base.db)을 지우지 못해 로그인을 중단했습니다: {e}"
+            ))
+        })?;
     }
     let cache = crate::attachments::remote_cache_path(app);
     state.device.update(|d| {
@@ -610,7 +685,11 @@ pub fn drive_state(app: &AppHandle, epoch: u64) -> Result<crate::device::DeviceC
 /// Records Drive state found by work of `epoch`'s account, unless the account
 /// changed meanwhile. The check and the write happen under one config lock,
 /// so a reset cannot slip in between. Used by: attachments.rs.
-pub fn record_drive(app: &AppHandle, epoch: u64, f: impl FnOnce(&mut crate::device::DeviceConfig)) -> Result<()> {
+pub fn record_drive(
+    app: &AppHandle,
+    epoch: u64,
+    f: impl FnOnce(&mut crate::device::DeviceConfig),
+) -> Result<()> {
     app.state::<AppState>().device.update(|d| {
         if d.drive_epoch == epoch {
             f(d);
@@ -626,28 +705,40 @@ pub const WRONG_ACCOUNT: &str = "폰에서 다른 구글 계정의 권한이 와
 /// Whether the stored session is still the one a refresh started from (`g`,
 /// using `refresh`): same login, still signed in, same refresh token.
 #[cfg_attr(mobile, allow(dead_code))]
-fn same_session(d: &crate::device::DeviceConfig, g: &crate::device::GoogleConfig, refresh: &str) -> bool {
-    d.google.session == g.session && d.google.authorized && d.google.refresh_token.as_deref() == Some(refresh)
+fn same_session(
+    d: &crate::device::DeviceConfig,
+    g: &crate::device::GoogleConfig,
+    refresh: &str,
+) -> bool {
+    d.google.session == g.session
+        && d.google.authorized
+        && d.google.refresh_token.as_deref() == Some(refresh)
 }
 
 /// A token arrived for a session that ended or was replaced meanwhile.
-pub const SESSION_CHANGED: &str = "구글 로그인 상태가 바뀌어 이 작업을 중단했습니다. 다시 시도해 주세요.";
+pub const SESSION_CHANGED: &str =
+    "구글 로그인 상태가 바뀌어 이 작업을 중단했습니다. 다시 시도해 주세요.";
 
 /// The login can no longer be refreshed; the user has to sign in again.
-pub const LOGIN_EXPIRED: &str = "구글 로그인이 만료됐습니다. 설정 › 백업·동기화에서 다시 로그인해 주세요.";
+pub const LOGIN_EXPIRED: &str =
+    "구글 로그인이 만료됐습니다. 설정 › 백업·동기화에서 다시 로그인해 주세요.";
 
 /// Google Play services reports a missing connection as status 7 (NETWORK_ERROR).
 /// A Play services call that timed out (`AUTH_TIMEOUT`) counts too: it says
 /// nothing about the login, so the session is kept and retried later.
 #[cfg_attr(desktop, allow(dead_code))]
 fn is_network_failure(msg: &str) -> bool {
-    msg.contains("NETWORK_ERROR") || msg.trim_start().starts_with("7:") || msg.contains(": 7:") || msg.contains(AUTH_TIMEOUT)
+    msg.contains("NETWORK_ERROR")
+        || msg.trim_start().starts_with("7:")
+        || msg.contains(": 7:")
+        || msg.contains(AUTH_TIMEOUT)
 }
 
 /// A Play services authorization that did not answer in time.
 /// Used by: mobile.rs (`google_authorize_bg`), `is_network_failure`.
 #[cfg_attr(desktop, allow(dead_code))]
-pub const AUTH_TIMEOUT: &str = "구글 인증 응답이 없습니다 (시간 초과). 네트워크 연결을 확인해 주세요.";
+pub const AUTH_TIMEOUT: &str =
+    "구글 인증 응답이 없습니다 (시간 초과). 네트워크 연결을 확인해 주세요.";
 
 /// Google no longer accepts the stored refresh token (expired - 7 days while
 /// the OAuth app is in "Testing" - or revoked): end the session so the app
@@ -667,8 +758,19 @@ async fn fetch_email(http: &reqwest::Client, token: &str) -> Result<String> {
 
 /// The account's address and, with the profile scope, its picture.
 async fn fetch_user(http: &reqwest::Client, token: &str) -> Result<(String, Option<String>)> {
-    let v: Value = check(http.get("https://www.googleapis.com/oauth2/v3/userinfo").bearer_auth(token).send().await?).await?.json().await?;
-    let picture = v["picture"].as_str().filter(|p| p.starts_with("https://")).map(String::from);
+    let v: Value = check(
+        http.get("https://www.googleapis.com/oauth2/v3/userinfo")
+            .bearer_auth(token)
+            .send()
+            .await?,
+    )
+    .await?
+    .json()
+    .await?;
+    let picture = v["picture"]
+        .as_str()
+        .filter(|p| p.starts_with("https://"))
+        .map(String::from);
     Ok((v["email"].as_str().unwrap_or("").to_string(), picture))
 }
 
@@ -688,17 +790,29 @@ pub async fn refresh_picture(app: &AppHandle) -> Result<bool> {
     // `authed` holds the profile for the whole call, and this background
     // nicety must not keep a profile switch waiting on a stalled request
     // (the shared HTTP client allows minutes for big transfers): 20 s at most.
-    let call = authed(app, || access_token(app), |token| async move { fetch_user(&app.state::<AppState>().http, &token).await });
+    let call = authed(
+        app,
+        || access_token(app),
+        |token| async move { fetch_user(&app.state::<AppState>().http, &token).await },
+    );
     let (email, picture) = match tokio::time::timeout(PICTURE_TIMEOUT, call).await {
         Ok(r) => r?,
-        Err(_) => return Err(Error::msg("프로필 사진을 가져오는 데 시간이 너무 오래 걸립니다")),
+        Err(_) => {
+            return Err(Error::msg(
+                "프로필 사진을 가져오는 데 시간이 너무 오래 걸립니다",
+            ))
+        }
     };
     if picture.is_none() {
         return Ok(false);
     }
     let mut changed = false;
     state.device.update(|d| {
-        if d.google.session == g.session && d.google.authorized && d.google.email.as_deref() == Some(email.as_str()) && d.google.picture.is_none() {
+        if d.google.session == g.session
+            && d.google.authorized
+            && d.google.email.as_deref() == Some(email.as_str())
+            && d.google.picture.is_none()
+        {
             d.google.picture = picture.clone();
             changed = true;
         }
@@ -789,7 +903,11 @@ pub async fn access_token(app: &AppHandle) -> Result<String> {
                 match info {
                     Ok(i) => break i,
                     // Google rejected even a fresh token: no use retrying it.
-                    Err(e) if is_refused(&e) => return end(format!("구글 권한을 확인하지 못했습니다 ({e}). 다시 로그인해 주세요.")),
+                    Err(e) if is_refused(&e) => {
+                        return end(format!(
+                            "구글 권한을 확인하지 못했습니다 ({e}). 다시 로그인해 주세요."
+                        ))
+                    }
                     Err(e) => return Err(e),
                 }
             }
@@ -811,7 +929,11 @@ pub async fn access_token(app: &AppHandle) -> Result<String> {
             Some(v) => v,
             None => match fetch_email(&state.http, &r.access_token).await {
                 Ok(v) => v,
-                Err(e) if is_refused(&e) => return end(format!("구글 권한을 확인하지 못했습니다 ({e}). 다시 로그인해 주세요.")),
+                Err(e) if is_refused(&e) => {
+                    return end(format!(
+                        "구글 권한을 확인하지 못했습니다 ({e}). 다시 로그인해 주세요."
+                    ))
+                }
                 Err(e) => return Err(e),
             },
         };
@@ -835,11 +957,21 @@ pub async fn access_token(app: &AppHandle) -> Result<String> {
     }
     #[cfg(desktop)]
     {
-        let refresh = g.refresh_token.clone().ok_or_else(|| Error::msg("구글 로그인이 필요합니다"))?;
+        let refresh = g
+            .refresh_token
+            .clone()
+            .ok_or_else(|| Error::msg("구글 로그인이 필요합니다"))?;
         let resp = state
             .http
             .post(TOKEN_URL)
-            .form(&with_secret(vec![("client_id", g.client_id.trim()), ("refresh_token", refresh.as_str()), ("grant_type", "refresh_token")], &g.client_secret))
+            .form(&with_secret(
+                vec![
+                    ("client_id", g.client_id.trim()),
+                    ("refresh_token", refresh.as_str()),
+                    ("grant_type", "refresh_token"),
+                ],
+                &g.client_secret,
+            ))
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -938,7 +1070,12 @@ pub async fn logout(app: &AppHandle) -> Result<()> {
     let state = app.state::<AppState>();
     let g = state.device.get().google;
     if let Some(t) = g.refresh_token.or(g.access_token) {
-        let _ = state.http.post("https://oauth2.googleapis.com/revoke").form(&[("token", t)]).send().await;
+        let _ = state
+            .http
+            .post("https://oauth2.googleapis.com/revoke")
+            .form(&[("token", t)])
+            .send()
+            .await;
     }
     state.device.update(|d| {
         // Work still running for the old session must not bring it back
@@ -975,7 +1112,9 @@ fn parse_drive_file(v: &Value) -> DriveFile {
         id: v["id"].as_str().unwrap_or("").to_string(),
         modified_time: v["modifiedTime"].as_str().map(String::from),
         size: v["size"].as_str().map(String::from),
-        local_modified: v["appProperties"]["localModified"].as_str().and_then(|s| s.parse().ok()),
+        local_modified: v["appProperties"]["localModified"]
+            .as_str()
+            .and_then(|s| s.parse().ok()),
         device: v["appProperties"]["device"].as_str().map(String::from),
     }
 }
@@ -988,20 +1127,32 @@ fn parse_drive_file(v: &Value) -> DriveFile {
 pub async fn find_backup(app: &AppHandle) -> Result<Option<DriveFile>> {
     let epoch = app.state::<AppState>().device.get().drive_epoch;
     let q = format!("name='{BACKUP_NAME}' and trashed=false");
-    let v: Value = authed(app, || session_at(app, epoch), |token| {
-        let q = q.clone();
-        async move {
-            let req = app
-                .state::<AppState>()
-                .http
-                .get(DRIVE_FILES)
-                .bearer_auth(&token)
-                .query(&[("q", q.as_str()), ("spaces", "drive"), ("fields", "files(id,name,modifiedTime,size,appProperties)"), ("orderBy", "modifiedTime desc")]);
-            Ok(check(req.send().await?).await?.json().await?)
-        }
-    })
+    let v: Value = authed(
+        app,
+        || session_at(app, epoch),
+        |token| {
+            let q = q.clone();
+            async move {
+                let req = app
+                    .state::<AppState>()
+                    .http
+                    .get(DRIVE_FILES)
+                    .bearer_auth(&token)
+                    .query(&[
+                        ("q", q.as_str()),
+                        ("spaces", "drive"),
+                        ("fields", "files(id,name,modifiedTime,size,appProperties)"),
+                        ("orderBy", "modifiedTime desc"),
+                    ]);
+                Ok(check(req.send().await?).await?.json().await?)
+            }
+        },
+    )
     .await?;
-    let file = v["files"].as_array().and_then(|a| a.first()).map(parse_drive_file);
+    let file = v["files"]
+        .as_array()
+        .and_then(|a| a.first())
+        .map(parse_drive_file);
     if let Some(f) = &file {
         record_drive(app, epoch, |d| d.drive_file_id = Some(f.id.clone()))?;
     }
@@ -1023,20 +1174,53 @@ async fn ensure_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<Strin
 /// the app can see): the first one found, else a newly created one.
 /// Remembering the id is left to the caller.
 /// Used by: `ensure_folder`, `ensure_files_folder`.
-async fn find_or_create_folder(app: &AppHandle, token: &str, name: &str, parent: Option<&str>) -> Result<String> {
+async fn find_or_create_folder(
+    app: &AppHandle,
+    token: &str,
+    name: &str,
+    parent: Option<&str>,
+) -> Result<String> {
     const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
     let state = app.state::<AppState>();
-    let in_parent = parent.map(|p| format!("'{p}' in parents and ")).unwrap_or_default();
+    let in_parent = parent
+        .map(|p| format!("'{p}' in parents and "))
+        .unwrap_or_default();
     let q = format!("name='{name}' and {in_parent}mimeType='{FOLDER_MIME}' and trashed=false");
-    let v: Value = check(state.http.get(DRIVE_FILES).bearer_auth(token).query(&[("q", q.as_str()), ("fields", "files(id)")]).send().await?).await?.json().await?;
-    if let Some(id) = v["files"].as_array().and_then(|a| a.first()).and_then(|f| f["id"].as_str()) {
+    let v: Value = check(
+        state
+            .http
+            .get(DRIVE_FILES)
+            .bearer_auth(token)
+            .query(&[("q", q.as_str()), ("fields", "files(id)")])
+            .send()
+            .await?,
+    )
+    .await?
+    .json()
+    .await?;
+    if let Some(id) = v["files"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|f| f["id"].as_str())
+    {
         return Ok(id.to_string());
     }
     let mut meta = json!({"name": name, "mimeType": FOLDER_MIME});
     if let Some(p) = parent {
         meta["parents"] = json!([p]);
     }
-    let created: Value = check(state.http.post(DRIVE_FILES).bearer_auth(token).json(&meta).send().await?).await?.json().await?;
+    let created: Value = check(
+        state
+            .http
+            .post(DRIVE_FILES)
+            .bearer_auth(token)
+            .json(&meta)
+            .send()
+            .await?,
+    )
+    .await?
+    .json()
+    .await?;
     Ok(created["id"].as_str().unwrap_or("").to_string())
 }
 
@@ -1045,26 +1229,38 @@ async fn find_or_create_folder(app: &AppHandle, token: &str, name: &str, parent:
 /// id), else creates it in the `SelfManager` folder. `local_modified` is
 /// stored with it as an appProperty so other devices can compare versions
 /// without downloading.
-pub async fn upload_backup(app: &AppHandle, path: &std::path::Path, local_modified: i64) -> Result<DriveFile> {
+pub async fn upload_backup(
+    app: &AppHandle,
+    path: &std::path::Path,
+    local_modified: i64,
+) -> Result<DriveFile> {
     let epoch = app.state::<AppState>().device.get().drive_epoch;
     let size = tokio::fs::metadata(path).await?.len();
     let existing = match drive_state(app, epoch)?.drive_file_id {
         Some(id) => Some(id),
         None => find_backup(app).await?.map(|f| f.id),
     };
-    let device = if cfg!(target_os = "android") { "android" } else { "desktop" };
+    let device = if cfg!(target_os = "android") {
+        "android"
+    } else {
+        "desktop"
+    };
     let meta = json!({ "appProperties": { "localModified": local_modified.to_string(), "device": device } });
-    let upload = authed(app, || session_at(app, epoch), |token| {
-        let (mut meta, existing) = (meta.clone(), existing.clone());
-        async move {
-            if existing.is_none() {
-                let folder = ensure_folder(app, &token, epoch).await?;
-                meta["name"] = json!(BACKUP_NAME);
-                meta["parents"] = json!([folder]);
+    let upload = authed(
+        app,
+        || session_at(app, epoch),
+        |token| {
+            let (mut meta, existing) = (meta.clone(), existing.clone());
+            async move {
+                if existing.is_none() {
+                    let folder = ensure_folder(app, &token, epoch).await?;
+                    meta["name"] = json!(BACKUP_NAME);
+                    meta["parents"] = json!([folder]);
+                }
+                resumable_upload(app, &token, path, size, meta, existing.as_deref()).await
             }
-            resumable_upload(app, &token, path, size, meta, existing.as_deref()).await
-        }
-    });
+        },
+    );
     let v = match upload.await {
         Err(Error::Msg(m)) if m == "drive-file-missing" => {
             // The file was deleted from Drive; forget the id and create a new one.
@@ -1083,10 +1279,22 @@ pub async fn upload_backup(app: &AppHandle, path: &std::path::Path, local_modifi
 /// The whole backup file's bytes, in memory (the DB is small; attachments
 /// use the streaming `download_file`).
 pub async fn download_backup(app: &AppHandle, id: &str) -> Result<Vec<u8>> {
-    authed(app, || access_token(app), |token| async move {
-        let resp = check(app.state::<AppState>().http.get(format!("{DRIVE_FILES}/{id}?alt=media")).bearer_auth(&token).send().await?).await?;
-        Ok(resp.bytes().await?.to_vec())
-    })
+    authed(
+        app,
+        || access_token(app),
+        |token| async move {
+            let resp = check(
+                app.state::<AppState>()
+                    .http
+                    .get(format!("{DRIVE_FILES}/{id}?alt=media"))
+                    .bearer_auth(&token)
+                    .send()
+                    .await?,
+            )
+            .await?;
+            Ok(resp.bytes().await?.to_vec())
+        },
+    )
     .await
 }
 
@@ -1103,33 +1311,44 @@ pub async fn calendar_list(app: &AppHandle, time_min: &str, time_max: &str) -> R
         ("showDeleted", "true".into()),
         ("maxResults", "2500".into()),
     ];
-    authed(app, || access_token(app), |token| {
-        let q = q.clone();
-        async move {
-            let mut out = Vec::new();
-            each_page(&app.state::<AppState>().http, EVENTS_URL, &token, q, |v| {
-                if let Some(items) = v["items"].as_array() {
-                    out.extend(items.iter().cloned());
-                }
-            })
-            .await?;
-            Ok(out)
-        }
-    })
+    authed(
+        app,
+        || access_token(app),
+        |token| {
+            let q = q.clone();
+            async move {
+                let mut out = Vec::new();
+                each_page(&app.state::<AppState>().http, EVENTS_URL, &token, q, |v| {
+                    if let Some(items) = v["items"].as_array() {
+                        out.extend(items.iter().cloned());
+                    }
+                })
+                .await?;
+                Ok(out)
+            }
+        },
+    )
     .await
 }
 
 /// Insert (id = None) or update a primary-calendar event. Returns the API object.
 pub async fn calendar_put(app: &AppHandle, gcal_id: Option<&str>, body: &Value) -> Result<Value> {
-    authed(app, || access_token(app), |token| async move {
-        let state = app.state::<AppState>();
-        let http = &state.http;
-        let req = match gcal_id {
-            Some(id) => http.put(format!("{EVENTS_URL}/{}", urlencoding::encode(id))),
-            None => http.post(EVENTS_URL),
-        };
-        Ok(check(req.bearer_auth(&token).json(body).send().await?).await?.json().await?)
-    })
+    authed(
+        app,
+        || access_token(app),
+        |token| async move {
+            let state = app.state::<AppState>();
+            let http = &state.http;
+            let req = match gcal_id {
+                Some(id) => http.put(format!("{EVENTS_URL}/{}", urlencoding::encode(id))),
+                None => http.post(EVENTS_URL),
+            };
+            Ok(check(req.bearer_auth(&token).json(body).send().await?)
+                .await?
+                .json()
+                .await?)
+        },
+    )
     .await
 }
 
@@ -1159,21 +1378,32 @@ async fn ensure_files_folder(app: &AppHandle, token: &str, epoch: u64) -> Result
 }
 
 /// sha256 -> Drive file id of every stored attachment.
-pub async fn list_files(app: &AppHandle, epoch: u64) -> Result<std::collections::HashMap<String, String>> {
-    authed(app, || session_at(app, epoch), |token| async move {
-        let folder = ensure_files_folder(app, &token, epoch).await?;
-        let q: Vec<(&str, String)> = vec![("q", format!("'{folder}' in parents and trashed=false")), ("fields", "nextPageToken,files(id,name)".into()), ("pageSize", "1000".into())];
-        let mut out = std::collections::HashMap::new();
-        each_page(&app.state::<AppState>().http, DRIVE_FILES, &token, q, |v| {
-            for f in v["files"].as_array().into_iter().flatten() {
-                if let (Some(name), Some(id)) = (f["name"].as_str(), f["id"].as_str()) {
-                    out.insert(name.to_string(), id.to_string());
+pub async fn list_files(
+    app: &AppHandle,
+    epoch: u64,
+) -> Result<std::collections::HashMap<String, String>> {
+    authed(
+        app,
+        || session_at(app, epoch),
+        |token| async move {
+            let folder = ensure_files_folder(app, &token, epoch).await?;
+            let q: Vec<(&str, String)> = vec![
+                ("q", format!("'{folder}' in parents and trashed=false")),
+                ("fields", "nextPageToken,files(id,name)".into()),
+                ("pageSize", "1000".into()),
+            ];
+            let mut out = std::collections::HashMap::new();
+            each_page(&app.state::<AppState>().http, DRIVE_FILES, &token, q, |v| {
+                for f in v["files"].as_array().into_iter().flatten() {
+                    if let (Some(name), Some(id)) = (f["name"].as_str(), f["id"].as_str()) {
+                        out.insert(name.to_string(), id.to_string());
+                    }
                 }
-            }
-        })
-        .await?;
-        Ok(out)
-    })
+            })
+            .await?;
+            Ok(out)
+        },
+    )
     .await
 }
 
@@ -1184,22 +1414,47 @@ pub async fn list_files(app: &AppHandle, epoch: u64) -> Result<std::collections:
 /// Returns the Drive file JSON. Fails with the special message
 /// "drive-file-missing" when `existing` no longer exists (handled by
 /// `upload_backup`).
-pub async fn resumable_upload(app: &AppHandle, token: &str, path: &std::path::Path, size: u64, meta: Value, existing: Option<&str>) -> Result<Value> {
+pub async fn resumable_upload(
+    app: &AppHandle,
+    token: &str,
+    path: &std::path::Path,
+    size: u64,
+    meta: Value,
+    existing: Option<&str>,
+) -> Result<Value> {
     use futures_util::stream;
     use tokio::io::AsyncReadExt;
     let state = app.state::<AppState>();
     let fields = "fields=id,modifiedTime,size,appProperties";
     let url = match existing {
-        Some(id) => format!("https://www.googleapis.com/upload/drive/v3/files/{id}?uploadType=resumable&{fields}"),
-        None => format!("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&{fields}"),
+        Some(id) => format!(
+            "https://www.googleapis.com/upload/drive/v3/files/{id}?uploadType=resumable&{fields}"
+        ),
+        None => format!(
+            "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&{fields}"
+        ),
     };
-    let req = if existing.is_some() { state.http.patch(url) } else { state.http.post(url) };
-    let init = req.bearer_auth(token).header("X-Upload-Content-Length", size.to_string()).json(&meta).send().await?;
+    let req = if existing.is_some() {
+        state.http.patch(url)
+    } else {
+        state.http.post(url)
+    };
+    let init = req
+        .bearer_auth(token)
+        .header("X-Upload-Content-Length", size.to_string())
+        .json(&meta)
+        .send()
+        .await?;
     if init.status().as_u16() == 404 && existing.is_some() {
         return Err(Error::msg("drive-file-missing"));
     }
     let init = check(init).await?;
-    let session = init.headers().get("location").and_then(|v| v.to_str().ok()).ok_or_else(|| Error::msg("업로드 세션을 열지 못했습니다"))?.to_string();
+    let session = init
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| Error::msg("업로드 세션을 열지 못했습니다"))?
+        .to_string();
     let file = tokio::fs::File::open(path).await?;
     // `unfold` builds a lazy stream (like a Python generator): each step
     // reads the next 1 MB and passes the file on to the following step.
@@ -1227,27 +1482,62 @@ pub async fn resumable_upload(app: &AppHandle, token: &str, path: &std::path::Pa
 
 /// Uploads one attachment as `SelfManager/files/<sha>`. Refused if the
 /// account changed since `epoch`.
-pub async fn upload_file(app: &AppHandle, epoch: u64, sha: &str, path: &std::path::Path, size: u64) -> Result<()> {
-    authed(app, || session_at(app, epoch), |token| async move {
-        let folder = ensure_files_folder(app, &token, epoch).await?;
-        resumable_upload(app, &token, path, size, json!({ "name": sha, "parents": [folder] }), None).await
-    })
+pub async fn upload_file(
+    app: &AppHandle,
+    epoch: u64,
+    sha: &str,
+    path: &std::path::Path,
+    size: u64,
+) -> Result<()> {
+    authed(
+        app,
+        || session_at(app, epoch),
+        |token| async move {
+            let folder = ensure_files_folder(app, &token, epoch).await?;
+            resumable_upload(
+                app,
+                &token,
+                path,
+                size,
+                json!({ "name": sha, "parents": [folder] }),
+                None,
+            )
+            .await
+        },
+    )
     .await?;
     Ok(())
 }
 
 /// Downloads to `<dest>.part`, checks the hash, then moves into place.
 /// `id` is the Drive file id; `sha` the expected content hash (= its name).
-pub async fn download_file(app: &AppHandle, epoch: u64, id: &str, dest: &std::path::Path, sha: &str) -> Result<()> {
+pub async fn download_file(
+    app: &AppHandle,
+    epoch: u64,
+    id: &str,
+    dest: &std::path::Path,
+    sha: &str,
+) -> Result<()> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
     // Only the request is retried on a refused token; the body streams once.
-    let resp = authed(app, || session_at(app, epoch), |token| async move {
-        let req = app.state::<AppState>().http.get(format!("{DRIVE_FILES}/{id}?alt=media")).timeout(std::time::Duration::from_secs(6 * 3600)).bearer_auth(&token);
-        check(req.send().await?).await
-    })
+    let resp = authed(
+        app,
+        || session_at(app, epoch),
+        |token| async move {
+            let req = app
+                .state::<AppState>()
+                .http
+                .get(format!("{DRIVE_FILES}/{id}?alt=media"))
+                .timeout(std::time::Duration::from_secs(6 * 3600))
+                .bearer_auth(&token);
+            check(req.send().await?).await
+        },
+    )
     .await?;
-    tokio::fs::create_dir_all(dest.parent().unwrap()).await?;
+    if let Some(dir) = dest.parent() {
+        tokio::fs::create_dir_all(dir).await?;
+    }
     let part = dest.with_extension("part");
     let mut f = tokio::fs::File::create(&part).await?;
     let mut h = Sha256::new();
@@ -1270,10 +1560,14 @@ pub async fn download_file(app: &AppHandle, epoch: u64, id: &str, dest: &std::pa
 /// Deletes one attachment file on Drive; already gone (404) counts as success.
 pub async fn delete_file(app: &AppHandle, epoch: u64, id: &str) -> Result<()> {
     let url = format!("{DRIVE_FILES}/{id}");
-    authed(app, || session_at(app, epoch), |token| {
-        let url = url.clone();
-        async move { delete_gone_ok(&app.state::<AppState>().http, &url, &token, &[404]).await }
-    })
+    authed(
+        app,
+        || session_at(app, epoch),
+        |token| {
+            let url = url.clone();
+            async move { delete_gone_ok(&app.state::<AppState>().http, &url, &token, &[404]).await }
+        },
+    )
     .await
 }
 
@@ -1284,18 +1578,42 @@ mod tests {
 
     #[test]
     fn a_session_keeps_the_client_that_issued_its_token() {
-        let legacy = GoogleConfig { client_id: "old-client".into(), client_secret: "old-secret".into(), refresh_token: Some("r".into()), ..Default::default() };
+        let legacy = GoogleConfig {
+            client_id: "old-client".into(),
+            client_secret: "old-secret".into(),
+            refresh_token: Some("r".into()),
+            ..Default::default()
+        };
         let c = client(&legacy);
-        assert_eq!((c.client_id.as_str(), c.client_secret.as_str()), ("old-client", "old-secret"), "refresh needs the issuing client");
+        assert_eq!(
+            (c.client_id.as_str(), c.client_secret.as_str()),
+            ("old-client", "old-secret"),
+            "refresh needs the issuing client"
+        );
 
         // No session: a stored client from an older version is not used.
-        let stale = GoogleConfig { refresh_token: None, ..legacy.clone() };
-        assert_eq!(client(&stale).client_id, option_env!("SM_GOOGLE_CLIENT_ID").unwrap_or(""));
+        let stale = GoogleConfig {
+            refresh_token: None,
+            ..legacy.clone()
+        };
+        assert_eq!(
+            client(&stale).client_id,
+            option_env!("SM_GOOGLE_CLIENT_ID").unwrap_or("")
+        );
         // A session from the built-in client (nothing stored) uses the built-in one.
-        let fresh = GoogleConfig { refresh_token: Some("r".into()), ..Default::default() };
-        assert_eq!(client(&fresh).client_id, option_env!("SM_GOOGLE_CLIENT_ID").unwrap_or(""));
+        let fresh = GoogleConfig {
+            refresh_token: Some("r".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            client(&fresh).client_id,
+            option_env!("SM_GOOGLE_CLIENT_ID").unwrap_or("")
+        );
         // A new login always starts from the built-in client.
-        assert_eq!(built_in(&legacy).client_id, option_env!("SM_GOOGLE_CLIENT_ID").unwrap_or(""));
+        assert_eq!(
+            built_in(&legacy).client_id,
+            option_env!("SM_GOOGLE_CLIENT_ID").unwrap_or("")
+        );
     }
 
     #[test]
@@ -1321,7 +1639,9 @@ mod tests {
     #[test]
     fn only_a_network_problem_keeps_an_android_session() {
         assert!(is_network_failure("7: NETWORK_ERROR"));
-        assert!(is_network_failure("com.google.android.gms.common.api.ApiException: 7: "));
+        assert!(is_network_failure(
+            "com.google.android.gms.common.api.ApiException: 7: "
+        ));
         assert!(!is_network_failure("구글 재로그인이 필요합니다"));
         assert!(!is_network_failure("4: SIGN_IN_REQUIRED"));
         // A timed-out Play services call keeps the session, like a network error.
@@ -1333,8 +1653,14 @@ mod tests {
         let body = r#"{ "error": "invalid_grant", "error_description": "Token has been expired or revoked." }"#;
         assert!(is_dead_grant(reqwest::StatusCode::BAD_REQUEST, body));
         // A network hiccup or server error must not log the user out.
-        assert!(!is_dead_grant(reqwest::StatusCode::INTERNAL_SERVER_ERROR, body));
-        assert!(!is_dead_grant(reqwest::StatusCode::BAD_REQUEST, r#"{ "error": "invalid_request" }"#));
+        assert!(!is_dead_grant(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            body
+        ));
+        assert!(!is_dead_grant(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{ "error": "invalid_request" }"#
+        ));
     }
 
     #[test]
@@ -1354,9 +1680,19 @@ mod tests {
         d.drive_files_folder_id = Some("x".into());
         d.synced_local_modified = Some(5);
         forget_drive_state(&mut d);
-        assert!(d.drive_file_id.is_none() && d.drive_folder_id.is_none() && d.drive_files_folder_id.is_none());
-        assert!(d.synced_local_modified.is_none(), "the next sync must not trust the old account's sync point");
-        assert_eq!(d.drive_epoch, 1, "work started before the reset can no longer record anything");
+        assert!(
+            d.drive_file_id.is_none()
+                && d.drive_folder_id.is_none()
+                && d.drive_files_folder_id.is_none()
+        );
+        assert!(
+            d.synced_local_modified.is_none(),
+            "the next sync must not trust the old account's sync point"
+        );
+        assert_eq!(
+            d.drive_epoch, 1,
+            "work started before the reset can no longer record anything"
+        );
     }
 
     const REFUSED: &str = r#"Google API 401 Unauthorized: { "error": { "code": 401, "message": "Request had invalid authentication credentials." } }"#;
@@ -1376,7 +1712,13 @@ mod tests {
             },
             |t| {
                 calls.borrow_mut().push(t.clone());
-                async move { if t == "stale" { Err(Error::msg(REFUSED)) } else { Ok("done") } }
+                async move {
+                    if t == "stale" {
+                        Err(Error::msg(REFUSED))
+                    } else {
+                        Ok("done")
+                    }
+                }
             },
             |t: String| {
                 rejected.borrow_mut().push(t);
@@ -1385,7 +1727,10 @@ mod tests {
             || true,
         ));
         assert_eq!(r.unwrap(), "done");
-        assert_eq!(*calls.borrow(), vec!["stale".to_string(), "fresh".to_string()]);
+        assert_eq!(
+            *calls.borrow(),
+            vec!["stale".to_string(), "fresh".to_string()]
+        );
         assert_eq!(*rejected.borrow(), vec!["stale".to_string()]);
     }
 
@@ -1410,9 +1755,17 @@ mod tests {
             || true,
         ));
         let e = always_refused.unwrap_err();
-        assert_eq!(e.to_string(), REFUSED_AGAIN, "a second refusal asks for a new login instead of showing Google's raw reply");
+        assert_eq!(
+            e.to_string(),
+            REFUSED_AGAIN,
+            "a second refusal asks for a new login instead of showing Google's raw reply"
+        );
         assert!(!is_unauthorized(&e));
-        assert_eq!((gets.get(), calls.get(), rejects.get()), (2, 2, 2), "the second token is dropped too");
+        assert_eq!(
+            (gets.get(), calls.get(), rejects.get()),
+            (2, 2, 2),
+            "the second token is dropped too"
+        );
 
         calls.set(0);
         let forbidden: Result<()> = tauri::async_runtime::block_on(retry_unauthorized(
@@ -1431,7 +1784,10 @@ mod tests {
         ));
         assert!(forbidden.is_err());
         assert_eq!(calls.get(), 1);
-        assert!(!is_unauthorized(&Error::session(REFUSED)), "only a Google API reply counts");
+        assert!(
+            !is_unauthorized(&Error::session(REFUSED)),
+            "only a Google API reply counts"
+        );
     }
 
     /// A login, logout or profile switch while a call waits for its retry:
@@ -1454,7 +1810,11 @@ mod tests {
             || !switched.get(),
         ));
         assert_eq!(r.unwrap_err().to_string(), SESSION_CHANGED);
-        assert_eq!(calls.get(), 1, "only the first call, with the starting account's token, went out");
+        assert_eq!(
+            calls.get(),
+            1,
+            "only the first call, with the starting account's token, went out"
+        );
 
         // A switch before the first call: nothing is sent at all.
         calls.set(0);
@@ -1473,8 +1833,13 @@ mod tests {
 
     #[test]
     fn token_info_gives_the_account_and_the_time_left() {
-        let i = parse_token_info(&json!({"email": "a@example.com", "expires_in": "1234", "exp": "1700000000"}));
-        assert_eq!((i.email.as_deref(), i.expires_in), (Some("a@example.com"), Some(1234)));
+        let i = parse_token_info(
+            &json!({"email": "a@example.com", "expires_in": "1234", "exp": "1700000000"}),
+        );
+        assert_eq!(
+            (i.email.as_deref(), i.expires_in),
+            (Some("a@example.com"), Some(1234))
+        );
         let i = parse_token_info(&json!({"expires_in": 99}));
         assert_eq!((i.email, i.expires_in), (None, Some(99)));
         let i = parse_token_info(&json!({"email": " "}));
@@ -1485,23 +1850,62 @@ mod tests {
     /// minutes from when Play services handed the (possibly old) token over.
     #[test]
     fn an_android_token_is_used_only_as_long_as_google_says() {
-        assert_eq!(android_expiry_at(1000, Some(600)), 1000 + 540, "an old cached token: minutes, not 50");
-        assert_eq!(android_expiry_at(1000, Some(3599)), 1000 + ANDROID_TOKEN_SECS, "capped");
-        assert_eq!(android_expiry_at(1000, Some(90)), 1000 + 60, "short: up to a minute is kept");
-        assert_eq!(android_expiry_at(1000, Some(30)), 1000 + 30, "about to expire: used for what is left, not renewed on every call");
+        assert_eq!(
+            android_expiry_at(1000, Some(600)),
+            1000 + 540,
+            "an old cached token: minutes, not 50"
+        );
+        assert_eq!(
+            android_expiry_at(1000, Some(3599)),
+            1000 + ANDROID_TOKEN_SECS,
+            "capped"
+        );
+        assert_eq!(
+            android_expiry_at(1000, Some(90)),
+            1000 + 60,
+            "short: up to a minute is kept"
+        );
+        assert_eq!(
+            android_expiry_at(1000, Some(30)),
+            1000 + 30,
+            "about to expire: used for what is left, not renewed on every call"
+        );
         assert_eq!(android_expiry_at(1000, Some(0)), 1000);
         assert_eq!(android_expiry_at(1000, Some(-5)), 1000, "never in the past");
-        assert_eq!(android_expiry_at(1000, None), 1000 + ANDROID_UNKNOWN_SECS, "unknown: checked again soon");
+        assert_eq!(
+            android_expiry_at(1000, None),
+            1000 + ANDROID_UNKNOWN_SECS,
+            "unknown: checked again soon"
+        );
     }
 
     #[test]
     fn a_refused_or_nearly_expired_token_is_swapped() {
-        assert!(stale_token(&Ok(TokenInfo { email: None, expires_in: Some(MIN_TOKEN_LEFT - 1) })));
-        assert!(!stale_token(&Ok(TokenInfo { email: None, expires_in: Some(3000) })));
-        assert!(!stale_token(&Ok(TokenInfo::default())), "unknown time: kept, with a short expiry");
-        assert!(stale_token(&Err(Error::msg(r#"Google API 400 Bad Request: {"error": "invalid_token"}"#))));
-        assert!(!stale_token(&Err(Error::msg("http: connection refused"))), "offline: not the token's fault");
-        assert!(!stale_token(&Err(Error::msg("Google API 429 Too Many Requests: slow down"))), "busy: not the token's fault");
+        assert!(stale_token(&Ok(TokenInfo {
+            email: None,
+            expires_in: Some(MIN_TOKEN_LEFT - 1)
+        })));
+        assert!(!stale_token(&Ok(TokenInfo {
+            email: None,
+            expires_in: Some(3000)
+        })));
+        assert!(
+            !stale_token(&Ok(TokenInfo::default())),
+            "unknown time: kept, with a short expiry"
+        );
+        assert!(stale_token(&Err(Error::msg(
+            r#"Google API 400 Bad Request: {"error": "invalid_token"}"#
+        ))));
+        assert!(
+            !stale_token(&Err(Error::msg("http: connection refused"))),
+            "offline: not the token's fault"
+        );
+        assert!(
+            !stale_token(&Err(Error::msg(
+                "Google API 429 Too Many Requests: slow down"
+            ))),
+            "busy: not the token's fault"
+        );
     }
 
     /// A login that could not read the account's address fails instead of
@@ -1509,7 +1913,10 @@ mod tests {
     /// point and merge base (every difference would then be a conflict).
     #[test]
     fn a_login_without_an_address_is_refused() {
-        assert_eq!(known_email(Some(" a@example.com ".into())).unwrap(), "a@example.com");
+        assert_eq!(
+            known_email(Some(" a@example.com ".into())).unwrap(),
+            "a@example.com"
+        );
         assert!(known_email(Some("".into())).is_err());
         assert!(known_email(None).is_err());
     }

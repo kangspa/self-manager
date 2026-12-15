@@ -46,6 +46,11 @@ sysinfo = { version = "0.40.4", default-features = false, features = ["system"] 
 [target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))'.dependencies]
 tauri-plugin-single-instance = "2"
 
+# unwrap()/expect() outside tests fail the `-D warnings` check (clippy.toml allows them in tests).
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+
 [profile.release]
 opt-level = 3
 lto = true

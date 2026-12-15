@@ -37,8 +37,13 @@ const TOMBSTONES: &str = "gcal_tombstones";
 /// local offset. None if unparsable, or if the local time is ambiguous or does
 /// not exist (daylight-saving switch).
 fn local_to_rfc3339(s: &str) -> Option<String> {
-    let ndt = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M")).ok()?;
-    Local.from_local_datetime(&ndt).single().map(|d| d.to_rfc3339())
+    let ndt = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M")
+        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M"))
+        .ok()?;
+    Local
+        .from_local_datetime(&ndt)
+        .single()
+        .map(|d| d.to_rfc3339())
 }
 
 /// Converts a local `events` row (as JSON) to a Google Calendar event body.
@@ -48,21 +53,32 @@ fn local_to_rfc3339(s: &str) -> Option<String> {
 fn to_google(ev: &Value) -> Value {
     let all_day = ev["all_day"].as_i64() == Some(1);
     let start = ev["start_at"].as_str().unwrap_or("");
-    let end = ev["end_at"].as_str().filter(|s| !s.is_empty()).unwrap_or(start);
+    let end = ev["end_at"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(start);
     let (s, e) = if all_day {
         let sd = start.get(0..10).unwrap_or("").to_string();
         // Google's all-day end date is exclusive; ours is inclusive.
-        let ed = parse_date(end).map(|d| format_date(d + Duration::days(1))).unwrap_or(sd.clone());
+        let ed = parse_date(end)
+            .map(|d| format_date(d + Duration::days(1)))
+            .unwrap_or(sd.clone());
         (json!({ "date": sd }), json!({ "date": ed }))
     } else {
         let st = local_to_rfc3339(start).unwrap_or_default();
-        let en = local_to_rfc3339(end).filter(|x| x >= &st).unwrap_or_else(|| {
-            DateTime::parse_from_rfc3339(&st).map(|d| (d + Duration::hours(1)).to_rfc3339()).unwrap_or(st.clone())
-        });
+        let en = local_to_rfc3339(end)
+            .filter(|x| x >= &st)
+            .unwrap_or_else(|| {
+                DateTime::parse_from_rfc3339(&st)
+                    .map(|d| (d + Duration::hours(1)).to_rfc3339())
+                    .unwrap_or(st.clone())
+            });
         (json!({ "dateTime": st }), json!({ "dateTime": en }))
     };
     let reminders = match ev["remind_minutes"].as_i64() {
-        Some(m) => json!({ "useDefault": false, "overrides": [{ "method": "popup", "minutes": m }] }),
+        Some(m) => {
+            json!({ "useDefault": false, "overrides": [{ "method": "popup", "minutes": m }] })
+        }
         None => json!({ "useDefault": true }),
     };
     json!({
@@ -77,12 +93,23 @@ fn to_google(ev: &Value) -> Value {
 /// no usable start (the `?` operator returns None early).
 fn from_google(g: &Value) -> Option<(String, String, i64)> {
     if let Some(d) = g["start"]["date"].as_str() {
-        let end = g["end"]["date"].as_str().and_then(|e| NaiveDate::parse_from_str(e, "%Y-%m-%d").ok()).map(|e| format_date(e - Duration::days(1))).unwrap_or(d.to_string());
+        let end = g["end"]["date"]
+            .as_str()
+            .and_then(|e| NaiveDate::parse_from_str(e, "%Y-%m-%d").ok())
+            .map(|e| format_date(e - Duration::days(1)))
+            .unwrap_or(d.to_string());
         return Some((d.to_string(), end, 1));
     }
-    let conv = |s: &str| DateTime::parse_from_rfc3339(s).ok().map(|d| d.with_timezone(&Local).format("%Y-%m-%dT%H:%M").to_string());
+    let conv = |s: &str| {
+        DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|d| d.with_timezone(&Local).format("%Y-%m-%dT%H:%M").to_string())
+    };
     let s = conv(g["start"]["dateTime"].as_str()?)?;
-    let e = g["end"]["dateTime"].as_str().and_then(conv).unwrap_or(s.clone());
+    let e = g["end"]["dateTime"]
+        .as_str()
+        .and_then(conv)
+        .unwrap_or(s.clone());
     Some((s, e, 0))
 }
 
@@ -91,7 +118,9 @@ fn from_google(g: &Value) -> Option<(String, String, i64)> {
 /// Used by: `push_tombstone`, `drop_tombstones`, `sync`, merge.rs (both
 /// sides' lists are united in a merge).
 pub fn read_tombstones(conn: &Connection) -> Result<Vec<String>> {
-    Ok(crate::db::meta_value(conn, TOMBSTONES)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default())
+    Ok(crate::db::meta_value(conn, TOMBSTONES)?
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default())
 }
 
 /// Stores the list of event ids still to delete on Google; an empty list
@@ -126,7 +155,9 @@ fn drop_tombstones(conn: &Connection, done: &[String]) -> Result<()> {
 /// Queues a Google event id for deletion on the next `sync`. Called by the
 /// `event_delete` command (lib.rs) after the local row is gone.
 pub fn add_tombstone(app: &AppHandle, gcal_id: &str) -> Result<()> {
-    app.state::<AppState>().db.write(|tx| push_tombstone(tx, gcal_id))
+    app.state::<AppState>()
+        .db
+        .write(|tx| push_tombstone(tx, gcal_id))
 }
 
 /// Counts returned to the UI after a sync.
@@ -176,7 +207,12 @@ pub async fn sync(app: &AppHandle) -> Result<SyncReport> {
     // 3. Pull remote changes (3 months back, 12 months ahead). All applied in
     // one DB transaction.
     let now = Local::now();
-    let items = google::calendar_list(app, &(now - Duration::days(90)).to_rfc3339(), &(now + Duration::days(365)).to_rfc3339()).await?;
+    let items = google::calendar_list(
+        app,
+        &(now - Duration::days(90)).to_rfc3339(),
+        &(now + Duration::days(365)).to_rfc3339(),
+    )
+    .await?;
     let n = state.db.write(|tx| {
         let mut changed = 0;
         for g in &items {
@@ -245,11 +281,22 @@ pub fn daily_reminders_due(conn: &Connection, now: NaiveDateTime) -> Result<Vec<
          WHERE p.archived = 0 AND NOT EXISTS (SELECT 1 FROM daily_logs l WHERE l.date = ?1 AND l.preset_id = p.id)",
         &[format_date(today).into()],
     )?;
-    let rules = query_json(conn, "SELECT preset_id, rule_type, value FROM daily_rules", &[])?;
+    let rules = query_json(
+        conn,
+        "SELECT preset_id, rule_type, value FROM daily_rules",
+        &[],
+    )?;
     let mut due = Vec::new();
     for it in items {
         let id = it["id"].as_i64().unwrap_or(0);
-        let planned = rules.iter().any(|r| r["preset_id"].as_i64() == Some(id) && rule_hits(r["rule_type"].as_str().unwrap_or(""), r["value"].as_str().unwrap_or(""), today));
+        let planned = rules.iter().any(|r| {
+            r["preset_id"].as_i64() == Some(id)
+                && rule_hits(
+                    r["rule_type"].as_str().unwrap_or(""),
+                    r["value"].as_str().unwrap_or(""),
+                    today,
+                )
+        });
         if !planned {
             continue;
         }
@@ -259,7 +306,9 @@ pub fn daily_reminders_due(conn: &Connection, now: NaiveDateTime) -> Result<Vec<
             _ => label.to_string(),
         };
         for t in it["times"].as_str().unwrap_or("").split(',') {
-            let Ok(time) = NaiveTime::parse_from_str(t.trim(), "%H:%M") else { continue };
+            let Ok(time) = NaiveTime::parse_from_str(t.trim(), "%H:%M") else {
+                continue;
+            };
             let fire = today.and_time(time);
             if fire <= now && now - fire < Duration::minutes(5) {
                 due.push((format!("daily:{id}@{fire}"), title.clone()));
@@ -285,8 +334,12 @@ pub fn spawn_reminder_loop(app: AppHandle) {
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             let state = app.state::<AppState>();
             let now = Local::now().naive_local();
-            let lo = (now - Duration::days(1)).format("%Y-%m-%dT%H:%M").to_string();
-            let hi = (now + Duration::days(8)).format("%Y-%m-%dT%H:%M").to_string();
+            let lo = (now - Duration::days(1))
+                .format("%Y-%m-%dT%H:%M")
+                .to_string();
+            let hi = (now + Duration::days(8))
+                .format("%Y-%m-%dT%H:%M")
+                .to_string();
             let Ok(evs) = state.db.with(|c| {
                 query_json(c, "SELECT id, title, start_at, all_day, remind_minutes, location FROM events WHERE remind_minutes IS NOT NULL AND start_at >= ?1 AND start_at <= ?2", &[lo.into(), hi.into()])
             }) else {
@@ -303,14 +356,28 @@ pub fn spawn_reminder_loop(app: AppHandle) {
                 let fire = start - Duration::minutes(ev["remind_minutes"].as_i64().unwrap_or(0));
                 let key = format!("{}@{}", ev["id"], fire);
                 if fire <= now && now - fire < Duration::minutes(5) && fired.insert(key) {
-                    let body = format!("{} {}", start.format("%m/%d %H:%M"), ev["location"].as_str().unwrap_or(""));
-                    let _ = app.notification().builder().title(ev["title"].as_str().unwrap_or("일정")).body(body.trim()).show();
+                    let body = format!(
+                        "{} {}",
+                        start.format("%m/%d %H:%M"),
+                        ev["location"].as_str().unwrap_or("")
+                    );
+                    let _ = app
+                        .notification()
+                        .builder()
+                        .title(ev["title"].as_str().unwrap_or("일정"))
+                        .body(body.trim())
+                        .show();
                 }
             }
             if let Ok(due) = state.db.with(|c| daily_reminders_due(c, now)) {
                 for (key, title) in due {
                     if fired.insert(key) {
-                        let _ = app.notification().builder().title(&title).body(DAILY_BODY).show();
+                        let _ = app
+                            .notification()
+                            .builder()
+                            .title(&title)
+                            .body(DAILY_BODY)
+                            .show();
                     }
                 }
             }
@@ -340,13 +407,22 @@ mod tests {
         let at = |s: &str| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M").unwrap();
         let due = |s: &str| db.with(|c| daily_reminders_due(c, at(s))).unwrap();
         // 2026-12-14 is a Monday (weekday 1).
-        assert_eq!(due("2026-12-14T09:03"), vec![("daily:9001@2026-12-14 09:00:00".to_string(), "💊 영양제".to_string())]);
+        assert_eq!(
+            due("2026-12-14T09:03"),
+            vec![(
+                "daily:9001@2026-12-14 09:00:00".to_string(),
+                "💊 영양제".to_string()
+            )]
+        );
         assert!(due("2026-12-14T08:59").is_empty(), "not before its time");
         assert!(due("2026-12-14T09:05").is_empty(), "not 5 minutes after");
         assert_eq!(due("2026-12-14T21:30").len(), 1, "second time of the day");
         assert!(due("2026-12-15T09:01").is_empty(), "Tuesday is not planned");
         db.write(|tx| {
-            tx.execute("INSERT INTO daily_logs(date,preset_id,done) VALUES ('2026-12-14',9001,1)", [])?;
+            tx.execute(
+                "INSERT INTO daily_logs(date,preset_id,done) VALUES ('2026-12-14',9001,1)",
+                [],
+            )?;
             Ok(())
         })
         .unwrap();
@@ -364,7 +440,8 @@ mod tests {
                 let db = db.clone();
                 std::thread::spawn(move || {
                     for i in 0..20 {
-                        db.write(|tx| push_tombstone(tx, &format!("ev-{t}-{i}"))).unwrap();
+                        db.write(|tx| push_tombstone(tx, &format!("ev-{t}-{i}")))
+                            .unwrap();
                     }
                 })
             })
@@ -377,8 +454,15 @@ mod tests {
         // One queued while a sync talked to Google stays queued.
         db.write(|tx| push_tombstone(tx, "late")).unwrap();
         db.write(|tx| drop_tombstones(tx, &list)).unwrap();
-        assert_eq!(db.with(|c| read_tombstones(c)).unwrap(), vec!["late".to_string()]);
-        db.write(|tx| drop_tombstones(tx, &["late".to_string()])).unwrap();
-        assert!(db.meta_get(TOMBSTONES).unwrap().is_none(), "an empty list removes the key");
+        assert_eq!(
+            db.with(|c| read_tombstones(c)).unwrap(),
+            vec!["late".to_string()]
+        );
+        db.write(|tx| drop_tombstones(tx, &["late".to_string()]))
+            .unwrap();
+        assert!(
+            db.meta_get(TOMBSTONES).unwrap().is_none(),
+            "an empty list removes the key"
+        );
     }
 }

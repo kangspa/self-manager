@@ -5,6 +5,7 @@
 //! - changed on one side only  -> take that side
 //! - changed identically       -> take it
 //! - changed differently       -> conflict, resolved by the side the user prefers
+//!
 //! Deletions are changes too (row in base, missing on one side).
 //! Only the three final states are compared: what a side did in between (a
 //! memo made and deleted again) leaves no trace and is no change.
@@ -75,13 +76,23 @@ fn load(conn: &Connection, table: &str, cols: Option<&[String]>) -> Result<Table
     let mut stmt = conn.prepare(&format!("SELECT * FROM {table}"))?;
     let names: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
     let cols: Vec<String> = cols.map(|c| c.to_vec()).unwrap_or_else(|| names.clone());
-    let idx: Vec<Option<usize>> = cols.iter().map(|c| names.iter().position(|n| n == c)).collect();
+    let idx: Vec<Option<usize>> = cols
+        .iter()
+        .map(|c| names.iter().position(|n| n == c))
+        .collect();
     let id_pos = names.iter().position(|n| n == "id").unwrap_or(0);
     let mut rows = HashMap::new();
     let mut q = stmt.query([])?;
     while let Some(r) = q.next()? {
         let id: i64 = r.get(id_pos)?;
-        let row = idx.iter().map(|i| i.map(|i| r.get::<_, Value>(i)).transpose().map(|v| v.unwrap_or(Value::Null))).collect::<std::result::Result<Row, _>>()?;
+        let row = idx
+            .iter()
+            .map(|i| {
+                i.map(|i| r.get::<_, Value>(i))
+                    .transpose()
+                    .map(|v| v.unwrap_or(Value::Null))
+            })
+            .collect::<std::result::Result<Row, _>>()?;
         rows.insert(id, row);
     }
     Ok(Table { cols, rows })
@@ -91,7 +102,10 @@ fn load(conn: &Connection, table: &str, cols: Option<&[String]>) -> Result<Table
 /// no time) to loaded rows. Done to the base, local and remote copies alike
 /// before comparing, so a repair one device made by itself is never an edit.
 fn normalize_expense_rows(t: &mut Table) {
-    let (Some(p), Some(w)) = (t.cols.iter().position(|c| c == "purchased_at"), t.cols.iter().position(|c| c == "paid_at")) else {
+    let (Some(p), Some(w)) = (
+        t.cols.iter().position(|c| c == "purchased_at"),
+        t.cols.iter().position(|c| c == "paid_at"),
+    ) else {
         return;
     };
     let day = |v: &Value| match v {
@@ -112,7 +126,12 @@ fn keep_paid_from(b: &Table, l: &Table, r: &mut Table) {
         return;
     };
     for (id, row) in r.rows.iter_mut() {
-        row[w] = l.rows.get(id).or_else(|| b.rows.get(id)).map(|x| x[w].clone()).unwrap_or(Value::Null);
+        row[w] = l
+            .rows
+            .get(id)
+            .or_else(|| b.rows.get(id))
+            .map(|x| x[w].clone())
+            .unwrap_or(Value::Null);
     }
 }
 
@@ -136,7 +155,11 @@ fn unique_keys(table: &str) -> &'static [&'static str] {
 /// Not the "ui:" rows in `CONTENT_PREFS`: they hold what the user made, not a
 /// pick, and still conflict like any other row.
 fn pref_rows(table: &str, cols: &[String]) -> impl Fn(&Row) -> bool {
-    let key = if table == "app_settings" { cols.iter().position(|c| c == "key") } else { None };
+    let key = if table == "app_settings" {
+        cols.iter().position(|c| c == "key")
+    } else {
+        None
+    };
     move |row: &Row| matches!(key.map(|k| &row[k]), Some(Value::Text(s)) if s.starts_with("ui:") && !CONTENT_PREFS.contains(&s.as_str()))
 }
 
@@ -170,21 +193,41 @@ fn as_ms(v: &Value) -> i64 {
 /// - else both changed: column by column, the same rule; a column changed
 ///   differently on both sides is a conflict and takes the `prefer` side.
 ///   Deleted on one side and edited on the other is a whole-row conflict.
+///
 /// `updated_at` is never compared (only bookkeeping); the later one is kept.
 /// Conflicts are always resolved here (by `prefer`); the caller decides
 /// whether to write the result.
 /// Rows `minor` accepts (screen preferences, see `pref_rows`) never count as
 /// a conflict: edited differently on both sides, the later `updated_at`
 /// wins; deleted on one side and edited on the other, the edit stays.
-fn merge_table(cols: &[String], b: &Table, l: &Table, r: &Table, prefer: Prefer, minor: &dyn Fn(&Row) -> bool, rep: &mut Report) -> (Vec<Merged>, usize) {
+fn merge_table(
+    cols: &[String],
+    b: &Table,
+    l: &Table,
+    r: &Table,
+    prefer: Prefer,
+    minor: &dyn Fn(&Row) -> bool,
+    rep: &mut Report,
+) -> (Vec<Merged>, usize) {
     let upd = cols.iter().position(|c| c == "updated_at");
-    let same = |x: &Row, y: &Row| x.iter().zip(y).enumerate().all(|(i, (a, b))| Some(i) == upd || a == b);
+    let same = |x: &Row, y: &Row| {
+        x.iter()
+            .zip(y)
+            .enumerate()
+            .all(|(i, (a, b))| Some(i) == upd || a == b)
+    };
     let eq = |x: Option<&Row>, y: Option<&Row>| match (x, y) {
         (None, None) => true,
         (Some(a), Some(b)) => same(a, b),
         _ => false,
     };
-    let ids: BTreeSet<i64> = b.rows.keys().chain(l.rows.keys()).chain(r.rows.keys()).copied().collect();
+    let ids: BTreeSet<i64> = b
+        .rows
+        .keys()
+        .chain(l.rows.keys())
+        .chain(r.rows.keys())
+        .copied()
+        .collect();
     let mut out = Vec::new();
     let mut conflicts = 0;
     for id in ids {
@@ -210,10 +253,18 @@ fn merge_table(cols: &[String], b: &Table, l: &Table, r: &Table, prefer: Prefer,
                     let mut conflicted = false;
                     // A preference takes the later edit instead (see above).
                     let quiet = minor(a) && minor(c);
-                    let take_local = if quiet { upd.map_or(true, |u| as_ms(&a[u]) >= as_ms(&c[u])) } else { prefer == Prefer::Local };
+                    let take_local = if quiet {
+                        upd.is_none_or(|u| as_ms(&a[u]) >= as_ms(&c[u]))
+                    } else {
+                        prefer == Prefer::Local
+                    };
                     for i in 0..cols.len() {
                         if Some(i) == upd {
-                            row[i] = if as_ms(&c[i]) > as_ms(&a[i]) { c[i].clone() } else { a[i].clone() };
+                            row[i] = if as_ms(&c[i]) > as_ms(&a[i]) {
+                                c[i].clone()
+                            } else {
+                                a[i].clone()
+                            };
                             continue;
                         }
                         let bc = bo.map(|x| &x[i]);
@@ -225,7 +276,11 @@ fn merge_table(cols: &[String], b: &Table, l: &Table, r: &Table, prefer: Prefer,
                             a[i].clone()
                         } else {
                             conflicted = true;
-                            if take_local { a[i].clone() } else { c[i].clone() }
+                            if take_local {
+                                a[i].clone()
+                            } else {
+                                c[i].clone()
+                            }
                         };
                     }
                     if conflicted && !quiet {
@@ -247,12 +302,20 @@ fn merge_table(cols: &[String], b: &Table, l: &Table, r: &Table, prefer: Prefer,
                 }
                 _ => {
                     conflicts += 1;
-                    if prefer == Prefer::Local { pick(lo) } else { pick(ro) }
+                    if prefer == Prefer::Local {
+                        pick(lo)
+                    } else {
+                        pick(ro)
+                    }
                 }
             }
         };
         if let Some(row) = merged {
-            out.push(Merged { row, in_local: lo.is_some(), in_remote: ro.is_some() });
+            out.push(Merged {
+                row,
+                in_local: lo.is_some(),
+                in_remote: ro.is_some(),
+            });
         }
     }
     (out, conflicts)
@@ -268,17 +331,30 @@ fn merge_table(cols: &[String], b: &Table, l: &Table, r: &Table, prefer: Prefer,
 ///   same thing, e.g. imported the same Google Calendar event or saved the
 ///   same setting): Drive's row stays, so the other devices keep theirs;
 /// - screen preferences (`minor`, see `pref_rows`): the newest stays.
+///
 /// Each dropped row's id is added to `moved` with the id of the row kept in
 /// its place, so what pointed at it (attachments) can follow (`repoint`).
-fn dedupe(table: &str, cols: &[String], rows: &mut Vec<Merged>, prefer: Prefer, minor: &dyn Fn(&Row) -> bool, moved: &mut HashMap<i64, i64>) -> usize {
+fn dedupe(
+    table: &str,
+    cols: &[String],
+    rows: &mut Vec<Merged>,
+    prefer: Prefer,
+    minor: &dyn Fn(&Row) -> bool,
+    moved: &mut HashMap<i64, i64>,
+) -> usize {
     let keys = unique_keys(table);
     if keys.is_empty() {
         return 0;
     }
     let id = cols.iter().position(|c| c == "id");
-    let kidx: Vec<usize> = keys.iter().filter_map(|k| cols.iter().position(|c| c == k)).collect();
+    let kidx: Vec<usize> = keys
+        .iter()
+        .filter_map(|k| cols.iter().position(|c| c == k))
+        .collect();
     let upd = cols.iter().position(|c| c == "updated_at");
-    let content: Vec<usize> = (0..cols.len()).filter(|&i| !matches!(cols[i].as_str(), "id" | "created_at" | "updated_at")).collect();
+    let content: Vec<usize> = (0..cols.len())
+        .filter(|&i| !matches!(cols[i].as_str(), "id" | "created_at" | "updated_at"))
+        .collect();
     let mut groups: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
     for (i, m) in rows.iter().enumerate() {
         let key: Vec<String> = kidx.iter().map(|&k| format!("{:?}", m.row[k])).collect();
@@ -291,7 +367,9 @@ fn dedupe(table: &str, cols: &[String], rows: &mut Vec<Merged>, prefer: Prefer, 
     let mut collisions = 0;
     for (_, idxs) in groups.into_iter().filter(|(_, v)| v.len() > 1) {
         let first = &rows[idxs[0]].row;
-        let identical = idxs.iter().all(|&i| content.iter().all(|&c| rows[i].row[c] == first[c]));
+        let identical = idxs
+            .iter()
+            .all(|&i| content.iter().all(|&c| rows[i].row[c] == first[c]));
         let quiet = identical || idxs.iter().all(|&i| minor(&rows[i].row));
         if !quiet {
             collisions += 1;
@@ -302,14 +380,19 @@ fn dedupe(table: &str, cols: &[String], rows: &mut Vec<Merged>, prefer: Prefer, 
             _ if prefer == Prefer::Local => m.in_local,
             _ => m.in_remote,
         };
-        let keep = idxs
-            .iter()
-            .copied()
-            .max_by_key(|&i| (side(&rows[i]), upd.map(|u| as_ms(&rows[i].row[u])).unwrap_or(0)))
-            .unwrap();
+        let keep = idxs.iter().copied().max_by_key(|&i| {
+            (
+                side(&rows[i]),
+                upd.map(|u| as_ms(&rows[i].row[u])).unwrap_or(0),
+            )
+        });
+        // Groups hold two or more rows, so there is always one to keep.
+        let Some(keep) = keep else { continue };
         for i in idxs.into_iter().filter(|&i| i != keep) {
             if let Some(p) = id {
-                if let (Value::Integer(from), Value::Integer(to)) = (&rows[i].row[p], &rows[keep].row[p]) {
+                if let (Value::Integer(from), Value::Integer(to)) =
+                    (&rows[i].row[p], &rows[keep].row[p])
+                {
                     moved.insert(*from, *to);
                 }
             }
@@ -327,12 +410,19 @@ fn dedupe(table: &str, cols: &[String], rows: &mut Vec<Merged>, prefer: Prefer, 
 /// on one device to, say, that day's diary entry stays with that entry
 /// instead of becoming invisible. Used by: `merge_files`.
 fn repoint(cols: &[String], rows: &mut [Merged], moved: &HashMap<String, HashMap<i64, i64>>) {
-    let (Some(t), Some(o)) = (cols.iter().position(|c| c == "owner_table"), cols.iter().position(|c| c == "owner_id")) else {
+    let (Some(t), Some(o)) = (
+        cols.iter().position(|c| c == "owner_table"),
+        cols.iter().position(|c| c == "owner_id"),
+    ) else {
         return;
     };
     for m in rows {
-        let Value::Text(table) = &m.row[t] else { continue };
-        let Some(map) = moved.get(table) else { continue };
+        let Value::Text(table) = &m.row[t] else {
+            continue;
+        };
+        let Some(map) = moved.get(table) else {
+            continue;
+        };
         if let Value::Integer(owner) = m.row[o] {
             if let Some(&to) = map.get(&owner) {
                 m.row[o] = Value::Integer(to);
@@ -347,7 +437,13 @@ fn repoint(cols: &[String], rows: &mut [Merged], moved: &HashMap<String, HashMap
 /// `base` is None when this device has never synced (no `base.db`): every row
 /// then counts as added on its side, and differing rows are conflicts.
 /// Used by: sync.rs (`reconcile_once`).
-pub fn merge_files(base: Option<&Path>, local: &Path, remote: &Path, out: &Path, prefer: Option<Prefer>) -> Result<Report> {
+pub fn merge_files(
+    base: Option<&Path>,
+    local: &Path,
+    remote: &Path,
+    out: &Path,
+    prefer: Option<Prefer>,
+) -> Result<Report> {
     // Read before opening migrates it: an app that old uploads its DB without
     // the withdrawal day, so its empty ones say nothing.
     let remote_without_paid = db::schema_version(remote)? < crate::schema::EXPENSE_PAID_SINCE;
@@ -388,7 +484,10 @@ pub fn merge_files(base: Option<&Path>, local: &Path, remote: &Path, out: &Path,
         let mut r = load(&rc, t.name, Some(&l.cols))?;
         let mut b = match &bc {
             Some(c) => load(c, t.name, Some(&l.cols))?,
-            None => Table { cols: l.cols.clone(), rows: HashMap::new() },
+            None => Table {
+                cols: l.cols.clone(),
+                rows: HashMap::new(),
+            },
         };
         if t.name == "expenses" {
             for x in [&mut b, &mut l, &mut r] {
@@ -400,7 +499,10 @@ pub fn merge_files(base: Option<&Path>, local: &Path, remote: &Path, out: &Path,
         }
         // Remote's bookings say nothing (see above): read them as unchanged.
         if t.name == "bookings" && remote_bookings_as_base {
-            r = Table { cols: l.cols.clone(), rows: b.rows.clone() };
+            r = Table {
+                cols: l.cols.clone(),
+                rows: b.rows.clone(),
+            };
         }
         let minor = pref_rows(t.name, &l.cols);
         let (mut rows, c) = merge_table(&l.cols, &b, &l, &r, side, &minor, &mut rep);
@@ -423,7 +525,10 @@ pub fn merge_files(base: Option<&Path>, local: &Path, remote: &Path, out: &Path,
     // Google Calendar event ids deleted but not yet on Google (calendar.rs):
     // both sides' lists are united, so a delete made on either device still
     // reaches Google. A list that can't be read counts as empty.
-    let mut stones: BTreeSet<String> = read_tombstones(&lc).unwrap_or_default().into_iter().collect();
+    let mut stones: BTreeSet<String> = read_tombstones(&lc)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     stones.extend(read_tombstones(&rc).unwrap_or_default());
     // Close the input files (Rust closes a connection when it is dropped).
     drop((lc, rc, bc));
@@ -436,7 +541,10 @@ pub fn merge_files(base: Option<&Path>, local: &Path, remote: &Path, out: &Path,
     for (name, cols, rows) in &merged {
         tx.execute(&format!("DELETE FROM {name}"), [])?;
         let marks = vec!["?"; cols.len()].join(",");
-        let mut ins = tx.prepare(&format!("INSERT INTO {name} ({}) VALUES ({marks})", cols.join(",")))?;
+        let mut ins = tx.prepare(&format!(
+            "INSERT INTO {name} ({}) VALUES ({marks})",
+            cols.join(",")
+        ))?;
         for m in rows {
             ins.execute(rusqlite::params_from_iter(m.row.iter()))?;
         }
@@ -472,12 +580,20 @@ mod tests {
     use serde_json::json;
 
     fn up(db: &Db, table: &str, v: serde_json::Value) -> i64 {
-        db.write(|tx| db::upsert(tx, table, v.as_object().unwrap())).unwrap()["id"].as_i64().unwrap()
+        db.write(|tx| db::upsert(tx, table, v.as_object().unwrap()))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap()
     }
     fn memos(p: &Path) -> Vec<(i64, String, String)> {
         let c = Connection::open(p).unwrap();
-        let mut s = c.prepare("SELECT id, COALESCE(title,''), COALESCE(body,'') FROM memos ORDER BY id").unwrap();
-        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|x| x.unwrap()).collect()
+        let mut s = c
+            .prepare("SELECT id, COALESCE(title,''), COALESCE(body,'') FROM memos ORDER BY id")
+            .unwrap();
+        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
     }
 
     /// A withdrawal day one device filled in by itself (left empty by an older
@@ -495,10 +611,23 @@ mod tests {
         let r = Db::open(d.join("r.db")).unwrap();
         up(&r, "expenses", json!({"id": 9, "paid_at": "2026-12-15"}));
         drop(r);
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("out.db"),
+            None,
+        )
+        .unwrap();
         assert_eq!(rep.conflicts, 0);
         let c = Connection::open(d.join("out.db")).unwrap();
-        let got: (String, String) = c.query_row("SELECT purchased_at, paid_at FROM expenses WHERE id=9", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let got: (String, String) = c
+            .query_row(
+                "SELECT purchased_at, paid_at FROM expenses WHERE id=9",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
         assert_eq!(got, ("2026-11-20".to_string(), "2026-12-15".to_string()));
     }
 
@@ -508,7 +637,11 @@ mod tests {
     fn an_older_app_never_erases_withdrawal_days() {
         let d = test_dir("merge", "old");
         let base = Db::open(d.join("base.db")).unwrap();
-        let id = up(&base, "expenses", json!({"name": "card", "amount": 1, "purchased_at": "2026-11-20", "paid_at": "2026-12-15"}));
+        let id = up(
+            &base,
+            "expenses",
+            json!({"name": "card", "amount": 1, "purchased_at": "2026-11-20", "paid_at": "2026-12-15"}),
+        );
         for f in ["b.db", "l.db", "r.db"] {
             base.snapshot_to(&d.join(f)).unwrap();
         }
@@ -516,10 +649,23 @@ mod tests {
         let c = Connection::open(d.join("r.db")).unwrap();
         c.execute_batch("UPDATE expenses SET name = 'renamed'; DROP INDEX IF EXISTS idx_expenses_paid; ALTER TABLE expenses DROP COLUMN paid_at; DROP TABLE IF EXISTS bookings; PRAGMA user_version = 3;").unwrap();
         drop(c);
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("out.db"),
+            None,
+        )
+        .unwrap();
         assert_eq!(rep.conflicts, 0);
         let c = Connection::open(d.join("out.db")).unwrap();
-        let got: (String, String) = c.query_row("SELECT name, paid_at FROM expenses WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        let got: (String, String) = c
+            .query_row(
+                "SELECT name, paid_at FROM expenses WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
         assert_eq!(got, ("renamed".to_string(), "2026-12-15".to_string()));
     }
 
@@ -533,18 +679,35 @@ mod tests {
         base.snapshot_to(&d.join("b.db")).unwrap();
         base.snapshot_to(&d.join("r.db")).unwrap();
         // Added here after the older app last got the file.
-        let bk = up(&base, "bookings", json!({"date": "2026-12-01", "start_time": "10:00", "end_time": "11:00", "memo": "kim"}));
+        let bk = up(
+            &base,
+            "bookings",
+            json!({"date": "2026-12-01", "start_time": "10:00", "end_time": "11:00", "memo": "kim"}),
+        );
         base.snapshot_to(&d.join("l.db")).unwrap();
         // The older app edits a memo: only last_modified moves.
         let c = Connection::open(d.join("r.db")).unwrap();
         c.execute_batch(&format!("UPDATE memos SET title='m2' WHERE id={m}; UPDATE meta SET value=CAST(CAST(value AS INTEGER)+5 AS TEXT) WHERE key='last_modified';")).unwrap();
         drop(c);
         assert!(!db::writer_knows_bookings(&d.join("r.db")).unwrap());
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("out.db"),
+            None,
+        )
+        .unwrap();
         assert_eq!(rep.conflicts, 0);
         let c = Connection::open(d.join("out.db")).unwrap();
-        let n: i64 = c.query_row("SELECT COUNT(*) FROM bookings WHERE id=?1", [bk], |r| r.get(0)).unwrap();
-        let t: String = c.query_row("SELECT title FROM memos WHERE id=?1", [m], |r| r.get(0)).unwrap();
+        let n: i64 = c
+            .query_row("SELECT COUNT(*) FROM bookings WHERE id=?1", [bk], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let t: String = c
+            .query_row("SELECT title FROM memos WHERE id=?1", [m], |r| r.get(0))
+            .unwrap();
         assert_eq!((n, t.as_str()), (1, "m2"));
         // A merge made here is this app's own write again.
         assert!(db::writer_knows_bookings(&d.join("out.db")).unwrap());
@@ -560,14 +723,30 @@ mod tests {
         base.snapshot_to(&d.join("b.db")).unwrap();
         base.snapshot_to(&d.join("l.db")).unwrap();
         // Another device adds a booking and uploads; the older app gets that file and edits a memo.
-        let bk = up(&base, "bookings", json!({"date": "2026-12-01", "start_time": "10:00", "end_time": "11:00", "memo": "lee"}));
+        let bk = up(
+            &base,
+            "bookings",
+            json!({"date": "2026-12-01", "start_time": "10:00", "end_time": "11:00", "memo": "lee"}),
+        );
         base.snapshot_to(&d.join("r.db")).unwrap();
         let c = Connection::open(d.join("r.db")).unwrap();
         c.execute_batch(&format!("UPDATE memos SET title='m2' WHERE id={m}; UPDATE meta SET value=CAST(CAST(value AS INTEGER)+5 AS TEXT) WHERE key='last_modified';")).unwrap();
         drop(c);
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("out.db"),
+            None,
+        )
+        .unwrap();
         assert_eq!(rep.conflicts, 0);
-        let n: i64 = Connection::open(d.join("out.db")).unwrap().query_row("SELECT COUNT(*) FROM bookings WHERE id=?1", [bk], |r| r.get(0)).unwrap();
+        let n: i64 = Connection::open(d.join("out.db"))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM bookings WHERE id=?1", [bk], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(n, 1);
     }
 
@@ -578,7 +757,11 @@ mod tests {
         let d = test_dir("merge", "book4");
         let base = Db::open(d.join("base.db")).unwrap();
         let m = up(&base, "memos", json!({"title": "m"}));
-        let bk = up(&base, "bookings", json!({"date": "2026-12-01", "start_time": "10:00", "end_time": "11:00"}));
+        let bk = up(
+            &base,
+            "bookings",
+            json!({"date": "2026-12-01", "start_time": "10:00", "end_time": "11:00"}),
+        );
         base.snapshot_to(&d.join("r.db")).unwrap(); // the older app gets this
         base.write(|tx| db::delete(tx, "bookings", bk)).unwrap();
         base.snapshot_to(&d.join("b.db")).unwrap(); // later synced here
@@ -586,11 +769,22 @@ mod tests {
         let c = Connection::open(d.join("r.db")).unwrap();
         c.execute_batch(&format!("UPDATE memos SET title='m2' WHERE id={m}; UPDATE meta SET value=CAST(CAST(value AS INTEGER)+100000 AS TEXT) WHERE key='last_modified';")).unwrap();
         drop(c);
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("out.db"),
+            None,
+        )
+        .unwrap();
         assert_eq!(rep.conflicts, 0);
         let c = Connection::open(d.join("out.db")).unwrap();
-        let n: i64 = c.query_row("SELECT COUNT(*) FROM bookings", [], |r| r.get(0)).unwrap();
-        let t: String = c.query_row("SELECT title FROM memos WHERE id=?1", [m], |r| r.get(0)).unwrap();
+        let n: i64 = c
+            .query_row("SELECT COUNT(*) FROM bookings", [], |r| r.get(0))
+            .unwrap();
+        let t: String = c
+            .query_row("SELECT title FROM memos WHERE id=?1", [m], |r| r.get(0))
+            .unwrap();
         assert_eq!((n, t.as_str()), (0, "m2"));
     }
 
@@ -599,7 +793,11 @@ mod tests {
     fn bookings_edited_on_both_sides_conflict() {
         let d = test_dir("merge", "book5");
         let base = Db::open(d.join("base.db")).unwrap();
-        let bk = up(&base, "bookings", json!({"date": "2026-12-01", "start_time": "10:00", "end_time": "11:00", "memo": "a"}));
+        let bk = up(
+            &base,
+            "bookings",
+            json!({"date": "2026-12-01", "start_time": "10:00", "end_time": "11:00", "memo": "a"}),
+        );
         base.snapshot_to(&d.join("b.db")).unwrap();
         base.snapshot_to(&d.join("l.db")).unwrap();
         up(&base, "bookings", json!({"id": bk, "memo": "elsewhere"}));
@@ -610,7 +808,14 @@ mod tests {
         let l = Db::open(d.join("l.db")).unwrap();
         up(&l, "bookings", json!({"id": bk, "memo": "here"}));
         drop(l);
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("out.db"),
+            None,
+        )
+        .unwrap();
         assert_eq!(rep.conflicts, 1);
     }
 
@@ -619,7 +824,11 @@ mod tests {
     fn a_removed_booking_stays_removed() {
         let d = test_dir("merge", "book2");
         let base = Db::open(d.join("base.db")).unwrap();
-        let bk = up(&base, "bookings", json!({"date": "2026-12-01", "start_time": "10:00", "end_time": "11:00"}));
+        let bk = up(
+            &base,
+            "bookings",
+            json!({"date": "2026-12-01", "start_time": "10:00", "end_time": "11:00"}),
+        );
         for f in ["b.db", "l.db", "r.db"] {
             base.snapshot_to(&d.join(f)).unwrap();
         }
@@ -627,8 +836,18 @@ mod tests {
         r.write(|tx| db::delete(tx, "bookings", bk)).unwrap();
         drop(r);
         assert!(db::writer_knows_bookings(&d.join("r.db")).unwrap());
-        merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
-        let n: i64 = Connection::open(d.join("out.db")).unwrap().query_row("SELECT COUNT(*) FROM bookings", [], |r| r.get(0)).unwrap();
+        merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("out.db"),
+            None,
+        )
+        .unwrap();
+        let n: i64 = Connection::open(d.join("out.db"))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM bookings", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(n, 0);
     }
 
@@ -638,17 +857,32 @@ mod tests {
     fn two_set_withdrawal_days_conflict() {
         let d = test_dir("merge", "paid2");
         let base = Db::open(d.join("base.db")).unwrap();
-        let id = up(&base, "expenses", json!({"name": "card", "amount": 1, "purchased_at": "2026-11-20"}));
+        let id = up(
+            &base,
+            "expenses",
+            json!({"name": "card", "amount": 1, "purchased_at": "2026-11-20"}),
+        );
         for f in ["b.db", "phone.db", "pc.db"] {
             base.snapshot_to(&d.join(f)).unwrap();
         }
         let phone = Db::open(d.join("phone.db")).unwrap();
         let pc = Db::open(d.join("pc.db")).unwrap();
-        up(&phone, "expenses", json!({"id": id, "purchased_at": "2026-11-22", "paid_at": "2026-12-01"}));
+        up(
+            &phone,
+            "expenses",
+            json!({"id": id, "purchased_at": "2026-11-22", "paid_at": "2026-12-01"}),
+        );
         up(&pc, "expenses", json!({"id": id, "paid_at": "2026-12-15"}));
         phone.snapshot_to(&d.join("l.db")).unwrap();
         pc.snapshot_to(&d.join("r.db")).unwrap();
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("out.db"),
+            None,
+        )
+        .unwrap();
         assert_eq!(rep.conflicts, 1);
     }
 
@@ -658,21 +892,42 @@ mod tests {
     fn followed_withdrawal_day_gives_way_to_a_set_one() {
         let d = test_dir("merge", "follow");
         let base = Db::open(d.join("base.db")).unwrap();
-        let id = up(&base, "expenses", json!({"name": "card", "amount": 1, "purchased_at": "2026-11-20"}));
+        let id = up(
+            &base,
+            "expenses",
+            json!({"name": "card", "amount": 1, "purchased_at": "2026-11-20"}),
+        );
         for f in ["b.db", "phone.db", "pc.db"] {
             base.snapshot_to(&d.join(f)).unwrap();
         }
         let phone = Db::open(d.join("phone.db")).unwrap();
         let pc = Db::open(d.join("pc.db")).unwrap();
-        up(&phone, "expenses", json!({"id": id, "purchased_at": "2026-11-22"}));
+        up(
+            &phone,
+            "expenses",
+            json!({"id": id, "purchased_at": "2026-11-22"}),
+        );
         up(&pc, "expenses", json!({"id": id, "paid_at": "2026-12-15"}));
         phone.snapshot_to(&d.join("l.db")).unwrap();
         pc.snapshot_to(&d.join("r.db")).unwrap();
         for (l, r) in [("l.db", "r.db"), ("r.db", "l.db")] {
-            let rep = merge_files(Some(&d.join("b.db")), &d.join(l), &d.join(r), &d.join("out.db"), None).unwrap();
+            let rep = merge_files(
+                Some(&d.join("b.db")),
+                &d.join(l),
+                &d.join(r),
+                &d.join("out.db"),
+                None,
+            )
+            .unwrap();
             assert_eq!(rep.conflicts, 0);
             let c = Connection::open(d.join("out.db")).unwrap();
-            let got: (String, String) = c.query_row("SELECT purchased_at, paid_at FROM expenses WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            let got: (String, String) = c
+                .query_row(
+                    "SELECT purchased_at, paid_at FROM expenses WHERE id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
             assert_eq!(got, ("2026-11-22".to_string(), "2026-12-15".to_string()));
             drop(c);
             let _ = std::fs::remove_file(d.join("out.db"));
@@ -699,15 +954,28 @@ mod tests {
         pc.write(|tx| db::delete(tx, "memos", gone)).unwrap();
         phone.snapshot_to(&d.join("l.db")).unwrap();
         pc.snapshot_to(&d.join("r.db")).unwrap();
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("out.db"),
+            None,
+        )
+        .unwrap();
         assert_eq!(rep.conflicts, 0);
         assert!(rep.applied);
         let m = memos(&d.join("out.db"));
         let titles: Vec<&str> = m.iter().map(|x| x.1.as_str()).collect();
         assert_eq!(m.len(), 4, "{m:?}");
-        assert!(titles.contains(&"new phone") && titles.contains(&"new pc") && titles.contains(&"B"));
+        assert!(
+            titles.contains(&"new phone") && titles.contains(&"new pc") && titles.contains(&"B")
+        );
         let row_a = m.iter().find(|x| x.0 == a).unwrap();
-        assert_eq!((row_a.1.as_str(), row_a.2.as_str()), ("A-phone", "a-pc"), "column-level merge");
+        assert_eq!(
+            (row_a.1.as_str(), row_a.2.as_str()),
+            ("A-phone", "a-pc"),
+            "column-level merge"
+        );
         assert!(!m.iter().any(|x| x.0 == gone), "deletion on PC survives");
         let _ = b;
     }
@@ -720,17 +988,32 @@ mod tests {
         let d = test_dir("merge", "tree");
         let base = Db::open(d.join("base.db")).unwrap();
         let p = up(&base, "projects", json!({"name": "P"}));
-        let ph = up(&base, "work_logs", json!({"kind": "phase", "date": "2026-11-01", "project_id": p}));
+        let ph = up(
+            &base,
+            "work_logs",
+            json!({"kind": "phase", "date": "2026-11-01", "project_id": p}),
+        );
         for f in ["phone", "pc", "b"] {
             base.snapshot_to(&d.join(format!("{f}.db"))).unwrap();
         }
         let phone = Db::open(d.join("phone.db")).unwrap();
         let pc = Db::open(d.join("pc.db")).unwrap();
         up(&phone, "work_logs", json!({"id": ph, "kind": "log"}));
-        let child = up(&pc, "work_logs", json!({"kind": "log", "date": "2026-11-02", "project_id": p, "parent_id": ph}));
+        let child = up(
+            &pc,
+            "work_logs",
+            json!({"kind": "log", "date": "2026-11-02", "project_id": p, "parent_id": ph}),
+        );
         phone.snapshot_to(&d.join("l.db")).unwrap();
         pc.snapshot_to(&d.join("r.db")).unwrap();
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("out.db"),
+            None,
+        )
+        .unwrap();
         assert!(rep.applied);
         let c = Connection::open(d.join("out.db")).unwrap();
         let (kind, parent): (String, Option<i64>) = c.query_row("SELECT (SELECT kind FROM work_logs WHERE id=?1), (SELECT parent_id FROM work_logs WHERE id=?2)", [ph, child], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
@@ -755,10 +1038,32 @@ mod tests {
         up(&r, "memos", json!({"title": "remote"}));
         drop(r);
         let ahead = db::now_ms() + 3_600_000;
-        Connection::open(d.join("r.db")).unwrap().execute("UPDATE meta SET value=?1 WHERE key='last_modified'", [ahead.to_string()]).unwrap();
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        Connection::open(d.join("r.db"))
+            .unwrap()
+            .execute(
+                "UPDATE meta SET value=?1 WHERE key='last_modified'",
+                [ahead.to_string()],
+            )
+            .unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("out.db"),
+            None,
+        )
+        .unwrap();
         assert!(rep.applied);
-        let lm: i64 = Connection::open(d.join("out.db")).unwrap().query_row("SELECT value FROM meta WHERE key='last_modified'", [], |r| r.get::<_, String>(0)).unwrap().parse().unwrap();
+        let lm: i64 = Connection::open(d.join("out.db"))
+            .unwrap()
+            .query_row(
+                "SELECT value FROM meta WHERE key='last_modified'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+            .parse()
+            .unwrap();
         assert!(lm > ahead, "merged {lm} must pass remote {ahead}");
     }
 
@@ -767,7 +1072,11 @@ mod tests {
         let d = test_dir("merge", "conflict");
         let base = Db::open(d.join("base.db")).unwrap();
         let a = up(&base, "memos", json!({"title": "A"}));
-        up(&base, "diary_entries", json!({"date": "2026-11-11", "values_json": "{}"}));
+        up(
+            &base,
+            "diary_entries",
+            json!({"date": "2026-11-11", "values_json": "{}"}),
+        );
         for f in ["l", "r", "b"] {
             base.snapshot_to(&d.join(format!("{f}.db"))).unwrap();
         }
@@ -776,19 +1085,54 @@ mod tests {
         up(&l, "memos", json!({"id": a, "title": "local"}));
         up(&r, "memos", json!({"id": a, "title": "remote"}));
         // Both create a diary entry for the same new date (UNIQUE(date)).
-        up(&l, "diary_entries", json!({"date": "2026-11-12", "values_json": "{\"x\":\"L\"}"}));
-        up(&r, "diary_entries", json!({"date": "2026-11-12", "values_json": "{\"x\":\"R\"}"}));
+        up(
+            &l,
+            "diary_entries",
+            json!({"date": "2026-11-12", "values_json": "{\"x\":\"L\"}"}),
+        );
+        up(
+            &r,
+            "diary_entries",
+            json!({"date": "2026-11-12", "values_json": "{\"x\":\"R\"}"}),
+        );
         drop((l, r));
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("o1.db"), None).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("o1.db"),
+            None,
+        )
+        .unwrap();
         assert_eq!(rep.conflicts, 2);
         assert!(!rep.applied && !d.join("o1.db").exists());
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("o2.db"), Some(Prefer::Remote)).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("o2.db"),
+            Some(Prefer::Remote),
+        )
+        .unwrap();
         assert!(rep.applied);
         assert_eq!(memos(&d.join("o2.db"))[0].1, "remote");
         let c = Connection::open(d.join("o2.db")).unwrap();
-        let v: String = c.query_row("SELECT values_json FROM diary_entries WHERE date='2026-11-12'", [], |r| r.get(0)).unwrap();
+        let v: String = c
+            .query_row(
+                "SELECT values_json FROM diary_entries WHERE date='2026-11-12'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         assert!(v.contains('R'));
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("o3.db"), Some(Prefer::Local)).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("o3.db"),
+            Some(Prefer::Local),
+        )
+        .unwrap();
         assert!(rep.applied);
         assert_eq!(memos(&d.join("o3.db"))[0].1, "local");
     }
@@ -804,13 +1148,25 @@ mod tests {
         }
         let l = Db::open(d.join("l.db")).unwrap();
         let r = Db::open(d.join("r.db")).unwrap();
-        l.write(|tx| write_tombstones(tx, &["x".to_string(), "both".to_string()])).unwrap();
-        r.write(|tx| write_tombstones(tx, &["both".to_string(), "y".to_string()])).unwrap();
+        l.write(|tx| write_tombstones(tx, &["x".to_string(), "both".to_string()]))
+            .unwrap();
+        r.write(|tx| write_tombstones(tx, &["both".to_string(), "y".to_string()]))
+            .unwrap();
         drop((l, r));
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("out.db"),
+            None,
+        )
+        .unwrap();
         assert!(rep.applied);
         let got = read_tombstones(&Connection::open(d.join("out.db")).unwrap()).unwrap();
-        assert_eq!(got, vec!["both".to_string(), "x".to_string(), "y".to_string()]);
+        assert_eq!(
+            got,
+            vec!["both".to_string(), "x".to_string(), "y".to_string()]
+        );
     }
 
     #[test]
@@ -826,10 +1182,19 @@ mod tests {
         l.write(|tx| db::delete(tx, "tasks", a)).unwrap();
         up(&r, "tasks", json!({"id": a, "title": "edited"}));
         drop((l, r));
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("o.db"), Some(Prefer::Remote)).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("o.db"),
+            Some(Prefer::Remote),
+        )
+        .unwrap();
         assert_eq!(rep.conflicts, 1);
         let c = Connection::open(d.join("o.db")).unwrap();
-        let n: i64 = c.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0)).unwrap();
+        let n: i64 = c
+            .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(n, 1, "remote edit wins over local delete");
     }
 
@@ -845,7 +1210,10 @@ mod tests {
     fn settings(p: &Path) -> Vec<(i64, String, String)> {
         let c = Connection::open(p).unwrap();
         let mut s = c.prepare("SELECT id, key, COALESCE(value,'') FROM app_settings WHERE key <> 'sync_max_mb' ORDER BY key, id").unwrap();
-        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(|x| x.unwrap()).collect()
+        s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect()
     }
     fn pause() {
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -866,7 +1234,14 @@ mod tests {
         let phone = Db::open(d.join("l.db")).unwrap();
         up(&phone, "memos", json!({"title": "phone"}));
         drop(phone);
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("out.db"),
+            None,
+        )
+        .unwrap();
         assert_eq!(rep.conflicts, 0);
         assert!(rep.applied);
         let titles: Vec<String> = memos(&d.join("out.db")).into_iter().map(|m| m.1).collect();
@@ -883,18 +1258,39 @@ mod tests {
         let ev = json!({"title": "E", "start_at": "2026-12-01T10:00", "gcal_id": "g1", "gcal_etag": "e1"});
         let l = Db::open(d.join("l.db")).unwrap();
         up(&l, "events", ev.clone());
-        up(&l, "app_settings", json!({"key": "hidden_nav", "value": "[\"/chat\"]"}));
+        up(
+            &l,
+            "app_settings",
+            json!({"key": "hidden_nav", "value": "[\"/chat\"]"}),
+        );
         drop(l);
         pause();
         let r = Db::open(d.join("r.db")).unwrap();
         let rid = up(&r, "events", ev);
-        up(&r, "app_settings", json!({"key": "hidden_nav", "value": "[\"/chat\"]"}));
+        up(
+            &r,
+            "app_settings",
+            json!({"key": "hidden_nav", "value": "[\"/chat\"]"}),
+        );
         drop(r);
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("out.db"),
+            None,
+        )
+        .unwrap();
         assert_eq!(rep.conflicts, 0);
         assert!(rep.applied);
         let c = Connection::open(d.join("out.db")).unwrap();
-        let ids: Vec<i64> = c.prepare("SELECT id FROM events").unwrap().query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect();
+        let ids: Vec<i64> = c
+            .prepare("SELECT id FROM events")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect();
         assert_eq!(ids, vec![rid], "Drive's row stays");
         assert_eq!(settings(&d.join("out.db")).len(), 1);
     }
@@ -906,12 +1302,27 @@ mod tests {
         let d = test_dir("merge", "setting");
         three(&d, |_| {});
         let l = Db::open(d.join("l.db")).unwrap();
-        up(&l, "app_settings", json!({"key": "hidden_nav", "value": "[\"/chat\"]"}));
+        up(
+            &l,
+            "app_settings",
+            json!({"key": "hidden_nav", "value": "[\"/chat\"]"}),
+        );
         drop(l);
         let r = Db::open(d.join("r.db")).unwrap();
-        up(&r, "app_settings", json!({"key": "hidden_nav", "value": "[]"}));
+        up(
+            &r,
+            "app_settings",
+            json!({"key": "hidden_nav", "value": "[]"}),
+        );
         drop(r);
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("out.db"),
+            None,
+        )
+        .unwrap();
         assert_eq!(rep.conflicts, 1);
         assert!(!rep.applied);
     }
@@ -922,24 +1333,52 @@ mod tests {
     fn screen_preferences_take_the_later_pick() {
         let d = test_dir("merge", "prefs");
         three(&d, |b| {
-            up(b, "app_settings", json!({"key": "ui:ledger.order", "value": "date"}));
+            up(
+                b,
+                "app_settings",
+                json!({"key": "ui:ledger.order", "value": "date"}),
+            );
         });
         let l = Db::open(d.join("l.db")).unwrap();
         let r = Db::open(d.join("r.db")).unwrap();
         // Phone picks first, PC later; for the new key PC first, phone later.
         let row = settings(&d.join("b.db"))[0].0;
         up(&l, "app_settings", json!({"id": row, "value": "amount"}));
-        up(&r, "app_settings", json!({"key": "ui:memo.full", "value": "0"}));
+        up(
+            &r,
+            "app_settings",
+            json!({"key": "ui:memo.full", "value": "0"}),
+        );
         pause();
         up(&r, "app_settings", json!({"id": row, "value": "name"}));
         pause();
-        up(&l, "app_settings", json!({"key": "ui:memo.full", "value": "1"}));
+        up(
+            &l,
+            "app_settings",
+            json!({"key": "ui:memo.full", "value": "1"}),
+        );
         drop((l, r));
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("out.db"),
+            None,
+        )
+        .unwrap();
         assert_eq!(rep.conflicts, 0);
         assert!(rep.applied);
-        let got: Vec<(String, String)> = settings(&d.join("out.db")).into_iter().map(|s| (s.1, s.2)).collect();
-        assert_eq!(got, vec![("ui:ledger.order".to_string(), "name".to_string()), ("ui:memo.full".to_string(), "1".to_string())]);
+        let got: Vec<(String, String)> = settings(&d.join("out.db"))
+            .into_iter()
+            .map(|s| (s.1, s.2))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("ui:ledger.order".to_string(), "name".to_string()),
+                ("ui:memo.full".to_string(), "1".to_string())
+            ]
+        );
     }
 
     /// The 리스트 templates are user content kept under a "ui:" key: edited
@@ -948,17 +1387,36 @@ mod tests {
     fn ledger_templates_edited_on_both_sides_conflict() {
         let d = test_dir("merge", "templates");
         three(&d, |b| {
-            up(b, "app_settings", json!({"key": "ui:ledger.templates", "value": "[]"}));
+            up(
+                b,
+                "app_settings",
+                json!({"key": "ui:ledger.templates", "value": "[]"}),
+            );
         });
         let row = settings(&d.join("b.db"))[0].0;
         let l = Db::open(d.join("l.db")).unwrap();
-        up(&l, "app_settings", json!({"id": row, "value": "[{\"name\":\"phone\"}]"}));
+        up(
+            &l,
+            "app_settings",
+            json!({"id": row, "value": "[{\"name\":\"phone\"}]"}),
+        );
         drop(l);
         pause();
         let r = Db::open(d.join("r.db")).unwrap();
-        up(&r, "app_settings", json!({"id": row, "value": "[{\"name\":\"pc\"}]"}));
+        up(
+            &r,
+            "app_settings",
+            json!({"id": row, "value": "[{\"name\":\"pc\"}]"}),
+        );
         drop(r);
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("out.db"),
+            None,
+        )
+        .unwrap();
         assert_eq!(rep.conflicts, 1);
         assert!(!rep.applied);
     }
@@ -973,20 +1431,37 @@ mod tests {
         let day = json!({"date": "2026-12-01", "values_json": "{}"});
         let l = Db::open(d.join("l.db")).unwrap();
         let lid = up(&l, "diary_entries", day.clone());
-        let att = up(&l, "attachments", json!({"owner_table": "diary_entries", "owner_id": lid, "name": "a.jpg", "size": 1, "sha256": "x"}));
+        let att = up(
+            &l,
+            "attachments",
+            json!({"owner_table": "diary_entries", "owner_id": lid, "name": "a.jpg", "size": 1, "sha256": "x"}),
+        );
         drop(l);
         pause();
         let r = Db::open(d.join("r.db")).unwrap();
         let rid = up(&r, "diary_entries", day);
         drop(r);
         assert_ne!(lid, rid);
-        let rep = merge_files(Some(&d.join("b.db")), &d.join("l.db"), &d.join("r.db"), &d.join("out.db"), None).unwrap();
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("out.db"),
+            None,
+        )
+        .unwrap();
         assert_eq!(rep.conflicts, 0);
         assert!(rep.applied);
         let c = Connection::open(d.join("out.db")).unwrap();
-        let kept: i64 = c.query_row("SELECT id FROM diary_entries", [], |r| r.get(0)).unwrap();
+        let kept: i64 = c
+            .query_row("SELECT id FROM diary_entries", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(kept, rid, "Drive's row stays");
-        let owner: i64 = c.query_row("SELECT owner_id FROM attachments WHERE id=?1", [att], |r| r.get(0)).unwrap();
+        let owner: i64 = c
+            .query_row("SELECT owner_id FROM attachments WHERE id=?1", [att], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(owner, rid, "the file follows the kept row");
     }
 }

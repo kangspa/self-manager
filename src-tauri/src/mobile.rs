@@ -18,13 +18,13 @@
 //! a generic parameter required by Tauri's plugin API.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
-use serde_json::Value;
 use tauri::plugin::{Builder, TauriPlugin};
-use tauri::{AppHandle, Runtime};
 #[cfg(target_os = "android")]
 use tauri::Manager;
+use tauri::{AppHandle, Runtime};
 
 use crate::error::{Error, Result};
 
@@ -78,11 +78,18 @@ struct AuthArgs {
 /// the reply into `T` (the caller picks `T`, e.g. a struct or plain `Value`).
 /// On desktop the Android block is compiled out and only the error remains.
 #[allow(unused_variables)]
-fn run<T: serde::de::DeserializeOwned, A: Serialize>(app: &AppHandle, cmd: &str, args: A) -> Result<T> {
+fn run<T: serde::de::DeserializeOwned, A: Serialize>(
+    app: &AppHandle,
+    cmd: &str,
+    args: A,
+) -> Result<T> {
     #[cfg(target_os = "android")]
     {
         let n = app.state::<Native<tauri::Wry>>();
-        return n.0.run_mobile_plugin(cmd, args).map_err(|e| Error::msg(e.to_string()));
+        return n
+            .0
+            .run_mobile_plugin(cmd, args)
+            .map_err(|e| Error::msg(e.to_string()));
     }
     #[allow(unreachable_code)]
     Err(Error::msg("Android에서만 사용할 수 있는 기능입니다"))
@@ -97,9 +104,23 @@ pub const NEEDS_CONSENT: &str = "구글 재로그인이 필요합니다";
 /// `account`: ask for that account only (silent refresh of the signed-in one);
 /// None lets the user pick (login).
 /// A silent call that needs consent fails with `NEEDS_CONSENT`.
-pub fn google_authorize(app: &AppHandle, interactive: bool, account: Option<&str>, pick_account: bool) -> Result<GoogleAuth> {
+pub fn google_authorize(
+    app: &AppHandle,
+    interactive: bool,
+    account: Option<&str>,
+    pick_account: bool,
+) -> Result<GoogleAuth> {
     let scopes = crate::google::SCOPES.split(' ').map(String::from).collect();
-    run(app, "googleAuthorize", AuthArgs { interactive, scopes, account: account.map(String::from), pick_account })
+    run(
+        app,
+        "googleAuthorize",
+        AuthArgs {
+            interactive,
+            scopes,
+            account: account.map(String::from),
+            pick_account,
+        },
+    )
 }
 
 /// Removes `token` from Play services' token cache. `google_authorize` hands
@@ -127,9 +148,18 @@ pub fn google_clear_token(app: &AppHandle, token: &str) -> Result<()> {
 /// one for the same account is still stuck in Play services no new thread is
 /// started (see `Busy`) and the call fails at once with `AUTH_TIMEOUT` (the
 /// session is kept). Interactive ones start only from a tap, so are not held.
-pub async fn google_authorize_bg(app: &AppHandle, interactive: bool, account: Option<String>, pick_account: bool) -> Result<GoogleAuth> {
+pub async fn google_authorize_bg(
+    app: &AppHandle,
+    interactive: bool,
+    account: Option<String>,
+    pick_account: bool,
+) -> Result<GoogleAuth> {
     let app = app.clone();
-    let secs = if interactive { INTERACTIVE_AUTH_SECS } else { SILENT_AUTH_SECS };
+    let secs = if interactive {
+        INTERACTIVE_AUTH_SECS
+    } else {
+        SILENT_AUTH_SECS
+    };
     // Per account, so one profile's stuck call does not hold up another's.
     let busy = if interactive {
         None
@@ -157,7 +187,9 @@ pub async fn google_authorize_bg(app: &AppHandle, interactive: bool, account: Op
 pub async fn google_clear_token_bg(app: &AppHandle, token: &str) -> Result<()> {
     let (app, token) = (app.clone(), token.to_string());
     let Some(busy) = Busy::claim(format!("clear:{token}")) else {
-        return Err(Error::msg("clear google token: an earlier call is still running"));
+        return Err(Error::msg(
+            "clear google token: an earlier call is still running",
+        ));
     };
     let job = tauri::async_runtime::spawn_blocking(move || {
         let _busy = busy;
@@ -193,7 +225,9 @@ impl Busy {
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        BUSY.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.0);
+        BUSY.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.0);
     }
 }
 
@@ -223,14 +257,27 @@ pub fn set_watched(app: &AppHandle, packages: Vec<String>) -> Result<()> {
 
 /// Copies `path` into the phone's Download folder under `name` (Android 10+),
 /// or where the user picks (older). Returns where it went, for the message.
-pub fn save_to_downloads(app: &AppHandle, path: &std::path::Path, name: &str, mime: &str) -> Result<String> {
+pub fn save_to_downloads(
+    app: &AppHandle,
+    path: &std::path::Path,
+    name: &str,
+    mime: &str,
+) -> Result<String> {
     #[derive(Serialize)]
     struct A<'a> {
         path: String,
         name: &'a str,
         mime: &'a str,
     }
-    let r: Value = run(app, "saveToDownloads", A { path: path.to_string_lossy().into_owned(), name, mime })?;
+    let r: Value = run(
+        app,
+        "saveToDownloads",
+        A {
+            path: path.to_string_lossy().into_owned(),
+            name,
+            mime,
+        },
+    )?;
     Ok(r["place"].as_str().unwrap_or(name).to_string())
 }
 
@@ -239,7 +286,9 @@ pub fn save_to_downloads(app: &AppHandle, path: &std::path::Path, name: &str, mi
 /// listed here are allowed, so the UI cannot call arbitrary plugin methods.
 pub fn passthrough(app: &AppHandle, cmd: &str) -> Result<Value> {
     match cmd {
-        "listApps" | "notificationAccess" | "openNotificationSettings" | "recentPackages" => run(app, cmd, Empty {}),
+        "listApps" | "notificationAccess" | "openNotificationSettings" | "recentPackages" => {
+            run(app, cmd, Empty {})
+        }
         _ => Err(Error::msg("unknown native command")),
     }
 }
@@ -251,10 +300,19 @@ mod tests {
     #[test]
     fn a_second_call_waits_until_the_first_one_ends() {
         let first = Busy::claim("test:a".into()).expect("free at start");
-        assert!(Busy::claim("test:a".into()).is_none(), "a stuck call blocks a second thread for the same target");
+        assert!(
+            Busy::claim("test:a".into()).is_none(),
+            "a stuck call blocks a second thread for the same target"
+        );
         let other = Busy::claim("test:b".into());
-        assert!(other.is_some(), "another target (another profile's account or token) is not held up");
+        assert!(
+            other.is_some(),
+            "another target (another profile's account or token) is not held up"
+        );
         drop(first);
-        assert!(Busy::claim("test:a".into()).is_some(), "free again once the call ends");
+        assert!(
+            Busy::claim("test:a".into()).is_some(),
+            "free again once the call ends"
+        );
     }
 }

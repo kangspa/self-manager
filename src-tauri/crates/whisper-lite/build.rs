@@ -6,11 +6,20 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() {
-    let cmake_dir = env::var("DEP_LLAMA_GGML_CMAKE_DIR").expect("llama-cpp-sys-2 did not export its ggml install (DEP_LLAMA_GGML_CMAKE_DIR)");
+    let cmake_dir = env::var("DEP_LLAMA_GGML_CMAKE_DIR")
+        .expect("llama-cpp-sys-2 did not export its ggml install (DEP_LLAMA_GGML_CMAKE_DIR)");
     // <out>/lib/cmake -> <out>
-    let prefix = PathBuf::from(&cmake_dir).parent().and_then(|p| p.parent()).expect("bad ggml cmake dir").to_path_buf();
+    let prefix = PathBuf::from(&cmake_dir)
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("bad ggml cmake dir")
+        .to_path_buf();
     let ggml_include = prefix.join("include");
-    assert!(ggml_include.join("ggml.h").exists(), "ggml.h not found under {}", ggml_include.display());
+    assert!(
+        ggml_include.join("ggml.h").exists(),
+        "ggml.h not found under {}",
+        ggml_include.display()
+    );
 
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let mut b = cc::Build::new();

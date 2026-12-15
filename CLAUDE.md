@@ -1,0 +1,66 @@
+# Self Manager
+
+<!--
+Project instructions, set up from vibe-rust-indie (Rust side) plus the frontend rules of vibe-frontend.
+General rules (coding principles, tools) come from ~/.claude/CLAUDE.md; this file only adds what is specific to this project.
+-->
+
+## About
+
+- What it is: a personal manager app (memos, checklists, a ledger that reads payment notifications, goals, diary, daily tracker, calendar, timetable, work notes with on-device meeting transcription and summaries). No server: each profile is one SQLite file, synced through Google Drive with a row/column three-way merge (`src-tauri/src/merge.rs`).
+- Crate type: Tauri 2 app. `src-tauri/` is one crate (`self-manager`, lib `self_manager_lib`) plus the path crate `src-tauri/crates/whisper-lite`; it is not a workspace. The UI is React 19 + TypeScript + Vite in `src/`. Code maps: `README.md`, `src/README.md`.
+- Targets: Windows exe and Android APK from the same code.
+- Not in scope: a backend server or account system, the marketing site in `site/` (unless asked), generated files in `src-tauri/gen/schemas/`.
+
+## Environment
+
+- Run Rust commands inside `src-tauri/`. No `rust-toolchain.toml` yet; do not add one unless asked.
+- Add dependencies with `cargo add <crate>` / `npm install <pkg>`. Before adding one, check `std`, the crates in `Cargo.toml` and the packages in `package.json`. Never add a dependency for a few lines. No new UI kit, state library or styling system unless asked.
+- Do not enable extra crate features unless the task needs them. The default `ai` feature builds llama.cpp and whisper.cpp (needs CMake and LLVM); `--no-default-features` builds without them.
+- Android: load the build environment with `. .\scripts\android-env.ps1` once per shell. Do not rerun `scripts/android-setup.mjs` on the existing `src-tauri/gen/android`: it copies `src-tauri/android-src/*.kt` over the maintained copies there, and `android-src/NativePlugin.kt` is older than the one in `gen/android`.
+
+## Data safety
+
+- Never write to the real app data folder (`%APPDATA%\com.selfmanager.app`). To inspect it, copy the files to a temp folder and read the copy.
+- Never print or commit `device.json` (Google tokens) or `.env` (OAuth client id and secret).
+- Do not write user rows in the background (migrations, repairs, template changes). Sync merges per column, so a background write can conflict with, or overwrite, an offline edit made on another device.
+- Diary templates only pre-fill a new day's text. Editing or deleting a template must never change entries that were already written; deleting a template archives it.
+- Devices may still run the previous release. A data format change must stay readable by the previous version.
+
+## Code (Rust)
+
+- Errors: return `Result` and use `?`. No `unwrap()` or `expect()` outside tests, examples and cases that truly cannot fail (then leave a one-line reason). Use the error crate the project already uses (`thiserror`).
+- No `unsafe` unless asked. If it is needed, add a `// SAFETY:` comment explaining why it is sound.
+- Do not clone just to quiet the borrow checker when borrowing works. If a clone is the simplest correct fix, say so in the reply.
+- Keep public APIs small: `pub` only what other modules need. Tauri commands go through the table and column whitelist in `schema.rs`.
+- Unit tests go in a `#[cfg(test)] mod tests` block in the same file; integration tests go in `tests/`.
+- Do not silence clippy with `#[allow(...)]` unless you add a one-line reason.
+
+## Code (TypeScript)
+
+- One folder per menu in `src/features/<menu>/`; shared pieces in `src/components/` only if more than one screen uses them.
+- TypeScript stays strict. No `any` without a one-line reason.
+- Keep accessibility: a label for every input, visible focus, everything reachable by keyboard. Check layouts at phone width (375px) and desktop width (1280px).
+
+## Checks before claiming done
+
+Run all of these and quote the result:
+
+```powershell
+cd src-tauri
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features
+cd ..
+npm run build
+```
+
+- If formatting fails, run `cargo fmt --all` and re-check.
+- `npm run build` runs `tsc --noEmit` and `vite build`.
+- For visible UI changes, also check the screen in the running app (`npm run app`) and say which screens you looked at.
+- Before a release, also run `cargo audit` and report any advisories.
+
+## Release
+
+- The version lives in `package.json`, `package-lock.json` (two places), `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` and `src-tauri/tauri.conf.json`. Android's versionCode is derived from it (0.4.4 becomes 4004).
+- `npm run build:pc` writes the Windows installer and portable exe to `release/`. Release notes go in `release/RELEASE_NOTES_<version>.md` (git-ignored) and the GitHub release carries three files: the installer, `SelfManager.exe` and the arm64 APK.

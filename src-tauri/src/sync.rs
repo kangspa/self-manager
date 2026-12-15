@@ -215,7 +215,14 @@ enum SyncPoint {
 ///   Drive changed and overwrite the merged local changes.
 /// - `why`: sent with the `db-replaced` event ("drive", "merge"), so the
 ///   frontend knows to reload.
-fn adopt(app: &AppHandle, file: &std::path::Path, why: &str, expected_lm: Option<i64>, base_src: &std::path::Path, synced: SyncPoint) -> Result<bool> {
+fn adopt(
+    app: &AppHandle,
+    file: &std::path::Path,
+    why: &str,
+    expected_lm: Option<i64>,
+    base_src: &std::path::Path,
+    synced: SyncPoint,
+) -> Result<bool> {
     let state = app.state::<AppState>();
     // The agreed state is the file as received. Opening it may still repair it
     // (and bump the live stamp); that repair then counts as a local change.
@@ -252,7 +259,9 @@ pub async fn drive_load(app: &AppHandle) -> Result<()> {
     // Bound to the active profile: no switch while this runs (see profiles.rs).
     let _profile = crate::hold(&state, None)?;
     let _one_at_a_time = state.sync_lock.lock().await;
-    let f = google::find_backup(app).await?.ok_or_else(|| Error::msg("드라이브에 백업이 없습니다"))?;
+    let f = google::find_backup(app)
+        .await?
+        .ok_or_else(|| Error::msg("드라이브에 백업이 없습니다"))?;
     let tmp = download_remote(app, &f).await?;
     let r = adopt(app, &tmp, "drive", None, &tmp, SyncPoint::Swapped);
     let _ = std::fs::remove_file(&tmp);
@@ -279,16 +288,27 @@ pub enum Outcome {
     Nothing,
     Uploaded,
     Downloaded,
-    Merged { from_local: usize, from_remote: usize, conflicts: usize },
+    Merged {
+        from_local: usize,
+        from_remote: usize,
+        conflicts: usize,
+    },
     /// Local unchanged, Drive newer, but this run was only allowed to upload.
     RemoteNewer,
     /// Same data changed differently on both sides; the user must pick a side.
-    NeedsChoice { local_saved_at: i64, drive_saved_at: Option<i64>, conflicts: usize },
+    NeedsChoice {
+        local_saved_at: i64,
+        drive_saved_at: Option<i64>,
+        conflicts: usize,
+    },
 }
 
 /// When the Drive file was last modified (Drive's own clock), in ms.
 fn drive_saved_ms(f: &DriveFile) -> Option<i64> {
-    f.modified_time.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|d| d.timestamp_millis())
+    f.modified_time
+        .as_deref()
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .map(|d| d.timestamp_millis())
 }
 
 /// Decides from the saved timestamps what to do:
@@ -297,10 +317,16 @@ fn drive_saved_ms(f: &DriveFile) -> Option<i64> {
 /// - `interactive`: on a conflict, emit `sync-conflict` and return
 ///   `NeedsChoice` so the UI asks; otherwise return `Nothing` quietly.
 /// - `prefer`: the side the user picked for a conflict (then it is resolved).
+///
 /// After a DB sync (not in Backup mode) the attachments follow in the background.
 /// Used by: lib.rs commands (`sync_now`, `sync_drive_backup`, `files_sync`),
 /// `auto_load`, `auto_backup`, `backup_db`.
-pub async fn reconcile(app: &AppHandle, mode: Mode, interactive: bool, prefer: Option<Prefer>) -> Result<Outcome> {
+pub async fn reconcile(
+    app: &AppHandle,
+    mode: Mode,
+    interactive: bool,
+    prefer: Option<Prefer>,
+) -> Result<Outcome> {
     // Overlapping syncs would share upload/merge temp files; run them in turn
     // (the second one then simply sees the first one's result).
     let state = app.state::<AppState>();
@@ -324,13 +350,20 @@ pub async fn reconcile(app: &AppHandle, mode: Mode, interactive: bool, prefer: O
             return Ok(o);
         }
     }
-    Err(Error::msg("편집 중이라 동기화를 마치지 못했습니다. 잠시 후 다시 시도하세요"))
+    Err(Error::msg(
+        "편집 중이라 동기화를 마치지 못했습니다. 잠시 후 다시 시도하세요",
+    ))
 }
 
 /// One sync attempt. `Ok(None)` = the user edited during it, try again.
 /// Decision table on (local changed, Drive changed):
 /// (no, no) nothing; (yes, no) upload; (no, yes) download; (yes, yes) merge.
-async fn reconcile_once(app: &AppHandle, mode: Mode, interactive: bool, prefer: Option<Prefer>) -> Result<Option<Outcome>> {
+async fn reconcile_once(
+    app: &AppHandle,
+    mode: Mode,
+    interactive: bool,
+    prefer: Option<Prefer>,
+) -> Result<Option<Outcome>> {
     let state = app.state::<AppState>();
     if !logged_in(app) {
         return Err(Error::msg("구글 로그인이 필요합니다"));
@@ -340,7 +373,11 @@ async fn reconcile_once(app: &AppHandle, mode: Mode, interactive: bool, prefer: 
     let local_lm = state.db.last_modified()?;
     let synced = cfg.synced_local_modified;
     // A brand-new DB nobody has edited yet counts as unchanged.
-    let untouched = state.db.meta_get("created_at")?.and_then(|v| v.parse::<i64>().ok()) == Some(local_lm);
+    let untouched = state
+        .db
+        .meta_get("created_at")?
+        .and_then(|v| v.parse::<i64>().ok())
+        == Some(local_lm);
     let local_changed = synced != Some(local_lm) && !(synced.is_none() && untouched);
     // Whether this run may upload: any run but auto-load, which uploads only
     // with auto-backup on - local changes alone, a merged result, or a first
@@ -370,9 +407,15 @@ async fn reconcile_once(app: &AppHandle, mode: Mode, interactive: bool, prefer: 
     let mut keep_local = false;
     if !local_changed && remote_changed && mode != Mode::Backup {
         let tmp = download_remote(app, &remote).await?;
-        let has = |sql: &'static str| state.db.with(|c| Ok(c.query_row(sql, [], |r| r.get::<_, bool>(0))?));
-        keep_local = (crate::db::schema_version(&tmp)? < crate::schema::EXPENSE_PAID_SINCE && has("SELECT EXISTS(SELECT 1 FROM expenses WHERE paid_at IS NOT NULL)")?)
-            || (!crate::db::writer_knows_bookings(&tmp)? && has("SELECT EXISTS(SELECT 1 FROM bookings)")?);
+        let has = |sql: &'static str| {
+            state
+                .db
+                .with(|c| Ok(c.query_row(sql, [], |r| r.get::<_, bool>(0))?))
+        };
+        keep_local = (crate::db::schema_version(&tmp)? < crate::schema::EXPENSE_PAID_SINCE
+            && has("SELECT EXISTS(SELECT 1 FROM expenses WHERE paid_at IS NOT NULL)")?)
+            || (!crate::db::writer_knows_bookings(&tmp)?
+                && has("SELECT EXISTS(SELECT 1 FROM bookings)")?);
         fetched = Some(tmp);
     }
 
@@ -411,7 +454,12 @@ async fn reconcile_once(app: &AppHandle, mode: Mode, interactive: bool, prefer: 
             let base = base_path(app);
             let has_base = base.exists();
             let c = |n: &str| state.cache_dir.join(n);
-            let (local_snap, remote_copy, base_copy, out) = (c("merge-local.db"), c("merge-remote.db"), c("merge-base.db"), c("merge-out.db"));
+            let (local_snap, remote_copy, base_copy, out) = (
+                c("merge-local.db"),
+                c("merge-remote.db"),
+                c("merge-base.db"),
+                c("merge-out.db"),
+            );
             let _ = std::fs::remove_file(&out);
             let lm_before = state.db.last_modified()?;
             state.db.snapshot_to(&local_snap)?;
@@ -419,7 +467,13 @@ async fn reconcile_once(app: &AppHandle, mode: Mode, interactive: bool, prefer: 
             if has_base {
                 std::fs::copy(&base, &base_copy)?;
             }
-            let rep = merge_files(has_base.then_some(base_copy.as_path()), &local_snap, &remote_copy, &out, prefer);
+            let rep = merge_files(
+                has_base.then_some(base_copy.as_path()),
+                &local_snap,
+                &remote_copy,
+                &out,
+                prefer,
+            );
             let rep = match rep {
                 Ok(r) => r,
                 Err(e) => {
@@ -429,7 +483,11 @@ async fn reconcile_once(app: &AppHandle, mode: Mode, interactive: bool, prefer: 
             };
             if !rep.applied {
                 let _ = std::fs::remove_file(&remote_file);
-                let o = Outcome::NeedsChoice { local_saved_at: local_lm, drive_saved_at: drive_saved_ms(&remote), conflicts: rep.conflicts };
+                let o = Outcome::NeedsChoice {
+                    local_saved_at: local_lm,
+                    drive_saved_at: drive_saved_ms(&remote),
+                    conflicts: rep.conflicts,
+                };
                 if interactive {
                     let _ = app.emit("sync-conflict", &o);
                     return Ok(Some(o));
@@ -438,7 +496,14 @@ async fn reconcile_once(app: &AppHandle, mode: Mode, interactive: bool, prefer: 
             }
             // The merge result now equals "remote + local changes": record the remote
             // file as the agreed state until the upload below succeeds.
-            let swapped = adopt(app, &out, "merge", Some(lm_before), &remote_file, SyncPoint::Drive(remote.local_modified));
+            let swapped = adopt(
+                app,
+                &out,
+                "merge",
+                Some(lm_before),
+                &remote_file,
+                SyncPoint::Drive(remote.local_modified),
+            );
             let _ = std::fs::remove_file(&remote_file);
             if !swapped? {
                 return Ok(None); // edited during the merge: redo with the new edit
@@ -446,7 +511,11 @@ async fn reconcile_once(app: &AppHandle, mode: Mode, interactive: bool, prefer: 
             if may_upload {
                 upload_live(app).await?;
             }
-            Ok(Some(Outcome::Merged { from_local: rep.from_local, from_remote: rep.from_remote, conflicts: rep.conflicts }))
+            Ok(Some(Outcome::Merged {
+                from_local: rep.from_local,
+                from_remote: rep.from_remote,
+                conflicts: rep.conflicts,
+            }))
         }
     }
 }
@@ -471,7 +540,9 @@ pub async fn auto_backup(app: &AppHandle) -> Result<bool> {
 /// (no conflict waiting, Drive not newer).
 /// Used by: lib.rs (window close, `backup_before_leaving` on a profile switch).
 pub async fn backup_db(app: &AppHandle) -> Result<bool> {
-    Ok(backup_if_on(app).await?.is_some_and(|o| files_may_follow(&o)))
+    Ok(backup_if_on(app)
+        .await?
+        .is_some_and(|o| files_may_follow(&o)))
 }
 
 /// The DB backup of an automatic backup, never prompting: `None` (nothing

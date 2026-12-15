@@ -4,8 +4,16 @@ src-tauri/target/
 src-tauri/gen/schemas/
 *.log
 src-tauri/target-test/
-.env
 release/
+
+# Local secrets and personal settings
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+
+# Code map output (if Graphify is used instead of codebase-memory-mcp)
+graphify-out/
 
 # Firebase Hosting (site/)
 site-dist/

@@ -40,8 +40,8 @@ mod schema;
 mod stt;
 mod sync;
 
-use std::path::PathBuf;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -50,6 +50,30 @@ use serde_json::{json, Map, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::error::{Error, Result};
+
+/// `lock()` that keeps the data when another thread panicked while holding it.
+/// The mutexes here guard maps of running jobs, uploads and open recordings;
+/// they stay consistent after such a panic, and refusing them would only make
+/// every later call of that feature panic too.
+pub(crate) trait LockExt<T> {
+    fn locked(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T> LockExt<T> for Mutex<T> {
+    fn locked(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Compiles a regex written as a string literal in this crate.
+// A literal pattern compiles on every run or on none, so a broken one fails
+// the first time its code path runs (in tests or in development), never
+// depending on user data. Only `&'static str` is accepted to keep it that way.
+#[allow(clippy::expect_used)] // reason: see above
+pub(crate) fn literal_regex(pattern: &'static str) -> regex::Regex {
+    regex::Regex::new(pattern).expect("built-in regex pattern")
+}
 
 /// Everything the commands share, created once in `run` (`app.manage`). The
 /// fields that change are behind locks or atomics, so many commands can use
@@ -94,7 +118,10 @@ pub struct AppState {
 impl AppState {
     /// The active profile's data folder (DB, files, recordings, device.json).
     pub fn profile_dir(&self) -> PathBuf {
-        self.profile_root.read().map(|p| p.clone()).unwrap_or_else(|_| self.data_dir.clone())
+        self.profile_root
+            .read()
+            .map(|p| p.clone())
+            .unwrap_or_else(|_| self.data_dir.clone())
     }
 
     /// The "수동 저장" copy of the active profile.
@@ -117,8 +144,14 @@ impl AppState {
 /// a command. The returned guard keeps the read lock until `_profile` goes out
 /// of scope (end of the command). `'a` says the guard borrows from `state`.
 /// Used by: almost every command here, sync.rs, attachments.rs, calendar.rs, google.rs.
-pub fn hold<'a>(state: &'a AppState, screen: Option<&str>) -> Result<tokio::sync::RwLockReadGuard<'a, ()>> {
-    let guard = state.profile_lock.try_read().map_err(|_| Error::msg(profiles::BUSY))?;
+pub fn hold<'a>(
+    state: &'a AppState,
+    screen: Option<&str>,
+) -> Result<tokio::sync::RwLockReadGuard<'a, ()>> {
+    let guard = state
+        .profile_lock
+        .try_read()
+        .map_err(|_| Error::msg(profiles::BUSY))?;
     if let Some(s) = screen {
         // Unlike `profiles::active_id`, a poisoned lock is an error here.
         let active = profiles::registry(state)?.active.clone();
@@ -138,7 +171,10 @@ pub fn hold<'a>(state: &'a AppState, screen: Option<&str>) -> Result<tokio::sync
 /// Used by: sync.rs (every DB swap).
 pub fn without_record_work<T>(app: &AppHandle, f: impl FnOnce() -> Result<T>) -> Result<T> {
     let state = app.state::<AppState>();
-    let jobs = state.ai_jobs.lock().map_err(|_| Error::msg("jobs lock poisoned"))?;
+    let jobs = state
+        .ai_jobs
+        .lock()
+        .map_err(|_| Error::msg("jobs lock poisoned"))?;
     if !jobs.is_empty() || state.recorder.busy() || state.uploads.busy() {
         return Err(Error::msg("녹음·받아쓰기·요약·파일 업로드 중에는 DB를 불러오거나 합치지 않습니다. 끝난 뒤 다시 동기화해 주세요."));
     }
@@ -148,7 +184,11 @@ pub fn without_record_work<T>(app: &AppHandle, f: impl FnOnce() -> Result<T>) ->
 /// A transcription or summary still running (it writes into the active profile).
 /// A poisoned lock counts as running (the safe answer). Used by: profiles.rs.
 pub fn ai_jobs_running(app: &AppHandle) -> bool {
-    app.state::<AppState>().ai_jobs.lock().map(|j| !j.is_empty()).unwrap_or(true)
+    app.state::<AppState>()
+        .ai_jobs
+        .lock()
+        .map(|j| !j.is_empty())
+        .unwrap_or(true)
 }
 
 // ---------------- Profiles ----------------
@@ -207,7 +247,12 @@ async fn profile_remove(app: AppHandle, id: String) -> Result<()> {
 
 /// Rows of a table matching `query` (filters, search, order, paging).
 #[tauri::command]
-async fn db_list(state: State<'_, AppState>, table: String, query: Option<db::ListQuery>, profile_token: String) -> Result<Vec<Value>> {
+async fn db_list(
+    state: State<'_, AppState>,
+    table: String,
+    query: Option<db::ListQuery>,
+    profile_token: String,
+) -> Result<Vec<Value>> {
     let _profile = hold(&state, Some(&profile_token))?;
     let q = query.unwrap_or_default();
     state.db.with(|c| db::list(c, &table, &q))
@@ -215,7 +260,14 @@ async fn db_list(state: State<'_, AppState>, table: String, query: Option<db::Li
 
 /// Totals over everything a list query matches (not only the rows it returns).
 #[tauri::command]
-async fn db_stats(state: State<'_, AppState>, table: String, query: Option<db::ListQuery>, sum: String, span: String, profile_token: String) -> Result<Value> {
+async fn db_stats(
+    state: State<'_, AppState>,
+    table: String,
+    query: Option<db::ListQuery>,
+    sum: String,
+    span: String,
+    profile_token: String,
+) -> Result<Value> {
     let _profile = hold(&state, Some(&profile_token))?;
     let q = query.unwrap_or_default();
     state.db.with(|c| db::stats(c, &table, &q, &sum, &span))
@@ -223,21 +275,36 @@ async fn db_stats(state: State<'_, AppState>, table: String, query: Option<db::L
 
 /// One row by id (null if none).
 #[tauri::command]
-async fn db_get(state: State<'_, AppState>, table: String, id: i64, profile_token: String) -> Result<Option<Value>> {
+async fn db_get(
+    state: State<'_, AppState>,
+    table: String,
+    id: i64,
+    profile_token: String,
+) -> Result<Option<Value>> {
     let _profile = hold(&state, Some(&profile_token))?;
     state.db.with(|c| db::get(c, &table, id))
 }
 
 /// Insert (no `id` in `row`) or update; returns the stored row.
 #[tauri::command]
-async fn db_upsert(state: State<'_, AppState>, table: String, row: Map<String, Value>, profile_token: String) -> Result<Value> {
+async fn db_upsert(
+    state: State<'_, AppState>,
+    table: String,
+    row: Map<String, Value>,
+    profile_token: String,
+) -> Result<Value> {
     let _profile = hold(&state, Some(&profile_token))?;
     state.db.write(|tx| db::upsert(tx, &table, &row))
 }
 
 /// Deletes a row with its dependent rows and attachments.
 #[tauri::command]
-async fn db_delete(state: State<'_, AppState>, table: String, id: i64, profile_token: String) -> Result<()> {
+async fn db_delete(
+    state: State<'_, AppState>,
+    table: String,
+    id: i64,
+    profile_token: String,
+) -> Result<()> {
     let _profile = hold(&state, Some(&profile_token))?;
     state.db.write(|tx| db::delete(tx, &table, id))
 }
@@ -262,7 +329,11 @@ struct BulkOp {
 /// All or nothing: one failing step rolls back the others. Returns one result
 /// per step (null for a delete).
 #[tauri::command]
-async fn db_bulk(state: State<'_, AppState>, ops: Vec<BulkOp>, profile_token: String) -> Result<Vec<Value>> {
+async fn db_bulk(
+    state: State<'_, AppState>,
+    ops: Vec<BulkOp>,
+    profile_token: String,
+) -> Result<Vec<Value>> {
     let _profile = hold(&state, Some(&profile_token))?;
     state.db.write(|tx| bulk(tx, &ops))
 }
@@ -271,7 +342,12 @@ fn bulk(tx: &rusqlite::Connection, ops: &[BulkOp]) -> Result<Vec<Value>> {
     let mut out = Vec::new();
     for op in ops {
         if let Some(expect) = &op.expect {
-            let id = op.delete.or_else(|| op.row.as_ref().and_then(|r| r.get("id")).and_then(Value::as_i64));
+            let id = op.delete.or_else(|| {
+                op.row
+                    .as_ref()
+                    .and_then(|r| r.get("id"))
+                    .and_then(Value::as_i64)
+            });
             db::check_unchanged(tx, &op.table, id, expect)?;
         }
         if let Some(id) = op.delete {
@@ -286,26 +362,51 @@ fn bulk(tx: &rusqlite::Connection, ops: &[BulkOp]) -> Result<Vec<Value>> {
 
 /// Move a work item (with its sub-items and AI notes) to another project, atomically.
 #[tauri::command]
-async fn work_move(state: State<'_, AppState>, id: i64, project_id: Option<i64>, profile_token: String) -> Result<()> {
+async fn work_move(
+    state: State<'_, AppState>,
+    id: i64,
+    project_id: Option<i64>,
+    profile_token: String,
+) -> Result<()> {
     let _profile = hold(&state, Some(&profile_token))?;
     state.db.write(|tx| db::move_work_item(tx, id, project_id))
 }
 
 // Read-only reports (this and the next two), see queries.rs.
 #[tauri::command]
-async fn expense_dashboard(state: State<'_, AppState>, from: String, to: String, by_paid: Option<bool>, profile_token: String) -> Result<Value> {
+async fn expense_dashboard(
+    state: State<'_, AppState>,
+    from: String,
+    to: String,
+    by_paid: Option<bool>,
+    profile_token: String,
+) -> Result<Value> {
     let _profile = hold(&state, Some(&profile_token))?;
-    state.db.with(|c| queries::expense_dashboard(c, &from, &to, by_paid.unwrap_or(false)))
+    state
+        .db
+        .with(|c| queries::expense_dashboard(c, &from, &to, by_paid.unwrap_or(false)))
 }
 
 #[tauri::command]
-async fn subscription_schedule(state: State<'_, AppState>, from: String, to: String, profile_token: String) -> Result<Vec<Value>> {
+async fn subscription_schedule(
+    state: State<'_, AppState>,
+    from: String,
+    to: String,
+    profile_token: String,
+) -> Result<Vec<Value>> {
     let _profile = hold(&state, Some(&profile_token))?;
-    state.db.with(|c| queries::subscription_schedule(c, &from, &to))
+    state
+        .db
+        .with(|c| queries::subscription_schedule(c, &from, &to))
 }
 
 #[tauri::command]
-async fn daily_view(state: State<'_, AppState>, from: String, to: String, profile_token: String) -> Result<Value> {
+async fn daily_view(
+    state: State<'_, AppState>,
+    from: String,
+    to: String,
+    profile_token: String,
+) -> Result<Value> {
     let _profile = hold(&state, Some(&profile_token))?;
     state.db.with(|c| queries::daily_view(c, &from, &to))
 }
@@ -324,29 +425,48 @@ async fn notif_resort(state: State<'_, AppState>, profile_token: String) -> Resu
 /// "문구로 추가": stores one typed notification; true = waits in "확인 필요",
 /// false = went to 무시함, an error when it was not stored.
 #[tauri::command]
-async fn notif_add_typed(state: State<'_, AppState>, item: notif::RawNotification, profile_token: String) -> Result<bool> {
+async fn notif_add_typed(
+    state: State<'_, AppState>,
+    item: notif::RawNotification,
+    profile_token: String,
+) -> Result<bool> {
     let _profile = hold(&state, Some(&profile_token))?;
     state.db.write(|tx| notif::add_typed(tx, &item))
 }
 
 /// What the inbox notifications read as, to fill the expense editor.
 #[tauri::command]
-async fn notif_suggest(state: State<'_, AppState>, items: Vec<notif::RawNotification>, profile_token: String) -> Result<Vec<Option<notif::Parsed>>> {
+async fn notif_suggest(
+    state: State<'_, AppState>,
+    items: Vec<notif::RawNotification>,
+    profile_token: String,
+) -> Result<Vec<Option<notif::Parsed>>> {
     let _profile = hold(&state, Some(&profile_token))?;
     Ok(notif::suggest(&items))
 }
 
 /// The user confirmed an inbox notification as this expense.
 #[tauri::command]
-async fn notif_register(state: State<'_, AppState>, inbox_id: i64, expense: Map<String, Value>, profile_token: String) -> Result<Value> {
+async fn notif_register(
+    state: State<'_, AppState>,
+    inbox_id: i64,
+    expense: Map<String, Value>,
+    profile_token: String,
+) -> Result<Value> {
     let _profile = hold(&state, Some(&profile_token))?;
     state.db.write(|tx| notif::register(tx, inbox_id, &expense))
 }
 
 /// Android package names of the enabled notification sources.
 fn watched_packages(app: &AppHandle) -> Result<Vec<String>> {
-    let rows = app.state::<AppState>().db.with(|c| db::query_json(c, "SELECT package FROM notif_apps WHERE enabled=1", &[]))?;
-    Ok(rows.iter().filter_map(|r| r["package"].as_str().map(String::from)).collect())
+    let rows = app
+        .state::<AppState>()
+        .db
+        .with(|c| db::query_json(c, "SELECT package FROM notif_apps WHERE enabled=1", &[]))?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| r["package"].as_str().map(String::from))
+        .collect())
 }
 
 /// Android: push the watched list to the listener and import its queue.
@@ -362,7 +482,10 @@ fn notif_sync_inner(app: &AppHandle) -> Result<usize> {
     if items.is_empty() {
         return Ok(0);
     }
-    let n = app.state::<AppState>().db.write(|tx| notif::ingest(tx, &items))?;
+    let n = app
+        .state::<AppState>()
+        .db
+        .write(|tx| notif::ingest(tx, &items))?;
     let _ = app.emit("notif-imported", n);
     Ok(n)
 }
@@ -384,7 +507,11 @@ async fn native_call(app: AppHandle, cmd: String) -> Result<Value> {
 // Thin wrappers over sync.rs.
 
 #[tauri::command]
-async fn sync_status(app: AppHandle, with_drive: bool, profile_token: String) -> Result<sync::SyncStatus> {
+async fn sync_status(
+    app: AppHandle,
+    with_drive: bool,
+    profile_token: String,
+) -> Result<sync::SyncStatus> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     sync::status(&app, with_drive).await
 }
@@ -410,7 +537,11 @@ async fn sync_drive_backup(app: AppHandle, profile_token: String) -> Result<sync
 
 /// Full sync; `prefer` resolves conflicts ("local" = this device's auto-saved DB).
 #[tauri::command]
-async fn sync_now(app: AppHandle, prefer: Option<merge::Prefer>, profile_token: String) -> Result<sync::Outcome> {
+async fn sync_now(
+    app: AppHandle,
+    prefer: Option<merge::Prefer>,
+    profile_token: String,
+) -> Result<sync::Outcome> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     sync::reconcile(&app, sync::Mode::Full, true, prefer).await
 }
@@ -424,7 +555,12 @@ async fn sync_drive_load(app: AppHandle, profile_token: String) -> Result<()> {
 /// Turns auto backup (on close/background) and auto load (on start/resume)
 /// on or off; turning either on needs a Google login.
 #[tauri::command]
-async fn sync_set_auto(app: AppHandle, auto_backup: bool, auto_load: bool, profile_token: String) -> Result<()> {
+async fn sync_set_auto(
+    app: AppHandle,
+    auto_backup: bool,
+    auto_load: bool,
+    profile_token: String,
+) -> Result<()> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     if (auto_backup || auto_load) && !sync::logged_in(&app) {
         return Err(Error::msg("구글 로그인 후 켤 수 있습니다"));
@@ -466,7 +602,9 @@ async fn gcal_sync(app: AppHandle, profile_token: String) -> Result<calendar::Sy
 async fn event_delete(app: AppHandle, id: i64, profile_token: String) -> Result<()> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     let state = app.state::<AppState>();
-    let gid: Option<String> = state.db.with(|c| Ok(db::get(c, "events", id)?.and_then(|e| e["gcal_id"].as_str().map(String::from))))?;
+    let gid: Option<String> = state.db.with(|c| {
+        Ok(db::get(c, "events", id)?.and_then(|e| e["gcal_id"].as_str().map(String::from)))
+    })?;
     state.db.write(|tx| db::delete(tx, "events", id))?;
     if let Some(g) = gid {
         // Deleted remotely on the next calendar sync.
@@ -519,7 +657,9 @@ async fn device_set_stt(state: State<'_, AppState>, stt: device::SttConfig) -> R
 /// The meeting is still there. Its audio is only ever stored onto an existing
 /// meeting, or the attachment would belong to nothing.
 fn meeting_exists(app: &AppHandle, id: i64) -> Result<bool> {
-    app.state::<AppState>().db.with(|c| Ok(db::get(c, "meetings", id)?.is_some()))
+    app.state::<AppState>()
+        .db
+        .with(|c| Ok(db::get(c, "meetings", id)?.is_some()))
 }
 
 const NO_MEETING: &str = "이 회의는 이미 지워졌습니다";
@@ -529,7 +669,10 @@ const NO_MEETING: &str = "이 회의는 이미 지워졌습니다";
 fn set_meeting(app: &AppHandle, id: i64, fields: Value) -> Result<Value> {
     let mut row = fields.as_object().cloned().unwrap_or_default();
     row.insert("id".into(), json!(id));
-    let v = app.state::<AppState>().db.write(|tx| db::upsert(tx, "meetings", &row))?;
+    let v = app
+        .state::<AppState>()
+        .db
+        .write(|tx| db::upsert(tx, "meetings", &row))?;
     let _ = app.emit("meeting-updated", &v);
     Ok(v)
 }
@@ -542,13 +685,15 @@ async fn meeting_rec_start(app: AppHandle, id: i64, profile_token: String) -> Re
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     let state = app.state::<AppState>();
     let path = stt::staged_path(&app, id);
-    let before: Option<String> = state.db.with(|c| Ok(db::get(c, "meetings", id)?.and_then(|m| m["status"].as_str().map(String::from))))?;
+    let before: Option<String> = state.db.with(|c| {
+        Ok(db::get(c, "meetings", id)?.and_then(|m| m["status"].as_str().map(String::from)))
+    })?;
     let token = {
         // Checked and opened under the jobs lock (job_start checks the other way
         // round under it too): a recording and a transcription / summary /
         // import of the same meeting never run at once, so neither can leave
         // the other's status behind.
-        let jobs = state.ai_jobs.lock().unwrap();
+        let jobs = state.ai_jobs.locked();
         if jobs.contains_key(&id) {
             return Err(Error::msg("받아쓰기·요약·가져오기가 끝난 뒤 녹음해 주세요"));
         }
@@ -559,7 +704,11 @@ async fn meeting_rec_start(app: AppHandle, id: i64, profile_token: String) -> Re
         }
         state.recorder.start(&path, id, before)?
     };
-    set_meeting(&app, id, json!({ "status": "recording", "audio_path": path.to_string_lossy() }))?;
+    set_meeting(
+        &app,
+        id,
+        json!({ "status": "recording", "audio_path": path.to_string_lossy() }),
+    )?;
     Ok(token)
 }
 
@@ -569,7 +718,9 @@ async fn meeting_rec_start(app: AppHandle, id: i64, profile_token: String) -> Re
 /// Used by: `meeting_import`, `meeting_transcribe`, `meeting_summarize`,
 /// `att_finish`, `model_import`.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
-    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| Error::msg(e.to_string()))
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| Error::msg(e.to_string()))
 }
 
 /// Bytes of a binary IPC call. Desktop webviews deliver a raw body; Android's
@@ -580,10 +731,14 @@ fn body_bytes(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>> {
     use base64::Engine;
     match request.body() {
         tauri::ipc::InvokeBody::Raw(bytes) => Ok(bytes.clone()),
-        tauri::ipc::InvokeBody::Json(Value::Object(o)) if o.get("b64").is_some() => base64::engine::general_purpose::STANDARD
-            .decode(o["b64"].as_str().unwrap_or(""))
-            .map_err(|e| Error::msg(format!("잘못된 데이터: {e}"))),
-        tauri::ipc::InvokeBody::Json(Value::Array(a)) => Ok(a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect()),
+        tauri::ipc::InvokeBody::Json(Value::Object(o)) if o.get("b64").is_some() => {
+            base64::engine::general_purpose::STANDARD
+                .decode(o["b64"].as_str().unwrap_or(""))
+                .map_err(|e| Error::msg(format!("잘못된 데이터: {e}")))
+        }
+        tauri::ipc::InvokeBody::Json(Value::Array(a)) => {
+            Ok(a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect())
+        }
         _ => Err(Error::msg("파일 데이터 형식을 알 수 없습니다")),
     }
 }
@@ -594,8 +749,18 @@ fn body_bytes(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>> {
 #[tauri::command]
 fn meeting_rec_append(request: tauri::ipc::Request<'_>, state: State<'_, AppState>) -> Result<()> {
     // No profile lock: appends to the recording opened at start (see att_chunk).
-    let id: i64 = request.headers().get("x-meeting-id").and_then(|v| v.to_str().ok()).and_then(|s| s.parse().ok()).ok_or_else(|| Error::msg("x-meeting-id 누락"))?;
-    let token = request.headers().get("x-rec-token").and_then(|v| v.to_str().ok()).ok_or_else(|| Error::msg("x-rec-token 누락"))?.to_string();
+    let id: i64 = request
+        .headers()
+        .get("x-meeting-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| Error::msg("x-meeting-id 누락"))?;
+    let token = request
+        .headers()
+        .get("x-rec-token")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| Error::msg("x-rec-token 누락"))?
+        .to_string();
     state.recorder.append(id, &token, &body_bytes(&request)?)
 }
 
@@ -614,12 +779,20 @@ async fn meeting_rec_stop(app: AppHandle, id: i64, profile_token: String) -> Res
         // Nothing was recorded (e.g. the microphone never started): the
         // meeting keeps its previous recording, transcript and status.
         let _ = std::fs::remove_file(&staged);
-        let m = app.state::<AppState>().db.with(|c| db::get(c, "meetings", id))?.unwrap_or(Value::Null);
+        let m = app
+            .state::<AppState>()
+            .db
+            .with(|c| db::get(c, "meetings", id))?
+            .unwrap_or(Value::Null);
         if m["status"].as_str() != Some("recording") {
             // Changed meanwhile by something else: leave it as it is.
             return set_meeting(&app, id, json!({ "audio_path": null }));
         }
-        return set_meeting(&app, id, json!({ "status": status_without_recording(&app, id, &m, stopped.before.as_deref())?, "audio_path": null }));
+        return set_meeting(
+            &app,
+            id,
+            json!({ "status": status_without_recording(&app, id, &m, stopped.before.as_deref())?, "audio_path": null }),
+        );
     }
     if !meeting_exists(&app, id)? {
         let _ = std::fs::remove_file(&staged);
@@ -627,17 +800,29 @@ async fn meeting_rec_stop(app: AppHandle, id: i64, profile_token: String) -> Res
     }
     let name = format!("녹음 {}.wav", chrono::Local::now().format("%Y-%m-%d %H%M"));
     attachments::adopt_file(&app, &staged, "meetings", id, "audio", &name, "audio/wav")?;
-    set_meeting(&app, id, json!({ "status": "recorded", "duration_sec": stopped.seconds, "audio_path": null }))
+    set_meeting(
+        &app,
+        id,
+        json!({ "status": "recorded", "duration_sec": stopped.seconds, "audio_path": null }),
+    )
 }
 
 /// Imports an audio file (any format stt.rs can decode) as the meeting's
 /// recording, converted to 16 kHz WAV on a worker thread.
 #[tauri::command]
-async fn meeting_import(app: AppHandle, id: i64, path: String, profile_token: String) -> Result<Value> {
+async fn meeting_import(
+    app: AppHandle,
+    id: i64,
+    path: String,
+    profile_token: String,
+) -> Result<Value> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     let dest = stt::staged_path(&app, id);
     let src = PathBuf::from(path);
-    let src_name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "녹음.wav".into());
+    let src_name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "녹음.wav".into());
     let d2 = dest.clone();
     let _flag = job_start(&app, id)?;
     let _job = JobGuard(&app, id);
@@ -649,14 +834,25 @@ async fn meeting_import(app: AppHandle, id: i64, path: String, profile_token: St
     let dur = blocking(move || stt::import_audio(&src, &d2)).await?;
     match dur {
         Ok(dur) => {
-            let name = std::path::Path::new(&src_name).with_extension("wav").to_string_lossy().to_string();
+            let name = std::path::Path::new(&src_name)
+                .with_extension("wav")
+                .to_string_lossy()
+                .to_string();
             attachments::adopt_file(&app, &dest, "meetings", id, "audio", &name, "audio/wav")?;
-            set_meeting(&app, id, json!({ "status": "recorded", "duration_sec": dur, "audio_path": null, "error": null }))
+            set_meeting(
+                &app,
+                id,
+                json!({ "status": "recorded", "duration_sec": dur, "audio_path": null, "error": null }),
+            )
         }
         Err(e) => {
             // This import's own file; nothing else uses it.
             let _ = std::fs::remove_file(&dest);
-            set_meeting(&app, id, json!({ "status": "error", "error": e.to_string() }))?;
+            set_meeting(
+                &app,
+                id,
+                json!({ "status": "error", "error": e.to_string() }),
+            )?;
             Err(e)
         }
     }
@@ -666,8 +862,14 @@ async fn meeting_import(app: AppHandle, id: i64, path: String, profile_token: St
 /// from before it is used if it describes a finished state; one that says work
 /// is under way (left by a crash, say) is not brought back - the status then
 /// follows what the meeting actually has.
-fn status_without_recording(app: &AppHandle, id: i64, m: &Value, before: Option<&str>) -> Result<Option<String>> {
-    if let Some(b) = before.filter(|b| matches!(*b, "recorded" | "transcribed" | "done" | "error")) {
+fn status_without_recording(
+    app: &AppHandle,
+    id: i64,
+    m: &Value,
+    before: Option<&str>,
+) -> Result<Option<String>> {
+    if let Some(b) = before.filter(|b| matches!(*b, "recorded" | "transcribed" | "done" | "error"))
+    {
         return Ok(Some(b.to_string()));
     }
     let has = |k: &str| m[k].as_str().is_some_and(|s| !s.trim().is_empty());
@@ -696,13 +898,15 @@ fn job_start(app: &AppHandle, id: i64) -> Result<Arc<AtomicBool>> {
 /// `drop(guard)` where the job ends before the command does).
 fn job_start_inner(app: &AppHandle, id: i64, while_recording: bool) -> Result<Arc<AtomicBool>> {
     let state = app.state::<AppState>();
-    let mut jobs = state.ai_jobs.lock().unwrap();
+    let mut jobs = state.ai_jobs.locked();
     if jobs.contains_key(&id) {
         return Err(Error::msg("이미 처리 중입니다"));
     }
     // See meeting_rec_start: checked under the same lock.
     if !while_recording && state.recorder.is_recording(id) {
-        return Err(Error::msg("녹음 중에는 할 수 없습니다. 녹음을 끝낸 뒤 다시 해 주세요."));
+        return Err(Error::msg(
+            "녹음 중에는 할 수 없습니다. 녹음을 끝낸 뒤 다시 해 주세요.",
+        ));
     }
     let flag = Arc::new(AtomicBool::new(false));
     jobs.insert(id, flag.clone());
@@ -711,7 +915,7 @@ fn job_start_inner(app: &AppHandle, id: i64, while_recording: bool) -> Result<Ar
 
 /// Unregisters the job of meeting `id`. Used by: `JobGuard`.
 fn job_end(app: &AppHandle, id: i64) {
-    app.state::<AppState>().ai_jobs.lock().unwrap().remove(&id);
+    app.state::<AppState>().ai_jobs.locked().remove(&id);
 }
 
 /// Ends the job of a meeting when dropped (every return path).
@@ -730,7 +934,7 @@ impl Drop for JobGuard<'_> {
 async fn meeting_cancel(app: AppHandle, id: i64, profile_token: String) -> Result<()> {
     // Only the screen of the profile the job runs in may stop it (ids alone could match).
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
-    if let Some(f) = app.state::<AppState>().ai_jobs.lock().unwrap().get(&id) {
+    if let Some(f) = app.state::<AppState>().ai_jobs.locked().get(&id) {
         f.store(true, Ordering::SeqCst);
     }
     Ok(())
@@ -747,9 +951,15 @@ async fn meeting_transcribe(app: AppHandle, id: i64, profile_token: String) -> R
     let wav = match attachments::role_file(&app, "meetings", id, "audio")? {
         Some(p) => p,
         None if stt::audio_path(&app, id).exists() => stt::audio_path(&app, id),
-        None => return Err(Error::msg("녹음 파일이 이 기기에 없습니다 (동기화되지 않음)")),
+        None => {
+            return Err(Error::msg(
+                "녹음 파일이 이 기기에 없습니다 (동기화되지 않음)",
+            ))
+        }
     };
-    let model = models::path_of(&app, models::Kind::Stt, &cfg.model_file()).ok_or_else(|| Error::msg("음성 인식 모델이 없습니다. 설정 › AI 모델에서 내려받고 선택하세요"))?;
+    let model = models::path_of(&app, models::Kind::Stt, &cfg.model_file()).ok_or_else(|| {
+        Error::msg("음성 인식 모델이 없습니다. 설정 › AI 모델에서 내려받고 선택하세요")
+    })?;
     // The guard ends the job on every early return (an error from the
     // `set_meeting` below included); on the normal path it is dropped as soon
     // as the work is done, before the result is stored, as before.
@@ -757,13 +967,27 @@ async fn meeting_transcribe(app: AppHandle, id: i64, profile_token: String) -> R
     let job = JobGuard(&app, id);
     set_meeting(&app, id, json!({ "status": "transcribing", "error": null }))?;
     let app2 = app.clone();
-    let lang = if cfg.language == "auto" { "auto".to_string() } else { cfg.language.clone() };
-    let res = blocking(move || stt::transcribe(&app2, id, &wav, &model, &lang, cfg.threads, &cancel)).await;
+    let lang = if cfg.language == "auto" {
+        "auto".to_string()
+    } else {
+        cfg.language.clone()
+    };
+    let res =
+        blocking(move || stt::transcribe(&app2, id, &wav, &model, &lang, cfg.threads, &cancel))
+            .await;
     drop(job);
     match res.and_then(|r| r) {
-        Ok(segs) => set_meeting(&app, id, json!({ "status": "transcribed", "transcript_json": serde_json::to_string(&segs)? })),
+        Ok(segs) => set_meeting(
+            &app,
+            id,
+            json!({ "status": "transcribed", "transcript_json": serde_json::to_string(&segs)? }),
+        ),
         Err(e) => {
-            set_meeting(&app, id, json!({ "status": "recorded", "error": e.to_string() }))?;
+            set_meeting(
+                &app,
+                id,
+                json!({ "status": "recorded", "error": e.to_string() }),
+            )?;
             Err(e)
         }
     }
@@ -775,12 +999,27 @@ async fn meeting_transcribe(app: AppHandle, id: i64, profile_token: String) -> R
 async fn meeting_summarize(app: AppHandle, id: i64, profile_token: String) -> Result<Value> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     let state = app.state::<AppState>();
-    let m = state.db.with(|c| db::get(c, "meetings", id))?.ok_or_else(|| Error::msg("회의가 없습니다"))?;
-    let segs: Vec<stt::Segment> = m["transcript_json"].as_str().and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok()).unwrap_or_default().into_iter().filter_map(|v| {
-        Some(stt::Segment { start: v["start"].as_f64()?, end: v["end"].as_f64().unwrap_or(0.0), text: v["text"].as_str()?.to_string() })
-    }).collect();
+    let m = state
+        .db
+        .with(|c| db::get(c, "meetings", id))?
+        .ok_or_else(|| Error::msg("회의가 없습니다"))?;
+    let segs: Vec<stt::Segment> = m["transcript_json"]
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| {
+            Some(stt::Segment {
+                start: v["start"].as_f64()?,
+                end: v["end"].as_f64().unwrap_or(0.0),
+                text: v["text"].as_str()?.to_string(),
+            })
+        })
+        .collect();
     let cfg = state.device.get();
-    let model = models::path_of(&app, models::Kind::Llm, &cfg.llm.model).ok_or_else(|| Error::msg("요약 모델이 없습니다. 설정 › AI 모델에서 내려받고 선택하세요"))?;
+    let model = models::path_of(&app, models::Kind::Llm, &cfg.llm.model).ok_or_else(|| {
+        Error::msg("요약 모델이 없습니다. 설정 › AI 모델에서 내려받고 선택하세요")
+    })?;
     let prev_status = m["status"].as_str().unwrap_or("transcribed").to_string();
     // Ended by the guard on every path, as in `meeting_transcribe`.
     let cancel = job_start(&app, id)?;
@@ -789,12 +1028,17 @@ async fn meeting_summarize(app: AppHandle, id: i64, profile_token: String) -> Re
     let title = m["title"].as_str().unwrap_or("회의").to_string();
     let app2 = app.clone();
     let threads = cfg.stt.threads;
-    let res = blocking(move || llm::summarize(&app2, id, &model, threads, &title, &segs, &cancel)).await;
+    let res =
+        blocking(move || llm::summarize(&app2, id, &model, threads, &title, &segs, &cancel)).await;
     drop(job);
     match res.and_then(|r| r) {
         Ok(md) => set_meeting(&app, id, json!({ "status": "done", "summary_md": md })),
         Err(e) => {
-            let back = if prev_status == "done" { "done" } else { "transcribed" };
+            let back = if prev_status == "done" {
+                "done"
+            } else {
+                "transcribed"
+            };
             set_meeting(&app, id, json!({ "status": back, "error": e.to_string() }))?;
             Err(e)
         }
@@ -819,7 +1063,13 @@ async fn chat_messages(app: AppHandle, session: i64, profile_token: String) -> R
 /// Sends a user message (to `session`, or a new one) and returns the answer;
 /// `web` allows web search.
 #[tauri::command]
-async fn chat_send(app: AppHandle, session: Option<i64>, text: String, web: bool, profile_token: String) -> Result<Value> {
+async fn chat_send(
+    app: AppHandle,
+    session: Option<i64>,
+    text: String,
+    web: bool,
+    profile_token: String,
+) -> Result<Value> {
     // Held for the whole answer: it reads this profile's records and saves
     // into its conversations. A profile switch stops the answer first.
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
@@ -842,7 +1092,12 @@ async fn chat_cancel() {
 }
 
 #[tauri::command]
-async fn chat_rename(app: AppHandle, session: i64, title: String, profile_token: String) -> Result<()> {
+async fn chat_rename(
+    app: AppHandle,
+    session: i64,
+    title: String,
+    profile_token: String,
+) -> Result<()> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     chat::rename(&app, session, &title)
 }
@@ -859,10 +1114,13 @@ async fn meeting_delete(app: AppHandle, id: i64, profile_token: String) -> Resul
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     // Not while it records or other work runs on it, and nothing starts on it
     // while it is being deleted: they would write into a meeting that is gone.
-    let _flag = job_start(&app, id).map_err(|_| Error::msg("녹음·받아쓰기·요약·가져오기가 끝난 뒤 지워 주세요"))?;
+    let _flag = job_start(&app, id)
+        .map_err(|_| Error::msg("녹음·받아쓰기·요약·가져오기가 끝난 뒤 지워 주세요"))?;
     let _job = JobGuard(&app, id);
     let _ = std::fs::remove_file(stt::audio_path(&app, id));
-    app.state::<AppState>().db.write(|tx| db::delete(tx, "meetings", id))?;
+    app.state::<AppState>()
+        .db
+        .write(|tx| db::delete(tx, "meetings", id))?;
     attachments::gc_local(&app)?;
     Ok(())
 }
@@ -873,7 +1131,12 @@ async fn meeting_delete(app: AppHandle, id: i64, profile_token: String) -> Resul
 // att_begin -> att_chunk (repeated) -> att_finish.
 
 #[tauri::command]
-async fn att_list(app: AppHandle, owner_table: String, owner_id: i64, profile_token: String) -> Result<Vec<attachments::AttachmentView>> {
+async fn att_list(
+    app: AppHandle,
+    owner_table: String,
+    owner_id: i64,
+    profile_token: String,
+) -> Result<Vec<attachments::AttachmentView>> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     attachments::list(&app, &owner_table, owner_id)
 }
@@ -881,7 +1144,14 @@ async fn att_list(app: AppHandle, owner_table: String, owner_id: i64, profile_to
 /// Opens an upload for a new attachment of (`owner_table`, `owner_id`);
 /// returns its token.
 #[tauri::command]
-async fn att_begin(app: AppHandle, owner_table: String, owner_id: i64, name: String, mime: Option<String>, profile_token: String) -> Result<String> {
+async fn att_begin(
+    app: AppHandle,
+    owner_table: String,
+    owner_id: i64,
+    name: String,
+    mime: Option<String>,
+    profile_token: String,
+) -> Result<String> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     attachments::begin(&app, &owner_table, owner_id, &name, mime)
 }
@@ -891,7 +1161,12 @@ async fn att_begin(app: AppHandle, owner_table: String, owner_id: i64, name: Str
 fn att_chunk(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<()> {
     // No profile lock: a chunk only adds to the upload opened by att_begin, and a
     // switch is refused while one is open - so a tried switch never drops one.
-    let token = request.headers().get("x-upload").and_then(|v| v.to_str().ok()).ok_or_else(|| Error::msg("x-upload 누락"))?.to_string();
+    let token = request
+        .headers()
+        .get("x-upload")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| Error::msg("x-upload 누락"))?
+        .to_string();
     attachments::chunk(&app, &token, &body_bytes(&request)?)
 }
 
@@ -913,7 +1188,9 @@ async fn att_cancel(app: AppHandle, token: String) {
 #[tauri::command]
 async fn att_delete(app: AppHandle, id: i64, profile_token: String) -> Result<()> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
-    app.state::<AppState>().db.write(|tx| db::delete(tx, "attachments", id))?;
+    app.state::<AppState>()
+        .db
+        .write(|tx| db::delete(tx, "attachments", id))?;
     attachments::gc_local(&app)?;
     Ok(())
 }
@@ -923,12 +1200,21 @@ async fn att_delete(app: AppHandle, id: i64, profile_token: String) -> Result<()
 /// row is gone or its file is not on this device.
 /// Used by: `att_export`, `att_open`.
 fn attachment_source(app: &AppHandle, id: i64) -> Result<(Value, PathBuf, String)> {
-    let row = app.state::<AppState>().db.with(|c| db::get(c, "attachments", id))?.ok_or_else(|| Error::msg("첨부 파일이 없습니다"))?;
+    let row = app
+        .state::<AppState>()
+        .db
+        .with(|c| db::get(c, "attachments", id))?
+        .ok_or_else(|| Error::msg("첨부 파일이 없습니다"))?;
     let src = attachments::local_path(app, row["sha256"].as_str().unwrap_or(""));
     if !src.exists() {
         return Err(Error::msg("이 기기에 파일이 없습니다 (동기화되지 않음)"));
     }
-    let name: String = row["name"].as_str().unwrap_or("file").chars().map(|c| if r#"/\:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+    let name: String = row["name"]
+        .as_str()
+        .unwrap_or("file")
+        .chars()
+        .map(|c| if r#"/\:*?"<>|"#.contains(c) { '_' } else { c })
+        .collect();
     Ok((row, src, name))
 }
 
@@ -936,7 +1222,12 @@ fn attachment_source(app: &AppHandle, id: i64) -> Result<(Value, PathBuf, String
 /// path picked in the save dialog, desktop) or to the phone's Download folder.
 /// Returns where it was saved.
 #[tauri::command]
-async fn att_export(app: AppHandle, id: i64, dest: Option<String>, profile_token: String) -> Result<String> {
+async fn att_export(
+    app: AppHandle,
+    id: i64,
+    dest: Option<String>,
+    profile_token: String,
+) -> Result<String> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     let (row, src, name) = attachment_source(&app, id)?;
     match dest {
@@ -944,9 +1235,12 @@ async fn att_export(app: AppHandle, id: i64, dest: Option<String>, profile_token
             std::fs::copy(&src, &d)?;
             Ok(d)
         }
-        None => {
-            mobile::save_to_downloads(&app, &src, &name, row["mime"].as_str().unwrap_or("application/octet-stream"))
-        }
+        None => mobile::save_to_downloads(
+            &app,
+            &src,
+            &name,
+            row["mime"].as_str().unwrap_or("application/octet-stream"),
+        ),
     }
 }
 
@@ -957,7 +1251,11 @@ async fn att_export(app: AppHandle, id: i64, dest: Option<String>, profile_token
 async fn att_open(app: AppHandle, id: i64, profile_token: String) -> Result<()> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     let (_, src, name) = attachment_source(&app, id)?;
-    let dir = app.state::<AppState>().cache_dir.join("open").join(id.to_string());
+    let dir = app
+        .state::<AppState>()
+        .cache_dir
+        .join("open")
+        .join(id.to_string());
     std::fs::create_dir_all(&dir)?;
     let dest = dir.join(name);
     std::fs::copy(&src, &dest)?;
@@ -982,7 +1280,9 @@ async fn att_set_limit(app: AppHandle, mb: f64, profile_token: String) -> Result
 #[tauri::command]
 async fn files_sync(app: AppHandle, profile_token: String) -> Result<Value> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
-    if let sync::Outcome::NeedsChoice { .. } = sync::reconcile(&app, sync::Mode::Full, true, None).await? {
+    if let sync::Outcome::NeedsChoice { .. } =
+        sync::reconcile(&app, sync::Mode::Full, true, None).await?
+    {
         return Err(Error::msg("먼저 동기화 충돌에서 우선할 쪽을 골라 주세요"));
     }
     attachments::sync_files(&app).await
@@ -998,7 +1298,12 @@ async fn models_list(app: AppHandle) -> Vec<models::ModelInfo> {
 
 /// Downloads (or resumes) a model: a catalogue `file`, or a custom `url`.
 #[tauri::command]
-async fn model_download(app: AppHandle, kind: models::Kind, file: Option<String>, url: Option<String>) -> Result<String> {
+async fn model_download(
+    app: AppHandle,
+    kind: models::Kind,
+    file: Option<String>,
+    url: Option<String>,
+) -> Result<String> {
     models::download(&app, kind, file, url).await
 }
 
@@ -1062,7 +1367,9 @@ async fn backup_before_leaving(app: &AppHandle) -> Result<()> {
     // A file sync moving files right now: its files must not be left behind
     // half way (and the switch would be refused once it holds the profile).
     if state.file_sync.busy() {
-        return Err(Error::msg("첨부 파일을 드라이브와 주고받는 중입니다. 끝난 뒤 다시 계정을 바꿔 주세요."));
+        return Err(Error::msg(
+            "첨부 파일을 드라이브와 주고받는 중입니다. 끝난 뒤 다시 계정을 바꿔 주세요.",
+        ));
     }
     if cfg.synced_local_modified == state.db.last_modified().ok() {
         return Ok(());
@@ -1071,13 +1378,24 @@ async fn backup_before_leaving(app: &AppHandle) -> Result<()> {
     match tokio::time::timeout(std::time::Duration::from_secs(20), sync::backup_db(app)).await {
         Ok(Ok(true)) => {}
         Ok(Ok(false)) => return Ok(()),
-        Ok(Err(e)) => return Ok(eprintln!("backup before switch: {e}")),
-        Err(_) => return Ok(eprintln!("backup before switch: timed out")),
+        Ok(Err(e)) => {
+            eprintln!("backup before switch: {e}");
+            return Ok(());
+        }
+        Err(_) => {
+            eprintln!("backup before switch: timed out");
+            return Ok(());
+        }
     }
     // The profile's new files: nothing uploads them once it is no longer in
     // use, so the switch waits for them (a failed file is retried when the
     // profile is used again; the limit only guards against a stuck network).
-    match tokio::time::timeout(std::time::Duration::from_secs(30 * 60), attachments::upload_files_before_exit(app)).await {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(30 * 60),
+        attachments::upload_files_before_exit(app),
+    )
+    .await
+    {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => eprintln!("files before switch: {e}"),
         Err(_) => eprintln!("files before switch: timed out"),
@@ -1122,7 +1440,10 @@ pub fn run() {
             // back to the default one rather than not starting at all.
             let mut registry = profiles::load(&data_dir);
             let mut profile_dir = profiles::dir_of(&data_dir, &registry.active);
-            let db = match std::fs::create_dir_all(&profile_dir).map_err(error::Error::from).and_then(|_| db::Db::open(profile_dir.join("live.db"))) {
+            let db = match std::fs::create_dir_all(&profile_dir)
+                .map_err(error::Error::from)
+                .and_then(|_| db::Db::open(profile_dir.join("live.db")))
+            {
                 Ok(db) => db,
                 Err(_) if registry.active != profiles::DEFAULT_ID => {
                     registry.active = profiles::DEFAULT_ID.into();
@@ -1133,7 +1454,10 @@ pub fn run() {
             };
             let device = device::Device::load(profile_dir.join("device.json"));
             // Long overall timeout for big downloads (models, files); short connect timeout.
-            let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(600)).connect_timeout(std::time::Duration::from_secs(15)).build()?;
+            let http = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(600))
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .build()?;
             app.manage(AppState {
                 db,
                 device,
@@ -1174,7 +1498,10 @@ pub fn run() {
                 // Or a file being added from the screen: its record is written
                 // when it finishes, after which the DB must still go up.
                 let syncing_files = state.file_sync.busy() || state.uploads.busy();
-                let needs = cfg.auto_backup && sync::logged_in(&app) && (cfg.synced_local_modified != state.db.last_modified().ok() || syncing_files);
+                let needs = cfg.auto_backup
+                    && sync::logged_in(&app)
+                    && (cfg.synced_local_modified != state.db.last_modified().ok()
+                        || syncing_files);
                 if !needs {
                     return;
                 }
@@ -1203,7 +1530,10 @@ pub fn run() {
                     })
                     .await;
                     if !matches!(r, Ok(Ok(_))) {
-                        eprintln!("auto backup on close failed: {:?}", r.map(|x| x.map_err(|e| e.to_string())));
+                        eprintln!(
+                            "auto backup on close failed: {:?}",
+                            r.map(|x| x.map_err(|e| e.to_string()))
+                        );
                     }
                     // Unless the app was opened again meanwhile (see single_instance).
                     if app.state::<AppState>().closing.load(Ordering::SeqCst) {
@@ -1294,5 +1624,8 @@ pub fn run() {
             files_sync,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .unwrap_or_else(|e| {
+            eprintln!("error while running tauri application: {e}");
+            std::process::exit(1);
+        });
 }

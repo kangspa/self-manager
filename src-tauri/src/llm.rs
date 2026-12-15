@@ -90,7 +90,8 @@ mod engine {
         if let Some(b) = BACKEND.get() {
             return Ok(b);
         }
-        let mut b = LlamaBackend::init().map_err(|e| Error::msg(format!("llama 초기화 실패: {e}")))?;
+        let mut b =
+            LlamaBackend::init().map_err(|e| Error::msg(format!("llama 초기화 실패: {e}")))?;
         b.void_logs();
         Ok(BACKEND.get_or_init(|| b))
     }
@@ -120,9 +121,16 @@ mod engine {
         pub fn load(path: &Path, threads: i32) -> Result<Self> {
             let be = backend()?;
             let params = LlamaModelParams::default().with_n_gpu_layers(0);
-            let model = LlamaModel::load_from_file(be, path, &params).map_err(|e| Error::msg(format!("AI 모델을 열 수 없습니다: {e}")))?;
-            let tmpl = model.chat_template(None).ok().and_then(|t| t.to_string().ok()).unwrap_or_default();
-            let arch = model.meta_val_str("general.architecture").unwrap_or_default();
+            let model = LlamaModel::load_from_file(be, path, &params)
+                .map_err(|e| Error::msg(format!("AI 모델을 열 수 없습니다: {e}")))?;
+            let tmpl = model
+                .chat_template(None)
+                .ok()
+                .and_then(|t| t.to_string().ok())
+                .unwrap_or_default();
+            let arch = model
+                .meta_val_str("general.architecture")
+                .unwrap_or_default();
             // llama.cpp has no built-in Gemma 4 template, so format it by hand.
             let style = if arch.starts_with("gemma4") || tmpl.contains("<|turn>") {
                 Style::Gemma4
@@ -133,7 +141,12 @@ mod engine {
             };
             // 8k keeps memory low on phones and is plenty per window.
             let n_ctx = model.n_ctx_train().clamp(2048, 8192);
-            Ok(Engine { model, style, n_ctx, threads: threads.max(1) })
+            Ok(Engine {
+                model,
+                style,
+                n_ctx,
+                threads: threads.max(1),
+            })
         }
 
         /// Token budget available for one window of transcript text.
@@ -144,7 +157,10 @@ mod engine {
 
         /// Number of tokens `text` takes for this model.
         pub fn count(&self, text: &str) -> usize {
-            self.model.vocab().tokenize(text.as_bytes(), false, false).len()
+            self.model
+                .vocab()
+                .tokenize(text.as_bytes(), false, false)
+                .len()
         }
 
         /// Context size in tokens (prompt + answer must fit in it).
@@ -159,7 +175,14 @@ mod engine {
                 Style::Gemma4 => {
                     let mut s = format!("<|turn>system\n{system}<turn|>\n");
                     for (role, text) in turns {
-                        s += &format!("<|turn>{}\n{text}<turn|>\n", if *role == "assistant" { "model" } else { "user" });
+                        s += &format!(
+                            "<|turn>{}\n{text}<turn|>\n",
+                            if *role == "assistant" {
+                                "model"
+                            } else {
+                                "user"
+                            }
+                        );
                     }
                     s + "<|turn>model\n"
                 }
@@ -167,18 +190,34 @@ mod engine {
                 Style::ChatMl => {
                     let mut s = format!("<|im_start|>system\n{system}<|im_end|>\n");
                     for (role, text) in turns {
-                        s += &format!("<|im_start|>{}\n{text}<|im_end|>\n", if *role == "assistant" { "assistant" } else { "user" });
+                        s += &format!(
+                            "<|im_start|>{}\n{text}<|im_end|>\n",
+                            if *role == "assistant" {
+                                "assistant"
+                            } else {
+                                "user"
+                            }
+                        );
                     }
                     s + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
                 }
                 Style::Native => {
                     use llama_cpp_2::model::LlamaChatMessage;
-                    let tmpl = self.model.chat_template(None).map_err(|e| Error::msg(format!("채팅 템플릿 없음: {e}")))?;
-                    let mut msgs = vec![LlamaChatMessage::new("system".into(), system.into()).map_err(|e| Error::msg(e.to_string()))?];
+                    let tmpl = self
+                        .model
+                        .chat_template(None)
+                        .map_err(|e| Error::msg(format!("채팅 템플릿 없음: {e}")))?;
+                    let mut msgs = vec![LlamaChatMessage::new("system".into(), system.into())
+                        .map_err(|e| Error::msg(e.to_string()))?];
                     for (role, text) in turns {
-                        msgs.push(LlamaChatMessage::new(role.to_string(), text.to_string()).map_err(|e| Error::msg(e.to_string()))?);
+                        msgs.push(
+                            LlamaChatMessage::new(role.to_string(), text.to_string())
+                                .map_err(|e| Error::msg(e.to_string()))?,
+                        );
                     }
-                    self.model.apply_chat_template(&tmpl, &msgs, true).map_err(|e| Error::msg(e.to_string()))?
+                    self.model
+                        .apply_chat_template(&tmpl, &msgs, true)
+                        .map_err(|e| Error::msg(e.to_string()))?
                 }
             })
         }
@@ -204,7 +243,10 @@ mod engine {
                 .with_n_batch(512)
                 .with_n_threads(self.threads)
                 .with_n_threads_batch(self.threads);
-            let ctx = self.model.new_context(backend()?, cp).map_err(|e| Error::msg(format!("추론 준비 실패: {e}")))?;
+            let ctx = self
+                .model
+                .new_context(backend()?, cp)
+                .map_err(|e| Error::msg(format!("추론 준비 실패: {e}")))?;
             let sampler = LlamaSampler::chain_simple([
                 LlamaSampler::penalties(self.model.n_vocab(), 256, 1.1, 0.0, 0.0),
                 LlamaSampler::top_k(40),
@@ -212,13 +254,25 @@ mod engine {
                 LlamaSampler::temp(0.3),
                 LlamaSampler::dist(1234),
             ]);
-            Ok(Run { eng: self, ctx, batch: LlamaBatch::new(512, 1), pos: 0, sampler })
+            Ok(Run {
+                eng: self,
+                ctx,
+                batch: LlamaBatch::new(512, 1),
+                pos: 0,
+                sampler,
+            })
         }
 
         /// One-shot request: a fresh context, one user message, the visible
         /// answer (at most `max_new` tokens, capped at half the context).
         /// Errors up front if the prompt would not fit. Used by `summarize`.
-        pub fn generate(&self, system: &str, user: &str, max_new: usize, cancel: &AtomicBool) -> Result<String> {
+        pub fn generate(
+            &self,
+            system: &str,
+            user: &str,
+            max_new: usize,
+            cancel: &AtomicBool,
+        ) -> Result<String> {
             let prompt = self.chat_prompt(system, &[("user", user)])?;
             let n = self.count(&prompt);
             let max_new = max_new.min(self.n_ctx as usize / 2);
@@ -226,7 +280,9 @@ mod engine {
                 return Err(Error::msg(format!("입력이 모델 문맥보다 깁니다 ({n}토큰)")));
             }
             let mut run = self.run()?;
-            let res = run.feed(&prompt, cancel).and_then(|_| run.sample(max_new, &[], false, cancel, |_| {}));
+            let res = run
+                .feed(&prompt, cancel)
+                .and_then(|_| run.sample(max_new, &[], false, cancel, |_| {}));
             match res {
                 Ok(text) => Ok(visible(&text)),
                 Err(_) if cancel.load(Ordering::SeqCst) => Err(Error::msg("요약을 취소했습니다")),
@@ -261,7 +317,11 @@ mod engine {
         /// per batch). Only the very first feed gets the BOS token. Errors if
         /// the context would overflow (16 tokens are kept spare).
         pub fn feed(&mut self, text: &str, cancel: &AtomicBool) -> Result<()> {
-            let tokens = self.eng.model.vocab().tokenize(text.as_bytes(), self.pos == 0, true);
+            let tokens = self
+                .eng
+                .model
+                .vocab()
+                .tokenize(text.as_bytes(), self.pos == 0, true);
             if tokens.is_empty() {
                 return Ok(());
             }
@@ -278,9 +338,13 @@ mod engine {
                     // Logits are needed only for the very last token: that is
                     // where sampling continues.
                     let last = done + i == tokens.len() - 1;
-                    self.batch.add(*t, self.pos + i as i32, &[0], last).map_err(|e| Error::msg(e.to_string()))?;
+                    self.batch
+                        .add(*t, self.pos + i as i32, &[0], last)
+                        .map_err(|e| Error::msg(e.to_string()))?;
                 }
-                self.ctx.decode(&mut self.batch).map_err(|e| Error::msg(format!("추론 실패: {e}")))?;
+                self.ctx
+                    .decode(&mut self.batch)
+                    .map_err(|e| Error::msg(format!("추론 실패: {e}")))?;
                 self.pos += chunk.len() as i32;
                 done += chunk.len();
             }
@@ -292,7 +356,14 @@ mod engine {
         /// the stop's too, goes into the context, so feeding can continue.
         /// `special`: control tokens appear as text (tool-call tags can be
         /// such tokens). `on_text` gets the whole text so far.
-        pub fn sample(&mut self, max_new: usize, stops: &[&str], special: bool, cancel: &AtomicBool, mut on_text: impl FnMut(&str)) -> Result<String> {
+        pub fn sample(
+            &mut self,
+            max_new: usize,
+            stops: &[&str],
+            special: bool,
+            cancel: &AtomicBool,
+            mut on_text: impl FnMut(&str),
+        ) -> Result<String> {
             let vocab = self.eng.model.vocab();
             let room = (self.eng.n_ctx as usize).saturating_sub(self.pos as usize + 1);
             let mut out: Vec<u8> = Vec::new();
@@ -308,9 +379,13 @@ mod engine {
                 }
                 out.extend(vocab.token_to_piece(tok, special, None));
                 self.batch.clear();
-                self.batch.add(tok, self.pos, &[0], true).map_err(|e| Error::msg(e.to_string()))?;
+                self.batch
+                    .add(tok, self.pos, &[0], true)
+                    .map_err(|e| Error::msg(e.to_string()))?;
                 self.pos += 1;
-                self.ctx.decode(&mut self.batch).map_err(|e| Error::msg(format!("추론 실패: {e}")))?;
+                self.ctx
+                    .decode(&mut self.batch)
+                    .map_err(|e| Error::msg(format!("추론 실패: {e}")))?;
                 // A character can span tokens: show only whole ones.
                 let valid = match std::str::from_utf8(&out) {
                     Ok(s) => s,
@@ -318,7 +393,10 @@ mod engine {
                 };
                 on_text(valid);
                 // End-of-turn tags that arrive as plain text (with `special`).
-                if valid.contains("<turn|>") || valid.contains("<|im_end|>") || stops.iter().any(|s| valid.contains(s)) {
+                if valid.contains("<turn|>")
+                    || valid.contains("<|im_end|>")
+                    || stops.iter().any(|s| valid.contains(s))
+                {
                     break;
                 }
             }
@@ -342,7 +420,7 @@ pub const CANCELLED: &str = "취소했습니다";
 /// (`<|im_end|>`, `<|turn>`, `<turn|>`, ...). The regex is compiled on every
 /// call; cheap enough at this rate.
 pub fn clean_tokens(s: &str) -> String {
-    let re = regex::Regex::new(r"<\|[A-Za-z_]+\|>|<\|[A-Za-z_]+>|<[A-Za-z_]+\|>").unwrap();
+    let re = crate::literal_regex(r"<\|[A-Za-z_]+\|>|<\|[A-Za-z_]+>|<[A-Za-z_]+\|>");
     re.replace_all(s, "").into_owned()
 }
 
@@ -381,7 +459,15 @@ fn windows_by(lines: &[String], budget: usize, count: impl Fn(&str) -> usize) ->
 /// otherwise map (notes per window) -> reduce (merge notes until they fit)
 /// -> final record. Emits "llm-progress" (`{id, done, total, stage}`).
 #[cfg(feature = "ai")]
-pub fn summarize(app: &AppHandle, meeting_id: i64, model: &Path, threads: i32, title: &str, segs: &[Segment], cancel: &AtomicBool) -> Result<String> {
+pub fn summarize(
+    app: &AppHandle,
+    meeting_id: i64,
+    model: &Path,
+    threads: i32,
+    title: &str,
+    segs: &[Segment],
+    cancel: &AtomicBool,
+) -> Result<String> {
     if segs.is_empty() {
         return Err(Error::msg("전사된 내용이 없습니다"));
     }
@@ -390,12 +476,18 @@ pub fn summarize(app: &AppHandle, meeting_id: i64, model: &Path, threads: i32, t
     let lines: Vec<String> = segs.iter().map(line).collect();
     let windows = windows_by(&lines, budget, |s| eng.count(s));
     let progress = |done: usize, total: usize, stage: &str| {
-        let _ = app.emit("llm-progress", json!({ "id": meeting_id, "done": done, "total": total, "stage": stage }));
+        let _ = app.emit(
+            "llm-progress",
+            json!({ "id": meeting_id, "done": done, "total": total, "stage": stage }),
+        );
     };
 
     if windows.len() == 1 {
         progress(0, 1, "요약 중");
-        let user = format!("회의 제목: {title}\n\n<전사본>\n{}</전사본>\n\n{FORMAT}", windows[0]);
+        let user = format!(
+            "회의 제목: {title}\n\n<전사본>\n{}</전사본>\n\n{FORMAT}",
+            windows[0]
+        );
         return eng.generate(SYSTEM, &user, 1800, cancel);
     }
 
@@ -403,9 +495,17 @@ pub fn summarize(app: &AppHandle, meeting_id: i64, model: &Path, threads: i32, t
     let total = windows.len() + 1;
     let mut notes = Vec::new();
     for (i, w) in windows.iter().enumerate() {
-        progress(i, total, &format!("구간 {}/{} 정리 중", i + 1, windows.len()));
+        progress(
+            i,
+            total,
+            &format!("구간 {}/{} 정리 중", i + 1, windows.len()),
+        );
         let user = format!("회의 '{title}'의 {}번째 구간 전사본입니다. 이 구간의 논의, 결정, 할 일을 빠짐없이 짧은 글머리표로 정리하세요. 시각 [mm:ss]를 유지하세요.\n\n{w}", i + 1);
-        notes.push(format!("### 구간 {}\n{}", i + 1, eng.generate(SYSTEM, &user, 700, cancel)?));
+        notes.push(format!(
+            "### 구간 {}\n{}",
+            i + 1,
+            eng.generate(SYSTEM, &user, 700, cancel)?
+        ));
     }
     // Reduce: merge notes, in rounds if they still do not fit one context.
     let mut round = notes;
@@ -430,7 +530,15 @@ pub fn summarize(app: &AppHandle, meeting_id: i64, model: &Path, threads: i32, t
 
 /// Stub for builds without the `ai` feature: same signature, always an error.
 #[cfg(not(feature = "ai"))]
-pub fn summarize(_: &AppHandle, _: i64, _: &Path, _: i32, _: &str, _: &[Segment], _: &AtomicBool) -> Result<String> {
+pub fn summarize(
+    _: &AppHandle,
+    _: i64,
+    _: &Path,
+    _: i32,
+    _: &str,
+    _: &[Segment],
+    _: &AtomicBool,
+) -> Result<String> {
     Err(Error::msg(NO_AI))
 }
 
@@ -449,7 +557,10 @@ mod tests {
 
     #[test]
     fn strips_reasoning() {
-        assert_eq!(strip_thinking("<think>hmm</think>\n## 요약\nok"), "## 요약\nok");
+        assert_eq!(
+            strip_thinking("<think>hmm</think>\n## 요약\nok"),
+            "## 요약\nok"
+        );
         assert_eq!(strip_thinking("## 요약<think>unfinished"), "## 요약");
     }
 }

@@ -30,7 +30,7 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::{Error, Result};
-use crate::AppState;
+use crate::{AppState, LockExt};
 
 /// Sample rate of every WAV this module writes and of whisper's input.
 pub const SAMPLE_RATE: u32 = 16_000;
@@ -64,7 +64,12 @@ pub struct Stopped {
 
 /// 16 kHz, mono, 16-bit integer PCM (`hound` is the WAV library).
 fn wav_spec() -> hound::WavSpec {
-    hound::WavSpec { channels: 1, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int }
+    hound::WavSpec {
+        channels: 1,
+        sample_rate: SAMPLE_RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    }
 }
 
 /// A file of its own for one recording or import of a meeting, so two of them
@@ -72,12 +77,18 @@ fn wav_spec() -> hound::WavSpec {
 /// `<profile>/audio/meeting-<id>-<random hex>.wav`. Used by the
 /// `meeting_rec_start` and `meeting_import` commands.
 pub fn staged_path(app: &AppHandle, meeting_id: i64) -> PathBuf {
-    app.state::<AppState>().profile_dir().join("audio").join(format!("meeting-{meeting_id}-{}.wav", crate::db::hex_id()))
+    app.state::<AppState>()
+        .profile_dir()
+        .join("audio")
+        .join(format!("meeting-{meeting_id}-{}.wav", crate::db::hex_id()))
 }
 
 /// Where recordings went before they became attachments (read for old meetings only).
 pub fn audio_path(app: &AppHandle, meeting_id: i64) -> PathBuf {
-    app.state::<AppState>().profile_dir().join("audio").join(format!("meeting-{meeting_id}.wav"))
+    app.state::<AppState>()
+        .profile_dir()
+        .join("audio")
+        .join(format!("meeting-{meeting_id}.wav"))
 }
 
 impl Recorder {
@@ -85,7 +96,10 @@ impl Recorder {
     /// thread panicked while holding it) it answers true, the safe side:
     /// callers then refuse to touch the meeting.
     pub fn is_recording(&self, meeting_id: i64) -> bool {
-        self.writers.lock().map(|w| w.contains_key(&meeting_id)).unwrap_or(true)
+        self.writers
+            .lock()
+            .map(|w| w.contains_key(&meeting_id))
+            .unwrap_or(true)
     }
 
     /// A recording is open (its file and row belong to the active profile).
@@ -98,14 +112,25 @@ impl Recorder {
     /// meeting already recording is refused: starting again would recreate
     /// the file and lose what was recorded so far.
     pub fn start(&self, path: &Path, meeting_id: i64, before: Option<String>) -> Result<String> {
-        let mut map = self.writers.lock().unwrap();
+        let mut map = self.writers.locked();
         if map.contains_key(&meeting_id) {
             return Err(Error::msg("이미 녹음 중입니다"));
         }
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        let w = hound::WavWriter::create(path, wav_spec()).map_err(|e| Error::msg(e.to_string()))?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let w =
+            hound::WavWriter::create(path, wav_spec()).map_err(|e| Error::msg(e.to_string()))?;
         let token = format!("{}{}", crate::db::hex_id(), crate::db::hex_id());
-        map.insert(meeting_id, Open { token: token.clone(), path: path.to_path_buf(), before, writer: w });
+        map.insert(
+            meeting_id,
+            Open {
+                token: token.clone(),
+                path: path.to_path_buf(),
+                before,
+                writer: w,
+            },
+        );
         Ok(token)
     }
 
@@ -113,14 +138,17 @@ impl Recorder {
     /// Refused when no recording is open for the meeting or `token` is not
     /// the one `start` returned.
     pub fn append(&self, meeting_id: i64, token: &str, pcm: &[u8]) -> Result<()> {
-        let mut map = self.writers.lock().unwrap();
-        let open = map.get_mut(&meeting_id).ok_or_else(|| Error::msg("녹음이 시작되지 않았습니다"))?;
+        let mut map = self.writers.locked();
+        let open = map
+            .get_mut(&meeting_id)
+            .ok_or_else(|| Error::msg("녹음이 시작되지 않았습니다"))?;
         if open.token != token {
             return Err(Error::msg("다른 녹음의 데이터라 받지 않았습니다"));
         }
         let w = &mut open.writer;
-        for ch in pcm.chunks_exact(2) {
-            w.write_sample(i16::from_le_bytes([ch[0], ch[1]])).map_err(|e| Error::msg(e.to_string()))?;
+        for ch in pcm.as_chunks::<2>().0 {
+            w.write_sample(i16::from_le_bytes([ch[0], ch[1]]))
+                .map_err(|e| Error::msg(e.to_string()))?;
         }
         Ok(())
     }
@@ -128,10 +156,20 @@ impl Recorder {
     /// Finalizes the WAV header and closes the recording. The length comes
     /// from the sample count (mono, so samples = frames).
     pub fn stop(&self, meeting_id: i64) -> Result<Stopped> {
-        let open = self.writers.lock().unwrap().remove(&meeting_id).ok_or_else(|| Error::msg("녹음 중이 아닙니다"))?;
+        let open = self
+            .writers
+            .locked()
+            .remove(&meeting_id)
+            .ok_or_else(|| Error::msg("녹음 중이 아닙니다"))?;
         let samples = open.writer.len();
-        open.writer.finalize().map_err(|e| Error::msg(e.to_string()))?;
-        Ok(Stopped { seconds: samples as f64 / SAMPLE_RATE as f64, before: open.before, path: open.path })
+        open.writer
+            .finalize()
+            .map_err(|e| Error::msg(e.to_string()))?;
+        Ok(Stopped {
+            seconds: samples as f64 / SAMPLE_RATE as f64,
+            before: open.before,
+            path: open.path,
+        })
     }
 }
 
@@ -155,16 +193,28 @@ pub fn import_audio(src: &Path, dest: &Path) -> Result<f64> {
         hint.with_extension(ext);
     }
     let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
         .map_err(|e| Error::msg(format!("지원하지 않는 오디오 형식입니다: {e}")))?;
     let mut format = probed.format;
-    let track = format.default_track().ok_or_else(|| Error::msg("오디오 트랙이 없습니다"))?;
+    let track = format
+        .default_track()
+        .ok_or_else(|| Error::msg("오디오 트랙이 없습니다"))?;
     let track_id = track.id;
     let src_rate = track.codec_params.sample_rate.unwrap_or(SAMPLE_RATE);
-    let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()).map_err(|e| Error::msg(e.to_string()))?;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| Error::msg(e.to_string()))?;
 
-    std::fs::create_dir_all(dest.parent().unwrap())?;
-    let mut writer = hound::WavWriter::create(dest, wav_spec()).map_err(|e| Error::msg(e.to_string()))?;
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut writer =
+        hound::WavWriter::create(dest, wav_spec()).map_err(|e| Error::msg(e.to_string()))?;
     let mut resampler = LinearResampler::new(src_rate, SAMPLE_RATE);
     let mut written: u64 = 0;
     loop {
@@ -172,7 +222,11 @@ pub fn import_audio(src: &Path, dest: &Path) -> Result<f64> {
         // I/O error (or ResetRequired for a changed stream); both end the loop.
         let packet = match format.next_packet() {
             Ok(p) => p,
-            Err(symphonia::core::errors::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(symphonia::core::errors::Error::IoError(e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break
+            }
             Err(symphonia::core::errors::Error::ResetRequired) => break,
             Err(e) => return Err(Error::msg(e.to_string())),
         };
@@ -188,9 +242,15 @@ pub fn import_audio(src: &Path, dest: &Path) -> Result<f64> {
         let channels = spec.channels.count().max(1);
         let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
         buf.copy_interleaved_ref(decoded);
-        let mono: Vec<f32> = buf.samples().chunks(channels).map(|f| f.iter().sum::<f32>() / channels as f32).collect();
+        let mono: Vec<f32> = buf
+            .samples()
+            .chunks(channels)
+            .map(|f| f.iter().sum::<f32>() / channels as f32)
+            .collect();
         for s in resampler.process(&mono) {
-            writer.write_sample((s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16).map_err(|e| Error::msg(e.to_string()))?;
+            writer
+                .write_sample((s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+                .map_err(|e| Error::msg(e.to_string()))?;
             written += 1;
         }
     }
@@ -213,7 +273,11 @@ struct LinearResampler {
 
 impl LinearResampler {
     fn new(from: u32, to: u32) -> Self {
-        LinearResampler { step: from as f64 / to as f64, pos: 0.0, prev: 0.0 }
+        LinearResampler {
+            step: from as f64 / to as f64,
+            pos: 0.0,
+            prev: 0.0,
+        }
     }
 
     fn process(&mut self, input: &[f32]) -> Vec<f32> {
@@ -257,7 +321,10 @@ fn read_wav_16k(path: &Path) -> Result<Vec<f32>> {
     if spec.sample_rate != SAMPLE_RATE || spec.channels != 1 {
         return Err(Error::msg("16kHz 모노 WAV만 지원합니다"));
     }
-    Ok(r.samples::<i16>().filter_map(|s| s.ok()).map(|s| s as f32 / i16::MAX as f32).collect())
+    Ok(r.samples::<i16>()
+        .filter_map(|s| s.ok())
+        .map(|s| s as f32 / i16::MAX as f32)
+        .collect())
 }
 
 /// Chunk length fed to whisper at once. Keeps memory flat on phones and lets
@@ -271,7 +338,15 @@ const CHUNK_SEC: usize = 600;
 /// Setting `cancel` (an atomic flag, safe to flip from another thread) stops
 /// it with a "cancelled" error.
 #[cfg(feature = "ai")]
-pub fn transcribe(app: &AppHandle, meeting_id: i64, wav: &Path, model: &Path, language: &str, threads: i32, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<Segment>> {
+pub fn transcribe(
+    app: &AppHandle,
+    meeting_id: i64,
+    wav: &Path,
+    model: &Path,
+    language: &str,
+    threads: i32,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<Segment>> {
     let samples = read_wav_16k(wav)?;
     let mut w = whisper_lite::Whisper::load(model).map_err(Error::Msg)?;
     let chunk = CHUNK_SEC * SAMPLE_RATE as usize;
@@ -285,17 +360,42 @@ pub fn transcribe(app: &AppHandle, meeting_id: i64, wav: &Path, model: &Path, la
         let segs = w
             .transcribe(part, language, threads, cancel, move |p| {
                 let overall = (ci as f64 + p as f64 / 100.0) / n_chunks as f64;
-                let _ = app2.emit("stt-progress", json!({ "id": meeting_id, "progress": overall }));
+                let _ = app2.emit(
+                    "stt-progress",
+                    json!({ "id": meeting_id, "progress": overall }),
+                );
             })
-            .map_err(|e| if e == "cancelled" { Error::msg("받아쓰기를 취소했습니다") } else { Error::Msg(e) })?;
-        out.extend(segs.into_iter().filter(|s| !s.text.is_empty()).map(|s| Segment { start: offset + s.start, end: offset + s.end, text: s.text }));
+            .map_err(|e| {
+                if e == "cancelled" {
+                    Error::msg("받아쓰기를 취소했습니다")
+                } else {
+                    Error::Msg(e)
+                }
+            })?;
+        out.extend(
+            segs.into_iter()
+                .filter(|s| !s.text.is_empty())
+                .map(|s| Segment {
+                    start: offset + s.start,
+                    end: offset + s.end,
+                    text: s.text,
+                }),
+        );
     }
     Ok(out)
 }
 
 /// Stub for builds without the `ai` feature: same signature, always an error.
 #[cfg(not(feature = "ai"))]
-pub fn transcribe(_: &AppHandle, _: i64, _: &Path, _: &Path, _: &str, _: i32, _: &std::sync::atomic::AtomicBool) -> Result<Vec<Segment>> {
+pub fn transcribe(
+    _: &AppHandle,
+    _: i64,
+    _: &Path,
+    _: &Path,
+    _: &str,
+    _: i32,
+    _: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<Segment>> {
     Err(Error::msg(crate::llm::NO_AI))
 }
 
@@ -332,12 +432,22 @@ mod recorder_tests {
         assert!(rec.start(&path, 7, None).is_err());
         // A recording started again for the same id hands out a new token.
         let done = rec.stop(7).unwrap();
-        assert!((done.seconds - 1.0).abs() < 1e-9, "only the one valid second was written");
+        assert!(
+            (done.seconds - 1.0).abs() < 1e-9,
+            "only the one valid second was written"
+        );
         assert_eq!(done.before.as_deref(), Some("transcribed"));
         let again = rec.start(&path, 7, None).unwrap();
         assert_ne!(again, token);
-        assert!(rec.append(7, &token, &second).is_err(), "the old recording's token no longer fits");
-        assert_eq!(rec.stop(7).unwrap().seconds, 0.0, "nothing recorded this time");
+        assert!(
+            rec.append(7, &token, &second).is_err(),
+            "the old recording's token no longer fits"
+        );
+        assert_eq!(
+            rec.stop(7).unwrap().seconds,
+            0.0,
+            "nothing recorded this time"
+        );
         assert!(!rec.busy());
     }
 }

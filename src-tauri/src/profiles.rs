@@ -88,7 +88,13 @@ pub fn load(data_dir: &Path) -> Registry {
     let mut r: Registry = crate::device::read_json(&registry_path(data_dir));
     r.profiles.retain(|p| valid_id(&p.id));
     if !r.profiles.iter().any(|p| p.id == DEFAULT_ID) {
-        r.profiles.insert(0, Profile { id: DEFAULT_ID.into(), created_at: 0 });
+        r.profiles.insert(
+            0,
+            Profile {
+                id: DEFAULT_ID.into(),
+                created_at: 0,
+            },
+        );
     }
     if !r.profiles.iter().any(|p| p.id == r.active) {
         r.active = DEFAULT_ID.into();
@@ -107,13 +113,18 @@ fn save(data_dir: &Path, r: &Registry) -> Result<()> {
 /// Used by: `active_id`, `profile_with_email`, `list`, `switch`, `add`,
 /// `remove`, lib.rs (`hold`).
 pub fn registry(state: &AppState) -> Result<std::sync::MutexGuard<'_, Registry>> {
-    state.profiles.lock().map_err(|_| Error::msg("profiles lock poisoned"))
+    state
+        .profiles
+        .lock()
+        .map_err(|_| Error::msg("profiles lock poisoned"))
 }
 
 /// The id of the active profile (the default one if the lock is poisoned).
 /// Used by: lib.rs (`profile_switch`), google.rs, this module.
 pub fn active_id(app: &AppHandle) -> String {
-    registry(app.state::<AppState>().inner()).map(|r| r.active.clone()).unwrap_or_else(|_| DEFAULT_ID.into())
+    registry(app.state::<AppState>().inner())
+        .map(|r| r.active.clone())
+        .unwrap_or_else(|_| DEFAULT_ID.into())
 }
 
 /// The Google account a profile's data belongs to (kept after logout or
@@ -134,8 +145,14 @@ fn account_of(app: &AppHandle, id: &str) -> crate::device::GoogleConfig {
 /// asking (it may hold the email itself). Compared case-insensitively.
 /// Used by: google.rs (login).
 pub fn profile_with_email(app: &AppHandle, email: &str, except: &str) -> Option<String> {
-    let ids: Vec<String> = registry(app.state::<AppState>().inner()).map(|r| r.profiles.iter().map(|p| p.id.clone()).collect()).unwrap_or_default();
-    ids.into_iter().filter(|id| id != except).find(|id| account_of(app, id).email.is_some_and(|e| e.eq_ignore_ascii_case(email)))
+    let ids: Vec<String> = registry(app.state::<AppState>().inner())
+        .map(|r| r.profiles.iter().map(|p| p.id.clone()).collect())
+        .unwrap_or_default();
+    ids.into_iter().filter(|id| id != except).find(|id| {
+        account_of(app, id)
+            .email
+            .is_some_and(|e| e.eq_ignore_ascii_case(email))
+    })
 }
 
 /// The profile menu's data (`profile_list` command): `{ active, profiles: [{
@@ -221,7 +238,10 @@ pub async fn switch(app: &AppHandle, id: &str) -> Result<()> {
         let _ = state.db.switch_to(old_dir.join("live.db"));
         return Err(e);
     }
-    *state.profile_root.write().map_err(|_| Error::msg("profile lock poisoned"))? = dir;
+    *state
+        .profile_root
+        .write()
+        .map_err(|_| Error::msg("profile lock poisoned"))? = dir;
     Ok(())
 }
 
@@ -233,7 +253,10 @@ pub async fn add(app: &AppHandle) -> Result<String> {
     let id = crate::db::hex_id();
     {
         let mut reg = registry(&state)?;
-        reg.profiles.push(Profile { id: id.clone(), created_at: crate::db::now_ms() });
+        reg.profiles.push(Profile {
+            id: id.clone(),
+            created_at: crate::db::now_ms(),
+        });
         if let Err(e) = save(&state.data_dir, &reg) {
             reg.profiles.retain(|p| p.id != id);
             return Err(e);
@@ -255,7 +278,8 @@ pub fn remove(app: &AppHandle, id: &str) -> Result<()> {
     if id == DEFAULT_ID {
         return Err(Error::msg("기본 프로필은 지울 수 없습니다"));
     }
-    let in_use = Error::msg("사용 중인 프로필은 지울 수 없습니다. 다른 프로필로 바꾼 뒤 지워 주세요.");
+    let in_use =
+        Error::msg("사용 중인 프로필은 지울 수 없습니다. 다른 프로필로 바꾼 뒤 지워 주세요.");
     if active_id(app) == id {
         return Err(in_use);
     }
@@ -276,11 +300,21 @@ pub fn remove(app: &AppHandle, id: &str) -> Result<()> {
     if let Some(t) = g.refresh_token.or(g.access_token) {
         let http = state.http.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = http.post("https://oauth2.googleapis.com/revoke").form(&[("token", t)]).send().await;
+            let _ = http
+                .post("https://oauth2.googleapis.com/revoke")
+                .form(&[("token", t)])
+                .send()
+                .await;
         });
     }
     let dir = dir_of(&state.data_dir, id);
-    std::fs::remove_dir_all(&dir).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
+    std::fs::remove_dir_all(&dir).or_else(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Ok(())
+        } else {
+            Err(e)
+        }
+    })?;
     Ok(())
 }
 
@@ -295,7 +329,11 @@ mod tests {
         let r = load(&dir);
         assert_eq!(r.active, DEFAULT_ID);
         assert_eq!(r.profiles.len(), 1);
-        assert_eq!(dir_of(&dir, DEFAULT_ID), dir, "the default profile is the app folder itself");
+        assert_eq!(
+            dir_of(&dir, DEFAULT_ID),
+            dir,
+            "the default profile is the app folder itself"
+        );
         // Ids that could leave the profiles folder are dropped; a missing active falls back.
         std::fs::write(
             registry_path(&dir),
@@ -306,7 +344,10 @@ mod tests {
         assert_eq!(r.active, DEFAULT_ID);
         let ids: Vec<&str> = r.profiles.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec![DEFAULT_ID, "00112233aabbccdd"]);
-        assert_eq!(dir_of(&dir, "00112233aabbccdd"), dir.join("profiles").join("00112233aabbccdd"));
+        assert_eq!(
+            dir_of(&dir, "00112233aabbccdd"),
+            dir.join("profiles").join("00112233aabbccdd")
+        );
         // A broken file reads as the default profile.
         std::fs::write(registry_path(&dir), "{oops").unwrap();
         assert_eq!(load(&dir).active, DEFAULT_ID);

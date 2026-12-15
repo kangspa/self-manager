@@ -120,7 +120,10 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 /// For looking at a file that is not (yet) ours to change.
 /// Used by: `schema_version`, `meta_of`, `writer_knows_bookings`, `validate_db_file`.
 fn open_read_only(path: &Path) -> Result<Connection> {
-    Ok(Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?)
+    Ok(Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?)
 }
 
 /// The schema version of an open connection (`PRAGMA user_version`: how many
@@ -168,7 +171,11 @@ pub fn mark_writer(conn: &Connection) -> Result<()> {
 /// Used by: `meta_of`, `writer_knows_bookings`, `open_live`, `validate_db_file`,
 /// `read_stamp`, `open_at`, `Db::meta_get`, `pending_before_load`, calendar.rs.
 pub fn meta_value(conn: &Connection, key: &str) -> Result<Option<String>> {
-    Ok(conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get::<_, String>(0)).optional()?)
+    Ok(conn
+        .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?)
 }
 
 /// A `meta` value of a DB file, read without migrating it.
@@ -188,7 +195,9 @@ pub fn writer_knows_bookings(path: &Path) -> Result<bool> {
     if user_version(&c)? < schema::BOOKINGS_SINCE {
         return Ok(false);
     }
-    Ok(matches!((meta_value(&c, "last_modified")?, meta_value(&c, "writer_lm")?), (Some(a), Some(b)) if a == b))
+    Ok(
+        matches!((meta_value(&c, "last_modified")?, meta_value(&c, "writer_lm")?), (Some(a), Some(b)) if a == b),
+    )
 }
 
 /// Opens (or creates) a DB file read-write, configured and migrated, without
@@ -212,7 +221,10 @@ fn open_live(path: &Path) -> Result<Connection> {
     // restarts at the clock, as a change, so sync notices later edits again.
     let lm = meta_value(&tx, "last_modified")?;
     if lm.is_some_and(|v| parse_stamp(&v).is_none()) {
-        tx.execute("UPDATE meta SET value=?1 WHERE key='last_modified'", [now_ms().to_string()])?;
+        tx.execute(
+            "UPDATE meta SET value=?1 WHERE key='last_modified'",
+            [now_ms().to_string()],
+        )?;
         mark_writer(&tx)?;
     }
     if normalize_work_all(&tx)? + normalize_expenses_all(&tx)? > 0 {
@@ -229,12 +241,16 @@ fn open_live(path: &Path) -> Result<Connection> {
 /// [`normalize_work_all`]. Returns how many rows it fixed.
 /// Used by: `open_live`, merge.rs.
 pub fn normalize_expenses_all(conn: &Connection) -> Result<usize> {
-    Ok(conn.execute(&format!("UPDATE expenses SET {EXPENSE_DAYS}, updated_at = ?1 WHERE {EXPENSE_DAYS_OFF}"), [now_ms()])?)
+    Ok(conn.execute(
+        &format!("UPDATE expenses SET {EXPENSE_DAYS}, updated_at = ?1 WHERE {EXPENSE_DAYS_OFF}"),
+        [now_ms()],
+    )?)
 }
 
 // SQL fragments shared by `normalize_expenses_all` and `upsert`: cut both
 // expense days to their first 10 characters, and "a day still has a time".
-const EXPENSE_DAYS: &str = "purchased_at = substr(purchased_at, 1, 10), paid_at = substr(paid_at, 1, 10)";
+const EXPENSE_DAYS: &str =
+    "purchased_at = substr(purchased_at, 1, 10), paid_at = substr(paid_at, 1, 10)";
 const EXPENSE_DAYS_OFF: &str = "(length(purchased_at) > 10 OR length(paid_at) > 10)";
 
 /// SQL for a column in a filter or an order. `paid_day` on expenses is the day
@@ -260,8 +276,14 @@ pub fn move_work_item(conn: &Connection, id: i64, project_id: Option<i64>) -> Re
         "UPDATE meetings SET project_id=?2, updated_at=?3 WHERE work_log_id=?1 OR work_log_id IN (SELECT id FROM work_logs WHERE parent_id=?1)",
         rusqlite::params![id, project_id, now],
     )?;
-    conn.execute("UPDATE work_logs SET project_id=?2, updated_at=?3 WHERE parent_id=?1", rusqlite::params![id, project_id, now])?;
-    conn.execute("UPDATE work_logs SET project_id=?2, parent_id=NULL, updated_at=?3 WHERE id=?1", rusqlite::params![id, project_id, now])?;
+    conn.execute(
+        "UPDATE work_logs SET project_id=?2, updated_at=?3 WHERE parent_id=?1",
+        rusqlite::params![id, project_id, now],
+    )?;
+    conn.execute(
+        "UPDATE work_logs SET project_id=?2, parent_id=NULL, updated_at=?3 WHERE id=?1",
+        rusqlite::params![id, project_id, now],
+    )?;
     normalize_work_tree(conn, id)
 }
 
@@ -303,12 +325,14 @@ pub fn validate_db_file(path: &Path) -> Result<i64> {
     if ok != "ok" {
         return Err(Error::msg(format!("손상된 DB 파일입니다: {ok}")));
     }
-    let lm = meta_value(&conn, "last_modified").map_err(|_| Error::msg("Self Manager DB 파일이 아닙니다"))?;
+    let lm = meta_value(&conn, "last_modified")
+        .map_err(|_| Error::msg("Self Manager DB 파일이 아닙니다"))?;
     // A missing stamp is an old/blank file (0); a present one must be a stamp
     // this app could have written. Anything else is refused, not guessed at.
     match lm {
         None => Ok(0),
-        Some(v) => parse_stamp(&v).ok_or_else(|| Error::msg(format!("DB 파일의 저장 시각이 올바르지 않습니다 ({v})"))),
+        Some(v) => parse_stamp(&v)
+            .ok_or_else(|| Error::msg(format!("DB 파일의 저장 시각이 올바르지 않습니다 ({v})"))),
     }
 }
 
@@ -333,7 +357,10 @@ pub fn parse_stamp(v: &str) -> Option<i64> {
 /// (WAL = write-ahead log: recent commits sit in a `-wal` side file until a
 /// checkpoint copies them into the main file.) Used by: `replace_inner`, merge.rs.
 pub fn checkpoint_fully(conn: &Connection) -> Result<()> {
-    let (busy, log, done): (i64, i64, i64) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let (busy, log, done): (i64, i64, i64) =
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
     // Not in WAL mode: log and done are -1 and there is nothing to move.
     if busy != 0 || done != log {
         return Err(Error::msg("데이터베이스를 다른 작업이 사용 중이라 지금은 교체할 수 없습니다. 잠시 후 다시 시도해 주세요."));
@@ -344,7 +371,9 @@ pub fn checkpoint_fully(conn: &Connection) -> Result<()> {
 /// The `last_modified` stamp of an open connection; 0 when missing or invalid.
 /// Used by: `touch`, `replace_inner`, `Db::last_modified`, merge.rs.
 pub fn read_stamp(conn: &Connection) -> Result<i64> {
-    Ok(meta_value(conn, "last_modified")?.and_then(|v| parse_stamp(&v)).unwrap_or(0))
+    Ok(meta_value(conn, "last_modified")?
+        .and_then(|v| parse_stamp(&v))
+        .unwrap_or(0))
 }
 
 /// Opens the live DB at `path` and finishes what a crash may have left there.
@@ -363,8 +392,12 @@ fn open_at(path: &Path) -> Result<Connection> {
     if let (Some(dir), Some(base)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let n = e.file_name().to_string_lossy().to_string();
-            let still_pending = pending.as_ref().is_some_and(|id| n.starts_with(&format!("{base}.before-load.new-{id}")));
-            if n.starts_with(&format!("{base}.incoming-")) || (n.starts_with(&format!("{base}.before-load.new-")) && !still_pending) {
+            let still_pending = pending
+                .as_ref()
+                .is_some_and(|id| n.starts_with(&format!("{base}.before-load.new-{id}")));
+            if n.starts_with(&format!("{base}.incoming-"))
+                || (n.starts_with(&format!("{base}.before-load.new-")) && !still_pending)
+            {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -379,7 +412,10 @@ impl Db {
     /// Opens the live DB at app start (lib.rs `run`).
     pub fn open(path: PathBuf) -> Result<Self> {
         let conn = open_at(&path)?;
-        Ok(Db { conn: Mutex::new(Some(conn)), path: std::sync::RwLock::new(path) })
+        Ok(Db {
+            conn: Mutex::new(Some(conn)),
+            path: std::sync::RwLock::new(path),
+        })
     }
 
     /// The live DB file in use.
@@ -393,9 +429,15 @@ impl Db {
     /// Used by: profiles.rs (`switch`).
     pub fn switch_to(&self, path: PathBuf) -> Result<()> {
         let conn = open_at(&path)?;
-        let mut guard = self.conn.lock().map_err(|_| Error::msg("db lock poisoned"))?;
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| Error::msg("db lock poisoned"))?;
         *guard = Some(conn);
-        *self.path.write().map_err(|_| Error::msg("db path lock poisoned"))? = path;
+        *self
+            .path
+            .write()
+            .map_err(|_| Error::msg("db path lock poisoned"))? = path;
         Ok(())
     }
 
@@ -405,8 +447,13 @@ impl Db {
     /// `<T>` makes it generic: `f` may return any type.
     /// Used by: nearly every command and module that reads data.
     pub fn with<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-        let mut guard = self.conn.lock().map_err(|_| Error::msg("db lock poisoned"))?;
-        let conn = guard.as_mut().ok_or_else(|| Error::msg("DB가 닫혀 있습니다"))?;
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| Error::msg("db lock poisoned"))?;
+        let conn = guard
+            .as_mut()
+            .ok_or_else(|| Error::msg("DB가 닫혀 있습니다"))?;
         f(conn)
     }
 
@@ -635,8 +682,16 @@ fn data_version(conn: &Connection) -> Result<i64> {
 /// (its tables are then `alias.name`), and detaches it again afterwards
 /// whatever `f` returned; a failed DETACH is ignored. Returns what `f` returns.
 /// Used by: `replace_inner` (the rollback copy, the incoming file).
-fn with_attached<T>(conn: &mut Connection, path: &Path, alias: &str, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-    conn.execute(&format!("ATTACH DATABASE ?1 AS {alias}"), [path.to_string_lossy().as_ref()])?;
+fn with_attached<T>(
+    conn: &mut Connection,
+    path: &Path,
+    alias: &str,
+    f: impl FnOnce(&mut Connection) -> Result<T>,
+) -> Result<T> {
+    conn.execute(
+        &format!("ATTACH DATABASE ?1 AS {alias}"),
+        [path.to_string_lossy().as_ref()],
+    )?;
     let r = f(conn);
     let _ = conn.execute(&format!("DETACH DATABASE {alias}"), []);
     r
@@ -647,7 +702,9 @@ fn with_attached<T>(conn: &mut Connection, path: &Path, alias: &str, f: impl FnO
 /// Used by: `replace_inner` (table and column names).
 fn strings(conn: &Connection, sql: &str) -> Result<Vec<String>> {
     let mut st = conn.prepare(sql)?;
-    let rows = st.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+    let rows = st
+        .query_map([], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
     Ok(rows)
 }
 
@@ -662,17 +719,27 @@ fn promote_before_load(conn: &Connection, backup: &Path) {
 
 /// The id of the before-load copy waiting to be put in place, if any.
 fn pending_before_load(conn: &Connection) -> Option<String> {
-    meta_value(conn, "before_load_pending").ok().flatten().filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_hexdigit()))
+    meta_value(conn, "before_load_pending")
+        .ok()
+        .flatten()
+        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Puts the copy `id` in place and clears its marker - that marker only.
 fn settle_before_load(conn: &Connection, backup: &Path, id: &str) {
     let fresh = PathBuf::from(format!("{}.new-{id}", backup.display()));
-    let done = if fresh.exists() { std::fs::rename(&fresh, backup).is_ok() } else { true };
+    let done = if fresh.exists() {
+        std::fs::rename(&fresh, backup).is_ok()
+    } else {
+        true
+    };
     if done {
         // Only the marker that was read: a newer restore (e.g. in another
         // process) may have left its own marker meanwhile, which must stay.
-        let _ = conn.execute("DELETE FROM meta WHERE key='before_load_pending' AND value=?1", [id]);
+        let _ = conn.execute(
+            "DELETE FROM meta WHERE key='before_load_pending' AND value=?1",
+            [id],
+        );
     }
 }
 
@@ -687,16 +754,25 @@ fn copy_schema_and_rows(conn: &Connection, from: &str, to: &str) -> Result<()> {
             "SELECT type, name, sql FROM {from}.sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND type IN ('table','index')
              ORDER BY CASE type WHEN 'table' THEN 0 ELSE 1 END"
         ))?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<std::result::Result<_, _>>()?;
+        let rows = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<_, _>>()?;
         rows
     };
     // "CREATE [UNIQUE] TABLE|INDEX [IF NOT EXISTS] name" -> the same, in `to`.
-    let head = regex::Regex::new(r#"(?is)^\s*(CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX)\s+(?:IF\s+NOT\s+EXISTS\s+)?)"#).expect("static regex");
+    let head = crate::literal_regex(
+        r#"(?is)^\s*(CREATE\s+(?:UNIQUE\s+)?(?:TABLE|INDEX)\s+(?:IF\s+NOT\s+EXISTS\s+)?)"#,
+    );
     for (kind, name, sql) in &objects {
-        let m = head.find(sql).ok_or_else(|| Error::msg(format!("알 수 없는 스키마: {name}")))?;
+        let m = head
+            .find(sql)
+            .ok_or_else(|| Error::msg(format!("알 수 없는 스키마: {name}")))?;
         conn.execute_batch(&format!("{}{to}.{}", &sql[..m.end()], &sql[m.end()..]))?;
         if kind == "table" {
-            conn.execute(&format!("INSERT INTO {to}.\"{name}\" SELECT * FROM {from}.\"{name}\""), [])?;
+            conn.execute(
+                &format!("INSERT INTO {to}.\"{name}\" SELECT * FROM {from}.\"{name}\""),
+                [],
+            )?;
         }
     }
     let version: i64 = conn.query_row(&format!("PRAGMA {from}.user_version"), [], |r| r.get(0))?;
@@ -742,7 +818,9 @@ pub fn from_sql(v: ValueRef) -> Value {
     match v {
         ValueRef::Null => Value::Null,
         ValueRef::Integer(i) => Value::from(i),
-        ValueRef::Real(f) => serde_json::Number::from_f64(f).map(Value::Number).unwrap_or(Value::Null),
+        ValueRef::Real(f) => serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
         ValueRef::Text(t) => Value::String(String::from_utf8_lossy(t).into_owned()),
         ValueRef::Blob(_) => Value::Null,
     }
@@ -805,7 +883,11 @@ fn table_def(name: &str) -> Result<&'static TableDef> {
 /// Accepts a column that may appear in a filter or order: a writable column,
 /// or `id`, `updated_at` and (where the table has it) `created_at`.
 fn check_col(t: &TableDef, col: &str) -> Result<()> {
-    if col == "id" || col == "updated_at" || (col == "created_at" && t.has_created) || t.cols.contains(&col) {
+    if col == "id"
+        || col == "updated_at"
+        || (col == "created_at" && t.has_created)
+        || t.cols.contains(&col)
+    {
         Ok(())
     } else {
         Err(Error::msg(format!("unknown column {}.{col}", t.name)))
@@ -856,7 +938,14 @@ fn where_sql(t: &TableDef, q: &ListQuery) -> Result<(String, Vec<SqlValue>)> {
             wheres.push(format!("({})", ors.join(" OR ")));
         }
     }
-    Ok((if wheres.is_empty() { String::new() } else { format!(" WHERE {}", wheres.join(" AND ")) }, params))
+    Ok((
+        if wheres.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", wheres.join(" AND "))
+        },
+        params,
+    ))
 }
 
 /// Rows of `table` matching `q`, as JSON objects (all columns).
@@ -869,13 +958,21 @@ pub fn list(conn: &Connection, table: &str, q: &ListQuery) -> Result<Vec<Value>>
         let mut parts = Vec::new();
         for (c, d) in &q.order {
             let c = col_sql(t, c)?;
-            let dir = if d.eq_ignore_ascii_case("desc") { "DESC" } else { "ASC" };
+            let dir = if d.eq_ignore_ascii_case("desc") {
+                "DESC"
+            } else {
+                "ASC"
+            };
             parts.push(format!("{c} {dir}"));
         }
         sql.push_str(" ORDER BY ");
         sql.push_str(&parts.join(", "));
     }
-    sql.push_str(&format!(" LIMIT {} OFFSET {}", q.limit.unwrap_or(500).clamp(1, 5000), q.offset.unwrap_or(0).max(0)));
+    sql.push_str(&format!(
+        " LIMIT {} OFFSET {}",
+        q.limit.unwrap_or(500).clamp(1, 5000),
+        q.offset.unwrap_or(0).max(0)
+    ));
     query_json(conn, &sql, &params)
 }
 
@@ -883,20 +980,35 @@ pub fn list(conn: &Connection, table: &str, q: &ListQuery) -> Result<Vec<Value>>
 /// matches: a list is capped (5000 rows), its totals must not be.
 /// Returns `{count, sum, first, last}` (`first`/`last` = the earliest and
 /// latest 'YYYY-MM-DD' of `span`). Used by: the `db_stats` command (lib.rs).
-pub fn stats(conn: &Connection, table: &str, q: &ListQuery, sum: &str, span: &str) -> Result<Value> {
+pub fn stats(
+    conn: &Connection,
+    table: &str,
+    q: &ListQuery,
+    sum: &str,
+    span: &str,
+) -> Result<Value> {
     let t = table_def(table)?;
     let s = col_sql(t, sum)?;
     let d = col_sql(t, span)?;
     let (wh, params) = where_sql(t, q)?;
     let sql = format!("SELECT COUNT(*) AS count, COALESCE(SUM({s}), 0) AS sum, MIN(substr({d},1,10)) AS first, MAX(substr({d},1,10)) AS last FROM {}{wh}", t.name);
-    Ok(query_json(conn, &sql, &params)?.into_iter().next().unwrap_or(Value::Null))
+    Ok(query_json(conn, &sql, &params)?
+        .into_iter()
+        .next()
+        .unwrap_or(Value::Null))
 }
 
 /// One row by id, or `None` if there is none.
 /// Used by: lib.rs (`db_get` and meeting/attachment/event commands), `upsert`.
 pub fn get(conn: &Connection, table: &str, id: i64) -> Result<Option<Value>> {
     let t = table_def(table)?;
-    Ok(query_json(conn, &format!("SELECT * FROM {} WHERE id=?", t.name), &[SqlValue::Integer(id)])?.into_iter().next())
+    Ok(query_json(
+        conn,
+        &format!("SELECT * FROM {} WHERE id=?", t.name),
+        &[SqlValue::Integer(id)],
+    )?
+    .into_iter()
+    .next())
 }
 
 /// The error `check_unchanged` fails with (the frontend looks for this text).
@@ -905,14 +1017,27 @@ pub const ROW_CHANGED: &str = "다른 곳에서 먼저 바뀐 내용이 있어 �
 /// Fails with [`ROW_CHANGED`] unless row `id` exists and holds every value of
 /// `expect` (numbers compare by value: 1 == 1.0). A missing id fails too.
 /// Used by: lib.rs (`db_bulk`).
-pub fn check_unchanged(conn: &Connection, table: &str, id: Option<i64>, expect: &Map<String, Value>) -> Result<()> {
+pub fn check_unchanged(
+    conn: &Connection,
+    table: &str,
+    id: Option<i64>,
+    expect: &Map<String, Value>,
+) -> Result<()> {
     let row = match id {
         Some(id) => get(conn, table, id)?,
         None => None,
     };
-    let same = |a: &Value, b: &Value| a == b || matches!((a.as_f64(), b.as_f64()), (Some(x), Some(y)) if x == y);
+    let same = |a: &Value, b: &Value| {
+        a == b || matches!((a.as_f64(), b.as_f64()), (Some(x), Some(y)) if x == y)
+    };
     match row {
-        Some(row) if expect.iter().all(|(k, v)| same(row.get(k).unwrap_or(&Value::Null), v)) => Ok(()),
+        Some(row)
+            if expect
+                .iter()
+                .all(|(k, v)| same(row.get(k).unwrap_or(&Value::Null), v)) =>
+        {
+            Ok(())
+        }
         _ => Err(Error::msg(ROW_CHANGED)),
     }
 }
@@ -946,7 +1071,10 @@ pub fn upsert(conn: &Connection, table: &str, row: &Map<String, Value>) -> Resul
             sets.push("updated_at=?".into());
             vals.push(SqlValue::Integer(now));
             vals.push(SqlValue::Integer(id));
-            let n = conn.execute(&format!("UPDATE {} SET {} WHERE id=?", t.name, sets.join(",")), params_from_iter(vals.iter()))?;
+            let n = conn.execute(
+                &format!("UPDATE {} SET {} WHERE id=?", t.name, sets.join(",")),
+                params_from_iter(vals.iter()),
+            )?;
             if n == 0 {
                 // Row was deleted meanwhile (e.g. a debounced save landing after delete).
                 return Ok(Value::Null);
@@ -964,7 +1092,14 @@ pub fn upsert(conn: &Connection, table: &str, row: &Map<String, Value>) -> Resul
                 vals.push(SqlValue::Integer(now));
             }
             let marks = vec!["?"; cols.len()].join(",");
-            conn.execute(&format!("INSERT INTO {} ({}) VALUES ({marks})", t.name, cols.join(",")), params_from_iter(vals.iter()))?;
+            conn.execute(
+                &format!(
+                    "INSERT INTO {} ({}) VALUES ({marks})",
+                    t.name,
+                    cols.join(",")
+                ),
+                params_from_iter(vals.iter()),
+            )?;
             id
         }
     };
@@ -973,7 +1108,10 @@ pub fn upsert(conn: &Connection, table: &str, row: &Map<String, Value>) -> Resul
     }
     if t.name == "expenses" {
         // Dates only, whoever writes (notifications, subscriptions, the assistant).
-        conn.execute(&format!("UPDATE expenses SET {EXPENSE_DAYS} WHERE id = ?1 AND {EXPENSE_DAYS_OFF}"), [row_id])?;
+        conn.execute(
+            &format!("UPDATE expenses SET {EXPENSE_DAYS} WHERE id = ?1 AND {EXPENSE_DAYS_OFF}"),
+            [row_id],
+        )?;
     }
     get(conn, table, row_id)?.ok_or_else(|| Error::msg("row vanished"))
 }
@@ -983,7 +1121,10 @@ pub fn upsert(conn: &Connection, table: &str, row: &Map<String, Value>) -> Resul
 /// merge) can build a cycle.
 fn normalize_work_tree(conn: &Connection, id: i64) -> Result<()> {
     // A phase has no parent; nothing is its own parent.
-    conn.execute("UPDATE work_logs SET parent_id=NULL WHERE id=?1 AND (kind='phase' OR parent_id=id)", [id])?;
+    conn.execute(
+        "UPDATE work_logs SET parent_id=NULL WHERE id=?1 AND (kind='phase' OR parent_id=id)",
+        [id],
+    )?;
     // The parent must be a phase of the same project.
     conn.execute(
         "UPDATE work_logs SET parent_id=NULL WHERE id=?1 AND parent_id IS NOT NULL AND NOT EXISTS (
@@ -1016,22 +1157,42 @@ pub fn delete(conn: &Connection, table: &str, id: i64) -> Result<()> {
             conn.execute("DELETE FROM daily_rules WHERE preset_id=?", [id])?;
         }
         "projects" => {
-            conn.execute("UPDATE work_logs SET project_id=NULL WHERE project_id=?", [id])?;
-            conn.execute("UPDATE meetings SET project_id=NULL WHERE project_id=?", [id])?;
+            conn.execute(
+                "UPDATE work_logs SET project_id=NULL WHERE project_id=?",
+                [id],
+            )?;
+            conn.execute(
+                "UPDATE meetings SET project_id=NULL WHERE project_id=?",
+                [id],
+            )?;
         }
         "work_logs" => {
             // Nothing is lost with an item: its AI notes and sub-items move up to
             // its parent (a phase) or to the project level.
-            let parent: Option<i64> = conn.query_row("SELECT parent_id FROM work_logs WHERE id=?", [id], |r| r.get(0)).optional()?.flatten();
-            conn.execute("UPDATE meetings SET work_log_id=?1 WHERE work_log_id=?2", rusqlite::params![parent, id])?;
-            conn.execute("UPDATE work_logs SET parent_id=?1 WHERE parent_id=?2", rusqlite::params![parent, id])?;
+            let parent: Option<i64> = conn
+                .query_row("SELECT parent_id FROM work_logs WHERE id=?", [id], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .flatten();
+            conn.execute(
+                "UPDATE meetings SET work_log_id=?1 WHERE work_log_id=?2",
+                rusqlite::params![parent, id],
+            )?;
+            conn.execute(
+                "UPDATE work_logs SET parent_id=?1 WHERE parent_id=?2",
+                rusqlite::params![parent, id],
+            )?;
         }
         _ => {}
     }
     // Attachments belong to their record (the files themselves are garbage
     // collected once nothing references them).
     if t.name != "attachments" {
-        conn.execute("DELETE FROM attachments WHERE owner_table=?1 AND owner_id=?2", rusqlite::params![t.name, id])?;
+        conn.execute(
+            "DELETE FROM attachments WHERE owner_table=?1 AND owner_id=?2",
+            rusqlite::params![t.name, id],
+        )?;
     }
     conn.execute(&format!("DELETE FROM {} WHERE id=?", t.name), [id])?;
     Ok(())
@@ -1061,17 +1222,45 @@ mod tests {
         std::fs::create_dir_all(a.parent().unwrap()).unwrap();
         std::fs::create_dir_all(b.parent().unwrap()).unwrap();
         let db = Db::open(a.clone()).unwrap();
-        let count = |db: &Db| db.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM memos", [], |r| r.get::<_, i64>(0))?)).unwrap();
-        db.write(|tx| upsert(tx, "memos", serde_json::json!({ "title": "in A" }).as_object().unwrap())).unwrap();
+        let count = |db: &Db| {
+            db.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM memos", [], |r| r.get::<_, i64>(0))?))
+                .unwrap()
+        };
+        db.write(|tx| {
+            upsert(
+                tx,
+                "memos",
+                serde_json::json!({ "title": "in A" }).as_object().unwrap(),
+            )
+        })
+        .unwrap();
         db.switch_to(b.clone()).unwrap();
         assert_eq!(db.path(), b);
         assert_eq!(count(&db), 0, "B starts empty");
-        db.write(|tx| upsert(tx, "memos", serde_json::json!({ "title": "in B" }).as_object().unwrap())).unwrap();
-        db.write(|tx| upsert(tx, "memos", serde_json::json!({ "title": "in B too" }).as_object().unwrap())).unwrap();
+        db.write(|tx| {
+            upsert(
+                tx,
+                "memos",
+                serde_json::json!({ "title": "in B" }).as_object().unwrap(),
+            )
+        })
+        .unwrap();
+        db.write(|tx| {
+            upsert(
+                tx,
+                "memos",
+                serde_json::json!({ "title": "in B too" })
+                    .as_object()
+                    .unwrap(),
+            )
+        })
+        .unwrap();
         db.switch_to(a.clone()).unwrap();
         assert_eq!(count(&db), 1, "A kept only its own row");
         // A file that can't be opened leaves the current one in use.
-        assert!(db.switch_to(dir.join("missing-dir").join("live.db")).is_err());
+        assert!(db
+            .switch_to(dir.join("missing-dir").join("live.db"))
+            .is_err());
         assert_eq!(db.path(), a);
         assert_eq!(count(&db), 1);
     }
@@ -1090,13 +1279,25 @@ mod tests {
             .unwrap()["id"]
             .as_i64()
             .unwrap();
-        let check = |e: Value, id: Option<i64>| db.with(|c| check_unchanged(c, "diary_entries", id, &row(e)));
-        assert!(check(serde_json::json!({ "values_json": "{\"a\":1}", "mood": 3.0 }), Some(id)).is_ok());
+        let check = |e: Value, id: Option<i64>| {
+            db.with(|c| check_unchanged(c, "diary_entries", id, &row(e)))
+        };
+        assert!(check(
+            serde_json::json!({ "values_json": "{\"a\":1}", "mood": 3.0 }),
+            Some(id)
+        )
+        .is_ok());
         let err = check(serde_json::json!({ "values_json": "{\"a\":2}" }), Some(id)).unwrap_err();
         assert!(err.to_string().contains(ROW_CHANGED));
         assert!(check(serde_json::json!({ "mood": null }), Some(id)).is_err());
-        assert!(check(serde_json::json!({ "mood": 3 }), Some(id + 1)).is_err(), "a missing row fails");
-        assert!(check(serde_json::json!({ "mood": 3 }), None).is_err(), "no id fails");
+        assert!(
+            check(serde_json::json!({ "mood": 3 }), Some(id + 1)).is_err(),
+            "a missing row fails"
+        );
+        assert!(
+            check(serde_json::json!({ "mood": 3 }), None).is_err(),
+            "no id fails"
+        );
     }
 
     #[test]
@@ -1113,7 +1314,14 @@ mod tests {
         assert_eq!(r["purchased_at"], "2026-11-20");
         assert!(r["paid_at"].is_null());
         // Listed by the day the money leaves, which is the purchase day here.
-        let q = ListQuery { filters: vec![Filter { col: "paid_day".into(), op: ">=".into(), value: serde_json::json!("2026-11-20") }], ..Default::default() };
+        let q = ListQuery {
+            filters: vec![Filter {
+                col: "paid_day".into(),
+                op: ">=".into(),
+                value: serde_json::json!("2026-11-20"),
+            }],
+            ..Default::default()
+        };
         assert_eq!(db.with(|c| list(c, "expenses", &q)).unwrap().len(), 1);
     }
 
@@ -1124,18 +1332,34 @@ mod tests {
         let db = Db::open(dir.join("live.db")).unwrap();
         db.write(|tx| {
             for i in 0..5003 {
-                let day = if i % 2 == 0 { "2026-01-10" } else { "2026-03-05" };
-                upsert(tx, "expenses", &row(serde_json::json!({"name": "x", "amount": 10, "purchased_at": day})))?;
+                let day = if i % 2 == 0 {
+                    "2026-01-10"
+                } else {
+                    "2026-03-05"
+                };
+                upsert(
+                    tx,
+                    "expenses",
+                    &row(serde_json::json!({"name": "x", "amount": 10, "purchased_at": day})),
+                )?;
             }
             Ok(())
         })
         .unwrap();
         let q: ListQuery = serde_json::from_value(serde_json::json!({"filters": [{"col": "paid_day", "op": ">=", "value": "2026-01-01"}], "limit": 20000})).unwrap();
         let listed = db.with(|c| list(c, "expenses", &q)).unwrap().len();
-        let st = db.with(|c| stats(c, "expenses", &q, "amount", "paid_day")).unwrap();
+        let st = db
+            .with(|c| stats(c, "expenses", &q, "amount", "paid_day"))
+            .unwrap();
         assert_eq!(listed, 5000);
-        assert_eq!((st["count"].as_i64(), st["sum"].as_i64()), (Some(5003), Some(50030)));
-        assert_eq!((st["first"].as_str(), st["last"].as_str()), (Some("2026-01-10"), Some("2026-03-05")));
+        assert_eq!(
+            (st["count"].as_i64(), st["sum"].as_i64()),
+            (Some(5003), Some(50030))
+        );
+        assert_eq!(
+            (st["first"].as_str(), st["last"].as_str()),
+            (Some("2026-01-10"), Some("2026-03-05"))
+        );
     }
 
     #[test]
@@ -1146,15 +1370,51 @@ mod tests {
         // A writer that still sends a time and no withdrawal day.
         let e = db.write(|tx| upsert(tx, "expenses", &j(serde_json::json!({"name": "카드", "amount": 1000, "purchased_at": "2026-11-28 14:30"})))).unwrap();
         assert_eq!(e["purchased_at"], "2026-11-28");
-        assert!(e["paid_at"].is_null(), "not set apart: follows the purchase day");
+        assert!(
+            e["paid_at"].is_null(),
+            "not set apart: follows the purchase day"
+        );
         let id = e["id"].as_i64().unwrap();
         // Set apart, it stays apart when the purchase day changes.
-        db.write(|tx| upsert(tx, "expenses", &j(serde_json::json!({"id": id, "paid_at": "2026-12-15"})))).unwrap();
-        let e = db.write(|tx| upsert(tx, "expenses", &j(serde_json::json!({"id": id, "purchased_at": "2026-11-27"})))).unwrap();
-        assert_eq!((e["purchased_at"].as_str(), e["paid_at"].as_str()), (Some("2026-11-27"), Some("2026-12-15")));
+        db.write(|tx| {
+            upsert(
+                tx,
+                "expenses",
+                &j(serde_json::json!({"id": id, "paid_at": "2026-12-15"})),
+            )
+        })
+        .unwrap();
+        let e = db
+            .write(|tx| {
+                upsert(
+                    tx,
+                    "expenses",
+                    &j(serde_json::json!({"id": id, "purchased_at": "2026-11-27"})),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            (e["purchased_at"].as_str(), e["paid_at"].as_str()),
+            (Some("2026-11-27"), Some("2026-12-15"))
+        );
         // Moving the purchase day onto it and off again keeps it: it was chosen.
-        db.write(|tx| upsert(tx, "expenses", &j(serde_json::json!({"id": id, "purchased_at": "2026-12-15"})))).unwrap();
-        let e = db.write(|tx| upsert(tx, "expenses", &j(serde_json::json!({"id": id, "purchased_at": "2026-11-26"})))).unwrap();
+        db.write(|tx| {
+            upsert(
+                tx,
+                "expenses",
+                &j(serde_json::json!({"id": id, "purchased_at": "2026-12-15"})),
+            )
+        })
+        .unwrap();
+        let e = db
+            .write(|tx| {
+                upsert(
+                    tx,
+                    "expenses",
+                    &j(serde_json::json!({"id": id, "purchased_at": "2026-11-26"})),
+                )
+            })
+            .unwrap();
         assert_eq!(e["paid_at"], "2026-12-15");
     }
 
@@ -1170,9 +1430,27 @@ mod tests {
         let under_schedule = db.write(|tx| upsert(tx, "work_logs", &j(serde_json::json!({"kind": "log", "date": "2026-11-11", "project_id": p, "parent_id": it})))).unwrap();
         assert!(under_schedule["parent_id"].is_null());
         let sub = db.write(|tx| upsert(tx, "work_logs", &j(serde_json::json!({"kind": "log", "date": "2026-11-11", "project_id": p, "parent_id": ph})))).unwrap()["id"].as_i64().unwrap();
-        let note = db.write(|tx| upsert(tx, "meetings", &j(serde_json::json!({"title": "n", "work_log_id": it, "project_id": p})))).unwrap()["id"].as_i64().unwrap();
+        let note = db
+            .write(|tx| {
+                upsert(
+                    tx,
+                    "meetings",
+                    &j(serde_json::json!({"title": "n", "work_log_id": it, "project_id": p})),
+                )
+            })
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
         // A plain log keeps the default kind.
-        let plain = db.write(|tx| upsert(tx, "work_logs", &j(serde_json::json!({"date": "2026-11-12"})))).unwrap();
+        let plain = db
+            .write(|tx| {
+                upsert(
+                    tx,
+                    "work_logs",
+                    &j(serde_json::json!({"date": "2026-11-12"})),
+                )
+            })
+            .unwrap();
         assert_eq!(plain["kind"], "log");
         assert_eq!(plain["sort"], 0);
         // Deleting the schedule moves its note up to its phase.
@@ -1188,25 +1466,75 @@ mod tests {
         assert!(n["work_log_id"].is_null());
         assert_eq!(n["project_id"].as_i64(), Some(p));
         // No cycles, whatever the edit order: A(phase) > B, then B -> phase, A -> log under B, A -> phase.
-        let a = db.write(|tx| upsert(tx, "work_logs", &j(serde_json::json!({"kind": "phase", "date": "2026-11-01", "project_id": p})))).unwrap()["id"].as_i64().unwrap();
+        let a = db
+            .write(|tx| {
+                upsert(
+                    tx,
+                    "work_logs",
+                    &j(serde_json::json!({"kind": "phase", "date": "2026-11-01", "project_id": p})),
+                )
+            })
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
         let b = db.write(|tx| upsert(tx, "work_logs", &j(serde_json::json!({"kind": "log", "date": "2026-11-02", "project_id": p, "parent_id": a})))).unwrap()["id"].as_i64().unwrap();
-        db.write(|tx| upsert(tx, "work_logs", &j(serde_json::json!({"id": b, "kind": "phase"})))).unwrap();
-        db.write(|tx| upsert(tx, "work_logs", &j(serde_json::json!({"id": a, "kind": "log", "parent_id": b})))).unwrap();
-        db.write(|tx| upsert(tx, "work_logs", &j(serde_json::json!({"id": a, "kind": "phase"})))).unwrap();
+        db.write(|tx| {
+            upsert(
+                tx,
+                "work_logs",
+                &j(serde_json::json!({"id": b, "kind": "phase"})),
+            )
+        })
+        .unwrap();
+        db.write(|tx| {
+            upsert(
+                tx,
+                "work_logs",
+                &j(serde_json::json!({"id": a, "kind": "log", "parent_id": b})),
+            )
+        })
+        .unwrap();
+        db.write(|tx| {
+            upsert(
+                tx,
+                "work_logs",
+                &j(serde_json::json!({"id": a, "kind": "phase"})),
+            )
+        })
+        .unwrap();
         for x in [a, b] {
             let r = db.with(|c| get(c, "work_logs", x)).unwrap().unwrap();
             assert!(r["parent_id"].is_null(), "a phase never has a parent");
         }
         // A parent must be a phase of the same project; self-parenting is dropped.
-        let q = db.write(|tx| upsert(tx, "projects", &j(serde_json::json!({"name": "Q"})))).unwrap()["id"].as_i64().unwrap();
+        let q = db
+            .write(|tx| upsert(tx, "projects", &j(serde_json::json!({"name": "Q"}))))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
         let c1 = db.write(|tx| upsert(tx, "work_logs", &j(serde_json::json!({"kind": "log", "date": "2026-11-03", "project_id": q, "parent_id": a})))).unwrap();
         assert!(c1["parent_id"].is_null());
         let c2 = db.write(|tx| upsert(tx, "work_logs", &j(serde_json::json!({"kind": "log", "date": "2026-11-03", "project_id": p, "parent_id": a})))).unwrap();
         assert_eq!(c2["parent_id"].as_i64(), Some(a));
         let c2id = c2["id"].as_i64().unwrap();
-        assert!(db.write(|tx| upsert(tx, "work_logs", &j(serde_json::json!({"id": c2id, "parent_id": c2id})))).unwrap()["parent_id"].is_null());
+        assert!(db
+            .write(|tx| upsert(
+                tx,
+                "work_logs",
+                &j(serde_json::json!({"id": c2id, "parent_id": c2id}))
+            ))
+            .unwrap()["parent_id"]
+            .is_null());
         // Daily items carry an emoji.
-        let d = db.write(|tx| upsert(tx, "daily_presets", &j(serde_json::json!({"label": "물", "emoji": "💧", "color": "#4b8bf5"})))).unwrap();
+        let d = db
+            .write(|tx| {
+                upsert(
+                    tx,
+                    "daily_presets",
+                    &j(serde_json::json!({"label": "물", "emoji": "💧", "color": "#4b8bf5"})),
+                )
+            })
+            .unwrap();
         assert_eq!(d["emoji"], "💧");
     }
 
@@ -1215,9 +1543,27 @@ mod tests {
         let dir = test_dir("test", "move");
         let db = Db::open(dir.join("live.db")).unwrap();
         let j = |v: Value| row(v);
-        let a = db.write(|tx| upsert(tx, "projects", &j(serde_json::json!({"name": "A"})))).unwrap()["id"].as_i64().unwrap();
-        let b = db.write(|tx| upsert(tx, "projects", &j(serde_json::json!({"name": "B"})))).unwrap()["id"].as_i64().unwrap();
-        let ph = db.write(|tx| upsert(tx, "work_logs", &j(serde_json::json!({"kind": "phase", "date": "2026-11-01", "project_id": a})))).unwrap()["id"].as_i64().unwrap();
+        let a = db
+            .write(|tx| upsert(tx, "projects", &j(serde_json::json!({"name": "A"}))))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let b = db
+            .write(|tx| upsert(tx, "projects", &j(serde_json::json!({"name": "B"}))))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let ph = db
+            .write(|tx| {
+                upsert(
+                    tx,
+                    "work_logs",
+                    &j(serde_json::json!({"kind": "phase", "date": "2026-11-01", "project_id": a})),
+                )
+            })
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
         // More children and notes than any list query returns at once.
         db.write(|tx| {
             for i in 0..5001 {
@@ -1230,11 +1576,37 @@ mod tests {
         })
         .unwrap();
         db.write(|tx| move_work_item(tx, ph, Some(b))).unwrap();
-        let count = |sql: &str| db.with(|c| Ok(c.query_row(sql, [], |r| r.get::<_, i64>(0))?)).unwrap();
-        assert_eq!(count(&format!("SELECT COUNT(*) FROM work_logs WHERE project_id={a}")), 0, "nothing left in the old project");
-        assert_eq!(count(&format!("SELECT COUNT(*) FROM work_logs WHERE project_id={b} AND parent_id={ph}")), 5001, "items stay inside the phase");
-        assert_eq!(count(&format!("SELECT COUNT(*) FROM meetings WHERE project_id={a}")), 0, "no note left behind");
-        assert_eq!(count(&format!("SELECT COUNT(*) FROM meetings WHERE project_id={b}")), 2502);
+        let count = |sql: &str| {
+            db.with(|c| Ok(c.query_row(sql, [], |r| r.get::<_, i64>(0))?))
+                .unwrap()
+        };
+        assert_eq!(
+            count(&format!(
+                "SELECT COUNT(*) FROM work_logs WHERE project_id={a}"
+            )),
+            0,
+            "nothing left in the old project"
+        );
+        assert_eq!(
+            count(&format!(
+                "SELECT COUNT(*) FROM work_logs WHERE project_id={b} AND parent_id={ph}"
+            )),
+            5001,
+            "items stay inside the phase"
+        );
+        assert_eq!(
+            count(&format!(
+                "SELECT COUNT(*) FROM meetings WHERE project_id={a}"
+            )),
+            0,
+            "no note left behind"
+        );
+        assert_eq!(
+            count(&format!(
+                "SELECT COUNT(*) FROM meetings WHERE project_id={b}"
+            )),
+            2502
+        );
     }
 
     #[test]
@@ -1242,28 +1614,68 @@ mod tests {
         let dir = test_dir("test", "repair");
         let path = dir.join("live.db");
         let db = Db::open(path.clone()).unwrap();
-        let log = db.write(|tx| upsert(tx, "work_logs", &row(serde_json::json!({"kind": "log", "date": "2026-11-01"})))).unwrap()["id"].as_i64().unwrap();
-        let child = db.write(|tx| upsert(tx, "work_logs", &row(serde_json::json!({"kind": "log", "date": "2026-11-02"})))).unwrap()["id"].as_i64().unwrap();
+        let log = db
+            .write(|tx| {
+                upsert(
+                    tx,
+                    "work_logs",
+                    &row(serde_json::json!({"kind": "log", "date": "2026-11-01"})),
+                )
+            })
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let child = db
+            .write(|tx| {
+                upsert(
+                    tx,
+                    "work_logs",
+                    &row(serde_json::json!({"kind": "log", "date": "2026-11-02"})),
+                )
+            })
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
         drop(db);
         // A file written by something other than upsert (e.g. an old backup).
-        Connection::open(&path).unwrap().execute("UPDATE work_logs SET parent_id=?1 WHERE id=?2", [log, child]).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE work_logs SET parent_id=?1 WHERE id=?2",
+                [log, child],
+            )
+            .unwrap();
         let before = validate_db_file(&path).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         let db = Db::open(path.clone()).unwrap();
         assert!(db.with(|c| get(c, "work_logs", child)).unwrap().unwrap()["parent_id"].is_null());
         // The repair is an edit: the stamp moves on, so sync uploads it.
-        assert!(db.last_modified().unwrap() > before, "repair bumps last_modified");
+        assert!(
+            db.last_modified().unwrap() > before,
+            "repair bumps last_modified"
+        );
         // Even when the file's stamp is ahead of this device's clock.
         drop(db);
         let ahead = now_ms() + 3_600_000;
         {
             let c = Connection::open(&path).unwrap();
-            c.execute("UPDATE meta SET value=?1 WHERE key='last_modified'", [ahead.to_string()]).unwrap();
-            c.execute("UPDATE work_logs SET parent_id=?1 WHERE id=?2", [log, child]).unwrap();
+            c.execute(
+                "UPDATE meta SET value=?1 WHERE key='last_modified'",
+                [ahead.to_string()],
+            )
+            .unwrap();
+            c.execute(
+                "UPDATE work_logs SET parent_id=?1 WHERE id=?2",
+                [log, child],
+            )
+            .unwrap();
         }
         let db = Db::open(path.clone()).unwrap();
         assert!(db.with(|c| get(c, "work_logs", child)).unwrap().unwrap()["parent_id"].is_null());
-        assert!(db.last_modified().unwrap() > ahead, "stamp passes a clock-ahead source");
+        assert!(
+            db.last_modified().unwrap() > ahead,
+            "stamp passes a clock-ahead source"
+        );
         drop(db);
         // A valid file is opened untouched.
         let lm = validate_db_file(&path).unwrap();
@@ -1276,9 +1688,23 @@ mod tests {
         let dir = test_dir("test", "stamp");
         let path = dir.join("live.db");
         drop(Db::open(path.clone()).unwrap());
-        let set = |v: &str| Connection::open(&path).unwrap().execute("UPDATE meta SET value=?1 WHERE key='last_modified'", [v]).unwrap();
+        let set = |v: &str| {
+            Connection::open(&path)
+                .unwrap()
+                .execute("UPDATE meta SET value=?1 WHERE key='last_modified'", [v])
+                .unwrap()
+        };
         // Refused: beyond the limit, not an i64, not a number, negative, padded.
-        for bad in [i64::MAX.to_string(), "253402300800000".into(), "9223372036854775808".into(), "abc".into(), "-5".into(), format!(" {}", now_ms()), format!("{}\n", now_ms()), "+5".into()] {
+        for bad in [
+            i64::MAX.to_string(),
+            "253402300800000".into(),
+            "9223372036854775808".into(),
+            "abc".into(),
+            "-5".into(),
+            format!(" {}", now_ms()),
+            format!("{}\n", now_ms()),
+            "+5".into(),
+        ] {
             set(&bad);
             assert!(validate_db_file(&path).is_err(), "{bad:?} must be refused");
         }
@@ -1288,19 +1714,26 @@ mod tests {
         set(&ahead.to_string());
         assert_eq!(validate_db_file(&path).unwrap(), ahead);
         let db = Db::open(path.clone()).unwrap();
-        db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "x"})))).unwrap();
+        db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "x"}))))
+            .unwrap();
         let after = db.last_modified().unwrap();
         assert!(after > ahead, "the edit is visible to sync");
         let snap = dir.join("snap.db");
         db.snapshot_to(&snap).unwrap();
-        assert_eq!(validate_db_file(&snap).unwrap(), after, "what gets uploaded is valid");
+        assert_eq!(
+            validate_db_file(&snap).unwrap(),
+            after,
+            "what gets uploaded is valid"
+        );
         drop(db);
         // At the limit (only reachable by hand): the stamp is accepted, but saving
         // fails loudly instead of silently keeping the same stamp.
         set(&MAX_STAMP.to_string());
         assert_eq!(validate_db_file(&path).unwrap(), MAX_STAMP);
         let db = Db::open(path.clone()).unwrap();
-        assert!(db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "z"})))).is_err());
+        assert!(db
+            .write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "z"}))))
+            .is_err());
         assert_eq!(db.last_modified().unwrap(), MAX_STAMP);
         drop(db);
         // A live file that already holds an impossible stamp restarts at the clock and keeps moving.
@@ -1308,7 +1741,8 @@ mod tests {
         let db = Db::open(path).unwrap();
         let a = db.last_modified().unwrap();
         assert!(a <= now_ms() && a > 0);
-        db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "y"})))).unwrap();
+        db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "y"}))))
+            .unwrap();
         assert!(db.last_modified().unwrap() > a);
     }
 
@@ -1316,18 +1750,47 @@ mod tests {
     fn a_restore_that_cannot_open_keeps_the_previous_db() {
         let dir = test_dir("test", "restore");
         let db = Db::open(dir.join("live.db")).unwrap();
-        let mine = db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "mine"})))).unwrap()["id"].as_i64().unwrap();
+        let mine = db
+            .write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "mine"}))))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
         // A backup that passes validation but can't be opened as live: stamp at
         // the limit plus a work tree that needs repair (the repair can't stamp).
         let bad = dir.join("bad.db");
         {
             let other = Db::open(bad.clone()).unwrap();
-            let a = other.write(|tx| upsert(tx, "work_logs", &row(serde_json::json!({"kind": "log", "date": "2026-11-01"})))).unwrap()["id"].as_i64().unwrap();
-            let b = other.write(|tx| upsert(tx, "work_logs", &row(serde_json::json!({"kind": "log", "date": "2026-11-02"})))).unwrap()["id"].as_i64().unwrap();
+            let a = other
+                .write(|tx| {
+                    upsert(
+                        tx,
+                        "work_logs",
+                        &row(serde_json::json!({"kind": "log", "date": "2026-11-01"})),
+                    )
+                })
+                .unwrap()["id"]
+                .as_i64()
+                .unwrap();
+            let b = other
+                .write(|tx| {
+                    upsert(
+                        tx,
+                        "work_logs",
+                        &row(serde_json::json!({"kind": "log", "date": "2026-11-02"})),
+                    )
+                })
+                .unwrap()["id"]
+                .as_i64()
+                .unwrap();
             drop(other);
             let c = Connection::open(&bad).unwrap();
-            c.execute("UPDATE work_logs SET parent_id=?1 WHERE id=?2", [a, b]).unwrap();
-            c.execute("UPDATE meta SET value=?1 WHERE key='last_modified'", [MAX_STAMP.to_string()]).unwrap();
+            c.execute("UPDATE work_logs SET parent_id=?1 WHERE id=?2", [a, b])
+                .unwrap();
+            c.execute(
+                "UPDATE meta SET value=?1 WHERE key='last_modified'",
+                [MAX_STAMP.to_string()],
+            )
+            .unwrap();
         }
         assert!(validate_db_file(&bad).is_ok());
         let live_before = std::fs::read(dir.join("live.db")).unwrap();
@@ -1336,17 +1799,35 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("live.db")).unwrap(), live_before);
         assert!(!dir.join("live.db.incoming").exists());
         // Still connected, still the previous content, still writable.
-        assert_eq!(db.with(|c| get(c, "memos", mine)).unwrap().unwrap()["title"], "mine");
-        db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"id": mine, "title": "still mine"})))).unwrap();
+        assert_eq!(
+            db.with(|c| get(c, "memos", mine)).unwrap().unwrap()["title"],
+            "mine"
+        );
+        db.write(|tx| {
+            upsert(
+                tx,
+                "memos",
+                &row(serde_json::json!({"id": mine, "title": "still mine"})),
+            )
+        })
+        .unwrap();
 
         // A good backup replaces it (repaired on the way in), keeping a copy of the old one.
         let good = dir.join("good.db");
         {
             let other = Db::open(good.clone()).unwrap();
-            other.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "restored"})))).unwrap();
+            other
+                .write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "restored"}))))
+                .unwrap();
         }
         db.replace_with(&good).unwrap();
-        let titles: Vec<String> = db.with(|c| Ok(c.prepare("SELECT title FROM memos")?.query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?)).unwrap();
+        let titles: Vec<String> = db
+            .with(|c| {
+                Ok(c.prepare("SELECT title FROM memos")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<std::result::Result<_, _>>()?)
+            })
+            .unwrap();
         assert_eq!(titles, vec!["restored".to_string()]);
         assert!(dir.join("live.db.before-load").exists());
         assert!(!dir.join("live.db.incoming").exists());
@@ -1357,35 +1838,73 @@ mod tests {
         let dir = test_dir("test", "ckpt");
         let live = dir.join("live.db");
         let db = Db::open(live.clone()).unwrap();
-        let mine = db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "before"})))).unwrap()["id"].as_i64().unwrap();
+        let mine = db
+            .write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "before"}))))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
         let good = dir.join("good.db");
         {
             let g = Db::open(good.clone()).unwrap();
-            g.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "restored"})))).unwrap();
+            g.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "restored"}))))
+                .unwrap();
         }
-        let titles = |c: &Connection| -> Vec<String> { c.prepare("SELECT title FROM memos ORDER BY title").unwrap().query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect() };
+        let titles = |c: &Connection| -> Vec<String> {
+            c.prepare("SELECT title FROM memos ORDER BY title")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|x| x.unwrap())
+                .collect()
+        };
 
         // Another process (e.g. an older build of the app) is writing: the restore
         // waits for SQLite's lock, gives up, and the live content is untouched.
         let other = Connection::open(&live).unwrap();
-        other.execute_batch("BEGIN IMMEDIATE; UPDATE memos SET title='theirs';").unwrap();
-        assert!(db.replace_with(&good).is_err(), "no restore while another writer holds the lock");
+        other
+            .execute_batch("BEGIN IMMEDIATE; UPDATE memos SET title='theirs';")
+            .unwrap();
+        assert!(
+            db.replace_with(&good).is_err(),
+            "no restore while another writer holds the lock"
+        );
         other.execute_batch("COMMIT;").unwrap();
-        assert_eq!(db.with(|c| Ok(titles(c))).unwrap(), vec!["theirs".to_string()]);
+        assert_eq!(
+            db.with(|c| Ok(titles(c))).unwrap(),
+            vec!["theirs".to_string()]
+        );
 
         // A reader in the middle of a read keeps seeing the old content; the
         // restore itself goes through, all at once.
-        other.execute_batch("BEGIN; SELECT COUNT(*) FROM memos;").unwrap();
+        other
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM memos;")
+            .unwrap();
         db.replace_with(&good).unwrap();
-        assert_eq!(titles(&other), vec!["theirs".to_string()], "an open read sees one consistent version");
+        assert_eq!(
+            titles(&other),
+            vec!["theirs".to_string()],
+            "an open read sees one consistent version"
+        );
         other.execute_batch("COMMIT;").unwrap();
-        assert_eq!(titles(&other), vec!["restored".to_string()], "and then the new one");
-        assert_eq!(db.with(|c| Ok(titles(c))).unwrap(), vec!["restored".to_string()]);
+        assert_eq!(
+            titles(&other),
+            vec!["restored".to_string()],
+            "and then the new one"
+        );
+        assert_eq!(
+            db.with(|c| Ok(titles(c))).unwrap(),
+            vec!["restored".to_string()]
+        );
         assert!(db.with(|c| get(c, "memos", mine)).unwrap().is_none());
         // The previous content was kept, and the other connection still works.
         let kept = Connection::open(dir.join("live.db.before-load")).unwrap();
         assert_eq!(titles(&kept), vec!["theirs".to_string()]);
-        other.execute("INSERT INTO memos(id, title, pinned) VALUES (1, 'after', 0)", []).unwrap();
+        other
+            .execute(
+                "INSERT INTO memos(id, title, pinned) VALUES (1, 'after', 0)",
+                [],
+            )
+            .unwrap();
         assert!(!dir.join("live.db.incoming").exists());
     }
 
@@ -1394,27 +1913,53 @@ mod tests {
         let dir = test_dir("test", "restore2");
         let live = dir.join("live.db");
         let db = std::sync::Arc::new(Db::open(live.clone()).unwrap());
-        db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "original"})))).unwrap();
+        db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "original"}))))
+            .unwrap();
         let make = |name: &str, title: &str| {
             let p = dir.join(name);
             let d = Db::open(p.clone()).unwrap();
             for i in 0..50 {
-                d.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": format!("{title}-{i}")})))).unwrap();
+                d.write(|tx| {
+                    upsert(
+                        tx,
+                        "memos",
+                        &row(serde_json::json!({"title": format!("{title}-{i}")})),
+                    )
+                })
+                .unwrap();
             }
             p
         };
         let (a, b) = (make("a.db", "A"), make("b.db", "B"));
-        let titles = |c: &Connection| -> Vec<String> { c.prepare("SELECT title FROM memos ORDER BY title").unwrap().query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect() };
+        let titles = |c: &Connection| -> Vec<String> {
+            c.prepare("SELECT title FROM memos ORDER BY title")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|x| x.unwrap())
+                .collect()
+        };
 
         // The rollback copy is a complete, valid DB of what was replaced, and can be restored.
         db.replace_with(&a).unwrap();
         let kept = live.with_extension("db.before-load");
         assert!(validate_db_file(&kept).is_ok());
-        assert_eq!(titles(&Connection::open(&kept).unwrap()), vec!["original".to_string()]);
-        let v = |p: &Path| Connection::open(p).unwrap().query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(
+            titles(&Connection::open(&kept).unwrap()),
+            vec!["original".to_string()]
+        );
+        let v = |p: &Path| {
+            Connection::open(p)
+                .unwrap()
+                .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
         assert_eq!(v(&kept), v(&live));
         db.replace_with(&kept).unwrap();
-        assert_eq!(db.with(|c| Ok(titles(c))).unwrap(), vec!["original".to_string()]);
+        assert_eq!(
+            db.with(|c| Ok(titles(c))).unwrap(),
+            vec!["original".to_string()]
+        );
 
         // A restore skipped because of a newer edit leaves the previous copy alone.
         let before = std::fs::read(&kept).unwrap();
@@ -1427,20 +1972,46 @@ mod tests {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "edited"})))).unwrap();
+            db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "edited"}))))
+                .unwrap();
             let old = std::fs::read(&kept).unwrap();
-            let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&kept).unwrap();
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&kept)
+                .unwrap();
             db.replace_with(&b).unwrap();
-            assert!(db.with(|c| Ok(titles(c))).unwrap().iter().all(|t| t.starts_with("B-")));
+            assert!(db
+                .with(|c| Ok(titles(c)))
+                .unwrap()
+                .iter()
+                .all(|t| t.starts_with("B-")));
             drop(held);
-            assert_eq!(std::fs::read(&kept).unwrap(), old, "the old copy was never touched");
+            assert_eq!(
+                std::fs::read(&kept).unwrap(),
+                old,
+                "the old copy was never touched"
+            );
             let pending: Option<String> = db.meta_get("before_load_pending").unwrap();
             assert!(pending.is_some(), "the new copy is waiting");
             // While it waits, another restore would replace its marker: refused,
             // nothing changes, the waiting copy stays.
-            let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&kept).unwrap();
-            assert!(db.replace_with(&a).is_err(), "no second restore while a copy is pending");
-            assert!(db.with(|c| Ok(titles(c))).unwrap().iter().all(|t| t.starts_with("B-")), "content unchanged");
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&kept)
+                .unwrap();
+            assert!(
+                db.replace_with(&a).is_err(),
+                "no second restore while a copy is pending"
+            );
+            assert!(
+                db.with(|c| Ok(titles(c)))
+                    .unwrap()
+                    .iter()
+                    .all(|t| t.starts_with("B-")),
+                "content unchanged"
+            );
             let still: Option<String> = db.meta_get("before_load_pending").unwrap();
             assert_eq!(still, pending);
             drop(held);
@@ -1449,7 +2020,11 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-            assert_eq!(titles(&Connection::open(&kept).unwrap()), vec!["edited".to_string(), "original".to_string()], "now it holds what that restore replaced");
+            assert_eq!(
+                titles(&Connection::open(&kept).unwrap()),
+                vec!["edited".to_string(), "original".to_string()],
+                "now it holds what that restore replaced"
+            );
             let pending: Option<String> = db.meta_get("before_load_pending").unwrap();
             assert!(pending.is_none());
         }
@@ -1466,7 +2041,12 @@ mod tests {
         let all_b = now.iter().all(|t| t.starts_with("B-"));
         assert!(now.len() == 50 && (all_a || all_b), "{now:?}");
         // No working files are left behind.
-        let left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.contains(".incoming-") || n.contains(".tmp-") || n.contains(".aside-")).collect();
+        let left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".incoming-") || n.contains(".tmp-") || n.contains(".aside-"))
+            .collect();
         assert!(left.is_empty(), "{left:?}");
     }
 
@@ -1480,21 +2060,44 @@ mod tests {
         let live = dir.join("live.db");
         let kept = live.with_extension("db.before-load");
         let db = Db::open(live.clone()).unwrap();
-        db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "first"})))).unwrap();
+        db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "first"}))))
+            .unwrap();
         let other = dir.join("other.db");
         drop(Db::open(other.clone()).unwrap());
         db.replace_with(&other).unwrap(); // creates a before-load copy
-        db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "second"})))).unwrap();
+        db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "second"}))))
+            .unwrap();
         // The old copy is locked, so this restore's copy stays pending; then the app "stops".
-        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&kept).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&kept)
+            .unwrap();
         db.replace_with(&other).unwrap();
         drop(db);
         drop(held);
-        let pending_files = || std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".new-")).count();
+        let pending_files = || {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().contains(".new-"))
+                .count()
+        };
         assert_eq!(pending_files(), 1);
         let db = Db::open(live).unwrap();
-        let titles: Vec<String> = Connection::open(&kept).unwrap().prepare("SELECT title FROM memos").unwrap().query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect();
-        assert_eq!(titles, vec!["second".to_string()], "the copy of what the last restore replaced");
+        let titles: Vec<String> = Connection::open(&kept)
+            .unwrap()
+            .prepare("SELECT title FROM memos")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect();
+        assert_eq!(
+            titles,
+            vec!["second".to_string()],
+            "the copy of what the last restore replaced"
+        );
         assert_eq!(pending_files(), 0);
         assert!(db.meta_get("before_load_pending").unwrap().is_none());
     }
@@ -1510,7 +2113,10 @@ mod tests {
         let db = Db::open(live.clone()).unwrap();
         let fresh = |id: &str| PathBuf::from(format!("{}.new-{id}", backup.display()));
         db.with(|c| {
-            c.execute("INSERT INTO meta(key,value) VALUES('before_load_pending','aaaa')", [])?;
+            c.execute(
+                "INSERT INTO meta(key,value) VALUES('before_load_pending','aaaa')",
+                [],
+            )?;
             Ok(())
         })
         .unwrap();
@@ -1520,15 +2126,29 @@ mod tests {
         assert_eq!(id, "aaaa");
         // 2. Meanwhile another process commits a newer restore: its own copy and marker.
         std::fs::write(fresh("bbbb"), b"copy b").unwrap();
-        Connection::open(&live).unwrap().execute("UPDATE meta SET value='bbbb' WHERE key='before_load_pending'", []).unwrap();
+        Connection::open(&live)
+            .unwrap()
+            .execute(
+                "UPDATE meta SET value='bbbb' WHERE key='before_load_pending'",
+                [],
+            )
+            .unwrap();
         // 3. This side settles what it read.
         db.with(|c| {
             settle_before_load(c, &backup, &id);
             Ok(())
         })
         .unwrap();
-        assert_eq!(std::fs::read(&backup).unwrap(), b"copy a", "its own copy went in place");
-        assert_eq!(db.meta_get("before_load_pending").unwrap().as_deref(), Some("bbbb"), "the newer marker is kept");
+        assert_eq!(
+            std::fs::read(&backup).unwrap(),
+            b"copy a",
+            "its own copy went in place"
+        );
+        assert_eq!(
+            db.meta_get("before_load_pending").unwrap().as_deref(),
+            Some("bbbb"),
+            "the newer marker is kept"
+        );
         assert!(fresh("bbbb").exists(), "and so is the newer copy");
         // The newer one is settled in turn by the normal path.
         db.with(|c| {
@@ -1548,17 +2168,39 @@ mod tests {
         let db = Db::open(live.clone()).unwrap();
         let before = db.with(|c| data_version(c)).unwrap();
         let lm = db.last_modified().unwrap();
-        Connection::open(&live).unwrap().execute("INSERT INTO memos(id, title, pinned) VALUES (7, 'no stamp', 0)", []).unwrap();
-        assert_eq!(db.last_modified().unwrap(), lm, "the other connection did not touch the stamp");
-        assert_ne!(db.with(|c| data_version(c)).unwrap(), before, "but the commit is still seen");
+        Connection::open(&live)
+            .unwrap()
+            .execute(
+                "INSERT INTO memos(id, title, pinned) VALUES (7, 'no stamp', 0)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            db.last_modified().unwrap(),
+            lm,
+            "the other connection did not touch the stamp"
+        );
+        assert_ne!(
+            db.with(|c| data_version(c)).unwrap(),
+            before,
+            "but the commit is still seen"
+        );
     }
 
     #[test]
     fn next_stamp_only_moves_forward() {
         let now = 1_795_000_000_000;
         assert_eq!(next_stamp(1, now), Some(now), "normally the clock");
-        assert_eq!(next_stamp(now + 5_000, now), Some(now + 5_001), "past a copy from a clock-ahead device");
-        assert_eq!(next_stamp(now, now), Some(now + 1), "never equal to the old stamp");
+        assert_eq!(
+            next_stamp(now + 5_000, now),
+            Some(now + 5_001),
+            "past a copy from a clock-ahead device"
+        );
+        assert_eq!(
+            next_stamp(now, now),
+            Some(now + 1),
+            "never equal to the old stamp"
+        );
         assert_eq!(next_stamp(MAX_STAMP, now), None, "never past the limit");
         for old in [0, 1, now - 1, now, now * 50, MAX_STAMP - 1] {
             let n = next_stamp(old, now).unwrap();
@@ -1575,48 +2217,128 @@ mod tests {
     fn crud_filters_and_whitelist() {
         let dir = test_dir("test", "crud");
         let db = Db::open(dir.join("live.db")).unwrap();
-        let seeded: i64 = db.with(|c| Ok(c.query_row("SELECT COUNT(*) FROM option_items", [], |r| r.get(0))?)).unwrap();
+        let seeded: i64 = db
+            .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM option_items", [], |r| r.get(0))?))
+            .unwrap();
         assert!(seeded > 10, "seed options inserted");
-        let a = db.write(|tx| upsert(tx, "tasks", &row(serde_json::json!({"title": "a", "due_at": "2026-11-12"})))).unwrap();
-        db.write(|tx| upsert(tx, "tasks", &row(serde_json::json!({"title": "b"})))).unwrap();
+        let a = db
+            .write(|tx| {
+                upsert(
+                    tx,
+                    "tasks",
+                    &row(serde_json::json!({"title": "a", "due_at": "2026-11-12"})),
+                )
+            })
+            .unwrap();
+        db.write(|tx| upsert(tx, "tasks", &row(serde_json::json!({"title": "b"}))))
+            .unwrap();
         let id = a["id"].as_i64().unwrap();
-        db.write(|tx| upsert(tx, "tasks", &row(serde_json::json!({"id": id, "done_at": 1})))).unwrap();
-        let open = db.with(|c| list(c, "tasks", &ListQuery { filters: vec![Filter { col: "done_at".into(), op: "null".into(), value: Value::Null }], ..Default::default() })).unwrap();
+        db.write(|tx| {
+            upsert(
+                tx,
+                "tasks",
+                &row(serde_json::json!({"id": id, "done_at": 1})),
+            )
+        })
+        .unwrap();
+        let open = db
+            .with(|c| {
+                list(
+                    c,
+                    "tasks",
+                    &ListQuery {
+                        filters: vec![Filter {
+                            col: "done_at".into(),
+                            op: "null".into(),
+                            value: Value::Null,
+                        }],
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0]["title"], "b");
-        let found = db.with(|c| list(c, "tasks", &ListQuery { search: Some("a".into()), ..Default::default() })).unwrap();
+        let found = db
+            .with(|c| {
+                list(
+                    c,
+                    "tasks",
+                    &ListQuery {
+                        search: Some("a".into()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
         assert_eq!(found.len(), 1);
         // Identifiers outside the whitelist never reach SQL.
-        assert!(db.write(|tx| upsert(tx, "tasks", &row(serde_json::json!({"title) VALUES(1);--": 1})))).is_err());
-        assert!(db.with(|c| list(c, "sqlite_master", &ListQuery::default())).is_err());
-        assert!(db.with(|c| list(c, "tasks", &ListQuery { order: vec![("id; DROP TABLE tasks".into(), "asc".into())], ..Default::default() })).is_err());
+        assert!(db
+            .write(|tx| upsert(
+                tx,
+                "tasks",
+                &row(serde_json::json!({"title) VALUES(1);--": 1}))
+            ))
+            .is_err());
+        assert!(db
+            .with(|c| list(c, "sqlite_master", &ListQuery::default()))
+            .is_err());
+        assert!(db
+            .with(|c| list(
+                c,
+                "tasks",
+                &ListQuery {
+                    order: vec![("id; DROP TABLE tasks".into(), "asc".into())],
+                    ..Default::default()
+                }
+            ))
+            .is_err());
     }
 
     #[test]
     fn snapshot_and_replace_roundtrip() {
         let dir = test_dir("test", "snap");
         let db = Db::open(dir.join("live.db")).unwrap();
-        db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"body": "before"})))).unwrap();
+        db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"body": "before"}))))
+            .unwrap();
         let lm_saved = db.last_modified().unwrap();
         let manual = dir.join("manual.db");
         db.snapshot_to(&manual).unwrap();
         assert_eq!(validate_db_file(&manual).unwrap(), lm_saved);
         std::thread::sleep(std::time::Duration::from_millis(5));
-        db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"body": "after"})))).unwrap();
+        db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"body": "after"}))))
+            .unwrap();
         assert_ne!(db.last_modified().unwrap(), lm_saved);
         db.replace_with(&manual).unwrap();
-        let memos = db.with(|c| list(c, "memos", &ListQuery::default())).unwrap();
+        let memos = db
+            .with(|c| list(c, "memos", &ListQuery::default()))
+            .unwrap();
         assert_eq!(memos.len(), 1);
         assert_eq!(memos[0]["body"], "before");
-        assert_eq!(db.last_modified().unwrap(), lm_saved, "auto-save time follows the loaded content");
+        assert_eq!(
+            db.last_modified().unwrap(),
+            lm_saved,
+            "auto-save time follows the loaded content"
+        );
         // A swap decided at an older stamp must not overwrite a newer edit.
         let lm_seen = db.last_modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
-        db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"body": "typed during download"})))).unwrap();
+        db.write(|tx| {
+            upsert(
+                tx,
+                "memos",
+                &row(serde_json::json!({"body": "typed during download"})),
+            )
+        })
+        .unwrap();
         assert!(!db.replace_if_unchanged(&manual, lm_seen).unwrap());
-        let memos = db.with(|c| list(c, "memos", &ListQuery::default())).unwrap();
+        let memos = db
+            .with(|c| list(c, "memos", &ListQuery::default()))
+            .unwrap();
         assert_eq!(memos.len(), 2, "edit survived");
-        assert!(db.replace_if_unchanged(&manual, db.last_modified().unwrap()).unwrap());
+        assert!(db
+            .replace_if_unchanged(&manual, db.last_modified().unwrap())
+            .unwrap());
         // Garbage files are rejected before the live DB is touched.
         let junk = dir.join("junk.db");
         std::fs::write(&junk, b"not a database").unwrap();

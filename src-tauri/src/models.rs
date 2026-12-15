@@ -25,7 +25,7 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::error::{Error, Result};
-use crate::AppState;
+use crate::{AppState, LockExt};
 
 /// Which engine a model is for: speech recognition (whisper) or language
 /// model (llama). Sent as "stt" / "llm" in JSON.
@@ -88,7 +88,10 @@ pub struct Downloads {
 
 /// `<app data>/models/stt` or `.../llm`.
 pub fn dir(app: &AppHandle, kind: Kind) -> PathBuf {
-    app.state::<AppState>().data_dir.join("models").join(kind.dir())
+    app.state::<AppState>()
+        .data_dir
+        .join("models")
+        .join(kind.dir())
 }
 
 /// Path of an installed model file, or None. Also finds files from the
@@ -138,7 +141,12 @@ pub fn estimate_ram(kind: Kind, file: &str, size: u64) -> u64 {
     match kind {
         Kind::Stt => {
             let f = file.to_ascii_lowercase();
-            let table: &[(&str, u64)] = &[("tiny", 273), ("base", 388), ("small", 852), ("medium", 2100)];
+            let table: &[(&str, u64)] = &[
+                ("tiny", 273),
+                ("base", 388),
+                ("small", 852),
+                ("medium", 2100),
+            ];
             if let Some((_, mb)) = table.iter().find(|(k, _)| f.contains(k)) {
                 return mb * MB;
             }
@@ -156,7 +164,7 @@ pub fn total_ram() -> u64 {
     // 0 when it cannot be read (the screen then shows no comparison).
     sysinfo::System::new()
         .map(|mut s| {
-            let _ = s.refresh_memory();
+            s.refresh_memory();
             s.total_memory()
         })
         .unwrap_or(0)
@@ -166,19 +174,32 @@ pub fn total_ram() -> u64 {
 /// other model files found in the folders.
 pub fn list(app: &AppHandle) -> Vec<ModelInfo> {
     // Names of the files downloading right now.
-    let dl = app.state::<AppState>().downloads.cancel.lock().unwrap().keys().cloned().collect::<Vec<_>>();
+    let dl = app
+        .state::<AppState>()
+        .downloads
+        .cancel
+        .locked()
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
     let mut out = Vec::new();
     for kind in [Kind::Stt, Kind::Llm] {
         let d = dir(app, kind);
         for p in PRESETS.iter().filter(|p| p.kind == kind) {
             let installed = path_of(app, kind, p.file);
-            let partial = std::fs::metadata(d.join(format!("{}.part", p.file))).map(|m| m.len()).unwrap_or(0);
+            let partial = std::fs::metadata(d.join(format!("{}.part", p.file)))
+                .map(|m| m.len())
+                .unwrap_or(0);
             out.push(ModelInfo {
                 kind,
                 file: p.file.into(),
                 label: p.label.into(),
                 note: p.note.into(),
-                size: installed.as_ref().and_then(|x| std::fs::metadata(x).ok()).map(|m| m.len()).unwrap_or(p.size),
+                size: installed
+                    .as_ref()
+                    .and_then(|x| std::fs::metadata(x).ok())
+                    .map(|m| m.len())
+                    .unwrap_or(p.size),
                 installed: installed.is_some(),
                 preset: true,
                 partial,
@@ -196,7 +217,10 @@ pub fn list(app: &AppHandle) -> Vec<ModelInfo> {
                 let size = e.metadata().map(|m| m.len()).unwrap_or(0);
                 out.push(ModelInfo {
                     kind,
-                    label: name.trim_end_matches(".gguf").trim_end_matches(".bin").to_string(),
+                    label: name
+                        .trim_end_matches(".gguf")
+                        .trim_end_matches(".bin")
+                        .to_string(),
                     note: "직접 추가한 모델".into(),
                     size,
                     ram: estimate_ram(kind, &name, size),
@@ -215,7 +239,13 @@ pub fn list(app: &AppHandle) -> Vec<ModelInfo> {
 /// Last path segment of a URL, without the query string:
 /// "https://h/a/b.gguf?x=1" -> "b.gguf".
 fn file_from_url(url: &str) -> String {
-    url.split('?').next().unwrap_or(url).rsplit('/').next().unwrap_or("").to_string()
+    url.split('?')
+        .next()
+        .unwrap_or(url)
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string()
 }
 
 /// Downloads `url` into the model folder, resuming a previous partial download.
@@ -223,12 +253,20 @@ fn file_from_url(url: &str) -> String {
 /// .bin; the file name is taken from the URL). Returns the file name.
 /// Emits "model-progress" (`{file, got, total}`) about every 4 MB. A cancel or
 /// a dropped connection keeps the `.part` file for resuming.
-pub async fn download(app: &AppHandle, kind: Kind, file: Option<String>, url: Option<String>) -> Result<String> {
+pub async fn download(
+    app: &AppHandle,
+    kind: Kind,
+    file: Option<String>,
+    url: Option<String>,
+) -> Result<String> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
     let (file, url) = match (file, url) {
         (Some(f), None) => {
-            let p = PRESETS.iter().find(|p| p.file == f && p.kind == kind).ok_or_else(|| Error::msg("알 수 없는 모델"))?;
+            let p = PRESETS
+                .iter()
+                .find(|p| p.file == f && p.kind == kind)
+                .ok_or_else(|| Error::msg("알 수 없는 모델"))?;
             (p.file.to_string(), p.url.to_string())
         }
         (_, Some(u)) => {
@@ -237,7 +275,11 @@ pub async fn download(app: &AppHandle, kind: Kind, file: Option<String>, url: Op
             }
             let f = file_from_url(&u);
             if !kind.ext_ok(&f) || f.contains(['/', '\\']) {
-                return Err(Error::msg(if kind == Kind::Llm { "주소가 .gguf 파일이어야 합니다" } else { "주소가 whisper ggml .bin 파일이어야 합니다" }));
+                return Err(Error::msg(if kind == Kind::Llm {
+                    "주소가 .gguf 파일이어야 합니다"
+                } else {
+                    "주소가 whisper ggml .bin 파일이어야 합니다"
+                }));
             }
             (f, u)
         }
@@ -246,7 +288,7 @@ pub async fn download(app: &AppHandle, kind: Kind, file: Option<String>, url: Op
     let state = app.state::<AppState>();
     let cancel = Arc::new(AtomicBool::new(false));
     {
-        let mut map = state.downloads.cancel.lock().unwrap();
+        let mut map = state.downloads.cancel.locked();
         if map.contains_key(&file) {
             return Err(Error::msg("이미 받는 중입니다"));
         }
@@ -259,8 +301,14 @@ pub async fn download(app: &AppHandle, kind: Kind, file: Option<String>, url: Op
         tokio::fs::create_dir_all(&d).await?;
         let dest = d.join(&file);
         let part = d.join(format!("{file}.part"));
-        let have = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
-        let mut req = state.http.get(&url).timeout(std::time::Duration::from_secs(6 * 3600));
+        let have = tokio::fs::metadata(&part)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let mut req = state
+            .http
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(6 * 3600));
         if have > 0 {
             req = req.header("Range", format!("bytes={have}-"));
         }
@@ -268,8 +316,18 @@ pub async fn download(app: &AppHandle, kind: Kind, file: Option<String>, url: Op
         // 206 Partial Content: the server honoured the Range header, so append.
         // A plain 200 means it sent the whole file: start the .part over.
         let resumed = resp.status().as_u16() == 206;
-        let total = resp.content_length().map(|l| if resumed { l + have } else { l }).unwrap_or(0);
-        let mut f = if resumed { tokio::fs::OpenOptions::new().append(true).open(&part).await? } else { tokio::fs::File::create(&part).await? };
+        let total = resp
+            .content_length()
+            .map(|l| if resumed { l + have } else { l })
+            .unwrap_or(0);
+        let mut f = if resumed {
+            tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&part)
+                .await?
+        } else {
+            tokio::fs::File::create(&part).await?
+        };
         let mut got = if resumed { have } else { 0 };
         let mut last = 0u64;
         let mut stream = resp.bytes_stream();
@@ -283,26 +341,31 @@ pub async fn download(app: &AppHandle, kind: Kind, file: Option<String>, url: Op
             got += chunk.len() as u64;
             if got - last > 4_000_000 || got == total {
                 last = got;
-                let _ = app.emit("model-progress", json!({ "file": file, "got": got, "total": total }));
+                let _ = app.emit(
+                    "model-progress",
+                    json!({ "file": file, "got": got, "total": total }),
+                );
             }
         }
         f.flush().await?;
         drop(f);
         if total > 0 && got < total {
-            return Err(Error::msg("다운로드가 중간에 끊겼습니다. 다시 누르면 이어받습니다"));
+            return Err(Error::msg(
+                "다운로드가 중간에 끊겼습니다. 다시 누르면 이어받습니다",
+            ));
         }
         tokio::fs::rename(&part, &dest).await?;
         Ok(file.clone())
     }
     .await;
-    state.downloads.cancel.lock().unwrap().remove(&file);
+    state.downloads.cancel.locked().remove(&file);
     result
 }
 
 /// Asks a running download to stop (it checks the flag between chunks).
 /// No-op if the file is not downloading.
 pub fn cancel_download(app: &AppHandle, file: &str) {
-    if let Some(c) = app.state::<AppState>().downloads.cancel.lock().unwrap().get(file) {
+    if let Some(c) = app.state::<AppState>().downloads.cancel.locked().get(file) {
         c.store(true, Ordering::SeqCst);
     }
 }
@@ -326,9 +389,16 @@ pub fn delete(app: &AppHandle, kind: Kind, file: &str) -> Result<()> {
 /// Copies a model file the user already has (PC) into the model folder.
 /// Returns the file name; a file of the same name is overwritten.
 pub fn import(app: &AppHandle, kind: Kind, src: &Path) -> Result<String> {
-    let name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
     if !kind.ext_ok(&name) {
-        return Err(Error::msg(if kind == Kind::Llm { ".gguf 파일만 추가할 수 있습니다" } else { ".bin(whisper ggml) 파일만 추가할 수 있습니다" }));
+        return Err(Error::msg(if kind == Kind::Llm {
+            ".gguf 파일만 추가할 수 있습니다"
+        } else {
+            ".bin(whisper ggml) 파일만 추가할 수 있습니다"
+        }));
     }
     let d = dir(app, kind);
     std::fs::create_dir_all(&d)?;
@@ -340,7 +410,19 @@ pub fn import(app: &AppHandle, kind: Kind, src: &Path) -> Result<String> {
 /// `.part` files included).
 pub fn total_size(app: &AppHandle) -> u64 {
     fn walk(p: &Path) -> u64 {
-        std::fs::read_dir(p).map(|rd| rd.flatten().map(|e| if e.path().is_dir() { walk(&e.path()) } else { e.metadata().map(|m| m.len()).unwrap_or(0) }).sum()).unwrap_or(0)
+        std::fs::read_dir(p)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| {
+                        if e.path().is_dir() {
+                            walk(&e.path())
+                        } else {
+                            e.metadata().map(|m| m.len()).unwrap_or(0)
+                        }
+                    })
+                    .sum()
+            })
+            .unwrap_or(0)
     }
     walk(&app.state::<AppState>().data_dir.join("models"))
 }
@@ -351,8 +433,14 @@ mod ram_tests {
 
     #[test]
     fn estimates_follow_the_model() {
-        assert_eq!(estimate_ram(Kind::Stt, "ggml-small.bin", 487_601_967), 852 * MB);
-        assert_eq!(estimate_ram(Kind::Stt, "ggml-base.bin", 147_951_465), 388 * MB);
+        assert_eq!(
+            estimate_ram(Kind::Stt, "ggml-small.bin", 487_601_967),
+            852 * MB
+        );
+        assert_eq!(
+            estimate_ram(Kind::Stt, "ggml-base.bin", 147_951_465),
+            388 * MB
+        );
         // A quantized large model is far smaller than the f16 one.
         assert!(estimate_ram(Kind::Stt, "ggml-large-v3-turbo-q5_0.bin", 574_041_195) < 1500 * MB);
         let llm = estimate_ram(Kind::Llm, "Qwen3.5-2B-Q4_K_M.gguf", 1_280_835_840);

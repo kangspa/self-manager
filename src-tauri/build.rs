@@ -19,7 +19,9 @@ fn main() {
                 let v = v.trim().trim_matches('"').trim_matches('\'');
                 match k.trim() {
                     "GOOGLE_CLIENT_ID" => println!("cargo:rustc-env=SM_GOOGLE_CLIENT_ID={v}"),
-                    "GOOGLE_CLIENT_SECRET" => println!("cargo:rustc-env=SM_GOOGLE_CLIENT_SECRET={v}"),
+                    "GOOGLE_CLIENT_SECRET" => {
+                        println!("cargo:rustc-env=SM_GOOGLE_CLIENT_SECRET={v}")
+                    }
                     _ => {}
                 }
             }
