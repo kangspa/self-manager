@@ -1576,17 +1576,22 @@ async fn fetch_page(
 /// Keeps what the model read in the user's records out of web searches. The
 /// model sees records and earlier answers; a small model can easily copy an
 /// amount or a memo into a query, and the query goes to a search service.
-/// A query with words from them goes out only when each such word is in the
-/// question being answered (not a refusal), or when it is exactly the query
-/// the user just agreed to - once.
+/// Words the user typed in this chat (any of their messages, not one that
+/// says not to search) are theirs to send, names and numbers included; a
+/// word from the records the user did not type is taken out of a query
+/// (`leaks`), unless it is exactly the query the user just agreed to - once.
 #[derive(Default)]
 struct Privacy {
     /// Words of the records the model read (this question and earlier answers).
     private: HashSet<String>,
-    /// Digit runs of those (amounts, phone and account numbers).
+    /// Digit runs of those (amounts, phone and account numbers), except
+    /// those the user typed.
     numbers: HashSet<String>,
-    /// Words of the question being answered.
+    /// Words the user typed in this chat (`typed`).
     said: HashSet<String>,
+    /// Digit runs the user typed: never counted as private, whichever of
+    /// `read` and `typed` comes first.
+    said_numbers: HashSet<String>,
     /// The words of the query the user agreed to (sorted); used up by one search.
     approved: Option<Vec<String>>,
     /// Date words of the user's clock (yesterday to the day after tomorrow:
@@ -1714,7 +1719,12 @@ impl Privacy {
             }
         }
         for w in words {
-            self.numbers.extend(digit_runs(&w));
+            let typed = &self.said_numbers;
+            let runs: Vec<String> = digit_runs(&w)
+                .into_iter()
+                .filter(|d| !typed.contains(d))
+                .collect();
+            self.numbers.extend(runs);
             if !OWN_WORDS.contains(&w.as_str()) {
                 let stem = bare(&w);
                 if stem != w && !OWN_WORDS.contains(&stem.as_str()) {
@@ -1742,9 +1752,10 @@ impl Privacy {
         }
     }
 
-    /// Marks the words the user typed in the question as allowed; numbers
-    /// the user typed stop counting as private. Words the question takes out
-    /// ("김철수 말고") are not allowed.
+    /// Marks the words of one message the user typed as allowed (called for
+    /// each of their messages in the chat); numbers the user typed stop
+    /// counting as private. Words the message takes out ("김철수 말고") are
+    /// not allowed by it.
     fn typed(&mut self, text: &str) {
         let out_of = terms_of(text, true).out_of;
         let raw = words_of(text);
@@ -1756,6 +1767,7 @@ impl Privacy {
                 continue;
             }
             self.numbers.retain(|n| !w.contains(n.as_str()));
+            self.said_numbers.extend(digit_runs(w));
             self.said.insert(unhonored(w));
             self.said.insert(bare(w));
             self.said.insert(w.clone());
@@ -1792,9 +1804,11 @@ impl Privacy {
         leaks
     }
 
-    /// Words of `query` that came from the records, not from the question.
-    /// Both sides are compared with particles off too ("설화수" is caught
-    /// when the records say "설화수에서"). Not counted: day words and the
+    /// Words of `query` that came from the records, not from the user's
+    /// messages. Both sides are compared with particles off too ("설화수" is
+    /// caught when the records say "설화수에서"); a word typed with a copula
+    /// or verb ending counts as typed (`said_word`: "김민준이야", "결혼한대"),
+    /// and so do two query words typed as one. Not counted: day words and the
     /// user's own date (`clock`), which a query adds for "오늘", and
     /// whitelisted words that are not places (a time, a fresh topic such as
     /// "날씨" or "환율", a currency or sport), which say nothing of the
@@ -1817,12 +1831,21 @@ impl Privacy {
                         .all(|(k, _)| matches!(k, Kind::Time | Kind::Topic | Kind::Qual))
                 })
         };
-        let said = |w: &str| self.said.contains(w) || self.said.contains(&bare(w));
+        let said = |w: &str| self.said_word(w);
         // "of", "the": too common to tell anything.
         let common = |w: &str| w.len() <= 3 && w.chars().all(|c| c.is_ascii_alphabetic());
+        // Two query words the user typed as one ("모모카페" -> "모모 카페").
+        let paired: HashSet<usize> = words
+            .windows(2)
+            .enumerate()
+            .filter(|(_, p)| said(&format!("{}{}", p[0], bare(&p[1]))))
+            .flat_map(|(i, _)| [i, i + 1])
+            .collect();
         let mut out: Vec<String> = words
             .iter()
-            .filter(|w| !said(w) && !common(w) && !generic(w))
+            .enumerate()
+            .filter(|(i, w)| !paired.contains(i) && !said(w) && !common(w) && !generic(w))
+            .map(|(_, w)| w)
             .filter(|w| {
                 self.private.contains(*w)
                     || self.private.contains(&bare(w))
@@ -1846,6 +1869,33 @@ impl Privacy {
         let mut once = HashSet::new();
         out.retain(|w| once.insert(w.clone()));
         out
+    }
+
+    /// The user typed `w`: as written, without its particle (`bare`,
+    /// `said_person`), or with a copula or verb ending on it ("김민준이야",
+    /// "지수라는", "결혼한대").
+    fn said_word(&self, w: &str) -> bool {
+        const ENDS: &[char] = &[
+            '이', '인', '임', '야', '였', '라', '하', '한', '했', '할', '해', '함', '합', '되',
+            '된', '됐', '될', '돼', '씨', '님',
+        ];
+        self.said.contains(w)
+            || self.said.contains(&bare(w))
+            || self.said_person(w)
+            || (w.chars().count() >= 2
+                && self.said.iter().any(|s| {
+                    s.strip_prefix(w)
+                        .and_then(|r| r.chars().next())
+                        .is_some_and(|c| ENDS.contains(&c))
+                }))
+    }
+
+    /// The user typed `w`, a word for one of their people, perhaps with a
+    /// particle `bare` leaves on ("딸" of "딸이", "엄마" of "엄마랑").
+    fn said_person(&self, w: &str) -> bool {
+        self.said
+            .iter()
+            .any(|s| s == w || (s.starts_with(w) && people_word(s)))
     }
 }
 
@@ -1914,8 +1964,8 @@ fn refuses(text: &str) -> bool {
 /// 제대로 다시 검색해봐", "no, search again"), a search asked for in its
 /// own clause ("날씨 찾아봐 안 되면 말고", "다시 검색해줘 대충 말고") and
 /// "if it doesn't work" ("검색 안 되면 말고") are not.
-/// Used by: `answer_with` (no web in that answer; whose words count as
-/// typed), `affirms`, `plan_web`.
+/// Used by: `answer_with` (no web in that answer), `typed_text` (such a
+/// message's words do not count as typed), `affirms`, `plan_web`.
 fn refuses_web(text: &str) -> bool {
     // "웹툰" is not the web.
     let lower = text.to_lowercase().replace("웹툰", "");
@@ -3406,6 +3456,56 @@ fn personal(w: &str) -> bool {
         || (OWN_PREFIXES.iter().any(|p| w.starts_with(p)) && !w.starts_with("우리은행") && !w.starts_with("우리금융"))
         // Phone, account or card numbers.
         || w.split(|c: char| !c.is_ascii_digit()).any(|d| d.len() >= 6)
+}
+
+/// A pronoun or a word for one of the user's people, with its particle
+/// ("나", "내가", "우리", "엄마한테", "남편", "친구랑"): `ready_query`
+/// drops it when it is noise - a pronoun, one the user did not type, or
+/// one next to a fresh topic at a place or time. Not a `PERSONAL` word for a thing
+/// ("회사", "학교", "약"), which may be what is asked, and a one-letter
+/// word only with the particles that word takes ("나는", "제가"; not
+/// "나이", "제도", "저가").
+fn people_word(w: &str) -> bool {
+    const THINGS: &[&str] = &["회사", "학교", "팀", "집", "약", "아파"];
+    const SHORT_TAILS: &[&str] = &[
+        "", "가", "는", "를", "의", "랑", "한테", "에게", "하고", "이", "은", "을", "이랑",
+    ];
+    PERSONAL_TAILS.iter().any(|t| {
+        w.strip_suffix(t).is_some_and(|b| {
+            PERSONAL.contains(&b)
+                && !THINGS.contains(&b)
+                && (b.chars().count() > 1
+                    || (SHORT_TAILS.contains(t)
+                        // 이/은/을 only after a final consonant ("딸이", "형은").
+                        && (!["이", "은", "을", "이랑"].contains(t) || batchim(b) == Some(true))
+                        && w != "저가"))
+        })
+    })
+}
+
+/// A pronoun with its particle ("나", "내가", "우리", "제가"): a
+/// `people_word` that is noise in a search box even when typed.
+fn pronoun(w: &str) -> bool {
+    const PRONOUNS: &[&str] = &[
+        "나",
+        "내",
+        "나의",
+        "난",
+        "제",
+        "저",
+        "저의",
+        "우리",
+        "우리집",
+        "저희",
+        "너",
+        "네가",
+        "니",
+        "당신",
+    ];
+    people_word(w)
+        && PERSONAL_TAILS
+            .iter()
+            .any(|t| w.strip_suffix(t).is_some_and(|b| PRONOUNS.contains(&b)))
 }
 
 /// The text holds a phone number written in groups ("010 1234 5678",
@@ -5764,13 +5864,15 @@ fn stream_view(text: &str) -> String {
 /// What to do with a web_search the model calls on its own.
 #[derive(Debug, PartialEq)]
 enum ModelSearch {
-    /// Send this (every word whitelisted or in a query the user saw).
+    /// Send this (every word whitelisted, typed by the user, or in a query
+    /// the user saw).
     Go(String),
-    /// Words beyond the whitelist, personal words taken out. Versions up to
-    /// 0.4.5 asked first; now it is sent, at most `MAX_UNVETTED` per answer
-    /// (`ready_query`, `admit`).
+    /// Words beyond those, personal words the user did not type taken out.
+    /// Versions up to 0.4.5 asked first; now it is sent, at most
+    /// `MAX_UNVETTED` per answer (`ready_query`, `admit`).
     Offer(String),
-    /// Do not search: with the personal words out, nothing worth asking is left.
+    /// Do not search: with the words that must not go out taken out,
+    /// nothing worth searching is left.
     Skip,
 }
 
@@ -5783,651 +5885,6 @@ fn date_word(w: &str) -> bool {
         || w.strip_suffix('년').is_some_and(|n| num(n, 1900, 2100))
         || w.strip_suffix('월').is_some_and(|n| num(n, 1, 12))
         || w.strip_suffix('일').is_some_and(|n| num(n, 1, 31))
-}
-
-/// What in the user's messages belongs to the user, for a search made from
-/// them: whitelisted words a message (or the query itself: "진주 결혼 뉴스")
-/// used as a person's name ("진주가 아파서", "세종이랑 오늘"), and numbers
-/// from a personal message ("내 통장에 50000달러", "엄마 생년월일
-/// 1965-03-15": an amount or a date of the user's own).
-struct Mine {
-    names: Vec<String>,
-    numbers: Vec<String>,
-}
-
-/// Words for the user's people ("남편 김민준", "친구 지수", "우리 신랑"):
-/// the word next to one is taken for that person's name (`relation_names`).
-const RELATIONS: &[&str] = &[
-    "남편",
-    "아내",
-    "와이프",
-    "엄마",
-    "어머니",
-    "아빠",
-    "아버지",
-    "부모님",
-    "아들",
-    "딸",
-    "친구",
-    "동생",
-    "형",
-    "누나",
-    "언니",
-    "오빠",
-    "할머니",
-    "할아버지",
-    "여자친구",
-    "남자친구",
-    "여친",
-    "남친",
-    "애인",
-    "상사",
-    "동료",
-    "팀장",
-    "부장",
-    "과장",
-    "사장",
-    "선배",
-    "후배",
-    "조카",
-    "삼촌",
-    "이모",
-    "고모",
-    "사촌",
-    "시어머니",
-    "장모",
-    "지인",
-    "선생님",
-    "신랑",
-    "마누라",
-    "집사람",
-    "남동생",
-    "여동생",
-    "형부",
-    "매형",
-    "매부",
-    "처제",
-    "처형",
-    "시누이",
-    "올케",
-    "사위",
-    "며느리",
-    "손자",
-    "손녀",
-    "장인어른",
-    "장모님",
-    "시아버지",
-    "베프",
-    "절친",
-    "여사친",
-    "남사친",
-    "룸메",
-    "룸메이트",
-    "교수님",
-    "담임",
-    "실장님",
-    "대리님",
-    "차장님",
-    "이사님",
-    "대표님",
-    "원장님",
-    "딸내미",
-    "아들내미",
-    "친척",
-    "외삼촌",
-    "큰엄마",
-    "큰아빠",
-    "작은엄마",
-    "작은아빠",
-    "시누",
-    "형수",
-    "제수씨",
-    "처남",
-    "큰형",
-    "작은형",
-    "친형",
-    "입사동기",
-    "회사동기",
-    "대학동기",
-    "어머님",
-    "아버님",
-    "시어머님",
-    "시아버님",
-    "이모부",
-    "고모부",
-    "손주",
-    "딸아이",
-    "막내",
-    "짝꿍",
-    "팀원",
-];
-
-/// Relation words a slightly longer word may end with ("남동생",
-/// "사촌동생", "외할머니", "직장동료", "소꿉친구"). Only words that do
-/// not end ordinary nouns: "형" or "사장" would catch "모형", "회사장".
-const RELATION_TAILS: &[&str] = &[
-    "동생",
-    "친구",
-    "아들",
-    "딸",
-    "할머니",
-    "할아버지",
-    "어머니",
-    "아버지",
-    "엄마",
-    "아빠",
-    "삼촌",
-    "이모",
-    "고모",
-    "동료",
-    "누나",
-    "언니",
-    "오빠",
-];
-
-/// Common things asked about a person that are not a name ("엄마 선물
-/// 추천", "아빠 옷"): kept after a relation word.
-const NOT_NAMES: &[&str] = &[
-    "선물",
-    "추천",
-    "옷",
-    "신발",
-    "가방",
-    "화장품",
-    "책",
-    "장난감",
-    "간식",
-    "음식",
-    "요리",
-    "영양제",
-    "꽃",
-    "케이크",
-    "취미",
-    "결혼식",
-    "장례식",
-    "돌잔치",
-    "집들이",
-    "졸업식",
-    "입학식",
-    "병문안",
-    "축의금",
-    "조의금",
-    "부조금",
-    "생신",
-    "기념일",
-    "카페",
-    "영화",
-    "맛집",
-    "여행",
-    "노래",
-    "공연",
-    "전시",
-    "게임",
-    "쇼핑",
-    "데이트",
-    "술집",
-    "식당",
-    "호텔",
-    "숙소",
-    "콘서트",
-    "뮤지컬",
-    "드라마",
-    "운동",
-    "등산",
-    "캠핑",
-    "신메뉴",
-    "메뉴",
-    "커피",
-    "점심",
-    "저녁",
-    "약속",
-    "모임",
-    "졸업",
-    "환갑",
-    "칠순",
-    "팔순",
-    "노트북",
-    "휴대폰",
-    "핸드폰",
-    "골프",
-    "등산화",
-    "논문",
-];
-
-/// A copula or quoting ending on a name or a relation word ("김민준이야",
-/// "지수인데", "남편인데", "김민준이라는", "남동생입니다", "베프임").
-const COPULAS: &[&str] = &[
-    "이라는",
-    "라는",
-    "이라고",
-    "라고",
-    "이에요",
-    "이예요",
-    "예요",
-    "이었는데",
-    "였는데",
-    "이었어",
-    "였어",
-    "이라서",
-    "라서",
-    "이라",
-    "인데요",
-    "인데",
-    "이신데",
-    "신데",
-    "입니다",
-    "이세요",
-    "세요",
-    "이셔",
-    "셔",
-    "이야",
-    "이고",
-    "이래",
-    "이다",
-    "인",
-    "임",
-    "야",
-    "고",
-    "래",
-];
-
-/// Words between a name and the relation word after it ("김민준이 우리
-/// 남편", "김대리가 우리 팀 동료"); one of the first seven also tells that
-/// the relation is the user's own.
-const OWNERS: &[&str] = &[
-    "우리",
-    "내",
-    "제",
-    "나의",
-    "저의",
-    "울",
-    "저희",
-    "우리집",
-    "우리팀",
-    "팀",
-    "회사",
-    "우리회사",
-    "같은",
-    "친한",
-    "제일",
-    "가장",
-    "젤",
-];
-
-/// `w` with one of `COPULAS` off, the rest at least two letters long.
-fn without_copula(w: &str) -> Option<&str> {
-    COPULAS
-        .iter()
-        .find_map(|e| w.strip_suffix(e).filter(|b| b.chars().count() >= 2))
-}
-
-/// Whether `w` is a relation word (`RELATIONS`, `RELATION_TAILS`) with
-/// its particle, plural or honorific off ("남편이", "친구들", "시어머니께서",
-/// "남동생이랑", "남편분"), and whether a copula was on it ("남편인데",
-/// "친구야": then the word before it is the person's name).
-fn relation_form(w: &str) -> Option<bool> {
-    let known = |b: &str| {
-        let core = ["님들", "들", "님", "분", "놈"]
-            .iter()
-            .find_map(|t| b.strip_suffix(t).filter(|x| !x.is_empty()))
-            .unwrap_or(b);
-        [b, core].iter().any(|x| {
-            let n = x.chars().count();
-            RELATIONS.contains(x)
-                || RELATION_TAILS.iter().any(|t| {
-                    let m = t.chars().count();
-                    x.ends_with(t) && n > m && n <= m + 3
-                })
-        })
-    };
-    const PARTICLES: &[&str] = &[
-        "",
-        "께서",
-        "께",
-        "에게",
-        "한테서",
-        "한테",
-        "이랑",
-        "랑",
-        "하고",
-        "과",
-        "와",
-        "이",
-        "가",
-        "은",
-        "는",
-        "을",
-        "를",
-        "의",
-        "도",
-        "만",
-        "에",
-    ];
-    if PARTICLES
-        .iter()
-        .any(|p| w.strip_suffix(p).is_some_and(|b| !b.is_empty() && known(b)))
-    {
-        return Some(false);
-    }
-    COPULAS
-        .iter()
-        .any(|c| w.strip_suffix(c).is_some_and(|b| !b.is_empty() && known(b)))
-        .then_some(true)
-}
-
-/// The index of the word joined to `words[i]` as one more of a list of
-/// people: by a particle ("지수랑 민호", "지수와", "지수하고"), a comma
-/// ("지수, 민호") or a joining word ("지수 그리고 민호", "지수 및 민호").
-/// `true` with it for a comma or a joining word: a plain list, where any
-/// word is one more item ("지수, 남궁민준, 민호").
-fn joined_next(text: &str, words: &[String], i: usize) -> Option<(usize, bool)> {
-    // `text` is lowercased; an acronym word keeps its capitals.
-    let w = &words.get(i)?.to_lowercase();
-    let and_word =
-        |x: &String| ["그리고", "및", "또는", "이랑", "랑", "하고"].contains(&x.as_str());
-    let next = if words.get(i + 1).is_some_and(and_word) {
-        i + 2
-    } else {
-        i + 1
-    };
-    words.get(next)?;
-    let by_particle = ["이랑", "랑", "와", "과", "하고", "하구"]
-        .iter()
-        .any(|p| w.strip_suffix(p).is_some_and(|b| b.chars().count() >= 2));
-    let by_comma = text.contains(&format!("{w},")) || text.contains(&format!("{w} ,"));
-    let listed = by_comma || next == i + 2;
-    (by_particle || listed).then_some((next, listed))
-}
-
-/// Acronyms asked about after a relation word ("동생이 BTS 좋아해",
-/// "아빠 LG 냉장고"), lowercased: not taken for a name.
-const ACRONYMS: &[&str] = &[
-    "bts", "nct", "exo", "ive", "lg", "sk", "kt", "gs", "cj", "ibm", "bmw", "kbs", "mbc", "sbs",
-    "jtbc", "ebs", "tvn", "ktx", "srt", "ai", "tv", "pc", "it", "usb", "ssd", "gpu", "cpu", "ott",
-    "nba", "mlb", "kbo", "epl", "ufc", "suv", "atm", "sns",
-];
-
-/// A known acronym written in capitals ("BTS", not "Ott" or "ott").
-fn is_acronym(w: &str) -> bool {
-    w.len() >= 2
-        && w.chars().all(|c| c.is_ascii_uppercase())
-        && ACRONYMS.contains(&w.to_lowercase().as_str())
-}
-
-/// A word shaped like a person's name: two or three Hangul syllables
-/// ("민호", "김민준"), four after a two-letter surname ("남궁민준"), or
-/// one Latin word ("alice"). Brands and longer words ("스타벅스") are not
-/// taken for a name joined to another by a particle.
-fn name_shaped(n: &str) -> bool {
-    const SURNAMES: &[&str] = &[
-        "남궁", "제갈", "선우", "황보", "독고", "사공", "서문", "동방", "을지", "어금", "망절",
-    ];
-    let count = n.chars().count();
-    let hangul = n.chars().all(|c| ('가'..='힣').contains(&c));
-    (hangul && (2..=3).contains(&count))
-        || (hangul && count == 4 && SURNAMES.iter().any(|s| n.starts_with(s)))
-        || (n.chars().all(|c| c.is_ascii_alphabetic()) && (2..=12).contains(&count))
-}
-
-/// Common one-letter surnames, for a name written apart ("남편 김 민준")
-/// or run into the relation word ("남편김민준").
-const ONE_LETTER_SURNAMES: &[&str] = &[
-    "김", "이", "박", "최", "정", "강", "조", "윤", "장", "임", "한", "오", "서", "신", "권", "황",
-    "안", "송", "류", "유", "홍", "전", "고", "문", "양", "손", "배", "백", "허", "남", "심", "노",
-    "하", "곽", "성", "차", "주", "우", "구", "민", "진", "나", "지", "엄", "채", "원", "천", "방",
-    "공", "현", "함", "변", "염", "여", "추", "도", "소", "석", "선", "설", "마", "길", "연", "위",
-];
-
-/// Names the user gave their people in `text`, particle, copula and
-/// honorific off, so `Mine::named` keeps them out of a web query:
-/// - the word after a relation word: "남편 김민준", "남편이 김민준인데",
-///   "남편 이름이 김민준이야", "남편 되는 김민준", "친구들 중에 지수가",
-///   "시어머니께서 박영희 씨", "남편 김 민준", "남편김민준";
-/// - the word before one the user owns: "김민준이 우리 남편인데",
-///   "지수는 내 친구야", "김민준은 남편이야", "김민준(남편)",
-///   "우리 박서준 팀장님";
-/// - a word "…라는" before 이름/사람: "김민준이라는 이름";
-/// - "이름은 …" opening a sentence about them: "친구 만났어. 이름은 지수야".
-///
-/// Not when that word is whitelisted ("엄마 서울 날씨"), a date, a
-/// personal word (dropped anyway) or a common thing asked about
-/// (`NOT_NAMES`); "김철수 교수님 논문" (no owner) stays searchable.
-fn relation_names(text: &str) -> Vec<String> {
-    // Words lowercased, except a known acronym in capitals at that very
-    // place ("동생이 BTS 좋아해"), which `is_name` then leaves out. Capitals
-    // alone ("친구 ALICE 근황"), the list alone ("친구 Ott 근황") or the
-    // acronym elsewhere in the text ("친구 Ott 근황, OTT 추천") tell nothing.
-    let words: Vec<String> = words_cased(text)
-        .into_iter()
-        .map(|w| if is_acronym(&w) { w } else { w.to_lowercase() })
-        .collect();
-    // The comma and bracket checks look at the same case ("친구 Alice, 민호").
-    let text = text.to_lowercase();
-    let text = text.as_str();
-    // Copula and honorific off, and the friendly 이 after a name with a
-    // final consonant ("하은이가", "민준이는"); a common thing whole
-    // ("집들이" is not "집들" + 이).
-    let name_of = |w: &str| {
-        let w = without_copula(w).unwrap_or(w);
-        if NOT_NAMES.contains(&w) {
-            return w.to_string();
-        }
-        let n = unhonored(w);
-        match n.strip_suffix('이') {
-            _ if NOT_NAMES.contains(&n.as_str()) => n,
-            Some(b) if b.chars().count() >= 2 && batchim(b) == Some(true) => b.to_string(),
-            _ => n,
-        }
-    };
-    let latin = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphabetic());
-    let is_name = |n: &String| {
-        n.chars().count() >= 2
-            && classify(n, true).is_none()
-            && !place_form(n)
-            && !(n.ends_with('역') && n.chars().count() >= 3)
-            && date_term(n).is_none()
-            && !date_word(n)
-            && !n.chars().any(|c| c.is_ascii_digit())
-            && !personal(n)
-            && relation_form(n).is_none()
-            && !OWNERS.contains(&n.as_str())
-            && !QUERY_NOISE.contains(&n.as_str())
-            && !NOT_NAMES.contains(&n.as_str())
-            && !is_acronym(n)
-    };
-    let mut found: Vec<String> = Vec::new();
-    for (i, w) in words.iter().enumerate() {
-        if ["이라는", "라는"].iter().any(|e| w.ends_with(e))
-            && words
-                .get(i + 1)
-                .is_some_and(|n| ["이름", "사람", "분", "애", "친구"].contains(&bare(n).as_str()))
-        {
-            found.push(name_of(w));
-            continue;
-        }
-        // "이름은 지수야" starting a sentence in a message about the user's
-        // people, or after an owner word ("친구 만났어. 이름은 지수야",
-        // "내 이름은 지수야"); not "영화 이름이 기생충이야".
-        // So does a clause about the relation word just before it ("남편은
-        // 의사고 이름은 한도현이에요", not "친구랑 영화 봤는데 이름이
-        // 기생충이야"), and an owner word up to two words before it ("우리
-        // 애 이름이 도윤이에요").
-        let starts_sentence = || {
-            i == 0
-                || [".", "!", "?", ","].iter().any(|m| {
-                    let w = w.to_lowercase();
-                    text.contains(&format!("{m} {w}")) || text.contains(&format!("{m}{w}"))
-                })
-        };
-        let after_clause = i >= 2
-            && words[i - 1].ends_with(['고', '데', '요'])
-            && relation_form(&words[i - 2]).is_some();
-        if ["이름", "성함"].contains(&bare(w).as_str())
-            && ((starts_sentence() && words.iter().any(|x| relation_form(x).is_some()))
-                || after_clause
-                || (i.saturating_sub(2)..i).any(|p| OWNERS[..7].contains(&words[p].as_str())))
-        {
-            let n = words.get(i + 1).filter(|n| without_copula(n).is_some());
-            found.extend(n.map(|n| name_of(n)));
-        }
-        let Some(copula) = relation_form(w) else {
-            // A full name run into the relation word ("남편김민준").
-            let run_in = RELATIONS
-                .iter()
-                .filter(|r| r.chars().count() >= 2)
-                .filter_map(|r| w.strip_prefix(r))
-                .map(name_of)
-                .find(|n| {
-                    n.chars().count() == 3
-                        && name_shaped(n)
-                        && ONE_LETTER_SURNAMES.iter().any(|s| n.starts_with(s))
-                });
-            found.extend(run_in);
-            continue;
-        };
-        // After: skip "이름", "되는", "중에" and the like.
-        let mut j = i + 1;
-        while let Some(n) = words.get(j) {
-            let skip = [
-                "이름",
-                "성함",
-                "되는",
-                "중",
-                "중에",
-                "중에서",
-                "사이",
-                "사이에",
-                "인",
-                "분",
-                "씨",
-                "님",
-                "바로",
-            ]
-            .iter()
-            .any(|s| n == s || bare(n) == *s);
-            if !skip || j > i + 2 {
-                break;
-            }
-            j += 1;
-        }
-        // The name, and the names joined to it ("친구 지수랑 민호",
-        // "친구 지수, 민호 그리고 수아").
-        // A joined word counts only when shaped like a name, so "친구
-        // 지수랑 스타벅스 신메뉴" keeps 스타벅스.
-        if let Some(n) = words.get(j) {
-            let name = name_of(n);
-            let latin_name = latin(&name);
-            found.push(name);
-            if let Some(next) = words.get(j + 1) {
-                let rest = name_of(next);
-                // A surname written apart ("남편 김 민준"): the full name, and
-                // the given name after a surname that is not also a common
-                // word ("남편 전 직장" keeps 직장); or a Latin full name
-                // ("친구 Alice Smith").
-                if ONE_LETTER_SURNAMES.contains(&n.as_str()) && name_shaped(&rest) {
-                    found.push(format!("{n}{rest}"));
-                    if ["김", "박", "최", "윤", "권", "황", "송", "홍", "곽", "허"]
-                        .contains(&n.as_str())
-                        && rest.chars().count() == 2
-                    {
-                        found.push(rest);
-                    }
-                } else if latin_name && latin(&rest) {
-                    found.push(rest);
-                }
-            }
-        }
-        // The whole list is read: a word that is not a name is left out,
-        // not taken for its end ("친구 지수, 남궁민준, 민호").
-        let mut at = j;
-        while let Some((next, listed)) = joined_next(text, &words, at) {
-            let n = name_of(&words[next]);
-            if (listed || name_shaped(&n)) && is_name(&n) {
-                found.push(n);
-            }
-            at = next;
-        }
-        // Before: past the owner words, when the relation is the user's
-        // own (an owner word), said with a copula, or in brackets.
-        let mut k = i;
-        let mut owned = false;
-        while k > 0 && OWNERS.contains(&words[k - 1].as_str()) && i - k < 3 {
-            owned |= OWNERS[..7].contains(&words[k - 1].as_str());
-            k -= 1;
-        }
-        if let Some(p) = k.checked_sub(1).and_then(|k| words.get(k)) {
-            // `text` is lowercased; an acronym word keeps its capitals.
-            let lower = p.to_lowercase();
-            let bracketed = ["(", " (", "[", " ["]
-                .iter()
-                .any(|b| text.contains(&format!("{lower}{b}")));
-            // An owner word before the name counts too ("우리 박서준
-            // 팀장님", "우리 회사 박서준 팀장님").
-            let mut m = k - 1;
-            while m > 0 && OWNERS.contains(&words[m - 1].as_str()) && k - 1 - m < 2 {
-                owned |= OWNERS[..7].contains(&words[m - 1].as_str());
-                m -= 1;
-            }
-            if owned || copula || bracketed {
-                found.push(name_of(p));
-                // A Latin full name ("Alice Smith는 내 친구").
-                let first = (k - 1).checked_sub(1).map(|f| name_of(&words[f]));
-                found.extend(first.filter(|f| latin(f) && latin(&name_of(p))));
-                // And the names joined before it ("지수랑 민호는 내 친구").
-                let mut at = k - 1;
-                while let Some((b, listed)) = (0..at).rev().find_map(|b| {
-                    joined_next(text, &words, b)
-                        .filter(|(next, _)| *next == at)
-                        .map(|(_, listed)| (b, listed))
-                }) {
-                    let n = name_of(&words[b]);
-                    if (listed || name_shaped(&n)) && is_name(&n) {
-                        found.push(n);
-                    }
-                    at = b;
-                }
-            }
-        }
-    }
-    found.retain(|n| is_name(n));
-    found
-}
-
-impl Mine {
-    /// `text` may hold earlier messages of the user too, one per line.
-    fn of(text: &str, query: &str) -> Mine {
-        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-        let mut names: Vec<String> = lines
-            .iter()
-            .flat_map(|l| {
-                let mut n = terms_of(l, false).names;
-                n.extend(relation_names(l));
-                n
-            })
-            .collect();
-        names.extend(terms_of(query, false).names);
-        names.extend(relation_names(query));
-        let numbers = lines
-            .iter()
-            .filter(|l| {
-                phone_number(l)
-                    || terms_of(l, false).personal
-                    || words_of(l).iter().any(|w| personal(w))
-            })
-            .flat_map(|l| digit_groups(l))
-            .collect();
-        Mine { names, numbers }
-    }
-
-    /// The word starts with a name the messages gave a person.
-    fn named(&self, w: &str) -> bool {
-        self.names.iter().any(|n| w.starts_with(n.as_str()))
-    }
-
-    /// The word holds a number from a personal message.
-    fn own_number(&self, w: &str) -> bool {
-        digit_groups(w).iter().any(|d| self.numbers.contains(d))
-    }
 }
 
 /// The digit runs of `s`, leading zeros off ("1965-03-15" -> 1965, 3, 15).
@@ -6584,17 +6041,22 @@ fn natural_query(q: &str, typed: &str, today: chrono::NaiveDate) -> String {
 }
 
 /// A query made ready to go out with 🌐 on. Never asked about: written the
-/// way a person types it (`natural_query`), with the words that must not go
-/// out taken out instead - words from the user's records (`leaks`),
-/// personal words, names the messages gave a person and numbers from a
-/// personal message (`Mine`), and the word right after a relation word
-/// ("남편 김민준": `relation_names`). Returns `Go` when every word left is
-/// whitelisted or was in a query the user saw, `Offer` when some are not
-/// (it may go out, but only `MAX_UNVETTED` such searches per answer), and
-/// `Skip` when nothing worth searching is left (by the same rule as
-/// `vet_model_search`: "엄마 생일", "이혼 뉴스" -> "뉴스", "남편 김민준 뉴스"
-/// -> "뉴스").
-/// `typed`: the message and the user's few messages before it, one per line.
+/// way a person types it (`natural_query`), with words taken out only
+/// where they must not or need not go: words from the user's records the
+/// user did not type (`leaks`), and pronouns and words for the user's people
+/// (`people_word`) where they are noise: a pronoun ("내가"), one the user
+/// did not type, or one next to a fresh topic at a place or time ("엄마
+/// 서울 날씨" -> "서울 날씨"). Anything else the user typed in the chat
+/// stays, names, numbers and words for their people included ("남편 김민준
+/// 뉴스 찾아줘" -> "남편 김민준 뉴스", "엄마 선물 추천"). Returns `Go` when
+/// every word left is whitelisted, typed or was in a query the user saw,
+/// `Offer` when some are not (it may go out, but only `MAX_UNVETTED` such
+/// searches per answer), and `Skip` when nothing worth searching is left:
+/// record words out and one word or none left ("설화수 영업시간" from the
+/// records -> "영업시간"), or only whitelisted words left that ask nothing
+/// alone ("엄마 오늘" with "엄마" not typed -> "오늘").
+/// Words the message takes out ("김철수 말고") are left out too.
+/// `typed`: the message and the user's earlier messages, one per line.
 /// `leaks`: words of `natural_query(q, typed, today)` from the records.
 fn ready_query(
     q: &str,
@@ -6603,23 +6065,53 @@ fn ready_query(
     leaks: &[String],
     today: chrono::NaiveDate,
 ) -> ModelSearch {
-    let raw = q;
-    let q = natural_query(raw, typed, today);
-    let mut mine = Mine::of(typed, &q);
-    mine.names.extend(relation_names(raw));
-    let named = |t: &str| {
+    let q = natural_query(q, typed, today);
+    let tokens: Vec<&str> = q.split_whitespace().collect();
+    let leaked = |t: &str| words_of(t).iter().any(|w| leaks.contains(w));
+    // Words the message takes out ("김철수 말고 이영희 뉴스"): typed, but
+    // the user asked to leave them out. `typed` starts with the message.
+    let taken_out = typed
+        .lines()
+        .next()
+        .map(|l| terms_of(l, true).out_of)
+        .unwrap_or_default();
+    let unwanted = |t: &str| {
         words_of(t)
             .iter()
-            .any(|w| leaks.contains(w) || mine.named(w))
+            .any(|w| taken_out.contains(&base_word(w)))
     };
-    let kept: Vec<&str> = q
-        .split_whitespace()
-        .filter(|t| !named(t) && !words_of(t).iter().any(|w| personal(w)) && !mine.own_number(t))
+    let people = |t: &str| {
+        let w = words_of(t);
+        !w.is_empty() && w.iter().all(|w| people_word(w))
+    };
+    let mut by_user = Privacy::default();
+    for line in typed.lines() {
+        by_user.typed(line);
+    }
+    // A word for one of the user's people they typed ("엄마" of "엄마한테"),
+    // not a pronoun.
+    let theirs = |t: &str| {
+        words_of(t)
+            .iter()
+            .all(|w| !pronoun(w) && by_user.said_person(w))
+    };
+    // Without the people words the query still asks about a fresh topic at
+    // a place or time ("엄마 서울 날씨" -> "서울 날씨"): they are noise there.
+    let rest: Vec<&str> = tokens
+        .iter()
+        .copied()
+        .filter(|t| !leaked(t) && !unwanted(t) && !people(t))
         .collect();
-    let removed = kept.len() < q.split_whitespace().count();
-    // A name or a record word out and one word left ("김민준 근황" ->
-    // "근황"): that word is about them, and says nothing alone.
-    if kept.len() <= 1 && q.split_whitespace().any(named) {
+    let plain = worth_alone(&rest.join(" "));
+    let kept: Vec<&str> = tokens
+        .iter()
+        .copied()
+        .filter(|t| !leaked(t) && !unwanted(t) && (!people(t) || (theirs(t) && !plain)))
+        .collect();
+    let removed = kept.len() < tokens.len();
+    // A record word out and one word left ("설화수 영업시간" -> "영업시간"):
+    // that word is about the record, and says nothing alone.
+    if kept.len() <= 1 && tokens.iter().any(|t| leaked(t)) {
         return ModelSearch::Skip;
     }
     let spelled = |x: &str| Some(natural_query(x, typed, today)).filter(|x| !x.is_empty());
@@ -6697,16 +6189,15 @@ fn worth_alone(q: &str) -> bool {
     !q.trim().is_empty() && t.fresh() && (t.when_or_where() || !t.quals.is_empty())
 }
 
-/// The same consent rule for a search the model starts itself: it may go
-/// out only when every word is whitelisted (a place, a time, a fresh topic,
-/// a date, a filler) or was in a query the user saw and did not turn down
-/// (`seen`: `seen_before`, and searches made in this answer). A whitelisted
-/// word the message used as a name ("진주가 아파서") is not whitelisted
-/// here. Otherwise it is shown
-/// first, with personal words taken out ("오늘 남편 김철수 뉴스" -> the model
-/// tries "남편 김철수 뉴스" -> Offer("김철수 뉴스")), or dropped when too
-/// little is left.
-/// Used by: `answer_with`.
+/// How much of a search the model starts is vetted: `Go` when every word
+/// is whitelisted (a place, a time, a fresh topic, a date, a filler), was
+/// typed by the user in this chat (`text`: their messages, one per line;
+/// words a message takes out, "김철수 말고", do not count), or was in a
+/// query the user saw and did not turn down (`seen`: `seen_before`, and
+/// searches made in this answer). Otherwise personal words and long
+/// numbers the user did not type are taken out ("이혼" the model added),
+/// and what is left is `Offer`ed, or dropped when it asks nothing.
+/// Used by: `ready_query`.
 fn vet_model_search(query: &str, text: &str, seen: &[String]) -> ModelSearch {
     let rain = rain_or_snow(&tidy(text))
         || seen.iter().any(|s| {
@@ -6716,30 +6207,36 @@ fn vet_model_search(query: &str, text: &str, seen: &[String]) -> ModelSearch {
                 .any(|q| q == "비" || q == "눈")
         });
     let seen_words: Vec<String> = seen.iter().flat_map(|s| words_of(s)).collect();
-    let mine = Mine::of(text, query);
-    let named = |w: &str| mine.named(w);
-    let own_number = |w: &str| mine.own_number(w);
-    let listed = |w: &str| {
-        (classify(w, rain).is_some() || place_form(w) || (unit_word(w) && !own_number(w)))
-            && !named(w)
+    let mut by_user = Privacy::default();
+    for line in text.lines() {
+        by_user.typed(line);
+    }
+    // Also the stem of a word typed with an ending ("결혼" of "결혼한대").
+    let typed = |w: &str| {
+        by_user.said.contains(w)
+            || by_user.said.contains(&bare(w))
+            || (w.chars().count() >= 2 && by_user.said.iter().any(|s| s.starts_with(w)))
+            || by_user.said_person(w)
     };
+    let listed = |w: &str| classify(w, rain).is_some() || place_form(w) || unit_word(w);
     let topic_word = |w: &str| {
         classify(w, rain)
             .is_some_and(|v| v.iter().any(|(k, _)| matches!(k, Kind::Topic | Kind::Qual)))
     };
-    // Every word seen, whitelisted, a date or a filler; a figure word
-    // ("농도", "헤드라인") only right after a topic.
+    // Every word seen, typed, whitelisted, a date or a filler; a figure
+    // word ("농도", "헤드라인") only right after a topic.
     let all_ok = |toks: &[&str]| {
         let mut after_topic = false;
         toks.iter().all(|t| {
-            if date_token(t) && !own_number(t) {
+            if date_token(t) {
                 after_topic = false;
                 return true;
             }
             words_of(t).iter().all(|w| {
                 let good = seen_words.contains(w)
+                    || typed(w)
                     || listed(w)
-                    || (date_word(w) && !own_number(w))
+                    || date_word(w)
                     || (FILLERS.contains(&w.as_str()) && !WEB_SITES.contains(&w.as_str()))
                     || (after_topic && TOPIC_TAILS.contains(&w.as_str()));
                 after_topic = topic_word(w) || (after_topic && TOPIC_TAILS.contains(&w.as_str()));
@@ -6763,19 +6260,24 @@ fn vet_model_search(query: &str, text: &str, seen: &[String]) -> ModelSearch {
         .copied()
         .filter(|t| {
             !words_of(t).iter().any(|w| {
-                personal(w)
-                    || personal(&bare(w))
-                    || (phone && w.chars().any(|c| c.is_ascii_digit()))
+                !typed(w)
+                    && (personal(w)
+                        || personal(&bare(w))
+                        || (phone && w.chars().any(|c| c.is_ascii_digit())))
             })
         })
         .collect();
     let q = kept.join(" ");
     if all_ok(&kept) {
-        // Only whitelisted words left: worth sending only if they still ask
-        // about a fresh topic at a place or time ("엄마 서울 날씨" -> "서울
-        // 날씨"); "엄마 오늘" is nothing, and "이혼 뉴스" -> "뉴스" or "임신
-        // 날씨" -> "날씨" is not what was asked.
-        return if worth_alone(&q) {
+        // Only vetted words left: worth sending if the user typed one that
+        // is not whitelisted ("김민준"), or if they still ask about a fresh
+        // topic at a place or time ("서울 날씨"); "오늘" alone is nothing,
+        // and "이혼 뉴스" -> "뉴스" is not what was asked.
+        let own = kept
+            .iter()
+            .flat_map(|t| words_of(t))
+            .any(|w| typed(&w) && !listed(&w) && !date_word(&w));
+        return if !q.is_empty() && (own || worth_alone(&q)) {
             ModelSearch::Go(q)
         } else {
             ModelSearch::Skip
@@ -7236,6 +6738,50 @@ struct Past {
     from_web: HashSet<String>,
 }
 
+/// The user's own messages for a web search: `text` and every earlier user
+/// message of the chat (`history`), newest first, one per line. A message
+/// that says not to search is left out: "김철수로는 검색하지 마" names the
+/// word it forbids. Used by: `answer_with`, `guard`.
+fn typed_text(history: &[(String, String)], text: &str) -> String {
+    let earlier = history
+        .iter()
+        .rev()
+        .filter(|(r, _)| r == "user")
+        .map(|(_, c)| c.as_str());
+    std::iter::once(text)
+        .chain(earlier)
+        .filter(|m| !refuses_web(m))
+        .map(|m| m.replace(['\n', '\r'], " "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What may go into a web query at the start of an answer: earlier
+/// answers may repeat what the records say, so their words are private
+/// (`Privacy::read`) - except answers known to have read no records
+/// (`no_records`: a weather answer's words are not private); every word
+/// the user typed in this chat is theirs to send (`Privacy::typed`, after
+/// all reads, for each message of `typed_text`).
+/// Used by: `answer_with`.
+fn guard(
+    history: &[(String, String)],
+    text: &str,
+    no_records: &HashSet<String>,
+    today: chrono::NaiveDate,
+) -> Privacy {
+    let mut privacy = Privacy::default();
+    privacy.dated(today);
+    for (role, content) in history {
+        if role != "user" && !no_records.contains(content) {
+            privacy.read(content);
+        }
+    }
+    for line in typed_text(history, text).lines() {
+        privacy.typed(line);
+    }
+    privacy
+}
+
 /// Reads `Past` for a conversation (one pass over its stored tool lists).
 fn past_in(c: &Connection, sid: i64) -> Past {
     let mut p = Past::default();
@@ -7347,23 +6893,10 @@ fn answer_with(
         .collect();
     seen.extend(past.urls.iter().cloned());
     let mut searches = 0usize;
-    let mut privacy = Privacy::default();
-    privacy.dated(today);
-    // Earlier answers may repeat what the records say - except those known
-    // to have read no records (a weather answer's words are not private).
-    for (role, content) in history {
-        if role != "user" && !past.no_records.contains(content) {
-            privacy.read(content);
-        }
-    }
+    let mut privacy = guard(history, text, &past.no_records, today);
     // The message says not to use the internet ("검색하지 말고 알려줘"):
     // no web in this answer, and nothing asked about it.
     let sounds_no = refuses_web(text);
-    // Only this question counts as the user's words, and not when it says no
-    // ("김철수로는 검색하지 마" names the word it forbids).
-    if !sounds_no {
-        privacy.typed(text);
-    }
     // A yes to a query an earlier version held back to ask about ("응", with
     // or without more words): that query may go out, once.
     let prior = before(app, sid);
@@ -7380,22 +6913,11 @@ fn answer_with(
     // Queries the user saw and did not turn down: a search may reuse their
     // words (`seen_before`, then each query searched in this answer).
     let mut shown_queries = seen_before(&prior, text);
-    // The message and the user's few messages before it, one per line: a
-    // name or a personal number given earlier ("진주가 결혼한대") still
-    // counts when a search is made now (`ready_query`), and numbers they
-    // typed may stay in a query (`natural_query`).
-    let earlier: Vec<&str> = history
-        .iter()
-        .rev()
-        .filter(|(r, _)| r == "user")
-        .take(4)
-        .map(|(_, c)| c.as_str())
-        .collect();
-    let vet_text = std::iter::once(text)
-        .chain(earlier)
-        .map(|m| m.replace(['\n', '\r'], " "))
-        .collect::<Vec<_>>()
-        .join("\n");
+    // The user's messages in this chat, one per line: words they typed
+    // earlier ("설화수 가봤어") count as theirs when a search is made now
+    // (`ready_query`), and numbers they typed may stay in a query
+    // (`natural_query`).
+    let vet_text = typed_text(history, text);
     // Search now, in code, when the reply says yes or the question plainly
     // needs today's information - never asking first.
     // Searches sent this answer with words not all whitelisted or seen
@@ -7559,11 +7081,12 @@ fn answer_with(
         let mut query = query_arg(&label_args);
         let web_tool = name == "web_search" || name == "fetch_page";
         let web = web_on();
-        // The model's own search, made ready like the app's: words from the
-        // records and personal words out, written the way a person types
-        // it - or not made, when nothing worth searching is left or the
-        // answer already sent `MAX_UNVETTED` searches with words not all
-        // whitelisted or seen. Never asked about.
+        // The model's own search, made ready like the app's: record words
+        // the user did not type and words for the user's people out,
+        // written the way a person types it - or not made, when nothing
+        // worth searching is left or the answer already sent
+        // `MAX_UNVETTED` searches with words not all whitelisted, typed or
+        // seen. Never asked about.
         let mut skipped = false;
         if name == "web_search" && web && !declined {
             let leaks = privacy.check(&natural_query(&query, &vet_text, today));
@@ -9109,42 +8632,45 @@ mod tests {
             vet_model_search("삼성전자 주가", "응", &["삼성전자 오늘 주가".to_string()]),
             go("삼성전자 주가")
         );
-        // Anything else is shown first, personal words out.
-        assert_eq!(
-            vet_model_search("남편 김민준 뉴스", "오늘 남편 김민준 뉴스 있어?", &[]),
-            ask("김민준 뉴스")
-        );
-        assert_eq!(
-            vet_model_search(
+        // Words the user typed in the chat: theirs, so vetted too (names
+        // and personal words included; `ready_query` drops the noise).
+        for (q, text) in [
+            ("남편 김민준 뉴스", "오늘 남편 김민준 뉴스 있어?"),
+            (
                 "김서연 학교폭력 신고 방법",
                 "우리 딸 김서연 학교폭력 신고 방법",
-                &[]
             ),
-            ask("김서연 학교폭력 신고 방법")
-        );
+            ("삼성전자 주가", "오늘 내가 산 삼성전자 주가 얼마야"),
+            ("가수 비 근황", "가수 비 근황"),
+            ("김민준 뉴스", "오늘 날씨\n남편 김민준 알지?"),
+        ] {
+            assert_eq!(vet_model_search(q, text, &[]), go(q), "{text}");
+        }
+        // Anything else is counted (`Offer`), with personal words and long
+        // numbers the user did not type taken out.
         assert_eq!(
-            vet_model_search("삼성전자 주가", "오늘 내가 산 삼성전자 주가 얼마야", &[]),
-            ask("삼성전자 주가")
-        );
-        assert_eq!(
-            vet_model_search("가수 비 근황", "가수 비 근황", &[]),
-            ask("가수 비 근황")
+            vet_model_search("박지훈 학교폭력 뉴스", "오늘 뉴스", &[]),
+            ask("박지훈 학교폭력 뉴스")
         );
         assert_eq!(
             vet_model_search("김민준 010-1234-5678", "김민준 번호", &[]),
-            ask("김민준")
+            go("김민준")
         );
-        // With the personal words out: still a fresh question, or nothing worth asking.
         assert_eq!(
-            vet_model_search("엄마 서울 날씨", "엄마 서울 날씨", &[]),
+            vet_model_search("가수 비 이혼 뉴스", "가수 비 근황", &[]),
+            go("가수 비 뉴스")
+        );
+        // With those out: still a fresh question, or nothing worth asking.
+        assert_eq!(
+            vet_model_search("엄마 서울 날씨", "서울 날씨", &[]),
             go("서울 날씨")
         );
         assert_eq!(
-            vet_model_search("엄마 생일", "엄마 생일", &[]),
+            vet_model_search("이혼 뉴스", "오늘 뉴스", &[]),
             ModelSearch::Skip
         );
         assert_eq!(
-            vet_model_search("엄마 오늘", "엄마 오늘", &[]),
+            vet_model_search("엄마 오늘", "오늘 뭐 해", &[]),
             ModelSearch::Skip
         );
         assert_eq!(vet_model_search("", "아무거나", &[]), ModelSearch::Skip);
@@ -9443,24 +8969,19 @@ mod tests {
             terms_of("진주가 아파서 병원 갔대", false).names,
             vec!["진주".to_string()]
         );
-        // The model's search with such a word is shown first.
-        let ask = |q: &str| ModelSearch::Offer(q.into());
-        assert_eq!(
-            vet_model_search("진주 아파 뉴스", "진주가 아파서 병원 갔대 뉴스 나올까", &[]),
-            ask("진주 뉴스")
-        );
-        assert_eq!(
-            vet_model_search("지수 결혼 뉴스", "지수가 오늘 결혼했어 뉴스 나올까", &[]),
-            ask("지수 뉴스")
-        );
-        assert_eq!(
-            vet_model_search("강수 해고 뉴스", "강수가 해고됐대", &[]),
-            ask("강수 뉴스")
-        );
-        assert_eq!(
-            vet_model_search("세종 날씨", "세종이랑 오늘 날씨", &[]),
-            ask("세종 날씨")
-        );
+        // The model's search with such a word: typed by the user, so theirs.
+        for (q, text) in [
+            ("진주 아파 뉴스", "진주가 아파서 병원 갔대 뉴스 나올까"),
+            ("지수 결혼 뉴스", "지수가 오늘 결혼했어 뉴스 나올까"),
+            ("강수 해고 뉴스", "강수가 해고됐대 뉴스"),
+            ("세종 날씨", "세종이랑 오늘 날씨"),
+        ] {
+            assert_eq!(
+                vet_model_search(q, text, &[]),
+                ModelSearch::Go(q.into()),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -9490,9 +9011,19 @@ mod tests {
                 "{q}"
             );
         }
-        // With the personal word out, a bare topic is not what was asked.
+        // With a personal word the user did not type out, a bare topic is
+        // not what was asked; typed, it is theirs.
         for q in ["이혼 뉴스", "임신 날씨", "암 뉴스"] {
-            assert_eq!(vet_model_search(q, q, &[]), ModelSearch::Skip, "{q}");
+            assert_eq!(
+                vet_model_search(q, "오늘 뉴스", &[]),
+                ModelSearch::Skip,
+                "{q}"
+            );
+            assert_eq!(
+                vet_model_search(q, q, &[]),
+                ModelSearch::Go(q.into()),
+                "{q}"
+            );
         }
         assert!(
             date_token("2026-12-11")
@@ -9888,64 +9419,52 @@ mod tests {
             plan_web("서울은 내일 비 와?", &none),
             search("서울 내일 비 날씨")
         );
-        // The model's search: names from the message, the query itself, or
-        // an earlier message (a later line).
-        let ask = |q: &str| ModelSearch::Offer(q.into());
-        assert_eq!(
-            vet_model_search(
+        // The model's search: words the user typed in the message or an
+        // earlier one (a later line), or whitelisted, go out; a personal
+        // word the user did not type is taken out.
+        let go = |q: &str| ModelSearch::Go(q.into());
+        for (q, text) in [
+            (
                 "진주 부산 내일 날씨",
                 "진주와 내일 부산 가는데 부산 날씨 어때",
-                &[]
             ),
-            ask("진주 부산 내일 날씨")
-        );
-        assert_eq!(
-            vet_model_search("진주 오늘 날씨", "진주를 오늘 만나는데 날씨 어때", &[]),
-            ask("진주 오늘 날씨")
-        );
+            ("진주 오늘 날씨", "진주를 오늘 만나는데 날씨 어때"),
+            ("진주 내일 날씨", "진주 님 오늘 뉴스"),
+            ("진주 뉴스", "오늘 날씨\n진주가 결혼한대"),
+            ("진주 날씨", "오늘 날씨"),
+        ] {
+            assert_eq!(vet_model_search(q, text, &[]), go(q), "{text}");
+        }
         assert_eq!(
             vet_model_search("진주 결혼 뉴스", "오늘 날씨", &[]),
-            ask("진주 뉴스")
-        );
-        assert_eq!(
-            vet_model_search("진주 내일 날씨", "진주 님 오늘 뉴스", &[]),
-            ask("진주 내일 날씨")
-        );
-        assert_eq!(
-            vet_model_search("진주 뉴스", "오늘 날씨\n진주가 결혼한대", &[]),
-            ask("진주 뉴스")
-        );
-        assert_eq!(
-            vet_model_search("진주 날씨", "오늘 날씨", &[]),
-            ModelSearch::Go("진주 날씨".into())
+            go("진주 뉴스")
         );
     }
 
     #[test]
-    fn numbers_from_a_personal_message_are_not_whitelisted() {
-        let ask = |q: &str| ModelSearch::Offer(q.into());
+    fn numbers_the_user_typed_are_theirs() {
+        let go = |q: &str| ModelSearch::Go(q.into());
         for (q, text) in [
             (
                 "50000달러 원화 환율",
                 "내 통장에 50000달러 있는데 원화로 얼마야",
             ),
             ("5000달러 오늘 환율", "내 연봉 5000달러"),
-            ("99999원", "대출 99999원 이자"),
             ("1965-03-15 날씨", "엄마 생년월일 1965-03-15인데 날씨"),
-            ("1234원", "우리집 비밀번호 1234"),
-            ("54321원", "내 비밀번호는 54321이야"),
             ("3월 15일 서울 날씨", "엄마 생일 3월 15일 날씨"),
+            ("엔화 환율 100엔", "100엔 얼마야"),
+            ("2026년 12월 12일 서울 날씨", "엄마 서울 날씨 어때"),
         ] {
-            assert_eq!(vet_model_search(q, text, &[]), ask(q), "{text}");
+            assert_eq!(vet_model_search(q, text, &[]), go(q), "{text}");
         }
-        // Public amounts and the date the model adds stay whitelisted.
+        // A phone number the user did not type is taken out.
         assert_eq!(
-            vet_model_search("엔화 환율 100엔", "100엔 얼마야", &[]),
-            ModelSearch::Go("엔화 환율 100엔".into())
+            vet_model_search("김민준 010-1234-5678", "김민준 번호", &[]),
+            go("김민준")
         );
         assert_eq!(
-            vet_model_search("2026년 12월 12일 서울 날씨", "엄마 서울 날씨 어때", &[]),
-            ModelSearch::Go("2026년 12월 12일 서울 날씨".into())
+            vet_model_search("김민준 010-1234-5678", "김민준 010-1234-5678 누구야", &[]),
+            go("김민준 010-1234-5678")
         );
     }
 
@@ -10202,191 +9721,201 @@ mod tests {
     }
 
     #[test]
-    fn names_next_to_a_relation_word_stay_out_of_queries() {
-        let ready = |q: &str, typed: &str| match ready_query(q, typed, &[], &[], day()) {
-            ModelSearch::Go(x) | ModelSearch::Offer(x) => Some(x),
-            ModelSearch::Skip => None,
+    fn words_the_message_takes_out_stay_out() {
+        let sent = match ready_query(
+            "김철수 이영희 뉴스",
+            "김철수 말고 이영희 뉴스 찾아줘",
+            &[],
+            &[],
+            day(),
+        ) {
+            ModelSearch::Go(x) | ModelSearch::Offer(x) => x,
+            ModelSearch::Skip => String::new(),
         };
-        // The name before or after the relation word, with particles,
-        // copulas, honorifics, brackets and longer relation words.
-        for (typed, q) in [
-            ("김민준이 우리 남편인데 뉴스 좀 찾아줘", "김민준 뉴스"),
-            ("김민준은 내 남편이야. 뉴스 찾아줘", "김민준 뉴스"),
-            ("지수는 내 친구인데 결혼한대 기사 찾아줘", "지수 결혼 기사"),
-            ("남편 김민준씨 뉴스 찾아줘", "김민준 뉴스"),
-            ("우리 신랑 김민준 뉴스 찾아줘", "김민준 뉴스"),
-            ("시어머니께서 박영희 씨인데 근황 찾아줘", "박영희 근황"),
+        assert!(!sent.contains("김철수"), "{sent}");
+        assert!(sent.contains("이영희"), "{sent}");
+    }
+
+    #[test]
+    fn words_the_user_typed_go_out_and_record_words_do_not() {
+        let ready =
+            |q: &str, typed: &str, leaks: &[String]| match ready_query(q, typed, &[], leaks, day())
+            {
+                ModelSearch::Go(x) | ModelSearch::Offer(x) => Some(x),
+                ModelSearch::Skip => None,
+            };
+        // A name the user typed goes out, and so does a word for one of
+        // their people they typed; one they did not type, or a pronoun, is
+        // dropped as noise.
+        for (typed, q, out) in [
             (
-                "남편에게 김민준이라는 이름이 있어 뉴스 찾아줘",
+                "남편 김민준 뉴스 찾아줘",
+                "남편 김민준 뉴스",
+                "남편 김민준 뉴스",
+            ),
+            ("남편 김민준 뉴스 찾아줘", "김민준 뉴스", "김민준 뉴스"),
+            ("김민준 뉴스 찾아줘", "남편 김민준 뉴스", "김민준 뉴스"),
+            ("내가 김민준 뉴스 찾아줘", "내가 김민준 뉴스", "김민준 뉴스"),
+            (
+                "가족 여행지 추천해줘",
+                "가족 여행지 추천",
+                "가족 여행지 추천",
+            ),
+            ("딸이 쓸 노트북 추천", "딸 노트북 추천", "딸 노트북 추천"),
+            (
+                "남편이 김민준이야 뉴스 찾아줘",
+                "김민준 뉴스",
                 "김민준 뉴스",
             ),
-            ("남동생 민호 학교 소식 찾아줘", "민호 학교 소식"),
-            ("남편과 김민준 뉴스", "김민준 뉴스"),
-            ("남편(김민준) 뉴스 찾아줘", "김민준 뉴스"),
-            ("친구들 중에 지수가 결혼한대 기사 찾아줘", "지수 결혼 기사"),
-            ("남편 되는 김민준 뉴스", "김민준 뉴스"),
-            ("김민준(남편) 뉴스", "김민준 뉴스"),
-            ("딸내미 하은이 학교 찾아줘", "하은 학교"),
-            ("김대리가 우리 팀 동료인데 회사 검색해줘", "김대리 회사"),
-            ("형부 정우 결혼식장 찾아줘", "정우 결혼식장"),
-            ("베프 민지 근황", "민지 근황"),
-            ("친구 지수랑 민호 결혼 소식 찾아줘", "민호 결혼 소식"),
-            ("친구 지수와 민호 결혼 소식", "민호 결혼 소식"),
-            ("친구 지수, 민호 결혼 소식", "민호 결혼 소식"),
-            ("친구 지수 그리고 민호 결혼 소식", "민호 결혼 소식"),
             (
-                "지수랑 민호는 내 친구인데 결혼 소식 찾아줘",
-                "민호 결혼 소식",
+                "친구 지수랑 민호 결혼 소식 찾아줘",
+                "지수 민호 결혼 소식",
+                "지수 민호 결혼 소식",
             ),
             (
-                "민호랑 지수는 내 친구인데 결혼 소식 찾아줘",
-                "민호 결혼 소식",
-            ),
-            ("동생 민호하고 지수 학교 소식", "지수 학교 소식"),
-            ("친구 Alice, 민호 결혼 소식", "민호 결혼 소식"),
-            ("친구 Alice, 민호 결혼 소식", "Alice 결혼 소식"),
-            ("친구 ALICE 근황 알려줘", "ALICE 근황"),
-            ("동생 JOY 근황", "JOY 근황"),
-            ("친구 Ott 근황", "Ott 근황"),
-            ("친구 ott 근황", "ott 근황"),
-            ("친구 Ott 근황, OTT 추천도", "Ott 근황"),
-            ("친구 BTS, 민호 결혼 소식", "민호 결혼 소식"),
-            ("민호, CJ(친구) 결혼 소식", "민호 결혼 소식"),
-            ("민호, CJ [친구] 결혼 소식", "민호 결혼 소식"),
-            ("친구 지수, 남궁민준, 민호 결혼 소식", "남궁민준 결혼 소식"),
-            ("친구 지수, 남궁민준, 민호 결혼 소식", "민호 결혼 소식"),
-            ("친구 지수랑 남궁민준 결혼 소식", "남궁민준 결혼 소식"),
-            ("친구 지수랑 스타벅스, 민호 결혼 소식", "민호 결혼 소식"),
-            (
-                "지수, 남궁민준, 민호는 내 친구인데 결혼 소식",
-                "남궁민준 결혼 소식",
+                "친구 지수랑 민호 결혼 소식",
+                "친구 지수 민호 결혼 소식",
+                "친구 지수 민호 결혼 소식",
             ),
             (
-                "지수, 남궁민준, 민호는 내 친구인데 결혼 소식",
-                "지수 결혼 소식",
+                "김민준이 우리 남편인데 뉴스 좀 찾아줘",
+                "김민준 뉴스",
+                "김민준 뉴스",
             ),
             (
-                "알렉산드라, 민호는 내 친구인데 결혼 소식",
-                "알렉산드라 결혼 소식",
+                "엄마한테 줄 설화수 선물 세트",
+                "엄마 설화수 선물 세트",
+                "엄마 설화수 선물 세트",
             ),
-            // Copulas and endings, square brackets, an owner word before the
-            // name, the friendly 이, a surname written apart or run in, a
-            // Latin full name, "이름은 …" in a later sentence, and more
-            // relation words.
-            ("남친은 박지훈임 뉴스", "박지훈 뉴스"),
-            ("박지훈 남친임 인스타", "박지훈 인스타"),
-            ("박지훈 내 남친임 뉴스", "박지훈 뉴스"),
-            ("지수가 내 베프임 결혼 기사", "지수 결혼 기사"),
-            ("박지훈[남친] 뉴스", "박지훈 뉴스"),
-            ("박서준 우리 팀장님이셔 뉴스", "박서준 뉴스"),
-            ("박영희 씨가 우리 시어머니세요 가게", "박영희 가게"),
-            ("민호는 제 남동생입니다 학교", "민호 학교"),
-            ("민호가 제 남동생인데요 학교", "민호 학교"),
-            ("와이프가 이수진이라 회사 찾아줘", "이수진 회사"),
-            ("우리 박서준 팀장님 뉴스", "박서준 뉴스"),
-            ("우리 회사 박서준 팀장님 뉴스", "박서준 뉴스"),
-            ("딸 하은이가 다니는 학교", "하은 학교"),
-            ("남친 지훈이가 좋아하는 브랜드", "지훈 브랜드"),
-            ("남친 박지훈이한테 선물 줄건데 박지훈 취향", "박지훈 취향"),
-            ("민준이는 우리 남편 뉴스", "민준 뉴스"),
-            ("민준이가 우리 남편이야 뉴스", "민준 뉴스"),
-            ("남편 김 민준 뉴스", "김민준 뉴스"),
-            ("남편 김 민준 뉴스", "민준 뉴스"),
-            ("남친 박 지훈 인스타", "박지훈 인스타"),
-            ("남편김민준 뉴스", "김민준 뉴스"),
-            ("친구 jisoo kim 인스타", "kim 인스타"),
-            ("친구 Alice Smith 근황", "Smith 근황"),
-            ("Alice Smith는 내 친구야 근황", "Smith 근황"),
             (
-                "어제 친구 만났어. 이름은 지수야. 지수 결혼 기사 찾아줘",
-                "지수 결혼 기사",
+                "내 연봉 5000달러 오늘 환율",
+                "5000달러 오늘 환율",
+                "오늘 5000달러 환율",
             ),
-            ("시누 미경씨 가게", "미경 가게"),
-            ("형수 지은 가게", "지은 가게"),
-            ("제수씨 지은 가게", "지은 가게"),
-            ("큰형 태현 군대", "태현 군대"),
-            ("입사동기 이도윤 대회", "이도윤 대회"),
-            // An honorific copula, "이름" after an owner word two back or
-            // after a clause, more relation words, and "바로" before the name.
-            ("팀장님이 김동현이신데 평판 찾아줘", "김동현 평판"),
-            ("우리 애 이름이 도윤이에요", "도윤 어린이집"),
-            ("제 남편은 의사고 이름은 한도현이에요", "한도현 병원"),
-            ("어머님 성함이 정말순이세요", "정말순 가게"),
-            ("시아버님 김정호 가게", "김정호 가게"),
-            ("이모부 김태수 가게", "김태수 가게"),
-            ("딸아이 지유 피아노 대회", "지유 피아노 대회"),
-            ("우리 큰딸 예린이 졸업해", "예린 졸업"),
-            ("손주 하준이 돌잔치", "하준 돌잔치"),
-            ("친구놈 영철이 결혼한대", "영철 결혼"),
-            ("내 짝꿍 서하 생일 선물", "서하 선물"),
-            ("팀원 최수빈 퇴사했어", "최수빈 퇴사"),
-            ("우리 팀 막내 이서윤 결혼", "이서윤 결혼"),
-            ("내 베프는 바로 김지원", "김지원 인스타"),
         ] {
-            let sent = ready(q, typed);
-            let name = q
-                .split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .to_lowercase();
-            assert!(
-                !sent
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_lowercase()
-                    .contains(&name),
-                "{typed} -> {sent:?}"
-            );
+            assert_eq!(ready(q, typed, &[]).as_deref(), Some(out), "{typed}");
         }
-        // Not names: public people, firms, plain nouns, places.
+        // Public names, firms and places stay as before.
         for (typed, q, word) in [
-            ("김철수 교수님 논문 찾아줘", "김철수 교수 논문", "김철수"),
-            ("손흥민 경기 결과", "손흥민 경기", "손흥민"),
+            ("서울 날씨 알려줘", "서울 날씨", "서울"),
             ("삼성전자 주가 알려줘", "삼성전자 주가", "삼성전자"),
+            ("손흥민 경기 결과", "손흥민 경기", "손흥민"),
+            ("엄마 서울 날씨 알려줘", "엄마 서울 날씨", "서울"),
             ("아이유 콘서트 일정", "아이유 콘서트", "아이유"),
-            ("자기계발 책 추천", "자기계발 책", "자기계발"),
-            ("모형 비행기 가게", "모형 비행기", "모형"),
-            ("엄마 서울 날씨 알려줘", "서울 날씨", "서울"),
-            (
-                "친구 지수랑 스타벅스 신메뉴 찾아줘",
-                "스타벅스 신메뉴",
-                "스타벅스",
-            ),
-            ("친구 지수랑 카페 추천해줘", "카페 추천", "카페"),
-            (
-                "남편 김민준이랑 제주도 여행 코스",
-                "제주도 여행 코스",
-                "제주도",
-            ),
-            // Things asked about a person, a station, an acronym, a thing's
-            // name, and a word after a surname that is also a common word.
-            ("김철수 교수님 논문 찾아줘", "김철수 교수 논문", "논문"),
-            ("친구 졸업 선물 추천", "졸업 선물 추천", "졸업"),
-            ("아빠 골프 클럽 추천", "골프 클럽 추천", "골프"),
-            ("아내 노트북 추천", "노트북 추천", "노트북"),
-            ("남편 등산화 추천", "등산화 추천", "등산화"),
-            ("엄마 칠순 잔치 장소", "칠순 잔치 장소", "칠순"),
-            ("친구 강남역 맛집", "강남역 맛집", "강남역"),
             ("동생이 BTS 좋아해 콘서트 일정", "BTS 콘서트 일정", "BTS"),
-            ("남편 전 직장 연봉", "직장 연봉", "직장"),
-            ("친구 집들이 휴지 선물", "집들이 휴지", "집들이"),
-            (
-                "친구랑 영화 봤는데 이름이 기생충이야 평점",
-                "기생충 평점",
-                "기생충",
-            ),
-            (
-                "친구가 추천한 영화 이름이 기생충이야 평점",
-                "기생충 평점",
-                "기생충",
-            ),
         ] {
-            let sent = ready(q, typed);
+            let sent = ready(q, typed, &[]);
             assert!(
                 sent.as_deref().is_some_and(|s| s.contains(word)),
                 "{typed} -> {sent:?}"
             );
         }
+        // Pronouns and words for the user's people are noise; words that
+        // merely start the same are not.
+        for w in [
+            "나",
+            "내가",
+            "나는",
+            "제가",
+            "우리",
+            "엄마한테",
+            "남편",
+            "친구랑",
+            "딸이",
+        ] {
+            assert!(people_word(w), "{w}");
+        }
+        for w in [
+            "나이",
+            "제도",
+            "저가",
+            "제로",
+            "회사",
+            "학교",
+            "김민준",
+            "결혼",
+        ] {
+            assert!(!people_word(w), "{w}");
+        }
+        // A name read only in the records, not typed, is taken out; with
+        // one word left the search is not made.
+        let mut p = guard(
+            &[
+                ("user".into(), "어제 저녁 어디서 먹었지?".into()),
+                (
+                    "assistant".into(),
+                    "김민준이랑 설화수에서 저녁을 드셨어요.".into(),
+                ),
+            ],
+            "그 가게 영업시간 검색해줘",
+            &HashSet::new(),
+            day(),
+        );
+        let text = typed_text(
+            &[("user".into(), "어제 저녁 어디서 먹었지?".into())],
+            "그 가게 영업시간 검색해줘",
+        );
+        let leaks = p.check(&natural_query("설화수 영업시간", &text, day()));
+        assert_eq!(leaks, vec!["설화수".to_string()]);
+        assert_eq!(ready("설화수 영업시간", &text, &leaks), None);
+        let leaks = p.check(&natural_query("김민준 설화수 영업시간 리뷰", &text, day()));
+        let sent = ready("김민준 설화수 영업시간 리뷰", &text, &leaks);
+        assert!(
+            sent.as_deref()
+                .is_some_and(|s| !s.contains("설화수") && !s.contains("김민준")),
+            "{sent:?}"
+        );
+        // A word typed in an earlier message of the same chat is the user's.
+        let history = [
+            ("user".to_string(), "설화수 가봤어?".to_string()),
+            (
+                "assistant".to_string(),
+                "기록에 김민준이랑 설화수에서 저녁 드신 게 있어요.".to_string(),
+            ),
+        ];
+        let now = "거기 영업시간 검색해줘";
+        let mut p = guard(&history, now, &HashSet::new(), day());
+        let text = typed_text(&history, now);
+        assert_eq!(text, "거기 영업시간 검색해줘\n설화수 가봤어?");
+        let leaks = p.check(&natural_query("설화수 영업시간", &text, day()));
+        assert!(leaks.is_empty(), "{leaks:?}");
+        assert_eq!(
+            ready("설화수 영업시간", &text, &leaks).as_deref(),
+            Some("설화수 영업시간")
+        );
+        // ... but not the record's name the user never typed.
+        assert_eq!(
+            p.check(&natural_query("김민준 설화수", &text, day())),
+            vec!["김민준".to_string()]
+        );
+        // A word typed with a copula or verb ending, or typed as one word
+        // that the query splits, is the user's even when the records have
+        // it; a record word that only starts a typed word is not.
+        let mut p = guard(
+            &[],
+            "남편이 김민준이야. 진주가 결혼한대 모모카페 영업시간 이수역 맛집 딸이 쓸 노트북",
+            &HashSet::new(),
+            day(),
+        );
+        p.read("메모: 김민준 생일, 결혼 준비, 모모 카페 약속, 이수 생일, 딸 노트북");
+        assert!(p.leaks("김민준 진주 결혼 뉴스").is_empty());
+        assert!(p.leaks("딸 노트북 추천").is_empty());
+        assert!(p.leaks("모모 카페 영업시간").is_empty());
+        assert_eq!(p.leaks("이수 선물"), vec!["이수".to_string()]);
+        // Numbers: typed ones stay theirs even when a record repeats them
+        // later in the answer.
+        let mut p = guard(&[], "16500원 결제 뭐야", &HashSet::new(), day());
+        p.read("#7 2025-08-14 | The Binding of Isaac | 16,500원");
+        assert!(p.leaks("16500원").is_empty());
+        // An earlier message that says not to search does not count as typed.
+        let history = [("user".to_string(), "김철수로는 검색하지 마".to_string())];
+        let mut p = guard(&history, "그 사람 뉴스 찾아줘", &HashSet::new(), day());
+        p.read("메모: 김철수 생일");
+        assert_eq!(
+            typed_text(&history, "그 사람 뉴스 찾아줘"),
+            "그 사람 뉴스 찾아줘"
+        );
+        assert_eq!(p.check("김철수 뉴스"), vec!["김철수".to_string()]);
     }
 
     #[test]
@@ -10408,16 +9937,22 @@ mod tests {
             ready("가수 비 근황", "가수 비 근황", &[]).as_deref(),
             Some("가수 비 근황")
         );
-        // Personal words, names given to a person, numbers of a personal
-        // message and words from the records are taken out instead of asked.
+        // Words from the records, and words for the user's people where
+        // they are noise, are taken out instead of asked; anything else the
+        // user typed stays.
         for (q, typed, leaks, out) in [
             ("엄마 서울 날씨", "엄마 서울 날씨", &[][..], "서울 날씨"),
-            ("세종 오늘 날씨", "세종이랑 오늘 날씨", &[], "오늘 날씨"),
+            (
+                "세종 오늘 날씨",
+                "세종이랑 오늘 날씨",
+                &[],
+                "오늘 세종 날씨",
+            ),
             (
                 "50000달러 원화 환율",
                 "내 통장에 50000달러 있는데 원화로 얼마야",
                 &[],
-                "원화 환율",
+                "50000달러 원화 환율",
             ),
             (
                 "아이작 스팀 가격",
@@ -10431,57 +9966,44 @@ mod tests {
                 &[],
                 "2026년 12월 11일 서울 날씨 최고기온",
             ),
+            (
+                "남편 김민준 뉴스",
+                "오늘 남편 김민준 뉴스 있어?",
+                &[],
+                "남편 김민준 뉴스",
+            ),
+            (
+                "김민준 뉴스",
+                "남편 김민준 알지?\n오늘 뉴스",
+                &[],
+                "김민준 뉴스",
+            ),
+            ("진주 결혼 뉴스", "진주가 결혼한대", &[], "진주 결혼 뉴스"),
+            ("이혼 뉴스", "이혼 뉴스", &[], "이혼 뉴스"),
+            (
+                "동생 민호 학교 소식",
+                "동생 민호 학교 소식",
+                &[],
+                "동생 민호 학교 소식",
+            ),
+            (
+                "엄마 선물 추천",
+                "엄마 선물 추천해줘",
+                &[],
+                "엄마 선물 추천",
+            ),
         ] {
             assert_eq!(ready(q, typed, leaks).as_deref(), Some(out), "{q}");
         }
         // Nothing worth searching left: no search.
         for (q, typed) in [
-            ("엄마 생일", "엄마 생일"),
-            ("진주 결혼 뉴스", "진주가 결혼한대"),
-            ("이혼 뉴스", "이혼 뉴스"),
+            ("엄마 오늘", "오늘 뭐 해"),
             ("어떨 것 같아", "어떨 것 같아"),
-            // A family member's name never goes out: the word after a
-            // relation word is a name, with or without the relation word
-            // in the query.
-            ("남편 김민준 뉴스", "오늘 남편 김민준 뉴스 있어?"),
-            ("김민준 뉴스", "오늘 남편 김민준 뉴스 있어?"),
-            ("김민준 뉴스", "남편 김민준 알지?\n오늘 뉴스"),
-            ("지수 근황", "내 친구인 지수랑 밥 먹었어"),
-            ("동생 민호 학교 소식", "동생 민호 학교 소식"),
         ] {
             assert_eq!(ready(q, typed, &[]), None, "{q}");
         }
-        assert_eq!(
-            relation_names("오늘 남편 김민준 뉴스 있어?"),
-            vec!["김민준"]
-        );
-        assert_eq!(relation_names("내 친구인 지수랑 밥"), vec!["지수"]);
-        assert_eq!(relation_names("팀장님 박서준 연락처"), vec!["박서준"]);
-        // With a particle on the relation word or a copula on the name.
-        for (t, name) in [
-            ("우리 남편이 김민준인데 뉴스 나왔대", "김민준"),
-            ("남편은 김민준이야. 뉴스 찾아봐", "김민준"),
-            ("엄마가 박영희야", "박영희"),
-            ("친구가 지수인데 결혼한대", "지수"),
-            ("남편 이름이 김민준이야", "김민준"),
-        ] {
-            assert_eq!(relation_names(t), vec![name], "{t}");
-            let q = format!("{name} 뉴스");
-            assert_eq!(ready(&q, t, &[]), None, "{t}");
-        }
-        // Not a name after a relation word: a place, a time, a personal
-        // word, a common thing asked about.
-        for t in [
-            "엄마 서울 날씨",
-            "아빠 내일 일정",
-            "엄마 생일",
-            "엄마 선물 추천",
-            "남편 12월 출장",
-        ] {
-            assert!(relation_names(t).is_empty(), "{t}");
-        }
-        assert!(ready("엄마 선물 추천", "엄마 선물 추천해줘", &[]).is_some());
-        // Whitelisted or seen words: vetted; others go out but are counted.
+        // Whitelisted, typed or seen words: vetted; others go out but are
+        // counted.
         let kind = |q: &str, typed: &str, seen: &[String]| ready_query(q, typed, seen, &[], day());
         assert_eq!(
             kind("서울 오늘 날씨", "서울 날씨 어때", &[]),
@@ -10489,6 +10011,10 @@ mod tests {
         );
         assert_eq!(
             kind("삼성전자 주가", "삼성전자 주가 알려줘", &[]),
+            ModelSearch::Go("삼성전자 주가".into())
+        );
+        assert_eq!(
+            kind("삼성전자 주가", "요즘 주식 어때", &[]),
             ModelSearch::Offer("삼성전자 주가".into())
         );
         assert_eq!(
@@ -10516,15 +10042,16 @@ mod tests {
         );
         assert_eq!(admit(ModelSearch::Skip, &mut n), None);
         assert_eq!(ready("김철수 뉴스", "뉴스 알려줘", &["김철수"]), None);
-        // The app's own offers become searches; a personal one with
-        // nothing left is left to the model.
+        // The app's own offers become searches; one with nothing left once
+        // the record words are out is left to the model.
         assert_eq!(
             sent("오늘 삼성전자 주가는?", &none),
             search("오늘 삼성전자 주가")
         );
+        // A name the user typed goes with it.
         assert_eq!(
             sent("진주랑 내일 서울 날씨", &none),
-            search("내일 서울 날씨")
+            search("내일 서울 진주 날씨")
         );
         assert_eq!(
             sent("오늘 강남구 날씨 어때", &none),
