@@ -12,7 +12,19 @@
       "Bash(npx tsc:*)",
       "Bash(git status:*)",
       "Bash(git diff:*)",
-      "Bash(git log:*)"
+      "Bash(git log:*)",
+      "PowerShell(cargo fmt:*)",
+      "PowerShell(cargo clippy:*)",
+      "PowerShell(cargo test:*)",
+      "PowerShell(cargo check:*)",
+      "PowerShell(cargo build:*)",
+      "PowerShell(cargo audit:*)",
+      "PowerShell(npm run build:*)",
+      "PowerShell(npm run typecheck:*)",
+      "PowerShell(npx tsc:*)",
+      "PowerShell(git status:*)",
+      "PowerShell(git diff:*)",
+      "PowerShell(git log:*)"
     ]
   }
 }
