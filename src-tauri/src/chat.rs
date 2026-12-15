@@ -6180,9 +6180,15 @@ const ONE_LETTER_SURNAMES: &[&str] = &[
 /// personal word (dropped anyway) or a common thing asked about
 /// (`NOT_NAMES`); "김철수 교수님 논문" (no owner) stays searchable.
 fn relation_names(text: &str) -> Vec<String> {
-    // Known acronyms ("동생이 BTS 좋아해") are not names. Capitals alone
-    // tell nothing: "친구 ALICE 근황" is a name.
-    let is_acronym = |n: &str| ACRONYMS.contains(&n);
+    // Known acronyms written in capitals ("동생이 BTS 좋아해") are not
+    // names. Capitals alone tell nothing ("친구 ALICE 근황"), nor does the
+    // list alone ("친구 Ott 근황").
+    let capitals: Vec<String> = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 2 && w.chars().all(|c| c.is_ascii_uppercase()))
+        .map(str::to_lowercase)
+        .collect();
+    let is_acronym = |n: &str| ACRONYMS.contains(&n) && capitals.iter().any(|c| c == n);
     // Words come lowercased; the comma and bracket checks look at the
     // same case ("친구 Alice, 민호").
     let text = text.to_lowercase();
@@ -10228,6 +10234,8 @@ mod tests {
             ("친구 Alice, 민호 결혼 소식", "Alice 결혼 소식"),
             ("친구 ALICE 근황 알려줘", "ALICE 근황"),
             ("동생 JOY 근황", "JOY 근황"),
+            ("친구 Ott 근황", "Ott 근황"),
+            ("친구 ott 근황", "ott 근황"),
             ("친구 지수, 남궁민준, 민호 결혼 소식", "남궁민준 결혼 소식"),
             ("친구 지수, 남궁민준, 민호 결혼 소식", "민호 결혼 소식"),
             ("친구 지수랑 남궁민준 결혼 소식", "남궁민준 결혼 소식"),
