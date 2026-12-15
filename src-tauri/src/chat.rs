@@ -1663,6 +1663,11 @@ const OWN_WORDS: &[&str] = &[
 
 /// Lowercased words of `s`, with thousands separators dropped ("16,500" -> "16500").
 fn words_of(s: &str) -> Vec<String> {
+    words_cased(s).iter().map(|w| w.to_lowercase()).collect()
+}
+
+/// `words_of` with the case kept.
+fn words_cased(s: &str) -> Vec<String> {
     let chars: Vec<char> = s.chars().collect();
     let mut t = String::with_capacity(s.len());
     for (i, c) in chars.iter().enumerate() {
@@ -1676,7 +1681,7 @@ fn words_of(s: &str) -> Vec<String> {
     }
     t.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
-        .map(|w| w.to_lowercase())
+        .map(str::to_string)
         .collect()
 }
 
@@ -6116,7 +6121,8 @@ fn relation_form(w: &str) -> Option<bool> {
 /// `true` with it for a comma or a joining word: a plain list, where any
 /// word is one more item ("지수, 남궁민준, 민호").
 fn joined_next(text: &str, words: &[String], i: usize) -> Option<(usize, bool)> {
-    let w = words.get(i)?;
+    // `text` is lowercased; an acronym word keeps its capitals.
+    let w = &words.get(i)?.to_lowercase();
     let and_word =
         |x: &String| ["그리고", "및", "또는", "이랑", "랑", "하고"].contains(&x.as_str());
     let next = if words.get(i + 1).is_some_and(and_word) {
@@ -6140,6 +6146,13 @@ const ACRONYMS: &[&str] = &[
     "jtbc", "ebs", "tvn", "ktx", "srt", "ai", "tv", "pc", "it", "usb", "ssd", "gpu", "cpu", "ott",
     "nba", "mlb", "kbo", "epl", "ufc", "suv", "atm", "sns",
 ];
+
+/// A known acronym written in capitals ("BTS", not "Ott" or "ott").
+fn is_acronym(w: &str) -> bool {
+    w.len() >= 2
+        && w.chars().all(|c| c.is_ascii_uppercase())
+        && ACRONYMS.contains(&w.to_lowercase().as_str())
+}
 
 /// A word shaped like a person's name: two or three Hangul syllables
 /// ("민호", "김민준"), four after a two-letter surname ("남궁민준"), or
@@ -6180,20 +6193,17 @@ const ONE_LETTER_SURNAMES: &[&str] = &[
 /// personal word (dropped anyway) or a common thing asked about
 /// (`NOT_NAMES`); "김철수 교수님 논문" (no owner) stays searchable.
 fn relation_names(text: &str) -> Vec<String> {
-    // Known acronyms written in capitals ("동생이 BTS 좋아해") are not
-    // names. Capitals alone tell nothing ("친구 ALICE 근황"), nor does the
-    // list alone ("친구 Ott 근황").
-    let capitals: Vec<String> = text
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| w.len() >= 2 && w.chars().all(|c| c.is_ascii_uppercase()))
-        .map(str::to_lowercase)
+    // Words lowercased, except a known acronym in capitals at that very
+    // place ("동생이 BTS 좋아해"), which `is_name` then leaves out. Capitals
+    // alone ("친구 ALICE 근황"), the list alone ("친구 Ott 근황") or the
+    // acronym elsewhere in the text ("친구 Ott 근황, OTT 추천") tell nothing.
+    let words: Vec<String> = words_cased(text)
+        .into_iter()
+        .map(|w| if is_acronym(&w) { w } else { w.to_lowercase() })
         .collect();
-    let is_acronym = |n: &str| ACRONYMS.contains(&n) && capitals.iter().any(|c| c == n);
-    // Words come lowercased; the comma and bracket checks look at the
-    // same case ("친구 Alice, 민호").
+    // The comma and bracket checks look at the same case ("친구 Alice, 민호").
     let text = text.to_lowercase();
     let text = text.as_str();
-    let words = words_of(text);
     // Copula and honorific off, and the friendly 이 after a name with a
     // final consonant ("하은이가", "민준이는"); a common thing whole
     // ("집들이" is not "집들" + 이).
@@ -10236,6 +10246,8 @@ mod tests {
             ("동생 JOY 근황", "JOY 근황"),
             ("친구 Ott 근황", "Ott 근황"),
             ("친구 ott 근황", "ott 근황"),
+            ("친구 Ott 근황, OTT 추천도", "Ott 근황"),
+            ("친구 BTS, 민호 결혼 소식", "민호 결혼 소식"),
             ("친구 지수, 남궁민준, 민호 결혼 소식", "남궁민준 결혼 소식"),
             ("친구 지수, 남궁민준, 민호 결혼 소식", "민호 결혼 소식"),
             ("친구 지수랑 남궁민준 결혼 소식", "남궁민준 결혼 소식"),
