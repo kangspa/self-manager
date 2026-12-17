@@ -26,7 +26,9 @@ src-tauri/src/
   calendar.rs       구글 캘린더 양방향 동기화, PC 알림
   notif.rs          알림 문구 → 지출 파싱
   stt.rs            녹음 수신, 오디오 가져오기, whisper.cpp 받아쓰기
-  llm.rs            회의 요약 (llama.cpp, 기기 안에서 실행)
+  llm.rs            회의 요약·챗봇 모델과 임베딩 실행 (llama.cpp, 기기 안에서 실행)
+  chat.rs           챗봇 (recall.rs: 기록 질문을 어느 기록에서 어떤 말로 찾을지)
+  embed.rs          임베딩 벡터와 캐시 (embed-cache.db, 동기화 안 함)
   models.rs         AI 모델 목록·이어받기·삭제·가져오기
   merge.rs          두 DB의 3-way 병합 (git 방식)
 src-tauri/crates/whisper-lite/  whisper.cpp v1.9.5를 llama.cpp의 ggml 위에 빌드하는 작은 크레이트

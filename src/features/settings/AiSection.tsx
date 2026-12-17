@@ -10,6 +10,9 @@ import deleteIcon from "@material-symbols/svg-400/rounded/delete.svg?raw";
 // on-device models, per device (not synced; models are large files).
 //   ① speech-to-text (whisper, kind "stt"): used by AI notes' 받아쓰기.
 //   ② text model (GGUF LLM, kind "llm"): AI-note summaries and the chatbot.
+//   ③ embedding model (GGUF, kind "embed"): optional; the chatbot's record
+//      search matches words to the user's categories and finds goals, work
+//      and calendar rows by meaning. No choice: Rust uses the installed one.
 // Downloads run in Rust and report "model-progress" events.
 // Shown by: Settings (linked from the chat page as /settings#ai).
 
@@ -21,12 +24,14 @@ const gb = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}GB` : `${Math.roun
  * size and memory estimate (warned when above 70% of this device's RAM),
  * download / resume / stop / delete, plus "download from a URL" and, on PC,
  * "add from a file". `progress` = file -> 0..1 for downloads in progress;
- * `reload` re-reads the list from Rust after a change.
+ * `reload` re-reads the list from Rust after a change. `pick` false: no
+ * radio (the embedding model is used when installed).
  */
-function ModelList({ kind, models, selected, onSelect, progress, reload, android, totalRam }: {
+function ModelList({ kind, models, selected, onSelect, progress, reload, android, totalRam, pick = true }: {
   kind: ModelKind; models: ModelInfo[]; selected: string; onSelect: (file: string) => void; totalRam: number;
-  progress: Record<string, number>; reload: () => void; android: boolean;
+  progress: Record<string, number>; reload: () => void; android: boolean; pick?: boolean;
 }) {
+  const gguf = kind !== "stt";
   const [url, setUrl] = useState("");
   // A listed model by `file`, or any model by URL `u`; resumes a partial download.
   const download = async (file?: string, u?: string) => {
@@ -41,7 +46,7 @@ function ModelList({ kind, models, selected, onSelect, progress, reload, android
     reload();
   };
   const importFile = async () => {
-    const path = await openDialog({ multiple: false, filters: [{ name: kind === "llm" ? "GGUF 모델" : "whisper 모델", extensions: [kind === "llm" ? "gguf" : "bin"] }] });
+    const path = await openDialog({ multiple: false, filters: [{ name: gguf ? "GGUF 모델" : "whisper 모델", extensions: [gguf ? "gguf" : "bin"] }] });
     if (typeof path === "string") {
       toast("모델 파일을 복사하는 중…");
       await run(() => api.modelImport(kind, path), "모델을 추가했습니다");
@@ -56,9 +61,9 @@ function ModelList({ kind, models, selected, onSelect, progress, reload, android
           const busy = m.downloading || p !== undefined;
           return (
             <div key={m.file} className="list-row">
-              <input type="radio" name={`model-${kind}`} checked={selected === m.file} disabled={!m.installed} onChange={() => onSelect(m.file)} aria-label={`${m.label} 사용`} />
+              {pick && <input type="radio" name={`model-${kind}`} checked={selected === m.file} disabled={!m.installed} onChange={() => onSelect(m.file)} aria-label={`${m.label} 사용`} />}
               <div className="grow">
-                <b>{m.label}</b> {selected === m.file && m.installed && <span className="badge ok">사용 중</span>}
+                <b>{m.label}</b> {(pick ? selected === m.file : true) && m.installed && <span className="badge ok">{pick ? "사용 중" : "설치됨"}</span>}
                 <div className="faint small">디스크 {gb(m.size)} · 실행 시 메모리 약 {gb(m.ram)} · {m.note}</div>
                 {totalRam > 0 && m.ram > totalRam * 0.7 && <div className="small" style={{ color: "var(--danger)" }}>이 기기 RAM {gb(totalRam)}에서는 부족할 수 있습니다 (다른 앱이 쓰는 메모리 포함)</div>}
                 {busy && (
@@ -84,7 +89,7 @@ function ModelList({ kind, models, selected, onSelect, progress, reload, android
         })}
       </div>
       <div className="row">
-        <input className="grow" style={{ flexBasis: 200 }} aria-label="추가할 모델 주소" placeholder={kind === "llm" ? "다른 모델 추가: https://…/모델.gguf" : "다른 모델 추가: https://…/ggml-….bin"} value={url} onChange={(e) => setUrl(e.target.value)} />
+        <input className="grow" style={{ flexBasis: 200 }} aria-label="추가할 모델 주소" placeholder={gguf ? "다른 모델 추가: https://…/모델.gguf" : "다른 모델 추가: https://…/ggml-….bin"} value={url} onChange={(e) => setUrl(e.target.value)} />
         <button className="btn sm" disabled={!url.trim()} onClick={() => { download(undefined, url.trim()); setUrl(""); }}>주소로 받기</button>
         {!android && <button className="btn sm" onClick={importFile}>파일에서 추가</button>}
       </div>
@@ -150,6 +155,13 @@ export default function AiSection() {
           <ModelList kind="llm" models={models.filter((m) => m.kind === "llm")} selected={dev.llm.model} onSelect={selectLlm} progress={progress} reload={reload} android={android} totalRam={dev.total_ram} />
           <p className="faint small">
             폰은 Qwen3.5 2B(1.3GB)를 권장합니다. 긴 회의는 모델이 한 번에 읽을 수 있는 길이로 나눠 정리한 뒤 합치므로, 1시간 회의는 폰에서 수십 분 걸릴 수 있습니다.
+          </p>
+        </div>
+        <div className="card">
+          <div className="section-title">③ 임베딩 모델 (챗봇 기록 검색 보조, 선택)</div>
+          <ModelList kind="embed" models={models.filter((m) => m.kind === "embed")} selected="" onSelect={() => {}} pick={false} progress={progress} reload={reload} android={android} totalRam={dev.total_ram} />
+          <p className="faint small">
+            없어도 챗봇은 기록을 찾습니다. 받아 두면 질문의 말이 기록에 그대로 없을 때 뜻으로 찾습니다(예: "치킨" → 가계부 분류 "음식", "DB 옮긴 거" → 업무 "서버 이전 작업"). 목표·업무·일정을 처음 뜻으로 찾을 때 한 번 정리하느라 시간이 걸리고, 그 뒤로는 바뀐 기록만 다시 정리합니다.
           </p>
         </div>
       </div>

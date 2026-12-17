@@ -28,6 +28,7 @@ mod chat;
 mod chat_sync;
 mod db;
 mod device;
+mod embed;
 mod error;
 mod google;
 mod llm;
@@ -1320,6 +1321,11 @@ async fn model_cancel(app: AppHandle, file: String) {
 
 #[tauri::command]
 async fn model_delete(app: AppHandle, kind: models::Kind, file: String) -> Result<()> {
+    // A loaded embedding model holds its file open: let it go first.
+    #[cfg(feature = "ai")]
+    if kind == models::Kind::Embed {
+        embed::release(std::time::Duration::ZERO);
+    }
     models::delete(&app, kind, &file)?;
     // Forget the selection if the chosen model was removed.
     app.state::<AppState>().device.update(|d| match kind {

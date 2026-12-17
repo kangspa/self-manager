@@ -1,6 +1,7 @@
 //! On-device AI model files: catalog, resumable download, delete, import.
 //! Speech models (whisper.cpp ggml .bin) live in models/stt, summary models
-//! (llama.cpp .gguf) in models/llm. Nothing is bundled with the app, so a user
+//! (llama.cpp .gguf) in models/llm, embedding models (.gguf, the chatbot's
+//! search of records by meaning, see embed.rs) in models/embed. Nothing is bundled with the app, so a user
 //! who never records meetings never spends the disk space.
 //!
 //! The folder is `<app data>/models`, shared by all profiles (not per
@@ -27,13 +28,15 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::error::{Error, Result};
 use crate::{AppState, LockExt};
 
-/// Which engine a model is for: speech recognition (whisper) or language
-/// model (llama). Sent as "stt" / "llm" in JSON.
+/// Which engine a model is for: speech recognition (whisper), language
+/// model (llama) or embedding model (llama, vectors only). Sent as "stt" /
+/// "llm" / "embed" in JSON.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize, Serialize, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Stt,
     Llm,
+    Embed,
 }
 
 impl Kind {
@@ -42,6 +45,7 @@ impl Kind {
         match self {
             Kind::Stt => "stt",
             Kind::Llm => "llm",
+            Kind::Embed => "embed",
         }
     }
     /// Whether `name` has the right extension for this kind (case-insensitive).
@@ -49,7 +53,7 @@ impl Kind {
         let n = name.to_ascii_lowercase();
         match self {
             Kind::Stt => n.ends_with(".bin"),
-            Kind::Llm => n.ends_with(".gguf"),
+            Kind::Llm | Kind::Embed => n.ends_with(".gguf"),
         }
     }
 }
@@ -74,6 +78,7 @@ pub const PRESETS: &[Preset] = &[
     Preset { kind: Kind::Llm, file: "Qwen3.5-4B-Q4_K_M.gguf", label: "Qwen3.5 4B", note: "고사양 폰(RAM 8GB+) · PC", url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf", size: 2_740_937_888 },
     Preset { kind: Kind::Llm, file: "Qwen3.5-9B-Q4_K_M.gguf", label: "Qwen3.5 9B", note: "PC 전용 · RAM 16GB 이상 권장", url: "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-Q4_K_M.gguf", size: 5_680_522_464 },
     Preset { kind: Kind::Llm, file: "gemma-4-E2B-it-Q4_K_M.gguf", label: "Gemma 4 E2B", note: "PC · 한국어 요약 품질 좋음", url: "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf", size: 3_106_738_272 },
+    Preset { kind: Kind::Embed, file: "Qwen3-Embedding-0.6B-Q8_0.gguf", label: "Qwen3 Embedding 0.6B", note: "챗봇 기록 검색 보조 · 폰·PC", url: "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf", size: 639_150_592 },
     Preset { kind: Kind::Llm, file: "gemma-4-E4B-it-Q4_K_M.gguf", label: "Gemma 4 E4B", note: "PC 권장 · 요약 품질 가장 좋음", url: "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf", size: 4_977_171_584 },
 ];
 
@@ -156,7 +161,31 @@ pub fn estimate_ram(kind: Kind, file: &str, size: u64) -> u64 {
             size + size * 6 / 10 + 200 * MB
         }
         Kind::Llm => size + size / 4 + 512 * MB,
+        // Short texts only: a small context and batch.
+        Kind::Embed => size + 256 * MB,
     }
+}
+
+/// The embedding model to search records with: the catalog's when installed,
+/// else the first .gguf the user added to models/embed. None: the chatbot
+/// searches by words only. Used by: chat.rs.
+#[cfg_attr(not(feature = "ai"), allow(dead_code))] // the chat uses it only in the ai build
+pub fn embed_model(app: &AppHandle) -> Option<PathBuf> {
+    PRESETS
+        .iter()
+        .filter(|p| p.kind == Kind::Embed)
+        .find_map(|p| path_of(app, Kind::Embed, p.file))
+        .or_else(|| {
+            let d = dir(app, Kind::Embed);
+            let mut names: Vec<String> = std::fs::read_dir(&d)
+                .ok()?
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| Kind::Embed.ext_ok(n))
+                .collect();
+            names.sort();
+            names.first().map(|n| d.join(n))
+        })
 }
 
 /// Total memory of this device, for comparing with the estimates.
@@ -183,7 +212,7 @@ pub fn list(app: &AppHandle) -> Vec<ModelInfo> {
         .cloned()
         .collect::<Vec<_>>();
     let mut out = Vec::new();
-    for kind in [Kind::Stt, Kind::Llm] {
+    for kind in [Kind::Stt, Kind::Llm, Kind::Embed] {
         let d = dir(app, kind);
         for p in PRESETS.iter().filter(|p| p.kind == kind) {
             let installed = path_of(app, kind, p.file);
@@ -275,7 +304,7 @@ pub async fn download(
             }
             let f = file_from_url(&u);
             if !kind.ext_ok(&f) || f.contains(['/', '\\']) {
-                return Err(Error::msg(if kind == Kind::Llm {
+                return Err(Error::msg(if kind != Kind::Stt {
                     "주소가 .gguf 파일이어야 합니다"
                 } else {
                     "주소가 whisper ggml .bin 파일이어야 합니다"
@@ -394,7 +423,7 @@ pub fn import(app: &AppHandle, kind: Kind, src: &Path) -> Result<String> {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
     if !kind.ext_ok(&name) {
-        return Err(Error::msg(if kind == Kind::Llm {
+        return Err(Error::msg(if kind != Kind::Stt {
             ".gguf 파일만 추가할 수 있습니다"
         } else {
             ".bin(whisper ggml) 파일만 추가할 수 있습니다"

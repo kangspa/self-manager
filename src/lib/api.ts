@@ -209,7 +209,7 @@ export type DeviceSettings = {
   total_ram: number;
   data_dir: string;
 };
-export type ModelKind = "stt" | "llm";
+export type ModelKind = "stt" | "llm" | "embed";
 export type ModelInfo = { kind: ModelKind; file: string; label: string; note: string; size: number; installed: boolean; preset: boolean; partial: number; downloading: boolean; /** Estimated memory while it runs (bytes). */ ram: number };
 export type SyncOutcome =
   | { kind: "nothing" | "uploaded" | "downloaded" | "remote_newer" }

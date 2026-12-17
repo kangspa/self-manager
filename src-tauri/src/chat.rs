@@ -43,6 +43,10 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::error::{Error, Result};
 use crate::{chat_sync, db, llm, models, AppState};
 
+/// The plan for a record question: which tables, words and days.
+#[path = "recall.rs"]
+mod recall;
+
 // ---------------- Storage ----------------
 
 /// Opens the active profile's conversations (chat_sync.rs). Each function
@@ -318,6 +322,7 @@ fn unload_later() {
                 *slot = None;
             }
         }
+        crate::embed::release(KEEP_LOADED);
     });
 }
 
@@ -824,7 +829,7 @@ const SOURCES: &[Source] = &[
         aliases: &["목표", "goal"],
         select: "SELECT g.id, coalesce(g.start_date, date(g.created_at/1000,'unixepoch','localtime')) AS d, g.end_date, g.title, g.summary, g.body, s.label AS status, c.label AS category \
                  FROM goals g LEFT JOIN option_items s ON s.id=g.status_id LEFT JOIN option_items c ON c.id=g.category_id",
-        search: &["g.title", "g.summary", "g.body"],
+        search: &["g.title", "g.summary", "g.body", "c.label"],
         date: "coalesce(g.start_date, date(g.created_at/1000,'unixepoch','localtime'))",
         end: "coalesce(g.start_date, date(g.created_at/1000,'unixepoch','localtime'))",
     },
@@ -1190,14 +1195,39 @@ fn search_records_in(c: &Connection, args: &Value, narrow: bool) -> Result<(Stri
     {
         return Err(Error::msg("검색어(query)나 기간(from, to)을 넣으세요."));
     }
+    search_tables(c, args, narrow, &[]).map(|(text, note, _)| (text, note))
+}
+
+/// The search of `search_records_in` over several tables: `only` (keys of
+/// `SOURCES`, in no particular order), or all of them when empty. Returns
+/// (text, note, the most words any row has).
+fn search_tables(
+    c: &Connection,
+    args: &Value,
+    narrow: bool,
+    only: &[&str],
+) -> Result<(String, String, usize)> {
+    let query = query_arg(args);
+    let n_words = query.split_whitespace().take(MAX_WORDS).count();
+    let floor = |best: usize| {
+        if narrow && n_words >= 2 && best >= 2 {
+            best
+        } else {
+            0
+        }
+    };
     let mut firsts = Vec::new();
-    for src in SOURCES {
+    for src in SOURCES
+        .iter()
+        .filter(|s| only.is_empty() || only.contains(&s.key))
+    {
         let (body, total, best) = search_source(c, src, args, 5, 0)?;
         if total > 0 {
             firsts.push((src, body, total, best));
         }
     }
-    let least = floor(firsts.iter().map(|f| f.3).max().unwrap_or(0));
+    let top = firsts.iter().map(|f| f.3).max().unwrap_or(0);
+    let least = floor(top);
     let mut parts = Vec::new();
     let mut all = 0;
     for (src, body, total, best) in firsts {
@@ -1213,20 +1243,59 @@ fn search_records_in(c: &Connection, args: &Value, narrow: bool) -> Result<(Stri
         all += total;
         parts.push(body);
     }
+    let place = if only.is_empty() {
+        "모든 기록"
+    } else {
+        "기록"
+    };
     if parts.is_empty() {
         return Ok((
-            format!("모든 기록에서 '{query}'에 맞는 기록이 없습니다."),
+            format!("{place}에서 '{query}'에 맞는 기록이 없습니다."),
             "0건".into(),
+            0,
         ));
     }
     Ok((
-        format!("모든 기록에서 검색한 결과입니다.\n\n{}", parts.join("\n\n")),
+        format!("{place}에서 검색한 결과입니다.\n\n{}", parts.join("\n\n")),
         format!("{all}건"),
+        top,
     ))
 }
 
 /// Words of a record search that are looked for.
 const MAX_WORDS: usize = 6;
+
+/// Nouns of one syllable that are asked about ("옷 산 거", "술 마신 날").
+const ONE_SYLLABLE: &[&str] = &["옷", "술", "밥", "약", "책", "빵", "꽃", "차", "폰", "펜"];
+
+/// Whether `hay` (lowercased) has the search word `w`. Most words match
+/// anywhere ("콰삭킹" in "BHC콰삭킹콤보"), but a word of one syllable or a
+/// short Latin one only on its own: "책" is not in "책상", "ai" not in
+/// "portraits". A particle may follow ("옷을", "술값").
+fn has_word(hay: &str, w: &str) -> bool {
+    let hangul = |c: char| ('\u{AC00}'..='\u{D7A3}').contains(&c);
+    let short_latin = w.len() <= 3 && w.chars().all(|c| c.is_ascii_alphanumeric());
+    // Not a verb stem of a topic ("먹" for "먹었다").
+    let one = ONE_SYLLABLE.contains(&w);
+    if !short_latin && !one {
+        return hay.contains(w);
+    }
+    let apart = |c: Option<char>| {
+        c.is_none_or(|c| {
+            if short_latin {
+                !c.is_ascii_alphanumeric()
+            } else {
+                !hangul(c)
+            }
+        })
+    };
+    hay.match_indices(w).any(|(i, _)| {
+        let after = hay[i + w.len()..].chars().next();
+        apart(hay[..i].chars().next_back())
+            && (apart(after)
+                || (one && after.is_some_and(|c| "을를이은는도과와에만들값".contains(c))))
+    })
+}
 
 /// Rows of one table matching any of the words (most words first, then
 /// newest), within the date range, with at least `floor` of the words:
@@ -1252,9 +1321,8 @@ fn search_source(
     // condition start with AND.
     let mut inner = format!("{} WHERE 1=1", src.select);
     let mut ps: Vec<String> = Vec::new();
-    // How many of the words a row has, as SQL sees it: the 400 rows kept
-    // are those with the most words, so an old row with all of them is not
-    // cut for newer rows with one.
+    // How many of the words a row has, as SQL sees it: rows with the most
+    // words come first.
     let mut hits = Vec::new();
     if !words.is_empty() {
         let mut ors = Vec::new();
@@ -1288,7 +1356,10 @@ fn search_source(
     } else {
         format!("{} DESC, ", hits.join(" + "))
     };
-    inner += &format!(" ORDER BY {rank}{} DESC LIMIT 400", src.date);
+    // Every row SQL finds is read (no LIMIT): the count and the sum must be
+    // of the rows that really have the words, by the same rule as those
+    // shown (`has_word`), even for "음식" over every date.
+    inner += &format!(" ORDER BY {rank}{} DESC", src.date);
     // The SQL LIKE pre-filters; scoring below then decides on what the row
     // reads as.
     let sql = format!("SELECT * FROM ({inner}) ORDER BY d DESC, id DESC");
@@ -1311,11 +1382,7 @@ fn search_source(
                 }
             )
             .to_lowercase();
-            (
-                words.iter().filter(|w| hay.contains(w.as_str())).count(),
-                line,
-                r,
-            )
+            (words.iter().filter(|w| has_word(&hay, w)).count(), line, r)
         })
         .filter(|(n, _, _)| words.is_empty() || *n > 0)
         .collect();
@@ -1328,6 +1395,10 @@ fn search_source(
     scored.retain(|r| r.0 >= floor);
     let limit = args["limit"].as_u64().unwrap_or(default_limit).clamp(1, 30) as usize;
     let total = scored.len();
+    let sum: i64 = scored
+        .iter()
+        .map(|(_, _, r)| r["amount"].as_i64().unwrap_or(0))
+        .sum();
     let mut head = format!("{} 검색", src.label);
     if !query.is_empty() {
         head += &format!(" '{query}'");
@@ -1341,10 +1412,6 @@ fn search_source(
     }
     head += &format!(": {total}건");
     if src.key == "expenses" && total > 0 {
-        let sum: i64 = scored
-            .iter()
-            .map(|(_, _, r)| r["amount"].as_i64().unwrap_or(0))
-            .sum();
         head += &format!(", 금액 합계 {}", won(sum));
     }
     if total > limit {
@@ -1364,7 +1431,7 @@ fn search_source(
 /// "이창혁한테 뭐 사줬지?"), as the app searches them before the model
 /// answers: a small model often answers such a question from nothing
 /// instead of calling search_records.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct RecordAsk {
     /// Words to look for; empty when the dates say enough.
     query: String,
@@ -1379,6 +1446,17 @@ struct RecordAsk {
     /// The days named, when they are apart ("3일하고 10일"): each is
     /// searched on its own, not the days in between.
     days: Vec<Days>,
+    /// What kind of record is asked about: the tables looked in first
+    /// (`recall::tiers`). None: every table at once.
+    domain: Option<recall::Domain>,
+    /// The days come from the record question before ("이번 달 식비" ->
+    /// "음식으로 찾아봐"), not from this message.
+    carried: bool,
+    /// A short follow-up to the record question before ("음식으로 찾아봐",
+    /// "옷은?"), not a question of its own.
+    follow_up: bool,
+    /// The message itself (searched by meaning, `recall::semantic`).
+    said: String,
 }
 
 /// Rows shown per table for a record question.
@@ -1414,6 +1492,9 @@ impl RecordAsk {
             d.push("날짜 무관".into());
         } else {
             d.extend(self.days.iter().map(|&s| span_text(s)));
+            if self.carried && !self.days.is_empty() {
+                d.push("앞 질문의 기간".into());
+            }
         }
         d.join(", ")
     }
@@ -1447,7 +1528,29 @@ fn past_word(w: &str) -> bool {
 
 /// Deeds said with a past form that has no ㅆ ("먹은 게 언제야", "산 거").
 const DONE_FORMS: &[&str] = &[
-    "산", "간", "한", "본", "준", "낸", "쓴", "받은", "만든", "먹은", "샀던", "갔던", "했던",
+    "산",
+    "간",
+    "한",
+    "본",
+    "준",
+    "낸",
+    "쓴",
+    "받은",
+    "만든",
+    "먹은",
+    "샀던",
+    "갔던",
+    "했던",
+    "마신",
+    "마셨던",
+    "탄",
+    "읽은",
+    "들은",
+    "만난",
+    "배운",
+    "산거",
+    "산게",
+    "산건",
 ];
 /// Question words; a word starting with one is not looked for.
 const ASK_WORDS: &[&str] = &[
@@ -1472,7 +1575,20 @@ fn asks_records(text: &str) -> bool {
     let deed = words
         .iter()
         .any(|w| past_word(w) || DONE_FORMS.contains(&w.as_str()) || w.starts_with('먹'));
-    (question && deed) || monthly(&compact)
+    // "이번 달 먹는 데 쓴 금액 알려줘": the user's own spending, asked for
+    // without a question mark or a past tense.
+    let spent =
+        crate::literal_regex(r"(에|데)\s*쓴|쓴\s*(돈|금액)|지출\s*(금액|액|내역)|소비\s*(금액|액)")
+            .is_match(text);
+    let asked = question
+        || words.iter().any(|w| {
+            [
+                "알려", "보여", "찾아", "확인", "계산", "정리", "합계", "얼마",
+            ]
+            .iter()
+            .any(|k| w.starts_with(k))
+        });
+    (question && deed) || (spent && asked) || monthly(&compact)
 }
 
 /// Meal words: on their own they say only that food is asked.
@@ -1633,6 +1749,55 @@ fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
         "첫날",
         "첫날에",
         "마지막날",
+        // "먹는 데 쓴 금액": what is asked of the rows (their sum), not a
+        // word in them (`recall::domain_of` reads it).
+        "금액",
+        "돈",
+        "비용",
+        "액수",
+        "총액",
+        "합계",
+        "총합",
+        "지출액",
+        "얼마치",
+        "쓴",
+        "쓴거",
+        "쓴게",
+        "쓴돈",
+        "데",
+        "모두",
+        "전부",
+        "전체",
+        "통틀어",
+        "합쳐서",
+        // A follow-up's own words ("전체 기간으로 다시 찾아봐", "그럼 음식
+        // 말고 선물은?"): about the search, not in the rows.
+        "기간",
+        "날짜",
+        "범위",
+        "그럼",
+        "그러면",
+        "그렇다면",
+        "말고",
+        "대신",
+        "대신에",
+        "기준",
+        "검색",
+        "검색해",
+        "검색해봐",
+        "검색해줘",
+        "해봐",
+        "해줘",
+        // "AI 관련 목표": what ties the words, not a word in the rows.
+        "관련",
+        "관련된",
+        "관련해서",
+        "관한",
+        "관해",
+        "관해서",
+        "대한",
+        "대해",
+        "대해서",
     ];
     const DATE_LEADS: &[&str] = &[
         "오늘",
@@ -1786,8 +1951,11 @@ fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
         let digits_off = b.trim_start_matches(|c: char| c.is_ascii_digit());
         let number_only = digits_off.len() < b.len()
             && ["", "에", "엔", "에는", "까지", "부터", "의", "도"].contains(&digits_off);
-        if b.chars().count() >= 2
+        // "먹을 거에", "산 것에": a filler noun with its particle.
+        let filler = b.strip_suffix('에').is_some_and(|s| SKIP.contains(&s));
+        if (b.chars().count() >= 2 || ONE_SYLLABLE.contains(&b.as_str()))
             && !number_only
+            && !filler
             && b.chars().any(char::is_alphabetic)
             && !SKIP.contains(&b.as_str())
             && !out.contains(&b)
@@ -2752,6 +2920,10 @@ fn record_ask(text: &str, today: chrono::NaiveDate) -> Option<RecordAsk> {
         from,
         to,
         days,
+        domain: recall::domain_of(text, topic),
+        carried: false,
+        follow_up: false,
+        said: text.to_string(),
     })
 }
 
@@ -2842,9 +3014,33 @@ fn search_days(
     if days.len() < 2 {
         return search_records_in(c, args, narrow);
     }
-    const HEAD: &str = "모든 기록에서 검색한 결과입니다.\n\n";
+    search_days_in(c, args, days, narrow, &[]).map(|(t, n, _)| (t, n))
+}
+
+/// `search_days` in the tables `only` (all when empty; a named table in
+/// `args` is not looked at). Returns (text, note, the most words any row
+/// has).
+fn search_days_in(
+    c: &Connection,
+    args: &Value,
+    days: &[Days],
+    narrow: bool,
+    only: &[&str],
+) -> Result<(String, String, usize)> {
+    if days.len() < 2 {
+        return search_tables(c, args, narrow, only);
+    }
+    let head_of = |only: &[&str]| {
+        if only.is_empty() {
+            "모든 기록에서 검색한 결과입니다.\n\n"
+        } else {
+            "기록에서 검색한 결과입니다.\n\n"
+        }
+    };
+    let head = head_of(only);
     let mut parts = Vec::new();
     let mut all = 0;
+    let mut top = 0;
     let mut none = None;
     for (f, t) in days {
         let mut a = args.clone();
@@ -2856,24 +3052,35 @@ fn search_days(
             a["from"] = json!(f.format("%Y-%m-%d").to_string());
         }
         a["to"] = json!(t.format("%Y-%m-%d").to_string());
-        let (text, note) = search_records_in(c, &a, narrow)?;
+        let (text, note, best) = if only.is_empty() {
+            // A table named in `args` is searched as the model would.
+            let (text, note) = search_records_in(c, &a, narrow)?;
+            (text, note, 1)
+        } else {
+            search_tables(c, &a, narrow, only)?
+        };
         let n: usize = note.trim_end_matches('건').parse().unwrap_or(0);
         if n == 0 {
             none.get_or_insert(text);
             continue;
         }
         all += n;
-        parts.push(text.strip_prefix(HEAD).unwrap_or(&text).to_string());
+        top = top.max(best);
+        parts.push(text.strip_prefix(head).unwrap_or(&text).to_string());
     }
     if parts.is_empty() {
-        return Ok((none.unwrap_or_default(), "0건".into()));
+        return Ok((none.unwrap_or_default(), "0건".into(), 0));
     }
-    let head = if args["table"].as_str().is_some() {
+    let head = if only.is_empty() && args["table"].as_str().is_some() {
         ""
     } else {
-        HEAD
+        head
     };
-    Ok((format!("{head}{}", parts.join("\n\n")), format!("{all}건")))
+    Ok((
+        format!("{head}{}", parts.join("\n\n")),
+        format!("{all}건"),
+        top,
+    ))
 }
 
 /// The app's record search as it goes under the question: fenced like the
@@ -2886,9 +3093,17 @@ fn record_block(ask: &RecordAsk, result: &str, found: bool, wide: bool) -> Strin
     let clean = fences
         .replace_all(&crate::llm::clean_tokens(result), "")
         .into_owned();
-    let what = ask.described(wide);
+    let mut what = ask.described(wide);
+    // No days asked: every date (a small model otherwise says "오늘").
+    if ask.days.is_empty() && !wide {
+        what += if what.is_empty() {
+            "전체 기간"
+        } else {
+            ", 전체 기간"
+        };
+    }
     if found {
-        format!("[기록에서 찾은 결과 ({what})]\n[참고 자료 시작]\n{clean}\n[참고 자료 끝]\n[이 기록에 적힌 날짜·이름·금액 그대로 답하세요. 기록에 없는 시각이나 내용은 지어내지 마세요.]")
+        format!("[기록에서 찾은 결과 ({what})]\n[참고 자료 시작]\n{clean}\n[참고 자료 끝]\n[이 기록에 적힌 날짜·이름·금액 그대로 답하세요. 금액을 물으면 목록을 더하지 말고 '금액 합계'로 답하세요(목록은 일부만 보입니다). 기록에 없는 시각이나 내용은 지어내지 마세요.]")
     } else {
         format!("[기록에서 {what}을(를) 찾아봤지만 맞는 기록이 없습니다. 사용자의 기록을 물은 것이면 기록이 없다고 답하세요.]")
     }
@@ -9127,6 +9342,46 @@ fn as_refs(t: &[(String, String)]) -> Vec<(&str, &str)> {
     t.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect()
 }
 
+/// The app's search for a record question (`recall::search_plan`) on a
+/// read-only connection of its own, so the screens are not kept waiting
+/// while rows are compared by meaning; the embedding model is loaded only if
+/// the words find nothing (and only when installed).
+#[cfg(feature = "ai")]
+fn search_records_for(
+    app: &AppHandle,
+    sid: i64,
+    tools: &[Value],
+    ask: &RecordAsk,
+) -> Result<(String, String, Value)> {
+    let state = app.state::<AppState>();
+    let dir = state.profile_dir();
+    let threads = state.device.get().stt.threads;
+    let path = models::embed_model(app);
+    let load = || -> Option<Box<dyn crate::embed::Embed>> {
+        let p = path.as_ref()?;
+        emit(app, sid, "", tools, Some("기록을 뜻으로 찾는 중"));
+        match crate::embed::model(p, threads) {
+            Ok(m) => Some(Box::new(m)),
+            Err(e) => {
+                eprintln!("embedding model: {e}");
+                None
+            }
+        }
+    };
+    let cache = crate::embed::Cache::open(&dir).or_else(|_| crate::embed::Cache::in_memory())?;
+    let meaning = recall::Meaning::new(&load, &cache);
+    let meaning = path.as_ref().map(|_| &meaning);
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    match Connection::open_with_flags(state.db.path(), flags) {
+        Ok(c) => {
+            let _ = c.busy_timeout(std::time::Duration::from_secs(3));
+            recall::search_plan(&c, ask, meaning)
+        }
+        Err(_) => state.db.with(|c| recall::search_plan(c, ask, meaning)),
+    }
+}
+
 /// The answering loop on a loaded engine.
 /// 1. Prompt: system text (the user's date and time from `clock`; the web
 ///    tools only when the web may be used) + the newest history turns
@@ -9304,9 +9559,12 @@ fn answer_with(
     // so the answer does not rest on the model calling the tool. The model
     // may still search more.
     if !matches!(plan, WebPlan::Search(_)) {
-        if let Some(ask) = record_ask(text, today) {
+        // What a follow-up leaves out ("음식으로 찾아봐") comes from the
+        // record question before: its days, its kind.
+        let prior = open(app).ok().and_then(|c| recall::prior_in(&c, sid));
+        if let Some(ask) = recall::ask_with(text, today, prior.as_ref()) {
             emit(app, sid, "", &tools, Some("기록 찾는 중"));
-            let found = app.state::<AppState>().db.with(|c| search_ask(c, &ask));
+            let found = search_records_for(app, sid, &tools, &ask);
             if let Ok((mut result, note, args)) = found {
                 records_in = true;
                 // The days had nothing: every date was searched.
@@ -9314,7 +9572,7 @@ fn answer_with(
                     !ask.days.is_empty() && args.get("from").is_none() && args.get("to").is_none();
                 // Record-search results are private from now on.
                 privacy.read(&result);
-                tools.push(json!({ "name": "search_records", "label": format!("기록 검색: {}", ask.described(wide)), "note": note, "args": args, "links": [] }));
+                tools.push(json!({ "name": "search_records", "label": format!("기록 검색: {}", ask.described(wide)), "note": note, "args": args, "links": [], "ask": recall::ask_json(&ask) }));
                 while eng.count(&result) > n_ctx / 4 && result.chars().count() > 200 {
                     let keep = result.chars().count() * 3 / 4;
                     result = clip(&result, keep);

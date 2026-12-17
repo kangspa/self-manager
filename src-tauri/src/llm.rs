@@ -11,6 +11,8 @@
 //!   meeting record.
 //! - chat.rs drives `Engine` / `Run` directly for the chatbot (streaming,
 //!   tool calls) and uses `visible` to clean what it shows.
+//! - embed.rs loads an `Embedder` (an embedding GGUF such as
+//!   Qwen3-Embedding) to turn texts into vectors for the record search.
 //!
 //! Without the `ai` Cargo feature the `engine` module is not compiled and
 //! `summarize` is a stub that returns an error.
@@ -291,6 +293,86 @@ mod engine {
         }
     }
 
+    /// A loaded embedding model (Qwen3-Embedding GGUF, CPU only): texts in,
+    /// one vector per text out. Used by embed.rs for the chatbot's search of
+    /// records by meaning.
+    pub struct Embedder {
+        model: LlamaModel,
+        threads: i32,
+    }
+
+    /// Texts per decode and tokens kept per text. Records and questions are
+    /// short; a long memo is judged by its start.
+    const EMBED_SEQS: usize = 16;
+    const EMBED_TOKENS: usize = 256;
+
+    impl Embedder {
+        /// Loads the model file.
+        pub fn load(path: &Path, threads: i32) -> Result<Self> {
+            let be = backend()?;
+            let params = LlamaModelParams::default().with_n_gpu_layers(0);
+            let model = LlamaModel::load_from_file(be, path, &params)
+                .map_err(|e| Error::msg(format!("임베딩 모델을 열 수 없습니다: {e}")))?;
+            Ok(Embedder {
+                model,
+                threads: threads.max(1),
+            })
+        }
+
+        /// One unit-length vector per text, in order: the hidden state of
+        /// the end-of-text token after each text (the "last token" pooling
+        /// Qwen3-Embedding is trained for).
+        pub fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+            use llama_cpp_2::context::params::LlamaPoolingType;
+            let room = (EMBED_SEQS * (EMBED_TOKENS + 1)) as u32;
+            let cp = LlamaContextParams::default()
+                .with_n_ctx(NonZeroU32::new(room))
+                .with_n_batch(room)
+                // Pooling needs each text whole in one micro-batch.
+                .with_n_ubatch(room)
+                .with_n_seq_max(EMBED_SEQS as u32)
+                .with_embeddings(true)
+                .with_pooling_type(LlamaPoolingType::Last)
+                .with_n_threads(self.threads)
+                .with_n_threads_batch(self.threads);
+            let mut ctx = self
+                .model
+                .new_context(backend()?, cp)
+                .map_err(|e| Error::msg(format!("임베딩 준비 실패: {e}")))?;
+            let vocab = self.model.vocab();
+            let eos = vocab.eos();
+            let mut out = Vec::with_capacity(texts.len());
+            let mut batch = LlamaBatch::new(room as usize, EMBED_SEQS as i32);
+            for chunk in texts.chunks(EMBED_SEQS) {
+                batch.clear();
+                for (s, text) in chunk.iter().enumerate() {
+                    let mut toks = vocab.tokenize(text.as_bytes(), true, false);
+                    toks.truncate(EMBED_TOKENS);
+                    if toks.last() != Some(&eos) {
+                        toks.push(eos);
+                    }
+                    let n = toks.len();
+                    for (i, t) in toks.into_iter().enumerate() {
+                        batch
+                            .add(t, i as i32, &[s as i32], i + 1 == n)
+                            .map_err(|e| Error::msg(e.to_string()))?;
+                    }
+                }
+                ctx.clear_kv_cache();
+                ctx.decode(&mut batch)
+                    .map_err(|e| Error::msg(format!("임베딩 실패: {e}")))?;
+                for s in 0..chunk.len() {
+                    let v = ctx
+                        .embeddings_seq_ith(s as i32)
+                        .map_err(|e| Error::msg(format!("임베딩 실패: {e}")))?;
+                    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-12);
+                    out.push(v.iter().map(|x| x / norm).collect());
+                }
+            }
+            Ok(out)
+        }
+    }
+
     /// One inference session (llama.cpp context + KV cache) on an `Engine`.
     /// `pos` is the number of tokens already in the context.
     pub struct Run<'a> {
@@ -406,7 +488,7 @@ mod engine {
 }
 
 #[cfg(feature = "ai")]
-pub use engine::{Engine, Run};
+pub use engine::{Embedder, Engine, Run};
 
 /// Error text of the stubs used in builds without the `ai` feature.
 /// Used by: this module (`summarize`), stt.rs (`transcribe`), chat.rs (`answer`).
