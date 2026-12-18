@@ -3362,7 +3362,7 @@ fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
             continue;
         }
         // Twice: "지은이한테" -> "지은이" -> "지은".
-        let b = bare(&bare(&w));
+        let b = record_bare(&record_bare(&w));
         // "팀장님": rows say "팀장" as often; the shorter word finds both.
         // "넘은거아님", "그거아님": 아니 asked, not an honorific.
         let b = match b
@@ -3808,6 +3808,13 @@ enum Shift {
 /// past). A date word counts only where its word ends or goes on as a date
 /// (`date_end`): "오늘의집", "지난 해외여행", "저번 주유" are not dates.
 fn record_spans(text: &str, today: chrono::NaiveDate) -> Vec<Days> {
+    spans_in(text, today, true)
+}
+
+/// `record_spans`; `nested` lets "오늘은 지금까지" look for a date before
+/// "지금까지" by one more call, which itself never goes deeper (else
+/// "지금까지" said many times takes exponential time).
+fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Vec<Days> {
     use chrono::{Datelike, Duration, Months, NaiveDate};
     let (compact, ends) = date_text(text);
     // A date word ending at `e` ends there or goes on as a date.
@@ -3897,6 +3904,7 @@ fn record_spans(text: &str, today: chrono::NaiveDate) -> Vec<Days> {
     let near_re = crate::literal_regex(
         r"(재작년|작년|지난해)(이맘때|이맘|오늘|이번달|이달)|(지난주|저번주)오늘|(요|최근|요즘|요새|지난)(며칠|몇일|몇칠)|(며칠|몇일|몇칠)(전|사이)|얼마전|(\d{1,2})(시간|분)전|아까(?:전)?|방금(?:전)?|지금|현재",
     );
+    let mut dated_before = false;
     for c in near_re.captures_iter(&compact) {
         let Some(m) = c.get(0) else { continue };
         if !ends_ok(m.end()) || !free(&items, m.start(), m.end()) {
@@ -3921,7 +3929,12 @@ fn record_spans(text: &str, today: chrono::NaiveDate) -> Vec<Days> {
             && !["~", "-", "에서", "에서~"]
                 .iter()
                 .any(|k| before.ends_with(k))
-            && !record_spans(before, today).is_empty()
+            && nested
+            && (dated_before || {
+                // A date once found before stays before every later match.
+                dated_before = !spans_in(before, today, false).is_empty();
+                dated_before
+            })
         {
             continue;
         }
@@ -7362,20 +7375,27 @@ fn bare(w: &str) -> String {
             }
         }
     }
-    // "주간회의", "고객문의": nouns that end in 의, not the particle.
-    let noun_ui = [
-        "회의", "문의", "강의", "논의", "협의", "합의", "정의", "주의", "동의", "건의", "토의",
-        "심의", "질의", "결의", "예의",
-    ];
     for p in ["도", "의", "에", "만", "요"] {
-        if p == "의" && noun_ui.iter().any(|n| w.ends_with(n)) {
-            continue;
-        }
         if let Some(b) = w.strip_suffix(p).filter(|b| long(b, 3)) {
             return b.to_string();
         }
     }
     w.to_string()
+}
+
+/// `bare` for record search words: "주간회의", "고객문의" keep their 의,
+/// a noun ending and not the particle. Only for searching records: the web
+/// privacy check keeps plain `bare`, so a record's "김민정의" still marks
+/// "김민정" as a record word.
+fn record_bare(w: &str) -> String {
+    const NOUN_UI: [&str; 15] = [
+        "회의", "문의", "강의", "논의", "협의", "합의", "정의", "주의", "동의", "건의", "토의",
+        "심의", "질의", "결의", "예의",
+    ];
+    if NOUN_UI.iter().any(|n| w.ends_with(n)) {
+        return w.to_string();
+    }
+    bare(w)
 }
 
 /// `bare`, with an honorific after a name off too ("김민준씨가" ->
@@ -12149,6 +12169,36 @@ mod tests {
             Some(true)
         );
         assert_eq!(allowed_url("https://evil.com/?d=secret", &seen), None);
+    }
+
+    #[test]
+    fn a_name_before_the_ui_particle_stays_a_record_word() {
+        // Names ending in 정/주/동... + 의 look like 정의/주의/동의; the web
+        // check must still strip the particle either way round.
+        let mut p = Privacy::default();
+        p.typed("축의금 요즘 얼마 하는지 검색해줘");
+        p.read("11월 3일 일기에 김민정의 결혼식에 다녀왔다고 적혀 있습니다.");
+        assert!(p
+            .leaks("김민정 결혼식 축의금")
+            .contains(&"김민정".to_string()));
+        let mut p = Privacy::default();
+        p.typed("결혼식 선물 추천 검색해줘");
+        p.read("#3 2026-11-03 | 김민정 결혼식");
+        assert!(!p.leaks("김민정의 결혼식 선물").is_empty());
+        // Record search still keeps the noun.
+        assert_eq!(
+            record_words("주간회의 언제").0,
+            vec!["주간회의".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_repeated_so_far_takes_no_long_time() {
+        let fri = chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let text = "지금까지 ".repeat(400);
+        let start = std::time::Instant::now();
+        let _ = record_spans(&text, fri);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]
