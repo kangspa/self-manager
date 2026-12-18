@@ -31,6 +31,9 @@ pub(super) enum Domain {
     Food,
     /// What the user did, and when: diary, daily items, calendar.
     Daily,
+    /// What is still to come: calendar, to-dos, bookings ("내일 일정",
+    /// "할 일 뭐 남았어").
+    Plan,
 }
 
 impl Domain {
@@ -42,6 +45,7 @@ impl Domain {
             Domain::Goal => "goal",
             Domain::Food => "food",
             Domain::Daily => "daily",
+            Domain::Plan => "plan",
         }
     }
 
@@ -52,6 +56,7 @@ impl Domain {
             Domain::Goal,
             Domain::Food,
             Domain::Daily,
+            Domain::Plan,
         ]
         .into_iter()
         .find(|d| d.key() == k)
@@ -131,12 +136,15 @@ fn signal_of(text: &str, topic: Option<&str>) -> Option<Domain> {
         Some(Domain::Goal)
     } else if has(MONEY) || word(&money_word) || word(&|w| BOUGHT.contains(&w)) {
         Some(Domain::Money)
-    } else if has(WORK) {
-        Some(Domain::Work)
+    } else if about_plans(text) {
+        Some(Domain::Plan)
+    // "어제 뭐 먹었는지 보고 겹치지 않게": eating, though 보고 is a work word.
     } else if topic == Some("음식")
         || word(&|w| w.starts_with('먹') || w.starts_with("마신") || w.starts_with("마셨"))
     {
         Some(Domain::Food)
+    } else if has(WORK) {
+        Some(Domain::Work)
     } else {
         None
     }
@@ -188,6 +196,11 @@ pub(super) fn tiers(d: Domain) -> &'static [&'static [&'static str]] {
             &["diary", "daily", "events", "memos", "tasks", "bookings"],
             &["work", "meetings", "projects", "goals"],
             &["expenses", "subscriptions"],
+        ],
+        Domain::Plan => &[
+            &["events", "tasks", "bookings"],
+            &["meetings", "work", "projects", "memos", "goals"],
+            &["diary", "daily", "expenses", "subscriptions"],
         ],
     }
 }
@@ -453,6 +466,7 @@ fn sets_of(d: Domain) -> &'static [&'static str] {
         Domain::Goal => &["goal"],
         Domain::Work => &["project"],
         Domain::Daily => &["daily"],
+        Domain::Plan => &[],
     }
 }
 
@@ -596,6 +610,66 @@ fn resolve(
     }))
 }
 
+/// `query` with each fare word as the thing paid for ("택시비" -> "택시",
+/// "커피값" -> "커피"), or None when it has none.
+/// Only things whose cost is called so (`FARES`): "관리비" stays as typed,
+/// as "관리" would reach "피부 관리".
+fn fare_query(query: &str) -> Option<String> {
+    let mut changed = false;
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(|w| {
+            match ["비", "값"]
+                .iter()
+                .find_map(|s| w.strip_suffix(s))
+                .filter(|s| FARES.contains(s))
+            {
+                Some(stem) => {
+                    changed = true;
+                    stem.to_string()
+                }
+                None => w.to_string(),
+            }
+        })
+        .collect();
+    changed.then(|| words.join(" "))
+}
+
+/// Things a payment row names, whose cost is said with 비 or 값
+/// ("택시비", "커피값"): `fare_query`.
+const FARES: &[&str] = &[
+    "택시",
+    "버스",
+    "지하철",
+    "기차",
+    "주차",
+    "주유",
+    "기름",
+    "커피",
+    "술",
+    "밥",
+    "점심",
+    "저녁",
+    "아침",
+    "간식",
+    "병원",
+    "약",
+    "학원",
+    "미용실",
+    "택배",
+    "배달",
+    "숙박",
+    "호텔",
+    "영화",
+    "책",
+    "옷",
+    "치킨",
+    "피자",
+    "과자",
+    "꽃",
+    "선물",
+];
+
 /// The search words with the user's words replaced (`resolve`).
 struct Resolved {
     args: Value,
@@ -670,8 +744,8 @@ fn resolved_text(r: &Resolved, text: &str, n: usize) -> String {
 }
 
 /// The rows of `src` within the question's days, newest first (at most
-/// `ROW_CAP`).
-fn rows_in(c: &Connection, src: &Source, ask: &RecordAsk) -> Result<Vec<Value>> {
+/// `cap`).
+fn rows_in(c: &Connection, src: &Source, ask: &RecordAsk, cap: usize) -> Result<Vec<Value>> {
     let mut sql = format!("{} WHERE 1=1", src.select);
     let mut ps: Vec<rusqlite::types::Value> = Vec::new();
     if let Some(f) = ask.from.filter(|f| !open_start(*f)) {
@@ -686,8 +760,537 @@ fn rows_in(c: &Connection, src: &Source, ask: &RecordAsk) -> Result<Vec<Value>> 
         ));
         sql += &format!(" AND {} <= ?{}", src.date, ps.len());
     }
-    sql += &format!(" ORDER BY {} DESC LIMIT {ROW_CAP}", src.date);
+    sql += &format!(" ORDER BY {} DESC LIMIT {cap}", src.date);
     db::query_json(c, &sql, &ps)
+}
+
+/// Rows of one table a digest lists; the rest are counted.
+const DIGEST_ROWS: usize = 8;
+/// Over every table ("나 요즘 어때"): fewer rows each, each line cut, so
+/// the diary, the daily items and the goals still fit under the question.
+const DIGEST_ROWS_ALL: usize = 4;
+const DIGEST_LINE: usize = 140;
+/// Rows a digest counts and sums per table: far past `ROW_CAP`, so a year's
+/// ledger totals in full; past it the head says the total is partial.
+const DIGEST_CAP: usize = 50_000;
+
+/// The tables a digest of `ask` covers: the one named, else the first tier
+/// of its kind; a day's doings (or no kind): every table.
+fn digest_tables(ask: &RecordAsk, named: Option<&'static str>) -> Vec<&'static str> {
+    if let Some(t) = named.or(ask.table) {
+        return vec![t];
+    }
+    match ask.domain {
+        None | Some(Domain::Daily) => Vec::new(),
+        Some(d) => tiers(d).first().map(|t| t.to_vec()).unwrap_or_default(),
+    }
+}
+
+/// The asked days' records at a glance, for a question with no word to
+/// look for ("이번 주 어땠어?", "요즘 돈 어디에 많이 썼어?"): each table's
+/// count; the ledger's total, its categories and biggest payments; on how
+/// many days each daily item was done; up to `DIGEST_ROWS` rows of each
+/// table (newest first; plans soonest first). `only`: the tables (all
+/// when empty). Returns (text, rows in all).
+fn digest(c: &Connection, ask: &RecordAsk, only: &[&str]) -> Result<(String, usize)> {
+    let mut parts = Vec::new();
+    let mut all = 0;
+    let every = only.is_empty();
+    let per = if every { DIGEST_ROWS_ALL } else { DIGEST_ROWS };
+    let mut sum_up = Glance::default();
+    // Ids of the to-dos listed by due date, so one also found by the day it
+    // was done is counted once.
+    let mut seen_tasks: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Over every table, subscriptions stay out: an active one lies on
+    // every day, so "오늘 한 일" would list Netflix (measured). Asked for
+    // by name or kind, they are `only`.
+    for src in SOURCES
+        .iter()
+        .filter(|s| only.contains(&s.key) || (only.is_empty() && s.key != "subscriptions"))
+    {
+        let mut rows = rows_in(c, src, ask, DIGEST_CAP)?;
+        // Over every table, a goal only from the day it was set: one still
+        // running is no part of what "오늘 한 일" lists. Asked for by kind,
+        // every goal running in those days.
+        if every && src.key == "goals" {
+            if let Some(f) = ask.from {
+                let f = f.format("%Y-%m-%d").to_string();
+                rows.retain(|r| s(r, "d") >= f);
+            }
+        }
+        if rows.is_empty() {
+            continue;
+        }
+        if every {
+            sum_up.add(src.key, &rows, ask);
+            if src.key == "tasks" {
+                seen_tasks.extend(rows.iter().map(|r| s(r, "id")));
+            }
+        }
+        let partial = rows.len() >= DIGEST_CAP;
+        if ask.domain == Some(Domain::Plan) {
+            rows = soonest_first(src.key, rows, ask.today);
+        }
+        let n = rows.len();
+        all += n;
+        let mut head = if partial {
+            format!("{}: 최근 {n}건 기준", src.label)
+        } else {
+            format!("{}: {n}건", src.label)
+        };
+        let mut lines: Vec<String> = Vec::new();
+        let amount = |r: &Value| r["amount"].as_i64().unwrap_or(0);
+        match src.key {
+            "expenses" => {
+                head += &format!(", 금액 합계 {}", won(rows.iter().map(amount).sum()));
+                let mut by: Vec<(String, i64, usize)> = Vec::new();
+                for r in &rows {
+                    let k = Some(s(r, "item"))
+                        .filter(|k| !k.is_empty())
+                        .unwrap_or_else(|| "분류 없음".into());
+                    match by.iter_mut().find(|b| b.0 == k) {
+                        Some(b) => {
+                            b.1 += amount(r);
+                            b.2 += 1;
+                        }
+                        None => by.push((k, amount(r), 1)),
+                    }
+                }
+                by.sort_by_key(|b| std::cmp::Reverse(b.1));
+                if by.len() > 1 {
+                    let list: Vec<String> = by
+                        .iter()
+                        .take(8)
+                        .map(|(k, v, n)| format!("{k} {} ({n}건)", won(*v)))
+                        .collect();
+                    lines.push(format!("분류별 합계: {}", list.join(", ")));
+                }
+                if ask.by_amount || n > per {
+                    rows.sort_by_key(|r| std::cmp::Reverse(amount(r)));
+                    lines.push(format!("금액 큰 순 {}건:", n.min(per)));
+                }
+            }
+            "daily" => {
+                let mut by: Vec<(String, usize)> = Vec::new();
+                for r in &rows {
+                    let done = r["done"].as_i64().unwrap_or(0) != 0
+                        || r["done"].as_bool().unwrap_or(false)
+                        || !s(r, "value").is_empty();
+                    if !done {
+                        continue;
+                    }
+                    let k = s(r, "label");
+                    match by.iter_mut().find(|b| b.0 == k) {
+                        Some(b) => b.1 += 1,
+                        None => by.push((k, 1)),
+                    }
+                }
+                if !by.is_empty() {
+                    let list: Vec<String> = by.iter().map(|(k, n)| format!("{k} {n}일")).collect();
+                    lines.push(format!("항목별 한 날: {}", list.join(", ")));
+                }
+            }
+            _ => {}
+        }
+        if n > per {
+            head += &format!(" ({per}건만 표시)");
+        }
+        lines.extend(rows.iter().take(per).map(|r| {
+            let line = describe(src, r);
+            if every {
+                clip(&line, DIGEST_LINE)
+            } else {
+                line
+            }
+        }));
+        parts.push(format!("{head}\n{}", lines.join("\n")));
+    }
+    if every {
+        let done = tasks_done_in(c, ask)?;
+        // Counted too: a day whose only record is a to-do finished then
+        // (due another day) still has something to show.
+        all += done
+            .iter()
+            .filter(|r| !seen_tasks.contains(&s(r, "id")))
+            .count();
+        sum_up.add("tasks_done", &done, ask);
+    }
+    if let Some(top) = sum_up.text(ask) {
+        parts.insert(0, top);
+    }
+    Ok((parts.join("\n\n"), all))
+}
+
+/// To-dos finished within `ask`'s first to last day (by `done_on`, the
+/// local day of done_at), whatever day they were due or made: "오늘 한
+/// 일" holds a to-do due next week but done today.
+fn tasks_done_in(c: &Connection, ask: &RecordAsk) -> Result<Vec<Value>> {
+    let Some(src) = SOURCES.iter().find(|s| s.key == "tasks") else {
+        return Ok(Vec::new());
+    };
+    let sql = format!(
+        "SELECT * FROM ({}) WHERE done_on >= ?1 AND done_on <= ?2 ORDER BY done_at DESC LIMIT {ROW_CAP}",
+        src.select
+    );
+    let day = |d: chrono::NaiveDate| rusqlite::types::Value::Text(d.format("%Y-%m-%d").to_string());
+    // Each span on its own ("3일하고 10일"): the gap between them is never
+    // read, so it can neither show nor crowd out the asked days.
+    let mut out: Vec<Value> = Vec::new();
+    for (from, to) in &ask.days {
+        for r in db::query_json(c, &sql, &[day(*from), day(*to)])? {
+            // Spans may overlap: each to-do once.
+            if !out.iter().any(|o| o["id"] == r["id"]) {
+                out.push(r);
+            }
+        }
+    }
+    out.sort_by_key(|r| std::cmp::Reverse(r["done_at"].as_i64().unwrap_or(0)));
+    out.truncate(ROW_CAP);
+    Ok(out)
+}
+
+/// Where an event stands at the time of the question.
+#[derive(Debug, PartialEq)]
+enum When {
+    Over,
+    Going,
+    Ahead,
+    Unknown,
+}
+
+/// An event from `start` to `end` ("2026-12-18T10:00", or a day alone
+/// for all-day ones; `end` may be empty) against the asked day and time:
+/// over only once it has ended, so one still running is not "done".
+fn event_when(start: &str, end: &str, ask: &RecordAsk) -> When {
+    let Some(today) = ask.today else {
+        return When::Unknown;
+    };
+    let at = |v: &str, last: bool| -> Option<chrono::NaiveDateTime> {
+        if let Some(Ok(t)) = v
+            .get(..16)
+            .map(|t| chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M"))
+        {
+            return Some(t);
+        }
+        let d = chrono::NaiveDate::parse_from_str(v.get(..10)?, "%Y-%m-%d").ok()?;
+        // A day alone lasts the whole day.
+        if last {
+            d.and_hms_opt(23, 59, 59)
+        } else {
+            d.and_hms_opt(0, 0, 0)
+        }
+    };
+    let Some(from) = at(start, false) else {
+        return When::Unknown;
+    };
+    let to = at(end, true).unwrap_or(if start.len() > 10 {
+        from
+    } else {
+        at(start, true).unwrap_or(from)
+    });
+    // No time of day: today's own events cannot be told apart.
+    let now = match ask.now {
+        Some(n) => today.and_time(n),
+        None => {
+            return if from.date() > today {
+                When::Ahead
+            } else if to.date() < today {
+                When::Over
+            } else {
+                When::Unknown
+            };
+        }
+    };
+    if from > now {
+        When::Ahead
+    } else if to > now {
+        When::Going
+    } else {
+        When::Over
+    }
+}
+
+/// Items a glance names per line; the rest are counted.
+const GLANCE_ITEMS: usize = 8;
+
+/// Payments counted, their total, and each category's total.
+type Spent = (usize, i64, Vec<(String, i64)>);
+
+/// The days of a digest over every table, in the words an answer uses:
+/// what was done, what is still to come, the to-dos left open and the
+/// money spent. A small model handed eleven tables of rows answers "오늘
+/// 한 일" with the one row marked 완료 (measured); this it can copy.
+#[derive(Default)]
+struct Glance {
+    done: Vec<String>,
+    ahead: Vec<String>,
+    /// Events begun and not yet over ("진행 중"), never "한 일".
+    going: Vec<String>,
+    /// Events with no day to tell them by (no `today`).
+    events: Vec<String>,
+    open: Vec<String>,
+    /// (payments, total, (category, total) biggest first).
+    spent: Option<Spent>,
+}
+
+impl Glance {
+    /// What the rows of table `key` add, newest first as `rows_in` gives
+    /// them.
+    fn add(&mut self, key: &str, rows: &[Value], ask: &RecordAsk) {
+        let one_day = ask.days.len() == 1 && ask.days[0].0 == ask.days[0].1;
+        // "12-17 " before an item when the days are more than one.
+        let on = |r: &Value| {
+            let d = s(r, "d");
+            if one_day || d.len() < 10 {
+                String::new()
+            } else {
+                format!("{} ", &d[5..10])
+            }
+        };
+        // A date ("2026-12-18...") within the asked days (any, with none).
+        let in_days = |v: &str| {
+            v.get(..10)
+                .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+                .is_some_and(|d| {
+                    ask.days.is_empty() || ask.days.iter().any(|x| x.0 <= d && d <= x.1)
+                })
+        };
+        let short = |v: &str| {
+            if one_day {
+                String::new()
+            } else {
+                v.get(5..10).map(|d| format!("{d} ")).unwrap_or_default()
+            }
+        };
+        for r in rows {
+            match key {
+                // To-dos finished on the days, found by that day
+                // (`tasks_done_in`), whatever day they were due.
+                "tasks_done" => {
+                    let done_on = s(r, "done_on");
+                    if in_days(&done_on) {
+                        self.done.push(format!(
+                            "{}할 일 '{}' 끝냄",
+                            short(&done_on),
+                            s(r, "title")
+                        ));
+                    }
+                }
+                // To-dos due on the days: only the open ones; the finished
+                // come from "tasks_done".
+                "tasks" => {
+                    let title = s(r, "title");
+                    if !s(r, "done_at").is_empty() {
+                        continue;
+                    } else {
+                        let due = s(r, "due_at");
+                        let due = due
+                            .get(..10)
+                            .map(|d| format!(" (마감 {d})"))
+                            .unwrap_or_default();
+                        self.open.push(format!("{title}{due}"));
+                    }
+                }
+                "daily" => {
+                    let done = r["done"].as_i64().unwrap_or(0) != 0
+                        || r["done"].as_bool().unwrap_or(false)
+                        || !s(r, "value").is_empty();
+                    if done {
+                        let note = s(r, "note");
+                        let note = if note.is_empty() {
+                            note
+                        } else {
+                            format!("({note})")
+                        };
+                        self.done.push(format!("{}{}{note}", on(r), s(r, "label")));
+                    }
+                }
+                "work" => {
+                    let title = s(r, "title");
+                    // Finished by its last day: done only when that day is
+                    // one of the asked days.
+                    let end = Some(s(r, "end_date"))
+                        .filter(|e| !e.is_empty())
+                        .unwrap_or_else(|| s(r, "d"));
+                    if s(r, "status") == "완료" {
+                        if in_days(&end) {
+                            self.done.push(format!("{}업무 '{title}'", short(&end)));
+                        }
+                    } else if !s(r, "status").is_empty() {
+                        self.open
+                            .push(format!("업무 '{title}' ({})", s(r, "status")));
+                    }
+                }
+                "meetings" => self.done.push(format!("{}회의 '{}'", on(r), s(r, "title"))),
+                "events" => {
+                    let start = s(r, "start_at");
+                    let time = |v: &str| v.get(11..16).map(str::to_string);
+                    let at = match (time(&start), time(&s(r, "end_at"))) {
+                        (Some(a), Some(b)) => format!(" {a}~{b}"),
+                        (Some(a), None) => format!(" {a}"),
+                        _ => String::new(),
+                    };
+                    let place = s(r, "location");
+                    let place = if place.is_empty() {
+                        place
+                    } else {
+                        format!(", {place}")
+                    };
+                    let item = format!("{}'{}'{at}{place}", on(r), s(r, "title"));
+                    match event_when(&start, &s(r, "end_at"), ask) {
+                        When::Ahead => self.ahead.push(item),
+                        When::Going => self.going.push(item),
+                        When::Over => self.done.push(format!("일정 {item}")),
+                        When::Unknown => self.events.push(item),
+                    }
+                }
+                "expenses" => {
+                    let amount = r["amount"].as_i64().unwrap_or(0);
+                    let item = Some(s(r, "item"))
+                        .filter(|k| !k.is_empty())
+                        .unwrap_or_else(|| "분류 없음".into());
+                    let (n, total, by) = self.spent.get_or_insert_with(|| (0, 0, Vec::new()));
+                    *n += 1;
+                    *total += amount;
+                    match by.iter_mut().find(|b| b.0 == item) {
+                        Some(b) => b.1 += amount,
+                        None => by.push((item, amount)),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The glance as the digest's first part; None when it holds nothing.
+    fn text(mut self, ask: &RecordAsk) -> Option<String> {
+        let list = |v: &[String]| {
+            let mut s = v
+                .iter()
+                .take(GLANCE_ITEMS)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            if v.len() > GLANCE_ITEMS {
+                s += &format!(" 외 {}건", v.len() - GLANCE_ITEMS);
+            }
+            s
+        };
+        let mut lines = Vec::new();
+        if !self.done.is_empty() {
+            lines.push(format!("- 한 일: {}", list(&self.done)));
+        }
+        if !self.going.is_empty() {
+            lines.push(format!("- 지금 진행 중인 일정: {}", list(&self.going)));
+        }
+        if !self.ahead.is_empty() {
+            // Soonest first: the rows came newest first.
+            self.ahead.reverse();
+            lines.push(format!("- 아직 남은 일정: {}", list(&self.ahead)));
+        }
+        if !self.events.is_empty() {
+            lines.push(format!("- 일정: {}", list(&self.events)));
+        }
+        if !self.open.is_empty() {
+            lines.push(format!("- 끝내지 않은 할 일: {}", list(&self.open)));
+        }
+        if let Some((n, total, mut by)) = self.spent {
+            by.sort_by_key(|b| std::cmp::Reverse(b.1));
+            let top: Vec<String> = by
+                .iter()
+                .take(4)
+                .map(|(k, v)| format!("{k} {}", won(*v)))
+                .collect();
+            lines.push(format!(
+                "- 쓴 돈: {n}건, 합계 {} ({})",
+                won(total),
+                top.join(", ")
+            ));
+        }
+        if lines.is_empty() {
+            return None;
+        }
+        let when = if ask.days.is_empty() {
+            "날짜 무관".to_string()
+        } else {
+            spans_text(&ask.days)
+        };
+        let now = match (ask.now, ask.today) {
+            (Some(n), Some(t)) if ask.days.iter().any(|d| d.0 <= t && t <= d.1) => {
+                format!(", 지금 {} 기준", n.format("%H:%M"))
+            }
+            _ => String::new(),
+        };
+        Some(format!("한눈에 보기 ({when}{now}):\n{}", lines.join("\n")))
+    }
+}
+
+/// Rows of a plan question in the order to read them: open to-dos by due
+/// date (none: last), then done ones; events and the rest from `today` on,
+/// soonest first, then the past, latest first. `rows` comes newest first.
+fn soonest_first(key: &str, mut rows: Vec<Value>, today: Option<chrono::NaiveDate>) -> Vec<Value> {
+    let day = |r: &Value| s(r, "d");
+    let now = today.map(|t| t.format("%Y-%m-%d").to_string());
+    if key == "tasks" {
+        // Stable sort: within a group the order stays newest first.
+        rows.sort_by(|a, b| {
+            let rank = |r: &Value| {
+                let done = !s(r, "done_at").is_empty();
+                let due = s(r, "due_at");
+                (done, due.is_empty(), if done { String::new() } else { due })
+            };
+            rank(a).cmp(&rank(b))
+        });
+        return rows;
+    }
+    let Some(now) = now else {
+        rows.reverse();
+        return rows;
+    };
+    let (mut ahead, past): (Vec<Value>, Vec<Value>) = rows.into_iter().partition(|r| day(r) >= now);
+    ahead.reverse();
+    ahead.extend(past);
+    ahead
+}
+
+/// The paragraph before a digest's rows: `lead` (what was not found, if
+/// anything), what the rows are, and the guide to the model, which
+/// `rows_answer` leaves out of what the user reads. One place, so the tests
+/// read what the app writes.
+pub(super) fn digest_head(lead: &str, when: &str) -> String {
+    format!(
+        "{lead}아래는 {when}의 기록을 종류별로 모은 것입니다. 이 안에서 물은 것에 맞는 내용을 골라 답하고, 맞는 것이 없으면 없다고 짧게 말하세요. 이 안내 문장은 답에 옮기지 않습니다."
+    )
+}
+
+/// `digest` as a search result: (text, note, arguments), or None when the
+/// days have no rows in those tables.
+fn digest_result(
+    c: &Connection,
+    ask: &RecordAsk,
+    only: &[&str],
+    lead: &str,
+) -> Result<Option<(String, String, Value)>> {
+    let (body, n) = digest(c, ask, only)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let mut args = ask.args();
+    args["query"] = json!("");
+    args["digest"] = json!(true);
+    if let [t] = only {
+        args["table"] = json!(t);
+    }
+    let when = if ask.days.is_empty() {
+        "날짜 무관".to_string()
+    } else {
+        spans_text(&ask.days)
+    };
+    let mut head = digest_head(lead, &when);
+    if body.starts_with("한눈에 보기") {
+        head += " 한 일·남은 일정·쓴 돈을 물으면 맨 위 '한눈에 보기'를 바탕으로 답하세요.";
+    }
+    Ok(Some((format!("{head}\n\n{body}"), format!("{n}건"), args)))
 }
 
 /// A row's line without its id and date: what it says, for the model to
@@ -709,7 +1312,7 @@ fn semantic(
     };
     let mut lines: Vec<(&Source, String, i64)> = Vec::new();
     for src in SOURCES.iter().filter(|s| only.contains(&s.key)) {
-        for r in rows_in(c, src, ask)? {
+        for r in rows_in(c, src, ask, ROW_CAP)? {
             let line = describe(src, &r);
             let amount = if src.key == "expenses" {
                 r["amount"].as_i64().unwrap_or(0)
@@ -792,9 +1395,157 @@ pub(super) fn search_plan(
     ask: &RecordAsk,
     meaning: Option<&Meaning>,
 ) -> Result<(String, String, Value)> {
+    let (mut text, mut note, mut args) = plan(c, ask, meaning)?;
+    // "이번달 목표 150 넘은거아님?", "나 이번달 좀 막쓰나?": the spending and the
+    // goal it is set against side by side.
+    let check = goal_check(&ask.said);
+    if !check.is_empty() && !ask.days.is_empty() && ask.exact.is_none() {
+        let mut bare_ask = ask.clone();
+        bare_ask.query.clear();
+        bare_ask.asked.clear();
+        bare_ask.topic = None;
+        if args["digest"] == json!(true) {
+            // A digest of the days: only those tables. Over every table the
+            // goal is one short line among the day's plans and work, and
+            // the models answered with those (measured). What the digest
+            // said first ("질문의 말('넘은거아님')이 그대로 들어간 기록은
+            // 없습니다. 참고로 ") stays.
+            let lead = text
+                .split_once("아래는 ")
+                .map(|(l, _)| l)
+                .filter(|l| l.ends_with("참고로 "))
+                .unwrap_or("")
+                .to_string();
+            if let Some(r) = digest_result(c, &bare_ask, check, &lead)? {
+                (text, note, args) = r;
+            }
+        } else {
+            // Rows found by the words: the tables they leave out after them.
+            // The spending by the same words ("택시 목표 넘었어?": the taxi
+            // rides), never every payment, whose total would read as theirs.
+            for key in check {
+                let Some(src) = SOURCES.iter().find(|s| s.key == *key) else {
+                    continue;
+                };
+                if text.lines().any(|l| l.starts_with(src.label)) {
+                    continue;
+                }
+                if *key == "expenses" {
+                    let (found, n, _) =
+                        search_days_in(c, &args, &ask.days, ask.topic.is_none(), &[key])?;
+                    if n != "0건" {
+                        let body = found.split_once("\n\n").map_or(found.as_str(), |b| b.1);
+                        text += &format!("\n\n{body}");
+                        continue;
+                    }
+                    // No payment has the words ("저축 목표 달성 가능?"): every
+                    // payment of the days, said to be that.
+                    let (body, n) = digest(c, &bare_ask, &[key])?;
+                    if n > 0 {
+                        text += &format!(
+                            "\n\n질문의 말이 들어간 지출은 없어, 그 기간의 지출 전체를 함께 보입니다.\n{body}"
+                        );
+                    }
+                    continue;
+                }
+                let (body, n) = digest(c, &bare_ask, &[key])?;
+                if n > 0 {
+                    text += &format!("\n\n{body}");
+                }
+            }
+        }
+    }
+    // "메가커피 다이소 얼마 썼어" with 다이소 in no record: the rows found by the
+    // other words are not an answer about it. Only a name-like word is
+    // said ("다이소", not "근데", "한참", "떨려"): the rest is how people
+    // talk, and a line on it would only be copied into the answer.
+    let names: Vec<String> = ask
+        .missing
+        .iter()
+        .filter(|w| name_like(w))
+        .map(|w| format!("'{w}'"))
+        .collect();
+    if names.is_empty() {
+        return Ok((text, note, args));
+    }
+    Ok((
+        format!("참고로 질문의 말 중 {}은(는) 어떤 기록에도 없어 빼고 찾았습니다. 아래 기록에 없는 것은 기록이 없다고 답하세요.\n\n{text}", names.join(", ")),
+        note,
+        args,
+    ))
+}
+
+/// The tables a question that checks a goal needs side by side: spending
+/// against a goal ("목표 150 넘은거아님?", "막쓰나?", "예산 남았어?") needs
+/// both; whether a goal is kept ("주3회 목표 지키고 있나") needs the daily
+/// records too. None for other questions.
+fn goal_check(said: &str) -> &'static [&'static str] {
+    let t: String = said.chars().filter(|c| !c.is_whitespace()).collect();
+    let has = |ks: &[&str]| ks.iter().any(|k| t.contains(k));
+    let goal = has(GOAL) || t.contains("예산");
+    let money = has(&[
+        "넘", "초과", "오버", "지출", "돈", "썼", "쓴", "소비", "만원", "예산", "저축", "절약",
+    ]);
+    // "많이 썼어" alone may be writing ("일기 어떤 얘기 많이 썼어"), and "젤
+    // 많이 쓴 데" asks for the biggest, not whether it is too much.
+    let overspent = has(&["막쓰", "막썼", "과소비", "펑펑", "아껴", "절약"])
+        || (has(&["많이쓰", "많이썼", "너무쓰", "너무썼"])
+            && has(&["돈", "지출", "소비", "카드", "결제"])
+            && !has(&["제일", "젤", "가장"]));
+    let kept = has(&[
+        "지키",
+        "지켜",
+        "달성",
+        "잘하",
+        "하고있",
+        "되고있",
+        "어떻게되",
+    ]);
+    if (goal && money) || overspent {
+        &["expenses", "goals"]
+    } else if goal && kept {
+        &["goals", "daily"]
+    } else {
+        &[]
+    }
+}
+
+/// A word that looks like the name of a thing ("다이소", "와이파이"), not
+/// the way a sentence ends ("넘은거아님", "죽겠네") or a short one.
+fn name_like(w: &str) -> bool {
+    const ENDS: &str = "다요네지고임음됨듯거게냐나래까야어아해죠바남함셈걸데더라면서님둔는은던별쥬";
+    w.chars().count() >= 3 && w.chars().last().is_some_and(|e| !ENDS.contains(e))
+}
+
+fn plan(
+    c: &Connection,
+    ask: &RecordAsk,
+    meaning: Option<&Meaning>,
+) -> Result<(String, String, Value)> {
+    // The model's own search again: its arguments as they were, made as
+    // the tool makes it.
+    if let Some(args) = &ask.exact {
+        let mut args = args.clone();
+        if ask.by_amount {
+            args["order"] = json!("amount");
+        }
+        let (text, note) = search_records_in(c, &args, true)?;
+        return Ok((text, note, args));
+    }
     // "AI 관련 목표": the goals first, searched for "AI".
-    let table_word = |w: &str| source(w).is_some() || GENERIC.contains(&w);
-    let named = ask.query.split_whitespace().find_map(source);
+    // "그때 기분 어땠는지": 기분 names a field every diary row has (its
+    // label is not searched), not a word to look for.
+    let table_word = |w: &str| {
+        source(w).is_some() || GENERIC.contains(&w) || ["기분", "내용", "금액"].contains(&w)
+    };
+    // "기분은 대체로 어땠는데": the mood is in the diary only.
+    let named = ask.query.split_whitespace().find_map(source).or_else(|| {
+        ask.query
+            .split_whitespace()
+            .any(|w| w == "기분")
+            .then(|| source("일기"))
+            .flatten()
+    });
     let without = |s: &str| {
         s.split_whitespace()
             .filter(|w| !table_word(w))
@@ -804,6 +1555,23 @@ pub(super) fn search_plan(
     let mut own_ask = ask.clone();
     own_ask.query = without(&ask.query);
     own_ask.asked = without(&ask.asked);
+    // No word to look for ("이번 주 어땠어?", "지출 정리해 줘", "내일 일정"):
+    // the days at a glance, in the tables of the kind asked about, else in
+    // all of them. With neither days nor a kind there is nothing to show.
+    if own_ask.query.is_empty() && own_ask.topic.is_none() {
+        let only = digest_tables(&own_ask, named.map(|s| s.key));
+        if !own_ask.days.is_empty() || !only.is_empty() {
+            if let Some(r) = digest_result(c, &own_ask, &only, "")? {
+                return Ok(r);
+            }
+            if !only.is_empty() && !own_ask.days.is_empty() {
+                let lead = "물은 종류의 기록은 그 기간에 없습니다. 참고로 ";
+                if let Some(r) = digest_result(c, &own_ask, &[], lead)? {
+                    return Ok(r);
+                }
+            }
+        }
+    }
     let Some(domain) = own_ask
         .domain
         .filter(|_| own_ask.table.is_none() && !own_ask.query.is_empty())
@@ -844,16 +1612,42 @@ pub(super) fn search_plan(
     // The user's words as typed, in every tier, before any value stands in
     // for them: a row that has "치킨" beats every row of the category "음식".
     let mut partial: Option<(usize, String, String)> = None;
+    // Tiers with every word, in order. A few rows in the first ("택시": one
+    // goal) leave the next tiers in too (the taxi rides in the ledger).
+    // Only for a thing with no kind said: a category's words ("먹") or a
+    // kind asked about ("지출") already say where to look.
+    // A table named ("일기에서 엄마 얘기") is a kind said too.
+    let open_kind = ask.topic.is_none() && domain == Domain::Daily && named.is_none();
+    let mut hits: Vec<(String, usize)> = Vec::new();
     for tier in &order {
+        let found: usize = hits.iter().map(|h| h.1).sum();
+        if !hits.is_empty() && (!open_kind || found >= FEW_HITS) {
+            break;
+        }
         let (text, note, best) = search_days_in(c, &args, &ask.days, narrow, tier)?;
         if note != "0건" {
             if best >= need {
-                return Ok((text, note, args));
+                hits.push((text, count_of(&note)));
+                continue;
             }
             if partial.as_ref().is_none_or(|p| best > p.0) {
                 partial = Some((best, text, note));
             }
         }
+    }
+    if !hits.is_empty() {
+        let total: usize = hits.iter().map(|h| h.1).sum();
+        let text = hits
+            .into_iter()
+            .enumerate()
+            .map(|(i, (t, _))| match t.split_once("\n\n") {
+                // One head for all: "기록에서 검색한 결과입니다."
+                Some((_, body)) if i > 0 => body.to_string(),
+                _ => t,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        return Ok((text, format!("{total}건"), args));
     }
     // A question of its own ("콰삭킹 누구한테 사줬지?") with days only from
     // the question before: its words at any date come before a category
@@ -874,6 +1668,21 @@ pub(super) fn search_plan(
                     wide,
                 ));
             }
+        }
+    }
+    // "택시비" no row has: the ledger's rows name the ride ("출근 택시"). Only
+    // after the word as typed found nothing, and only in the ledger, so
+    // "관리비" does not reach "프로젝트 관리".
+    if let Some(fares) = fare_query(&query_arg(&args)) {
+        let mut a = args.clone();
+        a["query"] = json!(fares);
+        let (text, note, best) = search_days_in(c, &a, &ask.days, narrow, &["expenses"])?;
+        if note != "0건" && best >= need {
+            return Ok((
+                format!("질문의 말('{}')이 그대로 들어간 기록이 없어 '{fares}'(으)로 가계부를 찾은 결과입니다. 물은 것과 맞는 기록만 골라 답하세요.\n\n{text}", query_arg(&args)),
+                note,
+                a,
+            ));
         }
     }
     if let Some(r) = resolve(c, ask, &args, meaning)? {
@@ -907,20 +1716,32 @@ pub(super) fn search_plan(
         return Ok((text, note, args));
     }
     // A follow-up keeps the days it was given ("옷은?" after "이번 달
-    // 식비"): nothing in them is the answer, not rows of other dates.
+    // 식비"): nothing in them is the answer, not rows of other dates. Those
+    // days at a glance go with it: the words may be the user's way of
+    // saying something the rows put otherwise ("회식도 포함된 거야?").
     if ask.follow_up && ask.carried {
-        return Ok((
-            format!(
-                "앞 질문의 기간({})에는 '{}'에 맞는 기록이 없습니다.",
-                spans_text(&ask.days),
-                ask.asked
-            ),
-            "0건".into(),
-            args,
-        ));
+        let none = format!(
+            "앞 질문의 기간({})에는 '{}'에 맞는 기록이 없습니다.",
+            spans_text(&ask.days),
+            ask.asked
+        );
+        let only = digest_tables(ask, named.map(|s| s.key));
+        let lead = format!("{none} 참고로 ");
+        return Ok(digest_result(c, ask, &only, &lead)?.unwrap_or((none, "0건".into(), args)));
     }
     // Nothing anywhere: the dates may be read wrong (`search_ask` widens them).
-    search_ask(c, ask)
+    let (text, note, args) = search_ask(c, ask)?;
+    if note != "0건" || ask.days.is_empty() {
+        return Ok((text, note, args));
+    }
+    // The words are in no row: the days at a glance, said so, rather than
+    // only "없음" for a question those rows may still answer.
+    let only = digest_tables(ask, named.map(|s| s.key));
+    let lead = format!(
+        "질문의 말('{}')이 그대로 들어간 기록은 없습니다. 참고로 ",
+        ask.asked
+    );
+    Ok(digest_result(c, ask, &only, &lead)?.unwrap_or((text, note, args)))
 }
 
 /// Spans as shown, joined: "2026-12-01 ~ 2026-12-16, 2026-12-20".
@@ -940,6 +1761,43 @@ pub(super) struct Prior {
     topic: Option<&'static str>,
     domain: Option<Domain>,
     days: Vec<Days>,
+    /// The table it was made in, if one.
+    table: Option<&'static str>,
+    /// How it was searched (`RecordAsk`'s fields of the same names), for
+    /// making the same search again.
+    carried: bool,
+    follow_up: bool,
+    exact: Option<Value>,
+    said: String,
+    by_amount: bool,
+    /// Answers since it: 0 when it is the answer right before.
+    age: usize,
+}
+
+impl Prior {
+    /// The search itself again ("다시 알려줘"): every field as it was, so
+    /// the plan takes the same steps (and the model's own search, `exact`,
+    /// is made with its arguments only).
+    fn repeat(&self, today: chrono::NaiveDate) -> RecordAsk {
+        RecordAsk {
+            today: Some(today),
+            query: self.query.clone(),
+            asked: self.asked.clone(),
+            topic: self.topic,
+            table: self.table,
+            from: self.days.first().map(|d| d.0),
+            to: self.days.last().map(|d| d.1),
+            days: self.days.clone(),
+            domain: self.domain,
+            carried: self.carried,
+            follow_up: self.follow_up,
+            exact: self.exact.clone(),
+            said: self.said.clone(),
+            by_amount: self.by_amount,
+            now: None,
+            missing: Vec::new(),
+        }
+    }
 }
 
 /// What a tool entry keeps of `ask` (read back by `prior_in`).
@@ -950,7 +1808,38 @@ pub(super) fn ask_json(ask: &RecordAsk) -> Value {
         "asked": ask.asked,
         "topic": ask.topic,
         "domain": ask.domain.map(Domain::key),
+        "table": ask.table,
         "days": ask.days.iter().map(|&(f, t)| [day(f), day(t)]).collect::<Vec<_>>(),
+        "carried": ask.carried,
+        "follow_up": ask.follow_up,
+        "exact": ask.exact,
+        "said": ask.said,
+        "by_amount": ask.by_amount,
+    })
+}
+
+/// The same for a search the model made itself (`search_records`
+/// arguments): its words, table and days as it gave them.
+pub(super) fn args_json(args: &Value) -> Value {
+    let (from, to) = (valid_date(&args["from"]), valid_date(&args["to"]));
+    let days: Vec<[String; 2]> = if from.is_none() && to.is_none() {
+        Vec::new()
+    } else {
+        // An open side: from long ago (`open_start`), or on and on.
+        vec![[
+            from.unwrap_or_else(|| "1900-01-01".into()),
+            to.unwrap_or_else(|| "9999-12-31".into()),
+        ]]
+    };
+    let query = query_arg(args);
+    json!({
+        "query": query,
+        "asked": query,
+        "topic": null,
+        "domain": null,
+        "table": source(args["table"].as_str().unwrap_or("")).map(|s| s.key),
+        "days": days,
+        "exact": args,
     })
 }
 
@@ -974,6 +1863,13 @@ pub(super) fn prior_of(v: &Value) -> Option<Prior> {
         },
         domain: v["domain"].as_str().and_then(Domain::from_key),
         days,
+        table: source(v["table"].as_str().unwrap_or("")).map(|s| s.key),
+        carried: v["carried"].as_bool().unwrap_or(false),
+        follow_up: v["follow_up"].as_bool().unwrap_or(false),
+        exact: v.get("exact").filter(|x| x.is_object()).cloned(),
+        said: v["said"].as_str().unwrap_or("").to_string(),
+        by_amount: v["by_amount"].as_bool().unwrap_or(false),
+        age: 0,
     })
 }
 
@@ -987,14 +1883,31 @@ pub(super) fn prior_in(c: &Connection, sid: i64) -> Option<Prior> {
         )
         .ok()?;
     let rows: Vec<Option<String>> = st.query_map([sid], |r| r.get(0)).ok()?.flatten().collect();
-    rows.into_iter().flatten().find_map(|t| {
+    prior_among(rows.into_iter().map(|t| t.unwrap_or_default()))
+}
+
+/// `prior_in` over the answers' tool lists (JSON text), newest first. In
+/// an answer the app's own search goes before the model's, whose words may
+/// be anything ("일이 뭔지 알아"). Only the last `PRIOR_AGE` answers count:
+/// a follow-up does not pick up a question from far back.
+fn prior_among(lists: impl Iterator<Item = String>) -> Option<Prior> {
+    lists.take(PRIOR_AGE).enumerate().find_map(|(age, t)| {
         let list: Vec<Value> = serde_json::from_str(&t).ok()?;
-        list.iter()
-            .rev()
-            .find(|x| x["name"] == "search_records" && x.get("ask").is_some())
-            .and_then(|x| prior_of(&x["ask"]))
+        let records = || {
+            list.iter()
+                .filter(|x| x["name"] == "search_records" && x.get("ask").is_some())
+        };
+        let mut p = records()
+            .find(|x| x["ask"]["by"] != "model")
+            .or_else(|| records().next_back())
+            .and_then(|x| prior_of(&x["ask"]))?;
+        p.age = age;
+        Some(p)
     })
 }
+
+/// Answers back that a follow-up may lean on (0: the one right before).
+const PRIOR_AGE: usize = 3;
 
 /// The message asks for every date ("전체 기간", "지금까지"): days of the
 /// question before are not carried.
@@ -1044,11 +1957,304 @@ const FOLLOW: &[&str] = &[
 /// record question before (`prior`): its days, unless the message names its
 /// own or asks for all; and for a short follow-up that is no record
 /// question by itself, its words or kind as well.
+#[cfg(test)]
 pub(super) fn ask_with(
     text: &str,
     today: chrono::NaiveDate,
     prior: Option<&Prior>,
 ) -> Option<RecordAsk> {
+    // No records to look in: every word may be in some text, none named.
+    ask_with_records(text, today, prior, &|_| Seen::InText)
+}
+
+/// `ask_with`, where `known` says where a word is in the user's records
+/// (`seen_in_records`): "치과 언제갔더라" names a thing written down, so it
+/// asks about the records though it says little else.
+pub(super) fn ask_with_records(
+    text: &str,
+    today: chrono::NaiveDate,
+    prior: Option<&Prior>,
+    known: &dyn Fn(&str) -> Seen,
+) -> Option<RecordAsk> {
+    let mut a = ask_routed(text, today, prior, known)?;
+    // "아 근데 꽃 샀나" after a question on tomorrow: what was done is in no
+    // day still to come; the days lent by the question before go.
+    let said = routing_text(text);
+    let done = [
+        "샀", "했", "갔", "먹었", "봤", "왔", "줬", "냈", "썼", "탔", "받았",
+    ]
+    .iter()
+    .any(|k| said.contains(k));
+    if done
+        && a.exact.is_none()
+        && !a.days.is_empty()
+        && a.days.iter().all(|d| d.0 > today)
+        && record_spans(&said, today).is_empty()
+    {
+        a.days.clear();
+        a.from = None;
+        a.to = None;
+        a.carried = false;
+        default_days(&mut a, &said, today);
+    }
+    if a.exact.is_none() {
+        a.query = only_found(&a.query, known).0;
+        let (asked, missing) = only_found(&a.asked, known);
+        a.asked = asked;
+        a.missing = missing;
+    }
+    Some(a)
+}
+
+/// The words of a search that some record holds: a row must have all the
+/// user's words, so one no row has ("큰일남", "가물가물") finds nothing.
+/// "꽃은", "팀장님": the word without its particle when that is found.
+/// Words of a kind or a category, and short ones that cannot be told,
+/// stay. Returns (the words, those left out). With none of them found in
+/// a record, the words as they were: "다이소 지출" must not become every
+/// payment, but a search for 다이소 that finds none.
+fn only_found(query: &str, known: &dyn Fn(&str) -> Seen) -> (String, Vec<String>) {
+    // Whether a row has it can be told (not "꽃", "ai": too short).
+    let found = |w: &str| {
+        let short_latin = w.len() <= 3 && w.chars().all(|c| c.is_ascii_alphanumeric());
+        w.chars().count() < 2 || short_latin || ONE_SYLLABLE.contains(&w) || known(w) != Seen::No
+    };
+    // "약국서": "서" as in "에서".
+    const TAILS: &[&str] = &[
+        "에서", "으로", "이랑", "한테", "하고", "은", "는", "이", "가", "을", "를", "도", "만",
+        "에", "서", "로", "랑", "님", "께",
+    ];
+    let kind = |w: &str| {
+        source(w).is_some()
+            || GENERIC.contains(&w)
+            || CONCEPTS.iter().any(|g| g.iter().any(|m| means(w, m)))
+    };
+    // Only the name of a kind of record or a category ("지출", "음식",
+    // "목표"), which the search reads as where to look, not what to find;
+    // "메가커피", "약국" are things.
+    let names_kind = |w: &str| {
+        source(w).is_some()
+            || GENERIC.contains(&w)
+            || [
+                "기분", "내용", "금액", "결제", "지출", "구매", "돈", "식비", "비용", "소비",
+                "쇼핑",
+            ]
+            .contains(&w)
+            || CONCEPTS.iter().any(|g| g.first() == Some(&w))
+    };
+    let mut kept: Vec<String> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    // A thing found: a word of two syllables or more, or one of one ("책"),
+    // which says little, so it is enough only when no name was left out
+    // ("집" for "집 와이파이 비번" is not the Wi-Fi).
+    let (mut long_found, mut short_found) = (false, false);
+    let mut found_thing = |w: &str| {
+        if ONE_SYLLABLE.contains(&w) {
+            short_found |= known(w) != Seen::No;
+        } else {
+            long_found |= known(w) != Seen::No && !names_kind(w);
+        }
+    };
+    for w in query.split_whitespace() {
+        let stem = TAILS
+            .iter()
+            .filter_map(|t| w.strip_suffix(t))
+            .find(|s| ONE_SYLLABLE.contains(s) || (s.chars().count() >= 2 && found(s)));
+        if found(w) {
+            // Seen in a row, not only too short to tell, and a thing of its
+            // own: "지출" in a row says nothing of "다이소 지출".
+            found_thing(w);
+            kept.push(w.to_string());
+        } else if let Some(s) = stem {
+            // Found as the user said it, a particle off ("약국서").
+            found_thing(s);
+            kept.push(s.to_string());
+        } else if kind(w) {
+            kept.push(w.to_string());
+        } else {
+            missing.push(w.to_string());
+        }
+    }
+    let any_found = long_found || (short_found && !missing.iter().any(|w| name_like(w)));
+    if !any_found {
+        return (query.to_string(), Vec::new());
+    }
+    (kept.join(" "), missing)
+}
+
+/// Words that point at the days before those just asked about ("그전주말").
+const BEFORE_WORDS: &[&str] = &["그전", "그앞", "그이전"];
+
+/// Words that set something against the usual ("평소에 비하면"). Not 보통,
+/// which as often asks how a thing is done ("보험 갱신 보통 어케 해").
+const USUAL: &[&str] = &["평소", "평상시", "평균"];
+
+/// "그전주말은", "그 전날은", "그전달은", "그 전엔?": the days before `prior`
+/// (the week, day or month before, or as long as it was before it). Only
+/// when the words are a period of their own with no more than a particle
+/// after them: "그전부터 사고싶던 신발", "그 앞 카페", "그전에 산 거" are not
+/// about other days.
+fn before_prior(t: &str, prior: &[Days], said: &str) -> Option<Vec<Days>> {
+    use chrono::{Duration, Months};
+    let compact: String = t
+        .chars()
+        .filter(|c| !c.is_whitespace() && !"?？.!~ㅋㅎ".contains(*c))
+        .collect();
+    let rest = BEFORE_WORDS
+        .iter()
+        .find_map(|k| compact.strip_prefix(k))
+        .or_else(|| {
+            // "아 그전주말은", "그럼 그 전날은": a word before it.
+            ["아", "그럼", "그러면", "글면", "음", "그리고", "글고"]
+                .iter()
+                .find_map(|l| compact.strip_prefix(l))
+                .and_then(|r| BEFORE_WORDS.iter().find_map(|k| r.strip_prefix(k)))
+        })?;
+    let (unit, tail) = ["주말", "주", "날", "달"]
+        .iter()
+        .find_map(|u| rest.strip_prefix(u).map(|r| (*u, r)))
+        .unwrap_or(("", rest));
+    if ![
+        "", "은", "는", "에", "엔", "에는", "도", "꺼", "거", "것", "이랑", "하고",
+    ]
+    .contains(&tail)
+    {
+        return None;
+    }
+    let (&(from, _), &(_, to)) = (prior.first()?, prior.last()?);
+    // Every date up to then ("지금까지"): there are no days before it.
+    if open_start(from) {
+        return None;
+    }
+    // Each span moved on its own: "1일이랑 15일" before is "11월 30일이랑
+    // 14일", not the days between.
+    let back = |d: Duration| prior.iter().map(|&(f, t)| (f - d, t - d)).collect();
+    Some(if unit.starts_with('주') {
+        back(Duration::days(7))
+    } else if unit == "날" {
+        back(Duration::days(1))
+    } else if unit == "달" {
+        let mut out = Vec::new();
+        for &(f, t) in prior {
+            let nf = f.checked_sub_months(Months::new(1))?;
+            // A month ("이번달", "11월", one day long on the 1st, or a whole
+            // month) before: the whole month before. Days ("12월 1일",
+            // "오늘" on the 1st, "1일부터 3일까지"): those days a month
+            // before.
+            let month_end = f
+                .checked_add_months(Months::new(1))
+                .and_then(|n| n.pred_opt());
+            let whole =
+                chrono::Datelike::day(&f) == 1 && (month_end == Some(t) || said_month(said));
+            let nt = if whole {
+                f.pred_opt()?
+            } else {
+                t.checked_sub_months(Months::new(1))?
+            };
+            out.push((nf, nt));
+        }
+        out
+    } else {
+        back(to - from + Duration::days(1))
+    })
+}
+
+/// Whether a question named a month, not a day: "이번달", "지난달", "11월"
+/// (not "11월 3일", "12월 1일부터").
+fn said_month(said: &str) -> bool {
+    let t: String = said.chars().filter(|c| !c.is_whitespace()).collect();
+    let chars: Vec<char> = t.chars().collect();
+    // A day named ("이번달 1일", "지난달 첫날", "말일"): days, not a month.
+    let day = chars
+        .windows(2)
+        .any(|w| w[0].is_ascii_digit() && w[1] == '일')
+        || ["첫날", "첫째날", "초하루", "말일", "마지막날", "그믐"]
+            .iter()
+            .any(|k| t.contains(k));
+    if day {
+        return false;
+    }
+    if [
+        "이번달",
+        "요번달",
+        "이달",
+        "지난달",
+        "저번달",
+        "다음달",
+        "담달",
+        "한달",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
+    {
+        return true;
+    }
+    // "11월" with no day after it.
+    chars.iter().enumerate().any(|(i, &c)| {
+        c == '월'
+            && i > 0
+            && chars[i - 1].is_ascii_digit()
+            && !chars.get(i + 1).is_some_and(|n| n.is_ascii_digit())
+    })
+}
+
+/// A bare 주말 ("주말은") after a question about a whole week: the weekend
+/// in those days, not the one nearest today; after one about days ahead
+/// ("내일 일정 있나"): the coming weekend.
+fn weekend_of(t: &str, prior: &[Days], today: chrono::NaiveDate) -> Option<Days> {
+    use chrono::{Datelike, Duration, Weekday};
+    let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    let at = compact.find("주말")?;
+    let before = &compact[..at];
+    let named = [
+        "주",
+        "지난",
+        "이번",
+        "다음",
+        "저번",
+        "요번",
+        "지지난",
+        "저저번",
+    ]
+    .iter()
+    .chain(BEFORE_WORDS)
+    .any(|k| before.ends_with(k));
+    let (from, to) = match prior {
+        [d] => *d,
+        _ => return None,
+    };
+    if named || compact[at..].starts_with("주말마다") {
+        return None;
+    }
+    // "주말에 산 거": what was done, so not days ahead.
+    if from > today && (to - from).num_days() < 6 && !says_done(t) {
+        // On a Saturday or Sunday, the weekend under way.
+        let monday = today - Duration::days(i64::from(today.weekday().num_days_from_monday()));
+        let sat = monday + Duration::days(5);
+        return Some((sat, sat + Duration::days(1)));
+    }
+    // A week ("다음주"), not a month, whose first weekend says little.
+    if !(6..=8).contains(&(to - from).num_days()) {
+        return None;
+    }
+    let sat = from
+        .iter_days()
+        .take_while(|d| *d <= to)
+        .find(|d| d.weekday() == Weekday::Sat)?;
+    Some((sat, (sat + Duration::days(1)).min(to)))
+}
+
+fn ask_routed(
+    text: &str,
+    today: chrono::NaiveDate,
+    prior: Option<&Prior>,
+    known: &dyn Fn(&str) -> Seen,
+) -> Option<RecordAsk> {
+    // "오늘머햇지나": read as "오늘 뭐했지나".
+    let routed = routing_text(text);
+    let text = routed.as_str();
+    // Only a question of the last few answers is gone on from.
+    let prior = prior.filter(|p| p.age < PRIOR_AGE);
     let carry = |a: &mut RecordAsk, p: &Prior| {
         if a.days.is_empty() && !p.days.is_empty() && !all_time(text) {
             a.days = p.days.clone();
@@ -1057,26 +2263,294 @@ pub(super) fn ask_with(
             a.carried = true;
         }
     };
-    if let Some(mut a) = record_ask(text, today) {
+    // "걍 메가만 갔으면 얼마 아꼈냐", "그럼 남은날 하루에 얼마씩 쓰면됨":
+    // reckoned from the answer before, which the history holds.
+    if prior.is_some() && reckons(text) {
+        return None;
+    }
+    // "우리 어디까지 얘기했지": about this conversation, which the history
+    // already holds; no records. Only when it names nothing to look for: a
+    // word, a date or a topic makes it a record search after all.
+    if about_chat(text, today) {
+        return None;
+    }
+    // A word the records name counts only with some sign of the user's own
+    // life already (a day, a deed, the past): "파이썬 리스트 정렬 알려줘" with
+    // a to-do "파이썬 공부", or "너는 커피 좋아해?", stays a question of its
+    // own.
+    let to_bot = text
+        .split_whitespace()
+        .any(|w| ["너는", "넌", "너도", "니는", "너가", "니가", "네가"].contains(&w));
+    let bonus = if !to_bot
+        && record_score(text) >= KNOWN_BASE
+        && record_words(text).0.iter().any(|w| known(w) == Seen::Named)
+    {
+        KNOWN_SCORE
+    } else {
+        0
+    };
+    if let Some(mut a) = record_ask_scored(text, today, bonus) {
+        // "아까 일기 얘기로 돌아가서 그때 기분", "아까 그거 언제였지": 아까
+        // points at the talk, not at a time of today.
+        let back = refers_back(text) || text.contains("돌아가");
+        let said_days = crate::literal_regex("아까|방금").replace_all(text, " ");
+        if back && record_spans(&said_days, today).is_empty() {
+            a.days.clear();
+            a.from = None;
+            a.to = None;
+        }
         if let Some(p) = prior {
             carry(&mut a, p);
+            // "어디에 젤 많이 썼어" after "요즘 돈 너무 많이 쓰는 거 같은데":
+            // with the days carried and no kind of its own, the kind before.
+            if a.carried && signal_of(text, a.topic).is_none() {
+                a.domain = p.domain.or(a.domain);
+            }
+            // "그 중에 제일 비싼 거 얼마였어?", "그거 어디서 결제한 거야": the
+            // rows before (biggest first), not a search for "결제".
+            let plain = a.topic.is_none()
+                && a.asked
+                    .split_whitespace()
+                    .all(|w| GENERIC.contains(&w) || ["결제", "지출", "구매", "돈"].contains(&w));
+            if plain && a.days == p.days && refers_back(text) {
+                let mut r = p.repeat(today);
+                r.by_amount |= a.by_amount;
+                return Some(r);
+            }
+        } else if a.days.is_empty() && a.asked.is_empty() && back {
+            // "아까 그거 언제였지" with nothing before: ask what is meant.
+            return None;
         }
+        default_days(&mut a, text, today);
         return Some(a);
     }
     let p = prior?;
     let t = text.trim();
+    // A pointer back ("그 중에", "거기서", "그거") or a short reply right
+    // after a record answer ("줄일 만한 거 있나", "좀 더 자세히") goes on
+    // from it; weather, news, the bot itself or thanks do not.
+    let points = refers_back(t) || by_amount(t);
+    let words = words_of(t);
+    // Signs of going on: a question ("병원은 몇 시야", "없다고? 분명 탔는데"),
+    // a word of the search ("다시", "말고"), a topic switched to ("지출은",
+    // "아빠꺼는"), a correction ("아니 있잖아 헬스 갔었는데").
+    // A topic word: "지출은", "카드값도", or "젤 싸게 먹은날은" ending a short one.
+    let topic_word = |w: &String| {
+        w.chars().count() >= 2 && (w.ends_with('은') || w.ends_with('는') || w.ends_with('도'))
+    };
+    let topic_at = words.first().filter(|w| topic_word(w)).or(words
+        .last()
+        .filter(|w| words.len() <= 3 && !w.ends_with('도') && topic_word(w)));
+    // Signs any question has ("제주도 맛집 어디야?", "파이썬은 왜 느려",
+    // "왜케 피곤하냐"): the thread goes on only if the words are heard of.
+    let asked_only = t.contains(['?', '？'])
+        || words
+            .iter()
+            .any(|w| ASK_WORDS.iter().any(|q| w.starts_with(q)))
+        || t.contains('왜')
+        || topic_at.is_some()
+        // "산거 잘 먹고있냐", "머플러 주면 되나": asked with an ending.
+        || words.last().is_some_and(|w| {
+            w.chars().count() >= 2
+                && ["냐", "니", "나", "까", "임", "됨", "던가"]
+                    .iter()
+                    .any(|e| w.ends_with(e))
+        });
+    // Signs that point back at the answer before: "아빠꺼는", "그건",
+    // "그전주말은", a word of the search or a correction.
+    let marked = FOLLOW.iter().any(|k| t.contains(k))
+        || topic_at.is_some_and(|w| {
+            // "그건", "그때는", "그전주말은" ("그림은", "그룹은" are things);
+            // "아빠꺼는", "산거는" ("건강은", "거실은" are things).
+            let stem: String = w.chars().take(w.chars().count() - 1).collect();
+            ["그거", "그것", "그건", "그때", "그전", "그날", "그다음", "그주", "그달", "그해"]
+                .iter()
+                .any(|k| w.starts_with(k))
+                || (stem.chars().count() >= 2
+                    && ["꺼", "거", "것"].iter().any(|k| stem.ends_with(k)))
+        })
+        || t.starts_with("아니")
+        // "담주는 좀 나음?": the same question for other days.
+        || words.iter().any(|w| {
+            (w.ends_with('은') || w.ends_with('는')) && !record_spans(w, today).is_empty()
+        })
+        || [
+            "있잖아",
+            "분명",
+            "위주",
+            "치면",
+            "빼고",
+            "빼면",
+            "포함",
+            "제외",
+            // "평소에 비하면", "수진이 축의금보다 적네": set against it.
+            "비하면",
+            "비해",
+            "보다",
+            "대비",
+            "그다음",
+        ]
+        .iter()
+        .any(|k| t.contains(k))
+        || only_some(&words);
+    let follow_word = marked || asked_only;
     if about_weather(t)
-        || words_of(t).len() > 8
-        || !(t.ends_with('?') || t.ends_with('？') || FOLLOW.iter().any(|k| t.contains(k)))
+        || general_ask(t, false)
+        || record_score(t) < 0
+        || words.len() > 8
+        || !(follow_word || points || p.age == 0)
     {
         return None;
     }
-    let (own, topic) = record_words(t);
-    let days = record_spans(t, today);
-    if own.is_empty() && topic.is_none() && days.is_empty() && !all_time(t) {
+    let (mut own, topic) = record_words(t);
+    let mut days = record_spans(t, today);
+    // "그전주말은", "그 전날은": the days before those asked about just now,
+    // not before today.
+    if let Some(back) = before_prior(t, &p.days, &p.said) {
+        own.retain(|w| !BEFORE_WORDS.iter().any(|k| w.starts_with(k)));
+        days = back;
+    } else if let Some(w) = weekend_of(t, &p.days, today) {
+        // "다음주 일정" then "주말은": that week's weekend.
+        days = vec![w];
+    }
+    // "평소에 비하면", "보통 얼마 썼는데": set against the usual, so the past
+    // month, not only the days asked about.
+    if own.iter().any(|w| USUAL.contains(&w.as_str())) {
+        own.retain(|w| !USUAL.contains(&w.as_str()));
+        if days.is_empty() {
+            days = vec![(today - chrono::Duration::days(30), today)];
+        }
+    }
+    // "아니 검색만 하지말고 알려달라고": nothing new, the same search again;
+    // only that of the answer right before, not one further back.
+    let again = p.age == 0
+        && ["다시", "알려", "보여", "말해", "뭐했", "그래서"]
+            .iter()
+            .any(|k| t.contains(k));
+    let jamo = |c: char| ('\u{3131}'..='\u{318E}').contains(&c);
+    let casual = ["고마", "감사", "알겠", "됐어", "오케이", "그렇구나", "수고"]
+        .iter()
+        .any(|k| t.contains(k))
+        || t.chars().all(|c| jamo(c) || !c.is_alphanumeric());
+    let nothing_new = own.is_empty() && topic.is_none() && days.is_empty() && !all_time(t);
+    if nothing_new && (casual || !(again || points || follow_word || p.age == 0)) {
         return None;
     }
+    // "업무 쪽만 알려줘", "그 중에 메모만": the search before, in that table.
+    let tables: Vec<&'static str> = own
+        .iter()
+        .filter_map(|w| source(w))
+        .map(|s| s.key)
+        .collect();
+    if let [table] = tables[..] {
+        if own
+            .iter()
+            .all(|w| source(w).is_some() || GENERIC.contains(&w.as_str()))
+        {
+            let mut a = p.repeat(today);
+            a.exact = None;
+            a.table = Some(table);
+            a.follow_up = true;
+            a.by_amount |= by_amount(t);
+            if !days.is_empty() {
+                a.days = days;
+                a.from = a.days.first().map(|d| d.0);
+                a.to = a.days.last().map(|d| d.1);
+                a.carried = false;
+            }
+            return Some(a);
+        }
+    }
     let fresh = !own.is_empty() || topic.is_some();
+    // New words with no sign of going on ("우산 챙겨야 되나"): a message of
+    // its own, not about these records.
+    if fresh && !(follow_word || points) {
+        return None;
+    }
+    // "제주도 맛집 어디임" after a question on coffee: new words that are in
+    // no record, a kind of record or a category, asked as any question
+    // would be. Not with a sign of going on ("회식도 포함된거야?", "아빠꺼는")
+    // or when the user insists ("아니 분명 있는데").
+    let unheard = |w: &String| {
+        w.chars().count() >= 2
+            && !ONE_SYLLABLE.contains(&w.as_str())
+            && source(w).is_none()
+            && !GENERIC.contains(&w.as_str())
+            && !CONCEPTS.iter().any(|g| g.iter().any(|m| means(w, m)))
+            && known(w) == Seen::No
+    };
+    let insists = t.starts_with("아니")
+        || ["있잖아", "분명", "다시", "말고", "대신"]
+            .iter()
+            .any(|k| t.contains(k));
+    if !marked
+        && topic.is_none()
+        && !own.is_empty()
+        && own.iter().all(unheard)
+        && !points
+        && !insists
+    {
+        return None;
+    }
+    // "다시 찾아봐", "없다고? 분명 탔는데", "카카오T로 된 거 다시 찾아봐": the
+    // user says the records hold more. Look wider, keeping the words before.
+    let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    let retry = [
+        "다시찾",
+        "다시검색",
+        "다시봐",
+        "다시확인",
+        "더찾아",
+        "잘찾아",
+        "제대로찾",
+        "분명",
+        "있잖아",
+        "확실히",
+    ]
+    .iter()
+    .any(|k| compact.contains(k));
+    // "그거 아닌데 집꺼", "아니 그거 말고 디자인팀이랑 한 거": the same
+    // search, told more.
+    // "야근땜에 탄거만 치면": some of what was found, so the words before go
+    // along too.
+    // Only with a thing looked for before ("택시"), not a kind of record
+    // ("회의"), which a word of its own finds better alone.
+    let thing_before = p
+        .query
+        .split_whitespace()
+        .any(|w| source(w).is_none() && !GENERIC.contains(&w));
+    let narrowed = retry
+        || compact.contains("아닌데")
+        || (compact.starts_with("아니") && compact.contains("말고"))
+        || (only_some(&words) && thing_before);
+    let widen = |a: &mut RecordAsk| {
+        if !retry || a.days.is_empty() {
+            return;
+        }
+        let month = today - chrono::Duration::days(30);
+        let from = a.days.first().map_or(month, |d| d.0.min(month));
+        let to = a.days.last().map_or(today, |d| d.1.max(today));
+        // Wider than the days before: no longer "앞 질문의 기간".
+        if a.days != [(from, to)] {
+            a.carried = false;
+        }
+        a.days = vec![(from, to)];
+        a.from = Some(from);
+        a.to = Some(to);
+        a.exact = None;
+    };
+    // The same search again: as it was made, so it finds what it found
+    // ("그 중에 제일 비싼 건?": the same rows, the biggest first).
+    if !fresh && days.is_empty() && !all_time(t) {
+        let mut a = p.repeat(today);
+        a.by_amount |= by_amount(t);
+        widen(&mut a);
+        return (!a.query.is_empty()
+            || !a.days.is_empty()
+            || a.table.is_some()
+            || a.domain.is_some_and(|d| d != Domain::Daily))
+        .then_some(a);
+    }
     let (query, asked, topic) = if fresh {
         let mut words = own.clone();
         for w in topic.map(topic_words).unwrap_or_default() {
@@ -1084,6 +2558,16 @@ pub(super) fn ask_with(
                 words.push(w.to_string());
             }
         }
+        // The words before go along as alternatives, not as words a row
+        // must have (`asked`): "카카오T" may be nowhere, the taxi rides are.
+        if narrowed {
+            for w in p.query.split_whitespace() {
+                if !words.iter().any(|x| x == w) {
+                    words.push(w.to_string());
+                }
+            }
+        }
+        let topic = if narrowed { topic.or(p.topic) } else { topic };
         (words.join(" "), own.join(" "), topic)
     } else {
         (p.query.clone(), p.asked.clone(), p.topic)
@@ -1092,17 +2576,218 @@ pub(super) fn ask_with(
         query,
         asked,
         topic,
-        table: None,
+        // The same search again keeps its table; new words, any table.
+        table: if fresh { None } else { p.table },
         from: days.first().map(|d| d.0),
         to: days.last().map(|d| d.1),
         days,
         domain: signal_of(t, topic).or(p.domain).or(domain_of(t, topic)),
         carried: false,
         follow_up: true,
+        exact: None,
         said: t.to_string(),
+        by_amount: by_amount(t) || (!fresh && p.by_amount),
+        today: Some(today),
+        now: None,
+        missing: Vec::new(),
     };
     carry(&mut a, p);
+    // Only days carried over: a period the user named stays as named.
+    if a.carried {
+        widen(&mut a);
+    }
     (!a.query.is_empty() || !a.days.is_empty()).then_some(a)
+}
+
+/// Rows found in the tables of a kind of question below which the next
+/// tables are searched too (`search_plan`).
+const FEW_HITS: usize = 10;
+
+/// The count of a search note ("12건" -> 12).
+fn count_of(note: &str) -> usize {
+    note.trim_end_matches('건').parse().unwrap_or(0)
+}
+
+/// What a word found in the user's records adds to `record_score`: as much
+/// as a kind of record named.
+const KNOWN_SCORE: i32 = 3;
+
+/// The `record_score` a message needs for `KNOWN_SCORE` to count: more than
+/// a question alone.
+const KNOWN_BASE: i32 = 2;
+
+/// Where a word stands in the user's records (`seen_in_records`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Seen {
+    /// Nowhere, or too short to tell.
+    No,
+    /// Only in longer text: a diary, a memo's body ("머플러" in a gift list).
+    InText,
+    /// In a name, title or label ("치과 진료", "카카오페이").
+    Named,
+}
+
+/// Where `word` is in the rows the search reads (`SOURCES`): a thing the
+/// user wrote down ("치과", "향수", "카카오페이"). A word of one letter, a
+/// short Latin one ("차" in "녹차", "ai" in "gmail") or a number says too
+/// little to tell, as the search matches those only whole.
+pub(super) fn seen_in_records(c: &Connection, word: &str) -> Seen {
+    let n = word.chars().count();
+    let short_latin = word.len() <= 3 && word.chars().all(|ch| ch.is_ascii_alphanumeric());
+    // "책": somewhere in a row ("책상" too, so never a name), enough to
+    // know it is worth looking for.
+    if ONE_SYLLABLE.contains(&word) {
+        return if in_columns(c, word, true) || in_columns(c, word, false) {
+            Seen::InText
+        } else {
+            Seen::No
+        };
+    }
+    if n < 2 || short_latin {
+        return Seen::No;
+    }
+    if in_columns(c, word, true) {
+        Seen::Named
+    } else if in_columns(c, word, false) {
+        Seen::InText
+    } else {
+        Seen::No
+    }
+}
+
+/// Whether `word` (or the full name of a short one) is in the names,
+/// titles and labels of a row (`named`), or in its longer text.
+fn in_columns(c: &Connection, word: &str, named: bool) -> bool {
+    let n = word.chars().count();
+    let like = format!("%{word}%");
+    let alt = format!("%{}%", long_name(word).unwrap_or(word));
+    // Names, titles and labels: long text ("좋아" in a diary) says nothing.
+    const LONG: &[&str] = &[
+        "memo",
+        "body",
+        "note",
+        "raw_text",
+        "content",
+        "text",
+        "description",
+        "summary",
+        "transcript",
+        "detail",
+        "comment",
+        "summary_md",
+        "transcript_json",
+        "values_json",
+    ];
+    SOURCES.iter().any(|s| {
+        let cols: Vec<&str> = s
+            .search
+            .iter()
+            .copied()
+            .filter(|col| LONG.iter().any(|l| col.ends_with(l)) != named)
+            .collect();
+        if cols.is_empty() {
+            return false;
+        }
+        // Spacing aside for a longer word, as the search does.
+        let cond = cols
+            .iter()
+            .map(|col| {
+                let mut any = format!("{col} LIKE ?1 OR {col} LIKE ?2");
+                if n >= LOOSE_LETTERS {
+                    any += &format!(" OR replace({col}, ' ', '') LIKE ?1");
+                }
+                any
+            })
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let sql = format!("SELECT 1 FROM ({} WHERE ({cond})) LIMIT 1", s.select);
+        // No row (or a table missing in an older file): not found.
+        c.query_row(&sql, [&like, &alt], |_| Ok(())).is_ok()
+    })
+}
+
+/// The message asks about this conversation ("우리 어디까지 얘기했지",
+/// "아까 뭐라고 했지", "방금 무슨 말이야"), which the history holds, and
+/// names nothing to look for: no word ("엄마가 뭐라고 했지", "어제 회의에서
+/// 무슨 얘기했지"), no date but 아까/방금, no search asked for ("기록에서
+/// 찾아줘").
+fn about_chat(text: &str, today: chrono::NaiveDate) -> bool {
+    let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let talk = crate::literal_regex(
+        "뭐라고?(했|그랬|하셨|말했|한거|하는)|무슨말|뭔말|한말|말한거|말했던거|물어봤|물어본거|어디까지(얘기|이야기|말)|무슨(얘기|이야기)(했|하고|하던|중)|뭔(얘기|이야기)(했|하고|하던|중)",
+    );
+    if !talk.is_match(&t)
+        || ["기록", "찾아", "검색", "조회"]
+            .iter()
+            .any(|k| t.contains(k))
+    {
+        return false;
+    }
+    // "아까 수진이꺼 뭐라했지 너가": what the bot said, whatever it was about
+    // ("너 내가 어제 뭐라고 했는지 기억나?" asks what the user said).
+    if text
+        .split_whitespace()
+        .any(|w| ["너가", "니가", "네가"].contains(&w))
+    {
+        return true;
+    }
+    let (own, topic) = record_words(text);
+    let said = crate::literal_regex("아까|방금|조금 ?전").replace_all(text, " ");
+    own.is_empty() && topic.is_none() && record_spans(&said, today).is_empty()
+}
+
+/// A sum made on what was said ("갔으면 얼마 아꼈냐", "하루에 얼마씩
+/// 쓰면됨", "둘다 끊으면 일년에 얼마 굳음"), not a search.
+fn reckons(text: &str) -> bool {
+    let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    // Not "하면 돼" of a to-do ("언제까지 제출하면 되지?").
+    crate::literal_regex(
+        "(갔|했|샀|먹었|탔|끊었|안했)으면|얼마아꼈|아꼈냐|아꼈을|아낄수|굳음|굳어|굳냐|굳는|씩쓰면|쓰면(됨|돼)",
+    )
+    .is_match(&t)
+}
+
+/// A word with 만 for "only" ("탄거만", "음식만"): some of what was found
+/// before. Not 만 of a number ("10만", "백만") or of "그만", "오랜만".
+fn only_some<S: AsRef<str>>(words: &[S]) -> bool {
+    words.iter().any(|w| {
+        let w = w.as_ref();
+        let Some(stem) = w.strip_suffix('만') else {
+            return false;
+        };
+        let last = stem.chars().last();
+        stem.chars().count() >= 1
+            && !last.is_some_and(|c| c.is_ascii_digit() || "십백천억".contains(c))
+            && !["그", "이", "오랜", "얼마", "조", "만"].contains(&stem)
+    })
+}
+
+/// The message points back at what was said before ("그 중에 제일 비싼
+/// 건?", "거기서 음식만", "그거 언제였지?").
+fn refers_back(text: &str) -> bool {
+    let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    [
+        "그거",
+        "그게",
+        "그건",
+        "그걸",
+        "그것",
+        "거기",
+        "그중",
+        "그날",
+        "그때",
+        "그주",
+        "그사람",
+        "걔",
+        "아까그",
+        "방금그",
+        "위에",
+        "첫번째",
+        "두번째",
+        "마지막거",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
 }
 
 #[cfg(test)]
@@ -1164,6 +2849,126 @@ mod tests {
     }
 
     #[test]
+    fn a_vague_follow_up_goes_on_from_the_talk() {
+        let today = day("2026-12-18");
+        let prior = |q: &str| {
+            let a = ask_with(q, today, None).unwrap();
+            prior_of(&ask_json(&a)).unwrap()
+        };
+        // About the talk itself, or pointing back at nothing: no search.
+        let week = prior("이번주 어땠는지 요약해줘");
+        // Plain questions about the talk: answered from the history.
+        for q in [
+            "우리 어디까지 얘기했지",
+            "아까 내가 뭐라고 했지",
+            "아까 뭐라고 했지?",
+            "방금 너가 뭐라고 한거야",
+            "아까 내가 뭐 물어봤지",
+            "아까 내가 뭐라고 했는지 다시 보여줘",
+            "우리 무슨 얘기 하고 있었지",
+        ] {
+            assert!(about_chat(q, today), "{q}");
+            assert_eq!(ask_with(q, today, Some(&week)), None, "{q}");
+            assert_eq!(ask_with(q, today, None), None, "{q}");
+        }
+        // The same words about a meeting or a person are record questions.
+        for q in [
+            "어제 회의에서 무슨 얘기했지",
+            "우리 팀 회의에서 무슨 얘기 했었지",
+            "엄마가 뭐라고 했지",
+            "지난주 미팅 대화 내용 정리해줘",
+            "우리 엄마 얘기 적어둔거 있어?",
+            "우리 집 와이파이 얘기했던 메모",
+            "우리 무슨 얘기 적어놨었지 여행 관련해서",
+            "내가 아까 산 거 얼마였지",
+            "아까 내가 뭐라고 했는지 기록에서 찾아줘",
+            "우리 어디까지 얘기했는지 검색해봐",
+        ] {
+            assert!(!about_chat(q, today), "{q}");
+        }
+        // A date or a word in it: a record search, chat phrase or not.
+        assert!(ask_with("우리 어디까지 얘기했지 지난주 지출", today, Some(&week)).is_some());
+        assert!(ask_with("어제 회의에서 무슨 얘기했지", today, Some(&week)).is_some());
+        assert_eq!(ask_with("아까 그거 언제였지", today, None), None);
+        // No days of its own: the week before, not a month of default.
+        let a = ask_with("제일 바빴던 날이 언제야", today, Some(&week)).unwrap();
+        assert!(a.carried);
+        assert_eq!(a.from, Some(day("2026-12-14")));
+        // "그거 어디서 결제한 거야": the rows before, not a search for 결제.
+        let month = prior("이번달 지출 내역 보여줘");
+        let a = ask_with("그거 어디서 결제한거야", today, Some(&month)).unwrap();
+        assert_eq!(a.days, month.days);
+        // "다시 찾아봐": the same words over the past month.
+        let yday = prior("어제 운동했나?");
+        let mut gym = prior("어제 운동했나?");
+        gym.query = "헬스".into();
+        gym.asked = "헬스".into();
+        let a = ask_with("다시 찾아봐", today, Some(&gym)).unwrap();
+        assert_eq!(a.query, "헬스");
+        assert_eq!(a.from, Some(day("2026-11-18")));
+        // A correction adds to the words before.
+        let taxi = prior("최근에 택시비 얼마나 나왔어");
+        assert!(taxi.query.contains("택시"));
+        let a = ask_with("카카오T로 된거 다시 찾아봐", today, Some(&taxi)).unwrap();
+        assert!(
+            a.query.contains("카카오t") && a.query.contains("택시"),
+            "{a:?}"
+        );
+        assert!(!a.query.contains("된거"), "{a:?}");
+        // "저녁엔?": the same day again, not a search for food.
+        let a = ask_with("저녁엔?", today, Some(&yday)).unwrap();
+        assert_eq!((a.query.as_str(), a.days.clone()), ("", yday.days.clone()));
+    }
+
+    #[test]
+    fn a_fare_is_looked_for_as_what_was_paid_for() {
+        assert_eq!(fare_query("택시비").as_deref(), Some("택시"));
+        assert_eq!(
+            fare_query("카카오t 택시비").as_deref(),
+            Some("카카오t 택시")
+        );
+        assert_eq!(fare_query("커피값 메가").as_deref(), Some("커피 메가"));
+        // Two letters stay: 식비, 회비 are the words themselves.
+        assert_eq!(fare_query("식비"), None);
+        assert_eq!(fare_query("택시"), None);
+        // Not the cost of a thing paid for: as typed only.
+        assert_eq!(fare_query("관리비"), None);
+        assert_eq!(fare_query("생활비"), None);
+        assert_eq!(fare_query("경조사비"), None);
+    }
+
+    #[test]
+    fn plans_list_what_is_still_to_come_first() {
+        let today = day("2026-12-18");
+        let row = |d: &str, due: &str, done: &str| json!({"d": d, "due_at": due, "done_at": done});
+        // Newest first, as `rows_in` gives them.
+        let tasks = vec![
+            row("2026-12-26", "2026-12-26", ""),
+            row("2026-12-19", "2026-12-19", ""),
+            row("2026-12-18", "2026-12-18", "2026-12-18"),
+            row("2026-12-02", "", ""),
+        ];
+        let order: Vec<String> = soonest_first("tasks", tasks, Some(today))
+            .iter()
+            .map(|r| s(r, "d"))
+            .collect();
+        assert_eq!(
+            order,
+            ["2026-12-19", "2026-12-26", "2026-12-02", "2026-12-18"]
+        );
+        let events = vec![
+            row("2026-12-24", "", ""),
+            row("2026-12-19", "", ""),
+            row("2026-12-10", "", ""),
+        ];
+        let order: Vec<String> = soonest_first("events", events, Some(today))
+            .iter()
+            .map(|r| s(r, "d"))
+            .collect();
+        assert_eq!(order, ["2026-12-19", "2026-12-24", "2026-12-10"]);
+    }
+
+    #[test]
     fn a_follow_up_keeps_the_days_and_the_kind_of_question() {
         let c = db();
         let today = day("2026-12-16");
@@ -1194,6 +2999,42 @@ mod tests {
         let ask = ask_with("전체 기간으로 다시 찾아봐", today, Some(&prior)).unwrap();
         assert!(ask.days.is_empty() && !ask.carried, "{ask:?}");
         assert_eq!(ask.topic, Some("음식"));
+        // "아니 검색만 하지말고 알려달라고": the same search again.
+        // Every field as it was: the plan takes the same steps.
+        let ask = ask_with("아니 검색만 하지말고 알려달라고", today, Some(&prior)).unwrap();
+        assert_eq!(ask, first);
+        // A search the model made itself is repeated as it was.
+        let own_search = prior_of(&args_json(&json!({
+            "query": "출장",
+            "table": "work",
+            "limit": 3,
+            "from": "2026-12-01",
+            "to": "2026-12-16",
+        })))
+        .unwrap();
+        let ask = ask_with("다시 알려줘", today, Some(&own_search)).unwrap();
+        assert_eq!(ask.query, "출장");
+        assert_eq!(ask.table, Some("work"));
+        assert_eq!(ask.from, Some(day("2026-12-01")));
+        assert_eq!(ask.to, Some(day("2026-12-16")));
+        // Made as it was: nothing in the work items then, nothing now (no
+        // other tables, no other dates).
+        let (text, note, args) = search_plan(&c, &ask, None).unwrap();
+        assert_eq!(note, "0건", "{text}");
+        assert_eq!(args["table"], "work");
+        assert_eq!(args["from"], "2026-12-01");
+        assert_eq!(args["limit"], 3, "the model's own limit");
+        // A table with no words or days is a search too.
+        let only_table = prior_of(&args_json(&json!({ "table": "work" }))).unwrap();
+        let ask = ask_with("다시 보여줘", today, Some(&only_table)).unwrap();
+        let (text, _, _) = search_plan(&c, &ask, None).unwrap();
+        assert!(text.contains("분기 보고서"), "{text}");
+        // Not a search from answers further back.
+        let old = Prior {
+            age: 3,
+            ..prior.clone()
+        };
+        assert!(ask_with("아니 검색만 하지말고 알려달라고", today, Some(&old)).is_none());
         // Not a follow-up: thanks, the weather.
         assert!(ask_with("고마워", today, Some(&prior)).is_none());
         assert!(ask_with("그럼 내일 날씨는?", today, Some(&prior)).is_none());
@@ -1336,12 +3177,169 @@ mod tests {
         assert!(ask.follow_up);
         let (text, _, _) = search_plan(&c, &ask, None).unwrap();
         assert!(!text.contains("유니클로"), "{text}");
-        // Nothing in November: said so, not December's rows.
+        // Nothing in November: said so, with November's rows, not
+        // December's.
         let ask = ask_with("그럼 서브웨이는?", today, Some(&prior)).unwrap();
-        let (text, note, args) = search_plan(&c, &ask, None).unwrap();
-        assert_eq!(note, "0건", "{text}");
-        assert!(text.contains("2026-11-01 ~ 2026-11-30"), "{text}");
+        let (text, _, args) = search_plan(&c, &ask, None).unwrap();
+        assert!(
+            text.contains("기간(2026-11-01 ~ 2026-11-30)에는 '서브웨이'에 맞는 기록이 없습니다"),
+            "{text}"
+        );
+        assert!(!text.contains("2026-12-10"), "{text}");
         assert!(args.get("from").is_some(), "{args}");
+    }
+
+    #[test]
+    fn a_glance_says_what_was_done_and_what_is_still_to_come() {
+        let today = day("2026-12-18");
+        let mut ask = ask_with("오늘 내가 한 일이 뭔지 알아?", today, None).unwrap();
+        ask.now = chrono::NaiveTime::from_hms_opt(15, 0, 0);
+        let mut g = Glance::default();
+        g.add(
+            "events",
+            &[
+                json!({"d": "2026-12-18", "title": "팀 송년회", "start_at": "2026-12-18T19:00", "end_at": "2026-12-18T22:00", "location": "을지로"}),
+                json!({"d": "2026-12-18", "title": "디자인 리뷰", "start_at": "2026-12-18T10:00", "end_at": "2026-12-18T11:30", "location": ""}),
+            ],
+            &ask,
+        );
+        // Begun and not over: going on, not done.
+        g.add(
+            "events",
+            &[
+                json!({"d": "2026-12-18", "title": "워크숍", "start_at": "2026-12-18T14:00", "end_at": "2026-12-18T16:00", "location": ""}),
+            ],
+            &ask,
+        );
+        // To-dos as the app stores them (done_at: Unix milliseconds, as
+        // `Date.now()`), read by the tasks query itself.
+        let c = db();
+        c.execute_batch(
+            "INSERT INTO tasks(id,title,due_at,done_at,created_at,updated_at) VALUES
+             (71,'선물 사기','2026-12-18',CAST(strftime('%s','2026-12-18 12:40','utc') AS INTEGER)*1000,0,0),
+             (72,'보험 갱신','2026-12-20',NULL,0,0),
+             (73,'서류 내기','2026-12-18',CAST(strftime('%s','2026-12-10 09:00','utc') AS INTEGER)*1000,0,0),
+             (74,'발표 준비','2026-12-25',CAST(strftime('%s','2026-12-18 09:30','utc') AS INTEGER)*1000,0,0);",
+        )
+        .unwrap();
+        let tasks = SOURCES.iter().find(|s| s.key == "tasks").unwrap();
+        let mut wide = ask.clone();
+        wide.days = vec![(day("2026-12-01"), day("2026-12-31"))];
+        wide.from = Some(day("2026-12-01"));
+        wide.to = Some(day("2026-12-31"));
+        g.add("tasks", &rows_in(&c, tasks, &wide, 100).unwrap(), &ask);
+        // Done today though due next week: found by the day it was done.
+        g.add("tasks_done", &tasks_done_in(&c, &ask).unwrap(), &ask);
+        g.add(
+            "work",
+            &[
+                json!({"d": "2026-12-18", "end_date": null, "status": "완료", "title": "디자인 리뷰"}),
+                json!({"d": "2026-12-01", "end_date": "2026-12-12", "status": "완료", "title": "API 설계"}),
+            ],
+            &ask,
+        );
+        g.add(
+            "daily",
+            &[json!({"d": "2026-12-18", "label": "운동", "done": 1, "value": null, "note": "러닝 5km"})],
+            &ask,
+        );
+        g.add(
+            "expenses",
+            &[
+                json!({"d": "2026-12-18", "amount": 45000, "item": "선물"}),
+                json!({"d": "2026-12-18", "amount": 15000, "item": "음식"}),
+            ],
+            &ask,
+        );
+        let t = g.text(&ask).unwrap();
+        assert!(
+            t.starts_with("한눈에 보기 (2026-12-18, 지금 15:00 기준):"),
+            "{t}"
+        );
+        assert!(
+            t.contains(
+                "- 한 일: 일정 '디자인 리뷰' 10:00~11:30, 할 일 '선물 사기' 끝냄, 할 일 '발표 준비' 끝냄, 업무 '디자인 리뷰', 운동(러닝 5km)"
+            ),
+            "{t}"
+        );
+        assert!(
+            t.contains("- 지금 진행 중인 일정: '워크숍' 14:00~16:00"),
+            "{t}"
+        );
+        assert!(!t.contains("서류 내기") && !t.contains("API 설계"), "{t}");
+        assert!(
+            t.contains("- 아직 남은 일정: '팀 송년회' 19:00~22:00, 을지로"),
+            "{t}"
+        );
+        assert!(
+            t.contains("- 끝내지 않은 할 일: 보험 갱신 (마감 2026-12-20)"),
+            "{t}"
+        );
+        assert!(
+            t.contains("- 쓴 돈: 2건, 합계 60,000원 (선물 45,000원, 음식 15,000원)"),
+            "{t}"
+        );
+        // Nothing worth a glance: none.
+        assert!(Glance::default().text(&ask).is_none());
+        // A trip from yesterday to tomorrow is going on; an all-day event
+        // today is going on all day; ended yesterday, over.
+        assert_eq!(event_when("2026-12-17", "2026-12-19", &ask), When::Going);
+        assert_eq!(event_when("2026-12-18", "", &ask), When::Going);
+        assert_eq!(
+            event_when("2026-12-16T09:00", "2026-12-17T18:00", &ask),
+            When::Over
+        );
+        assert_eq!(event_when("2026-12-18T15:30", "", &ask), When::Ahead);
+        // No time of day: today's events are not sorted at all.
+        ask.now = None;
+        assert_eq!(
+            event_when("2026-12-18T10:00", "2026-12-18T11:30", &ask),
+            When::Unknown
+        );
+        assert_eq!(event_when("2026-12-19T10:00", "", &ask), When::Ahead);
+    }
+
+    #[test]
+    fn a_day_with_only_a_finished_to_do_still_has_a_glance() {
+        let c = db();
+        c.execute_batch(
+            "INSERT INTO tasks(id,title,due_at,done_at,created_at,updated_at) VALUES
+             (81,'세금 신고','2025-03-31',CAST(strftime('%s','2025-03-03 11:00','utc') AS INTEGER)*1000,0,0);",
+        )
+        .unwrap();
+        let ask = ask_with("2025년 3월 3일에 뭐 했지", day("2026-12-18"), None).unwrap();
+        let (text, n) = digest(&c, &ask, &[]).unwrap();
+        assert_eq!(n, 1, "{text}");
+        assert!(text.contains("- 한 일: 할 일 '세금 신고' 끝냄"), "{text}");
+        // Days asked apart: one done in the gap is neither shown nor counted.
+        let mut apart = ask.clone();
+        apart.days = vec![
+            (day("2025-03-01"), day("2025-03-01")),
+            (day("2025-03-05"), day("2025-03-05")),
+        ];
+        assert!(tasks_done_in(&c, &apart).unwrap().is_empty());
+        apart.days.push((day("2025-03-03"), day("2025-03-03")));
+        assert_eq!(tasks_done_in(&c, &apart).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_digest_totals_every_row_past_the_search_cap() {
+        let c = db();
+        c.execute_batch(
+            "INSERT INTO expenses(id,name,amount,purchased_at,item_id)
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<700)
+             SELECT 5000+i, '분식 '||i, 1000, '2025-01-01', 101 FROM n;",
+        )
+        .unwrap();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        let ask = ask_with("2025년 1월 1일 지출 정리해줘", today, None).unwrap();
+        // 700 rows: past `ROW_CAP` (600), which once capped the digest.
+        let (text, n) = digest(&c, &ask, &["expenses"]).unwrap();
+        assert_eq!(n, 700, "{text}");
+        assert!(
+            text.contains("가계부: 700건, 금액 합계 700,000원"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1367,5 +3365,421 @@ mod tests {
         assert_eq!(pick(&[0.511, 0.502]), None);
         assert_eq!(pick(&[0.7]), Some(0));
         assert_eq!(pick(&[]), None);
+    }
+
+    #[test]
+    fn only_some_of_the_last_search_narrows_it() {
+        let today = day("2026-12-18");
+        let first = ask_with("나 택시 습관적으로 타는거 같음..", today, None).unwrap();
+        assert_eq!(first.query, "택시");
+        let prior = prior_of(&ask_json(&first));
+        // "야근땜에 탄거만 치면": the taxi rides on late-work days.
+        let next = ask_with("야근땜에 탄거만 치면", today, prior.as_ref()).unwrap();
+        assert!(next.query.contains("택시"), "{}", next.query);
+        assert!(next.query.contains("야근"), "{}", next.query);
+        assert!(only_some(&["음식만"]));
+        assert!(!only_some(&["10만", "그만", "오랜만"]));
+    }
+
+    #[test]
+    fn a_word_the_records_hold_makes_a_record_question() {
+        let c = db();
+        let today = day("2026-12-16");
+        // Names, titles, labels; not long text (the diary's "산책").
+        assert_eq!(seen_in_records(&c, "서브웨이"), Seen::Named);
+        assert_eq!(seen_in_records(&c, "외식"), Seen::Named);
+        assert_eq!(seen_in_records(&c, "산책"), Seen::InText);
+        assert_eq!(seen_in_records(&c, "16"), Seen::No);
+        assert_eq!(seen_in_records(&c, "제주"), Seen::No);
+        // "서브웨이 요즘 자주가나" says little else: a record question only
+        // because the ledger has 서브웨이.
+        let t = "서브웨이 요즘 자주가나";
+        assert!(ask_with(t, today, None).is_none());
+        let a = ask_with_records(t, today, None, &|w| seen_in_records(&c, w)).unwrap();
+        assert_eq!(a.query, "서브웨이");
+        // Advice is not, whatever it names.
+        let t = "파스타집 가면 뭐 시켜야 맛있냐";
+        assert!(ask_with_records(t, today, None, &|w| seen_in_records(&c, w)).is_none());
+    }
+
+    #[test]
+    fn a_sum_on_the_answer_before_is_no_search() {
+        let today = day("2026-12-18");
+        let first = ask_with("메가커피랑 스벅 이번달에 얼마 썼어", today, None).unwrap();
+        let prior = prior_of(&ask_json(&first));
+        for t in [
+            "걍 메가만 갔으면 얼마 아꼈냐 대충",
+            "그럼 남은날 하루에 얼마씩 쓰면됨",
+        ] {
+            assert!(ask_with(t, today, prior.as_ref()).is_none(), "{t}");
+        }
+        // General questions after a record answer.
+        for t in [
+            "오메가3 빈속에 먹어도됨?",
+            "요즘 친구 결혼식 축의금 보통 얼마함",
+            "잠만 성수동 요즘 뭐 핫함?",
+            "보험 갱신 보통 어케 하는거야",
+            "ㅇㅇ 수욜 진짜 빡셌음 위로좀",
+        ] {
+            assert!(ask_with(t, today, prior.as_ref()).is_none(), "{t}");
+        }
+    }
+
+    #[test]
+    fn new_words_no_record_holds_are_a_question_of_their_own() {
+        let today = day("2026-12-18");
+        let first = ask_with("이번달 커피 얼마 썼어?", today, None).unwrap();
+        let prior = prior_of(&ask_json(&first));
+        let none = |_: &str| Seen::No;
+        let named = |_: &str| Seen::Named;
+        for t in [
+            "제주도 맛집 어디임",
+            "제주도 맛집 어디야?",
+            "파이썬은 왜 느려",
+            "동지가 언제야 올해",
+            "그림은 어떻게 그려?",
+            "그룹은 뭐가 좋아?",
+        ] {
+            assert!(
+                ask_with_records(t, today, prior.as_ref(), &none).is_none(),
+                "{t}"
+            );
+        }
+        let t = "제주도 맛집 어디임";
+        assert!(ask_with_records(t, today, prior.as_ref(), &named).is_some());
+        // A category word, or the user insisting, still goes on.
+        let t = "그럼 바지는?";
+        assert!(ask_with_records(t, today, prior.as_ref(), &none).is_some());
+        let t = "아니 분명 메가커피 갔는데";
+        assert!(ask_with_records(t, today, prior.as_ref(), &none).is_some());
+        // A sign of going on beyond a bare question word keeps the thread.
+        for t in [
+            "회식도 포함된거야?",
+            "아빠꺼는",
+            "젤 싸게 먹은날은",
+            "그니까ㅡㅡ 담주는 좀 나음?",
+        ] {
+            assert!(
+                ask_with_records(t, today, prior.as_ref(), &none).is_some(),
+                "{t}"
+            );
+        }
+        // A to-do's "하면 되지" is no sum on the answer before.
+        let t = "그럼 오늘 할 일 뭐부터 하면 돼?";
+        assert!(ask_with(t, today, prior.as_ref()).is_some());
+        // "너" asking what the user said is still the records.
+        let t = "너 혹시 지난주 회의에서 무슨 얘기 했는지 알아?";
+        assert!(ask_with(t, today, None).is_some());
+        // A known word with only a question to go on, or asked of the bot.
+        for t in ["파이썬 리스트 정렬 알려줘", "너는 커피 좋아해?"] {
+            assert!(ask_with_records(t, today, None, &named).is_none(), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_goal_still_running_is_found_but_not_listed_as_done() {
+        let c = db();
+        c.execute_batch(
+            "INSERT INTO goals(id,title,summary,start_date,end_date) VALUES
+               (3,'주 3회 운동하기','헬스나 러닝','2026-11-01','2026-12-31');",
+        )
+        .unwrap();
+        let (text, note) = search_records_in(
+            &c,
+            &json!({ "query": "러닝", "from": "2026-12-01", "to": "2026-12-18" }),
+            true,
+        )
+        .unwrap();
+        assert!(text.contains("주 3회 운동하기"), "{note} {text}");
+        let a = ask_with("오늘 뭐했어", day("2026-12-18"), None).unwrap();
+        let (text, _) = digest(&c, &a, &[]).unwrap();
+        assert!(!text.contains("주 3회 운동하기"), "{text}");
+        let (text, _) = digest(&c, &a, &["goals"]).unwrap();
+        assert!(text.contains("주 3회 운동하기"), "{text}");
+    }
+
+    #[test]
+    fn what_was_done_is_not_looked_for_in_days_to_come() {
+        let today = day("2026-12-18");
+        let first = ask_with("내일 일정 뭐야", today, None).unwrap();
+        assert!(first.days.iter().all(|d| d.0 > today), "{first:?}");
+        let prior = prior_of(&ask_json(&first));
+        let a = ask_with("아 근데 꽃 삿나", today, prior.as_ref()).unwrap();
+        assert!(a.days.iter().all(|d| d.0 <= today), "{a:?}");
+        // Asked of those days still, it keeps them.
+        let a = ask_with("거기 몇시까지 가?", today, prior.as_ref()).unwrap();
+        assert!(a.days.iter().all(|d| d.0 > today), "{a:?}");
+    }
+
+    #[test]
+    fn days_are_read_against_the_days_talked_about() {
+        let today = day("2026-12-18");
+        let span = |a: &str, b: &str| vec![(day(a), day(b))];
+        let next = |first: &str, then: &str| {
+            let first = ask_with(first, today, None).unwrap();
+            let prior = prior_of(&ask_json(&first));
+            ask_with(then, today, prior.as_ref()).unwrap()
+        };
+        // The weekend before the one asked about, not before today.
+        let a = next("지난 주말에 돈 얼마 썼어", "그전주말은");
+        assert_eq!(a.days, span("2026-12-05", "2026-12-06"));
+        assert!(!a.query.contains("그전"), "{a:?}");
+        let a = next("그저께 일기 뭐라고 썼지", "그 전날은?");
+        assert_eq!(a.days, span("2026-12-15", "2026-12-15"));
+        let a = next("이번달 지출", "그전달은");
+        assert_eq!(a.days, span("2026-11-01", "2026-11-30"));
+        // Each day asked about moves on its own.
+        let a = next("12월 1일이랑 15일 일기 뭐 썼지", "그 전날은");
+        assert_eq!(
+            a.days,
+            vec![
+                (day("2026-11-30"), day("2026-11-30")),
+                (day("2026-12-14"), day("2026-12-14"))
+            ]
+        );
+        // A month before single days: those days, not whole months.
+        let a = next("12월 1일이랑 15일 일기 뭐 썼지", "그전달은");
+        assert_eq!(
+            a.days,
+            vec![
+                (day("2026-11-01"), day("2026-11-01")),
+                (day("2026-11-15"), day("2026-11-15"))
+            ]
+        );
+        // This month on its 1st (one day so far): still the month before.
+        let first_day = day("2026-12-01");
+        let first = ask_with("이번달 지출", first_day, None).unwrap();
+        assert_eq!(first.days, span("2026-12-01", "2026-12-01"));
+        let prior = prior_of(&ask_json(&first));
+        let a = ask_with("그전달은", first_day, prior.as_ref()).unwrap();
+        assert_eq!(a.days, span("2026-11-01", "2026-11-30"));
+        // Days named on the 1st, or from it, stay days.
+        for (q, from, to) in [
+            ("오늘 일기 뭐 썼지", "2026-11-01", "2026-11-01"),
+            ("12월 1일 일기 뭐 썼지", "2026-11-01", "2026-11-01"),
+            ("이번달 1일 일기 뭐 썼지", "2026-11-01", "2026-11-01"),
+            ("12월 1일부터 3일까지 지출", "2026-11-01", "2026-11-03"),
+        ] {
+            let on = if q.contains("부터") {
+                today
+            } else {
+                first_day
+            };
+            let first = ask_with(q, on, None).unwrap();
+            let prior = prior_of(&ask_json(&first));
+            let a = ask_with("그전달은", on, prior.as_ref()).unwrap();
+            assert_eq!(a.days, span(from, to), "{q}");
+        }
+        // Before every date up to now there is nothing to move to.
+        let first = ask_with("지금까지 택시 얼마 탔어", today, None).unwrap();
+        let prior = prior_of(&ask_json(&first));
+        let a = ask_with("그전엔", today, prior.as_ref());
+        assert!(
+            a.as_ref()
+                .is_none_or(|a| a.days.iter().all(|d| d.0 >= day("1900-01-01"))),
+            "{a:?}"
+        );
+        // On a Sunday, after tomorrow's plans, the weekend under way.
+        let sunday = day("2026-12-20");
+        let first = ask_with("내일 일정 있나", sunday, None).unwrap();
+        let prior = prior_of(&ask_json(&first));
+        let a = ask_with("주말은", sunday, prior.as_ref()).unwrap();
+        assert_eq!(a.days, span("2026-12-19", "2026-12-20"));
+        // 그전 that is not a period of its own moves nothing.
+        for then in ["그전부터 사고싶던 신발 샀나", "그 앞 카페에서 얼마 썼지"]
+        {
+            let first = ask_with("지난 주말에 돈 얼마 썼어", today, None).unwrap();
+            let prior = prior_of(&ask_json(&first));
+            let a = ask_with(then, today, prior.as_ref());
+            assert!(
+                a.as_ref()
+                    .is_none_or(|a| a.days != span("2026-12-05", "2026-12-06")),
+                "{then}: {a:?}"
+            );
+        }
+        // The weekend of the week talked about; after days ahead, the
+        // coming one, unless asked what was done.
+        let a = next("다음주 일정", "주말은");
+        assert_eq!(a.days, span("2026-12-26", "2026-12-27"));
+        let a = next("내일 일정 있나", "주말은");
+        assert_eq!(a.days, span("2026-12-19", "2026-12-20"));
+        for then in ["주말에 산 거 있나", "주말 결제 있어?"] {
+            let a = next("내일 일정 있나", then);
+            assert_eq!(a.days, span("2026-12-12", "2026-12-13"), "{then}");
+        }
+        // Set against the usual: the past month.
+        let a = next("오늘 점심 얼마 썼어", "평소에 비하면");
+        assert_eq!(a.days, span("2026-11-18", "2026-12-18"));
+        assert!(!a.query.contains("평소"), "{a:?}");
+    }
+
+    #[test]
+    fn a_goal_is_checked_with_what_it_is_about() {
+        assert_eq!(
+            goal_check("그럼 이번달 목표 150 넘은거아님?"),
+            ["expenses", "goals"]
+        );
+        assert_eq!(goal_check("나 이번달 좀 막쓰나?"), ["expenses", "goals"]);
+        assert_eq!(
+            goal_check("목표 주3회엿나 그거 지키고있는거임?"),
+            ["goals", "daily"]
+        );
+        assert!(goal_check("올해 목표 뭐였지").is_empty());
+        assert!(goal_check("어제 돈 얼마 썼어").is_empty());
+        assert_eq!(
+            goal_check("이번달 저축 목표 달성 가능?"),
+            ["expenses", "goals"]
+        );
+        assert_eq!(
+            goal_check("요즘 돈 너무 많이 쓰는거 같은데"),
+            ["expenses", "goals"]
+        );
+        // Writing a lot, and the biggest spending, are not checks.
+        assert!(goal_check("지난달 일기 대충 어떤 얘기 많이 썼어").is_empty());
+        assert!(goal_check("요즘 내가 뭐에 돈 제일 많이 쓰는지 알아?").is_empty());
+    }
+
+    #[test]
+    fn words_no_record_holds_are_not_searched_for() {
+        let known = |w: &str| match w {
+            "향수" | "약국" | "팀장" => Seen::Named,
+            "꽃" | "집" | "책" => Seen::InText,
+            _ => Seen::No,
+        };
+        let words = |q: &str| only_found(q, &known);
+        let w = |s: &str, m: &[&str]| (s.to_string(), m.iter().map(|x| x.to_string()).collect());
+        assert_eq!(
+            words("향수 브랜드 가물가물"),
+            w("향수", &["브랜드", "가물가물"])
+        );
+        // Without the particle, when that is found.
+        assert_eq!(words("약국서"), w("약국", &[]));
+        assert_eq!(words("꽃은"), w("꽃", &[]));
+        // A shop no record has, with only a kind word besides: the words as
+        // they were, so the search finds none rather than every payment.
+        assert_eq!(words("다이소 지출"), w("다이소 지출", &[]));
+        assert_eq!(words("큰일남"), w("큰일남", &[]));
+        // A word of one syllable is no stand-in for a name left out.
+        assert_eq!(words("집 와이파이 비번"), w("집 와이파이 비번", &[]));
+        assert_eq!(words("책 다읽 안나"), w("책", &["다읽", "안나"]));
+    }
+
+    #[test]
+    fn the_block_says_which_words_no_record_has() {
+        let c = db();
+        c.execute_batch(
+            "INSERT INTO expenses(id,name,amount,purchased_at) VALUES
+               (30,'메가커피 아메리카노',2000,'2026-12-10');",
+        )
+        .unwrap();
+        let known = |w: &str| seen_in_records(&c, w);
+        let today = day("2026-12-18");
+        let a = ask_with_records("메가커피 다이소 얼마 썼어", today, None, &known).unwrap();
+        assert_eq!(
+            a.missing,
+            vec!["다이소".to_string()],
+            "{a:?} {:?} {:?}",
+            known("메가커피"),
+            known("다이소")
+        );
+        let (text, _, _) = search_plan(&c, &a, None).unwrap();
+        assert!(text.starts_with("참고로 질문의 말 중 '다이소'"), "{text}");
+        // Only a shop no record has: searched for as it is, nothing found.
+        // A kind word the records hold ("지출" in a row) is no thing found:
+        // still a search for 다이소, not every payment.
+        c.execute(
+            "INSERT INTO expenses(id,name,amount,purchased_at,memo) VALUES (31,'관리비',90000,'2026-12-05','지출 정리')",
+            [],
+        )
+        .unwrap();
+        assert_ne!(known("지출"), Seen::No);
+        for t in ["이번달 다이소 얼마 썼어", "이번달 다이소 지출"] {
+            let a = ask_with_records(t, today, None, &known).unwrap();
+            assert!(
+                a.missing.is_empty() && a.query.contains("다이소"),
+                "{t}: {a:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_thing_with_no_kind_is_looked_for_past_the_first_tables() {
+        let c = db();
+        c.execute_batch(
+            "INSERT INTO goals(id,title,start_date) VALUES (2,'택시 줄이기','2026-12-01');
+             INSERT INTO expenses(id,name,amount,purchased_at) VALUES
+               (20,'야근 택시',14200,'2026-12-04'),
+               (21,'크리스마스 이브 케이크',32000,'2026-12-15');",
+        )
+        .unwrap();
+        let today = day("2026-12-16");
+        // One goal has 택시; the rides are in the ledger, further on.
+        let a = ask_with("나 택시 습관적으로 타는거 같음..", today, None).unwrap();
+        assert_eq!(a.query, "택시");
+        let (text, note, _) = search_plan(&c, &a, None).unwrap();
+        assert!(
+            text.contains("택시 줄이기") && text.contains("야근 택시"),
+            "{text}"
+        );
+        assert_eq!(note, "2건");
+        assert_eq!(
+            text.matches("기록에서 검색한 결과입니다.").count(),
+            1,
+            "{text}"
+        );
+        // Spacing aside: "크리스마스이브" finds "크리스마스 이브".
+        let a = ask_with("크리스마스이브에 뭐 샀더라", today, None).unwrap();
+        let (text, _, _) = search_plan(&c, &a, None).unwrap();
+        assert!(text.contains("케이크"), "{text}");
+    }
+
+    #[test]
+    fn spending_is_shown_with_the_goal_it_is_set_against() {
+        let c = db();
+        c.execute_batch(
+            "INSERT INTO goals(id,title,start_date,end_date) VALUES
+               (3,'12월 지출 150만원 이하','2026-12-01','2026-12-31');
+             INSERT INTO events(id,title,start_at,end_at) VALUES
+               (4,'주간 회의','2026-12-16T10:00','2026-12-16T11:00');
+             INSERT INTO expenses(id,name,amount,purchased_at) VALUES
+               (30,'점심 초밥',15000,'2026-12-15');",
+        )
+        .unwrap();
+        let today = day("2026-12-18");
+        for q in ["나 이번달 좀 막쓰나?", "이번달 목표 150 넘은거아님?"] {
+            let a = ask_with(q, today, None).unwrap();
+            let (text, _, _) = search_plan(&c, &a, None).unwrap();
+            assert!(
+                text.contains("150만원 이하") && text.contains("점심 초밥"),
+                "{q}: {text}"
+            );
+            // The week's plans are not what was asked.
+            assert!(!text.contains("주간 회의"), "{q}: {text}");
+        }
+        // A goal about one thing: that thing's spending, not every payment.
+        c.execute_batch(
+            "INSERT INTO goals(id,title,start_date,end_date) VALUES
+               (5,'택시 줄이기','2026-12-01','2026-12-31');
+             INSERT INTO expenses(id,name,amount,purchased_at) VALUES
+               (31,'야근 택시',14200,'2026-12-11');",
+        )
+        .unwrap();
+        let a = ask_with("이번달 택시 목표 넘었어?", today, None).unwrap();
+        let (text, _, _) = search_plan(&c, &a, None).unwrap();
+        assert!(
+            text.contains("택시 줄이기") && text.contains("야근 택시"),
+            "{text}"
+        );
+        assert!(!text.contains("점심 초밥"), "{text}");
+        // A goal no payment is named for: every payment, said to be that.
+        let a = ask_with("이번달 저축 목표 달성 가능?", today, None).unwrap();
+        let (text, _, _) = search_plan(&c, &a, None).unwrap();
+        // (Either note: no row with the words, or no payment with them.)
+        assert!(
+            (text.contains("그 기간의 지출 전체")
+                || text.contains("그대로 들어간 기록은 없습니다"))
+                && text.contains("점심 초밥"),
+            "{text}"
+        );
     }
 }
