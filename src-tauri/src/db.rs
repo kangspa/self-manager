@@ -835,7 +835,7 @@ pub fn from_sql(v: ValueRef) -> Value {
 /// Used by: this module, queries.rs, attachments.rs, calendar.rs, lib.rs.
 pub fn query_json(conn: &Connection, sql: &str, params: &[SqlValue]) -> Result<Vec<Value>> {
     let mut stmt = conn.prepare_cached(sql)?;
-    let names: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
+    let names: Vec<String> = stmt.column_names().map(String::from).collect();
     let mut rows = stmt.query(params_from_iter(params.iter()))?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {

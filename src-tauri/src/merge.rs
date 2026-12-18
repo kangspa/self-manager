@@ -74,7 +74,7 @@ struct Table {
 /// up index by index; without it, the file's own columns are used.
 fn load(conn: &Connection, table: &str, cols: Option<&[String]>) -> Result<Table> {
     let mut stmt = conn.prepare(&format!("SELECT * FROM {table}"))?;
-    let names: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
+    let names: Vec<String> = stmt.column_names().map(String::from).collect();
     let cols: Vec<String> = cols.map(|c| c.to_vec()).unwrap_or_else(|| names.clone());
     let idx: Vec<Option<usize>> = cols
         .iter()
