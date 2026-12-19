@@ -274,13 +274,14 @@ function Entry({ date, entry, templates, pick, onPick, onDeleted }: { date: stri
 
   return (
     <div>
-      <div className="row" style={{ marginBottom: 10 }}>
+      {/* .diary-tpl: on touch the select matches the 36.5px controls above it. */}
+      <div className="row diary-tpl" style={{ marginBottom: 10 }}>
         <span className="muted small">템플릿</span>
         <select value={offered.some((t) => t.id === tid) ? String(tid) : ""} onChange={(e) => choose(e.target.value ? Number(e.target.value) : null)} aria-label="템플릿">
           <option value="">빈 페이지</option>
           {offered.map((t) => <option key={t.id} value={t.id}>{t.name || "이름 없는 템플릿"}</option>)}
         </select>
-        <Link to="/settings#diary" className="small">템플릿 편집</Link>
+        <Link to="/settings#diary" className="btn sm">템플릿 편집</Link>
         <span className="spacer" />
         {entryId && (
           <button
@@ -425,19 +426,27 @@ export default function Diary() {
           }}
         />
       ) : (
-        <MonthGrid
-          anchor={p.anchor}
-          onPick={p.openDay}
-          render={(d) => {
-            const r = byDate.get(d);
-            return r ? (
-              <>
-                {stars(r) && <span className="diary-stars small">{stars(r)}</span>}
-                <span className="cal-ev">{previewOf(r) || "일기"}</span>
-              </>
-            ) : null;
-          }}
-        />
+        // .diary-month scopes the phone cell rules (two-line preview, short stars) to the diary; the calendar shares MonthGrid.
+        <div className="diary-month">
+          <MonthGrid
+            anchor={p.anchor}
+            onPick={p.openDay}
+            render={(d) => {
+              const r = byDate.get(d);
+              return r ? (
+                <>
+                  {stars(r) && (
+                    <span className="diary-stars small">
+                      <span className="stars-long">{stars(r)}</span>
+                      <span className="stars-short">★{entryStars(r)}</span>
+                    </span>
+                  )}
+                  <span className="cal-ev">{previewOf(r) || "일기"}</span>
+                </>
+              ) : null;
+            }}
+          />
+        </div>
       )}
     </div>
   );

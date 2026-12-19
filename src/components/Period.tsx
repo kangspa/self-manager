@@ -58,7 +58,7 @@ export function PeriodNav({ p, extra, modes = ["day", "week", "month"] }: { p: P
         <b className="period-label">{periodLabel(p.mode, p.anchor)}</b>
         <button className="icon-btn" onClick={() => p.setAnchor(shiftPeriod(p.mode, p.anchor, 1))} aria-label="다음" title="다음"><Icon svg={nextIcon} size={20} /></button>
       </div>
-      <button className="btn sm period-today" onClick={() => p.setAnchor(today())} disabled={p.anchor === today()}>오늘</button>
+      <button className="btn period-today" onClick={() => p.setAnchor(today())} disabled={p.anchor === today()}>오늘</button>
       {extra && (
         <>
           <span className="spacer" />

@@ -1,5 +1,6 @@
 import { useChoice, usePrefJson } from "../../lib/uiPrefs";
-import { api } from "../../lib/api";
+import { api, type Row } from "../../lib/api";
+import { ItemExpenses, type PickedItem } from "./ItemExpenses";
 import { useLoad } from "../../lib/hooks";
 import { addDays, dayDiff, fmtDate, today, won } from "../../lib/date";
 import { Empty, Seg } from "../../components/ui";
@@ -242,30 +243,58 @@ function Bars({ data }: { data: BarDatum[] }) {
 
 /**
  * Horizontal bars, one per category (item, location or status), each as a
- * share of `total`; a null label is "미지정" (unset). The bar color comes from
+ * share of `total`; a null label reads as `unnamed` below. The bar color comes from
  * the option's color through the CSS variable --c.
  */
-function HBars({ rows, total }: { rows: { label: string | null; color: string | null; total: number; count: number }[]; total: number }) {
+type HBarRow = { id?: number | null; label: string | null; color: string | null; total: number; count: number };
+// No label: either no option at all (id null), or an option that was deleted
+// since (its rows keep the old id and group apart, so it must not also read "미지정").
+const unnamed =(r: { id?: number | null }) => (r.id == null ? "미지정" : "삭제된 항목");
+/**
+ * With `onPick` each bar is a button (a click, or Enter/Space from the
+ * keyboard) that hands its row up; 품목별 uses it to open that item's expenses.
+ */
+function HBars({ rows, total, onPick, pickHint }: { rows: HBarRow[]; total: number; onPick?: (r: HBarRow) => void; pickHint?: string }) {
   if (!rows.length) return <Empty>이 기간에 지출이 없습니다</Empty>;
   return (
     <div>
-      {rows.map((r, i) => (
-        <div key={i} className="hbar-row">
-          <span className="ellipsis">{r.label ?? <span className="faint">미지정</span>}</span>
-          <div className="hbar-track">
-            <div className="hbar-fill" style={{ width: `${(r.total / Math.max(1, total)) * 100}%`, ["--c" as any]: r.color || "#9b9b9b" }} />
-          </div>
-          <span className="small" style={{ textAlign: "right" }}>
-            {won(r.total)} <span className="faint">{Math.round((r.total / Math.max(1, total)) * 100)}%</span>
-          </span>
-        </div>
-      ))}
+      {rows.map((r, i) => {
+        const pct = Math.round((r.total / Math.max(1, total)) * 100);
+        const body = (
+          <>
+            <span className="ellipsis">{r.label ?? <span className="faint">{unnamed(r)}</span>}</span>
+            <div className="hbar-track">
+              {/* --c is a CSS custom property, which React's style type does not list. */}
+              <div className="hbar-fill" style={{ width: `${(r.total / Math.max(1, total)) * 100}%`, ["--c" as string]: r.color || "#9b9b9b" }} />
+            </div>
+            <span className="small" style={{ textAlign: "right" }}>
+              {won(r.total)} <span className="faint">{pct}%</span>
+            </span>
+          </>
+        );
+        return onPick ? (
+          <button
+            // Keyed by the option, not the index: an edit can reorder the bars, and focus must stay on its item.
+            key={r.id ?? `none-${i}`}
+            type="button"
+            className="hbar-row row-btn pick"
+            onClick={() => onPick(r)}
+            title={pickHint}
+            aria-label={`${r.label ?? unnamed(r)} ${won(r.total)} ${pct}%, ${r.count}건. ${pickHint ?? ""}`}
+          >
+            {body}
+          </button>
+        ) : (
+          <div key={i} className="hbar-row">{body}</div>
+        );
+      })}
     </div>
   );
 }
 
-/** The ledger dashboard screen. No props. */
-export default function Dashboard() {
+/** The ledger dashboard screen. `onEdit` opens an expense (from the 품목별 detail dialog). */
+export default function Dashboard({ onEdit }: { onEdit: (r: Row) => void }) {
+  const [picked, setPicked] = useState<PickedItem | null>(null);
   // The period (and a custom range) is remembered, like the list's.
   const [p, setP] = useChoice<Period>("ledger.dash.period", ["month", "last", "3m", "year", "custom"], "month");
   const [custom, setCustom] = usePrefJson<[string, string]>("ledger.dash.custom", (v) =>
@@ -323,7 +352,7 @@ export default function Dashboard() {
         <Empty>불러오는 중…</Empty>
       ) : (
         <>
-          <div className="grid3">
+          <div className="dash-stats">
             <div className="card stat"><span className="stat-label">총 지출</span><span className="stat-value">{won(data.total)}</span></div>
             <div className="card stat"><span className="stat-label">건수</span><span className="stat-value">{data.count}건</span></div>
             <div className="card stat"><span className="stat-label">하루 평균</span><span className="stat-value">{won(data.total / days)}</span></div>
@@ -333,8 +362,11 @@ export default function Dashboard() {
             <div className="section-title">{daily ? "일별 지출" : "월별 지출"} <span className="muted small">{byPaid ? "출금일 기준" : "구매일 기준"}</span></div>
             <Bars data={series} />
           </div>
-          <div className="grid2 section">
-            <div className="card"><div className="section-title">품목별</div><HBars rows={data.by_item} total={data.total} /></div>
+          <div className="grid2 dash-grid section">
+            <div className="card">
+              <div className="section-title">품목별 <span className="faint small">눌러서 내역 보기</span></div>
+              <HBars rows={data.by_item} total={data.total} pickHint="이 품목의 지출 내역 보기" onPick={(r) => setPicked({ id: r.id ?? null, label: r.label, color: r.color })} />
+            </div>
             <div className="card"><div className="section-title">결제 위치별</div><HBars rows={data.by_location} total={data.total} /></div>
             <div className="card"><div className="section-title">상태별</div><HBars rows={data.by_status} total={data.total} /></div>
             <div className="card">
@@ -362,6 +394,7 @@ export default function Dashboard() {
           </div>
         </>
       )}
+      {picked && <ItemExpenses item={picked} from={from} to={to} basis={basis} onClose={() => setPicked(null)} onEdit={onEdit} />}
     </div>
   );
 }

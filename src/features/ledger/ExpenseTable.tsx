@@ -13,10 +13,12 @@ import { BASIS_LABEL, paidDay, useLedgerOptions } from "./ledgerShared";
  * on a row calls `onEdit` with it (the ledger opens ExpenseEditor); from the
  * keyboard, the name is a button that does the same.
  * On a phone (<= 760px) the 품목 and 결제 위치 columns fold into the name
- * cell, so the table fits the screen and 금액 stays in view.
- * Used by: Expenses (지출 내역) and Lists (리스트 templates).
+ * cell, so the table fits the screen and 금액 stays in view; 상태 (progress,
+ * not a category) and the delivery day fold under the amount instead.
+ * `hideItem` drops the 품목 column, for a list that is all one item.
+ * Used by: Expenses (지출 내역), Lists (리스트 templates) and ItemExpenses (대시보드 > 품목별).
  */
-export function ExpenseTable({ rows, basis, onEdit }: { rows: Row[]; basis: Basis; onEdit: (r: Row) => void }) {
+export function ExpenseTable({ rows, basis, onEdit, hideItem = false }: { rows: Row[]; basis: Basis; onEdit: (r: Row) => void; hideItem?: boolean }) {
   const o = useLedgerOptions();
   const narrow = useMediaQuery("(max-width: 760px)");
   // The day shown first follows the basis; the other one shows under it when it differs.
@@ -33,9 +35,9 @@ export function ExpenseTable({ rows, basis, onEdit }: { rows: Row[]; basis: Basi
           <tr>
             <th>{BASIS_LABEL[basis]}</th>
             <th>지출명</th>
-            {!narrow && <th>품목</th>}
+            {!narrow && !hideItem && <th>품목</th>}
             {!narrow && <th>결제 위치</th>}
-            <th>상태</th>
+            {!narrow && <th>상태</th>}
             <th className="num">금액</th>
           </tr>
         </thead>
@@ -53,20 +55,30 @@ export function ExpenseTable({ rows, basis, onEdit }: { rows: Row[]; basis: Basi
                   {r.memo && <span className="faint small" title="메모 있음"> · <Icon svg={memoIcon} label="메모 있음" /></span>}
                   {r.source === "notification" && <span className="badge">알림</span>}
                 </button>
-                {narrow && !!(r.item_id || r.location_id) && (
+                {narrow && !!((!hideItem && r.item_id) || r.location_id) && (
                   <div className="row small" style={{ gap: 4, marginTop: 4 }}>
-                    <OptionChip options={o.item} id={r.item_id} />
+                    {!hideItem && <OptionChip options={o.item} id={r.item_id} />}
                     <OptionChip options={o.loc} id={r.location_id} />
                   </div>
                 )}
               </td>
-              {!narrow && <td><OptionChip options={o.item} id={r.item_id} /></td>}
+              {!narrow && !hideItem && <td><OptionChip options={o.item} id={r.item_id} /></td>}
               {!narrow && <td><OptionChip options={o.loc} id={r.location_id} /></td>}
-              <td>
-                <OptionChip options={o.status} id={r.status_id} />
-                {r.expected_delivery && basis !== "delivery" && <span className="faint small"> {md(r.expected_delivery)} 도착</span>}
+              {!narrow && (
+                <td>
+                  <OptionChip options={o.status} id={r.status_id} />
+                  {r.expected_delivery && basis !== "delivery" && <span className="faint small"> {md(r.expected_delivery)} 도착</span>}
+                </td>
+              )}
+              <td className="num">
+                <b>{won(r.amount)}</b>
+                {narrow && !!(r.status_id || r.expected_delivery) && (
+                  <div style={{ marginTop: 4 }}>
+                    <OptionChip options={o.status} id={r.status_id} />
+                    {r.expected_delivery && basis !== "delivery" && <div className="faint small">{md(r.expected_delivery)} 도착</div>}
+                  </div>
+                )}
               </td>
-              <td className="num"><b>{won(r.amount)}</b></td>
             </tr>
           ))}
         </tbody>

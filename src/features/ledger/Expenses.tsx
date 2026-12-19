@@ -143,7 +143,7 @@ export default function Expenses({ onEdit }: { onEdit: (r: Row) => void }) {
             <input type="month" aria-label="조회할 달" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} disabled={!!search} />
             <button className="icon-btn" aria-label="다음 달" title="다음 달" onClick={() => shift(1)} disabled={!!search}><Icon svg={nextIcon} size={20} /></button>
             {/* Back to now, like PeriodNav's "오늘". */}
-            <button className="btn sm" onClick={() => setMonth(ym(new Date()))} disabled={!!search || month === ym(new Date())}>이번 달</button>
+            <button className="btn" onClick={() => setMonth(ym(new Date()))} disabled={!!search || month === ym(new Date())}>이번 달</button>
           </>
         )}
         {/* Each end: a <label> for the date only; "미정으로" sits after it (a button inside a label is invalid). */}
@@ -166,7 +166,8 @@ export default function Expenses({ onEdit }: { onEdit: (r: Row) => void }) {
             </span>
           </>
         )}
-        <span className="muted small">{shown}</span>
+        {/* In month mode the month box already says this; a phone drops the repeat line. */}
+        <span className={`muted small${range.mode === "month" && !search ? " hide-m" : ""}`}>{shown}</span>
       </div>
       <div className="row" style={{ marginBottom: 12 }}>
         <MultiFilter label="결제 위치" options={o.loc} value={fLoc} onChange={setFLoc} />

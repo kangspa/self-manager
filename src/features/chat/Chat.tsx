@@ -393,7 +393,7 @@ export default function Chat() {
         <div className="chat-log" ref={logRef}>
           {model === "none" && (
             <div className="card chat-notice">
-              챗봇은 이 기기의 텍스트 AI 모델로 답합니다. <Link to="/settings#ai">설정 › AI 모델</Link>에서 텍스트 모델(예: Qwen3.5 2B)을 내려받고 선택해 주세요.
+              챗봇은 이 기기의 텍스트 AI 모델로 답합니다. <Link to="/settings#ai" className="nowrap">설정 › AI 모델</Link>에서 텍스트 모델(예: Qwen3.5 2B)을 내려받고 선택해 주세요.
             </div>
           )}
           {!msgs.length && !mine && (
@@ -460,7 +460,7 @@ export default function Chat() {
               title={web ? "인터넷 검색 켜짐: 필요하면 검색·페이지 읽기를 합니다" : "인터넷 검색 꺼짐: 이 기기 안의 기록만 봅니다"}
               onClick={() => setWeb(!web)}
             >
-              <Icon svg={webIcon} /><span className="chat-web-label">{web ? "켜짐" : "꺼짐"}</span>
+              <Icon svg={webIcon} /><span className="chat-web-label">{web ? "검색 켬" : "검색 끔"}</span>
             </button>
             {running ? (
               <button className="btn" onClick={() => api.chatCancel()}><Icon svg={stopIcon} /> 멈추기</button>

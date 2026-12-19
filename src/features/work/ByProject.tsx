@@ -113,7 +113,7 @@ export function ByProject({ projects }: { projects: Row[] }) {
               <span className="spacer" />
               <button className="btn sm" onClick={() => setEdit(cur)}><Icon svg={settingsIcon} /> 설정</button>
             </div>
-            <div className="row small muted" style={{ marginBottom: 8 }}>
+            <div className="row small muted proj-range" style={{ marginBottom: 8 }}>
               전체 일정
               {/* The pair stays on one line (like WorkItem's DateRange) and shrinks to fit. */}
               <span className="row nowrap date-range" style={{ minWidth: 0, maxWidth: "100%" }}>

@@ -84,10 +84,15 @@ export default function Daily() {
           {/* A phone's month cell is too narrow for this text; it is in the cell's title there. */}
           {!(compact && narrow) && pending.length > 0 && <span className="faint small">{pending.length} 남음</span>}
         </div>
-        <div className="row" style={{ gap: 4 }}>
-          {checks.map((l) => { const p = pmap.get(l.preset_id); return p ? item(p, l.id) : null; })}
-          {pending.map((id) => { const p = pmap.get(id); return p ? item(p, `p${id}`, true) : null; })}
-        </div>
+        {/* No empty row: it would add a second gap under the header on a day without chips. */}
+        {checks.length + pending.length > 0 && (
+          <div className="row" style={{ gap: 4 }}>
+            {checks.map((l) => { const p = pmap.get(l.preset_id); return p ? item(p, l.id) : null; })}
+            {pending.map((id) => { const p = pmap.get(id); return p ? item(p, `p${id}`, true) : null; })}
+          </div>
+        )}
+        {/* An empty week box says it can be tapped, like the diary week's "쓰기". */}
+        {!compact && checks.length + pending.length + notes.length === 0 && <span className="faint small">눌러서 기록</span>}
         {!compact && notes.map((l) => (
           <div key={l.id} className="daily-note" style={{ ["--c" as any]: pmap.get(l.preset_id)?.color }}>{richPlain(l.note)}</div>
         ))}

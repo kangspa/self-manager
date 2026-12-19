@@ -211,7 +211,10 @@ export default function Inbox() {
         )}
       </div>
       {rows.length === 0 ? (
-        <Empty>{apps.rows.length ? "알림이 없습니다" : isAndroid ? "먼저 설정 › 알림 가계부에서 앱을 고르세요" : "휴대폰에서 알림을 읽을 앱을 고르면 여기에 보입니다"}</Empty>
+        // On Android with no app chosen yet, a real button goes to the setting (not just text naming it).
+        <Empty action={!apps.rows.length && isAndroid ? <Link className="btn" to="/settings#notif">알림 가계부 설정 열기</Link> : undefined}>
+          {apps.rows.length ? "알림이 없습니다" : isAndroid ? "알림을 읽을 앱을 먼저 고르세요" : "휴대폰에서 알림을 읽을 앱을 고르면 여기에 보입니다"}
+        </Empty>
       ) : (
         <div className="list">
           {rows.map((n) => (

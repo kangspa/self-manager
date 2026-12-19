@@ -222,7 +222,7 @@ export default function Calendar() {
                       The chips are not Tab stops: the cell is the button, the list has them. */}
                   {evs.slice(0, 3).map((e) => (
                     <div key={e.id} className="cal-ev" style={{ ["--c" as any]: e.color || undefined }} onClick={narrow ? undefined : (x) => { x.stopPropagation(); setEdit(e); }}>
-                      {!e.all_day && e.start_at.slice(0, 10) === d ? `${e.start_at.slice(11, 16)} ` : ""}{e.title}
+                      {!e.all_day && e.start_at.slice(0, 10) === d && <span className="cal-ev-time">{e.start_at.slice(11, 16)} </span>}{e.title}
                     </div>
                   ))}
                   {evs.length > 3 && <span className="cal-more">+{evs.length - 3}</span>}

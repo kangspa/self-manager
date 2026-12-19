@@ -108,8 +108,10 @@ const W = (type: string, x: number, y: number, w: number, h: number, cfg: Record
 
 /** What a device shows before anything is arranged (the old fixed home, as widgets). */
 export function defaultLayout(): Layout {
+  // Phone: the week strip only draws dots in its narrow columns, so one row is
+  // enough; the spare row goes to the list widgets below it.
   return isAndroid
-    ? { cols: 4, rows: 7, widgets: [W("quickMemo", 0, 0, 4, 1), W("events", 0, 1, 2, 2), W("tasks", 2, 1, 2, 2), W("dailyWeek", 0, 3, 4, 2), W("subs", 0, 5, 2, 2), W("diary", 2, 5, 2, 2)] }
+    ? { cols: 4, rows: 7, widgets: [W("quickMemo", 0, 0, 4, 1), W("events", 0, 1, 2, 2), W("tasks", 2, 1, 2, 2), W("dailyWeek", 0, 3, 4, 1), W("subs", 0, 4, 2, 3), W("diary", 2, 4, 2, 3)] }
     : { cols: 6, rows: 4, widgets: [W("quickMemo", 0, 0, 3, 1), W("diary", 3, 0, 3, 1), W("events", 0, 1, 2, 2), W("tasks", 2, 1, 2, 2), W("subs", 4, 1, 2, 2), W("dailyWeek", 0, 3, 6, 1)] };
 }
 

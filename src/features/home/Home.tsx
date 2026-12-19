@@ -7,6 +7,7 @@ import { placePopup, POPUP_GRACE_MS } from "../../lib/safeArea";
 import { WEEKDAYS } from "../../lib/date";
 import { confirmDialog, Modal, PageHeader, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
+import { pageIcon } from "../../app/nav";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 import removeIcon from "@material-symbols/svg-400/rounded/remove.svg?raw";
 import gridIcon from "@material-symbols/svg-400/rounded/grid_view.svg?raw";
@@ -350,6 +351,8 @@ export default function Home() {
     <div className={`home ${arranging ? "arranging" : ""}`}>
       <PageHeader
         title={`${d.getMonth() + 1}월 ${d.getDate()}일 ${WEEKDAYS[d.getDay()]}요일`}
+        // The sidebar's home icon, like every other page's header (and the "홈" fallback title).
+        icon={pageIcon("/")}
         // The phone header is one fixed row, so the hint lives only in the
         // add-widget dialog there; a PC header has room for it.
         sub={isAndroid ? undefined : HOW}

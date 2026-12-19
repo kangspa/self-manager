@@ -36,7 +36,7 @@ export default function GeneralSection() {
     <div className="card section">
       <div className="section-title">테마</div>
       <div className="section-hint">같은 프로필의 모든 기기에 동기화됩니다. 기기마다 다르게 쓰려면 "기기 설정 따르기"를 고르세요.</div>
-      <div className="row">
+      <div className="row choice-row">
         {themes.map(([v, label]) => (
           <label key={v} className="row">
             <input type="radio" name="theme" checked={theme === v} onChange={() => setTheme(v)} />
@@ -48,7 +48,7 @@ export default function GeneralSection() {
     <div className="card section">
       <div className="section-title">한 주의 시작</div>
       <div className="section-hint">일기·일정·업무·일일 관리의 주간·월간 보기가 이 요일부터 시작합니다. 목표의 주간 기록은 국제 표준(ISO) 주를 따라 항상 월요일부터입니다.</div>
-      <div className="row">
+      <div className="row choice-row">
         {opts.map(([v, label]) => (
           <label key={v} className="row">
             <input type="radio" name="week-start" checked={value === v} onChange={() => save(v)} />

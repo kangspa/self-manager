@@ -99,7 +99,7 @@ export default function Ledger() {
         }
       />
       <Tabs<T> value={tab} onChange={(t) => nav(`/ledger/${t}`)} items={TABS} />
-      {tab === "dashboard" && <Dashboard />}
+      {tab === "dashboard" && <Dashboard onEdit={setEdit} />}
       {tab === "lists" && <Lists tid={segment(parts[3])} onEdit={setEdit} />}
       {tab === "list" && <Expenses onEdit={setEdit} />}
       {tab === "subs" && <Subscriptions />}

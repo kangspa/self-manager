@@ -233,9 +233,14 @@ export function WorkItem({ item, projects, phases, notes, children, showProject,
         <Icon svg={KIND[kind].icon} label={KIND[kind].label} />
         <input className="bare grow work-item-title" aria-label={`${KIND[kind].label} 제목`} placeholder={`${KIND[kind].label} 제목`} value={d.title} onChange={(e) => setD((x) => ({ ...x, title: e.target.value }))} />
         {item.status && <span className="chip" style={{ ["--c" as any]: STATUS_COLOR[item.status] ?? "#9b9b9b" }}>{item.status}</span>}
-        {!open && <span className="faint small nowrap">{fmtDate(item.date)}{item.end_date && item.end_date !== item.date ? ` ~ ${fmtDate(item.end_date)}` : ""}</span>}
-        {!open && myNotes.length > 0 && <span className="faint small nowrap" title={`AI 노트 ${myNotes.length}개`}><Icon svg={micIcon} />{myNotes.length}</span>}
-        {!open && kids.length > 0 && <span className="faint small">하위 {kids.length}</span>}
+        {/* One wrapper (display: contents on PC) so the phone can line these up under the title. */}
+        {!open && (
+          <span className="work-item-sub">
+            <span className="faint small nowrap">{fmtDate(item.date)}{item.end_date && item.end_date !== item.date ? ` ~ ${fmtDate(item.end_date)}` : ""}</span>
+            {myNotes.length > 0 && <span className="faint small nowrap" title={`AI 노트 ${myNotes.length}개`}><Icon svg={micIcon} />{myNotes.length}</span>}
+            {kids.length > 0 && <span className="faint small">하위 {kids.length}</span>}
+          </span>
+        )}
       </div>
       {open && (
         <div className="work-item-body">

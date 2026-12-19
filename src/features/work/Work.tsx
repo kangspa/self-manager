@@ -10,7 +10,7 @@ import { ByProject } from "./ByProject";
 import { ByDate } from "./ByDate";
 import { SearchResults } from "./SearchResults";
 
-// The 업무 관리 (work) page, route /work. Two views over the same data:
+// The 업무 (work) page, route /work. Two views over the same data:
 //   - ByProject: pick a project on the left, see its phases / schedules /
 //     logs / AI notes on the right.
 //   - ByDate: day / week / month calendar of work items and AI notes.
@@ -76,7 +76,7 @@ export default function Work() {
     <div>
       {/* A phone's one-row header has no room for the search beside the title
           and the tab's add buttons: there it takes its own line in the page. */}
-      <PageHeader title="업무 관리" icon={<Icon svg={workIcon} />} actions={narrow ? undefined : searchBox()} />
+      <PageHeader title="업무" icon={<Icon svg={workIcon} />} actions={narrow ? undefined : searchBox()} />
       {narrow && searchBox("search-full")}
       <Tabs<View> value={view} onChange={change} items={[["project", "프로젝트별"], ["date", "날짜별"]]} />
       {search ? <SearchResults q={search} projects={projects.rows} /> : view === "project" ? <ByProject projects={projects.rows} /> : <ByDate key={jump} projects={projects.rows} focus={focus} onLeave={() => setFocus(null)} />}

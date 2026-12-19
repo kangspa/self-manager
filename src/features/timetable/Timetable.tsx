@@ -132,8 +132,8 @@ function DayView({ day, slots, list, onNew, onOpen }: { day: string; slots: Slot
   return (
     <div>
       <div className="row small muted" style={{ marginBottom: 8 }}>
-        <span>예약 <b style={{ color: "var(--text)" }}>{slots.length - free}</b>타임</span>
-        <span>· 빈 타임 <b style={{ color: "var(--ok)" }}>{free}</b></span>
+        {/* One span, so the "·" has a plain space on each side (not the row gap on one side). */}
+        <span>예약 <b style={{ color: "var(--text)" }}>{slots.length - free}</b>타임 · 빈 타임 <b style={{ color: "var(--ok)" }}>{free}</b></span>
         <span className="spacer" />
         <span className="faint">빈 타임을 눌러 여러 개 고른 뒤 예약을 추가하세요</span>
       </div>

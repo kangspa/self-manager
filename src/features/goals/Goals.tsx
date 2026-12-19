@@ -14,7 +14,7 @@ import flagIcon from "@material-symbols/svg-400/rounded/flag.svg?raw";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 
 /**
- * 개인 목표 page (route /goals): every goal as cards grouped by status
+ * 목표 page (route /goals): every goal as cards grouped by status
  * ("상태별" board) or by category, or as a plain list.
  *
  * Flow: category/status filters and a search -> useRows reads the goals in the
@@ -40,23 +40,30 @@ function timeProgress(g: Row) {
   return Math.min(1, Math.max(0, (n - a) / (b - a)));
 }
 
-/** One goal as a card: title, status, summary, category, period and the time-elapsed bar. */
-function GoalCard({ g, status, cat, onClick }: { g: Row; status: OptionItem[]; cat: OptionItem[]; onClick: () => void }) {
+/**
+ * One goal as a card: title, status, summary, category, period and the time-elapsed bar.
+ * hideStatus drops the status chip where the section header already shows it (status board).
+ */
+function GoalCard({ g, status, cat, hideStatus, onClick }: { g: Row; status: OptionItem[]; cat: OptionItem[]; hideStatus?: boolean; onClick: () => void }) {
   const p = timeProgress(g);
   return (
     <div className="card click" {...pressable(onClick)} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
       <div className="row nowrap">
         <b className="ellipsis grow">{g.title || "제목 없음"}</b>
-        <OptionChip options={status} id={g.status_id} />
+        {!hideStatus && <OptionChip options={status} id={g.status_id} />}
       </div>
       {g.summary && <div className="muted small" style={{ whiteSpace: "pre-wrap" }}>{g.summary}</div>}
       <div className="row" style={{ marginTop: "auto" }}>
         <OptionChip options={cat} id={g.category_id} />
         <span className="faint small">{period(g)}</span>
       </div>
+      {/* The bar's meaning is written out: a title tooltip never shows on touch. */}
       {p !== null && (
-        <div className="progress" title={`기간 경과 ${Math.round(p * 100)}%`}>
-          <div style={{ width: `${p * 100}%` }} />
+        <div className="row nowrap" style={{ gap: 8 }}>
+          <div className="progress grow" role="img" aria-label={`기간 경과 ${Math.round(p * 100)}%`}>
+            <div style={{ width: `${p * 100}%` }} />
+          </div>
+          <span className="faint small tabnum">경과 {Math.round(p * 100)}%</span>
         </div>
       )}
     </div>
@@ -104,7 +111,7 @@ export default function Goals() {
   return (
     <div>
       <PageHeader
-        title="개인 목표"
+        title="목표"
         icon={<Icon svg={flagIcon} />}
         actions={
           <>
@@ -114,13 +121,16 @@ export default function Goals() {
           </>
         }
       />
-      <div className="row" style={{ marginBottom: 16 }}>
+      {/* Filters and sort are one group, so a phone wraps them together onto a second line. */}
+      <div className="row goals-bar" style={{ marginBottom: 16 }}>
         <Seg value={view} items={[["board", "상태별"], ["category", "카테고리별"], ["list", "목록"]]} onChange={setView} />
-        <MultiFilter label="카테고리" options={cat} value={fCat} onChange={setFCat} />
-        <MultiFilter label="상태" options={status} value={fStatus} onChange={setFStatus} />
-        {lCat.length + lStatus.length > 0 && <button className="link-btn small" onClick={() => (setFCat([]), setFStatus([]))}>필터 해제</button>}
-        <ChoiceMenu label="정렬" value={sort} items={SORTS} onChange={setSort} />
-        <span className="faint small">{rows.length}개</span>
+        <div className="row goals-filters">
+          <MultiFilter label="카테고리" options={cat} value={fCat} onChange={setFCat} />
+          <MultiFilter label="상태" options={status} value={fStatus} onChange={setFStatus} />
+          {lCat.length + lStatus.length > 0 && <button className="link-btn small" onClick={() => (setFCat([]), setFStatus([]))}>필터 해제</button>}
+          <ChoiceMenu label="정렬" value={sort} items={SORTS} onChange={setSort} />
+        </div>
+        <span className="faint small goals-count">{rows.length}개</span>
       </div>
       {rows.length === 0 && <Empty>{filters.length || search ? "조건에 맞는 목표가 없습니다" : "이루고 싶은 목표를 기록하고, 분기·월·주 단위로 진행 상황을 남겨 보세요"}</Empty>}
       {view === "list" ? (
@@ -148,7 +158,7 @@ export default function Goals() {
               {view === "board" && gr.id && <button className="btn sm ghost" onClick={() => add(gr.id)}><Icon svg={addIcon} /> 추가</button>}
             </div>
             <div className="grid3">
-              {gr.items.map((g) => <GoalCard key={g.id} g={g} status={status} cat={cat} onClick={() => nav(`/goals/${g.id}`)} />)}
+              {gr.items.map((g) => <GoalCard key={g.id} g={g} status={status} cat={cat} hideStatus={view === "board"} onClick={() => nav(`/goals/${g.id}`)} />)}
             </div>
           </div>
         ))

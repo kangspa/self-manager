@@ -1,5 +1,5 @@
 import { useRows } from "../../../lib/hooks";
-import { fmtDate, today } from "../../../lib/date";
+import { parseYmd, today, WEEKDAYS } from "../../../lib/date";
 import { link } from "../../../lib/links";
 import { diaryPreview as previewOf, moodStars } from "../../diary/preview";
 import type { WidgetDef } from "./types";
@@ -21,8 +21,10 @@ function DiaryView() {
   const { rows, loading } = useRows("diary_entries", { filters: [{ col: "date", op: "<=", value: t }], order: [["date", "desc"]], limit: 15 });
   if (loading) return null;
   const mine = rows.find((r) => r.date === t);
+  // .w-diary is a size container: when the widget is narrow (a 2-column phone
+  // widget) the weekday hides and the stars shrink to "★4", so the text shows.
   return (
-    <>
+    <div className="w-diary">
       <div className="w-row" tabIndex={0} data-go={link.diaryDay(t)}>
         {mine ? (
           <>
@@ -33,13 +35,21 @@ function DiaryView() {
           <b className="w-link row nowrap" style={{ gap: 4 }}><Icon svg={editIcon} size={15} /> 오늘 일기 쓰기</b>
         )}
       </div>
-      {rows.filter((r) => r.date !== t).map((r) => (
-        <div key={r.id} className="w-row" tabIndex={0} data-go={link.diaryDay(r.date)}>
-          <span className="meta">{fmtDate(r.date)}</span>
-          <span className="ellipsis grow">{moodStars(r) && `${moodStars(r)} `}{previewOf(r) || "내용 없음"}</span>
-        </div>
-      ))}
-    </>
+      {rows.filter((r) => r.date !== t).map((r) => {
+        const d = parseYmd(r.date);
+        const stars = moodStars(r);
+        return (
+          <div key={r.id} className="w-row" tabIndex={0} data-go={link.diaryDay(r.date)}>
+            {/* The same "M/D (요일)" as fmtDate, with the weekday in its own span. */}
+            <span className="meta">{d.getMonth() + 1}/{d.getDate()}<span className="w-wd"> ({WEEKDAYS[d.getDay()]})</span></span>
+            <span className="ellipsis grow">
+              {stars && <><span className="w-stars">{stars}</span><span className="w-stars-n">★{stars.length}</span>{" "}</>}
+              {previewOf(r) || "내용 없음"}
+            </span>
+          </div>
+        );
+      })}
+    </div>
   );
 }
 

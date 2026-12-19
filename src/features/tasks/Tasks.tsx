@@ -224,7 +224,8 @@ export default function Tasks() {
                     {t.note && !opened && <span className="faint small ellipsis task-note"><Icon svg={noteIcon} size={14} />{richFirstLine(t.note)}</span>}
                   </button>
                   <span className="task-date" data-label="생성">{created(t.created_at)}</span>
-                  <span className="task-date" data-label="마감"><Due due={t.due_at} done={done} /></span>
+                  {/* A phone row drops an empty "마감 -" line; the PC table keeps the column. */}
+                  {(t.due_at || !narrow) && <span className="task-date" data-label="마감"><Due due={t.due_at} done={done} /></span>}
                 </div>
                 {opened && <TaskMemo key={t.id} task={t} focusTitle={freshId === t.id} />}
               </div>

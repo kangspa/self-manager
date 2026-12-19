@@ -31,7 +31,8 @@ function TasksView({ cfg }: ViewProps) {
         const n = x.due_at ? daysUntil(x.due_at) : null;
         return (
           <div key={x.id} className="w-row">
-            <input type="checkbox" onChange={() => db.upsert("tasks", { id: x.id, done_at: Date.now() })} aria-label={`${x.title} 완료`} />
+            {/* The label widens the tap area: a near miss ticks instead of opening the page. */}
+            <label className="w-tick"><input type="checkbox" onChange={() => db.upsert("tasks", { id: x.id, done_at: Date.now() })} aria-label={`${x.title} 완료`} /></label>
             <span className="ellipsis grow">{x.title || "제목 없음"}</span>
             {n !== null && <span className="meta" style={{ color: n < 0 ? "var(--danger)" : undefined }}>{n < 0 ? `${-n}일 지남` : n === 0 ? "오늘" : `D-${n}`}</span>}
           </div>

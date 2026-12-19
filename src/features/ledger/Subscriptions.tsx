@@ -169,12 +169,17 @@ export default function Subscriptions() {
             {(month.data ?? []).map((s, i) => {
               const done = isRecorded(s.subscription_id, s.date);
               const past = s.date <= t;
+              // Upcoming payments dim their text only, so the button does not look disabled.
+              const dim = { opacity: past ? 1 : 0.6 };
               return (
-                <div key={i} className="list-row" style={{ opacity: past ? 1 : 0.6 }}>
-                  <span className="meta" style={{ width: 70 }}>{fmtDate(s.date)}</span>
-                  <span className="grow ellipsis">{s.name}</span>
-                  <span className="small">{won(s.amount)}</span>
-                  {done ? <span className="badge ok">기록됨</span> : <button className="btn sm" onClick={() => record(s)}>지출로 기록</button>}
+                <div key={i} className="list-row">
+                  <span className="meta" style={{ width: 70, ...dim }}>{fmtDate(s.date)}</span>
+                  <span className="grow ellipsis" style={dim}>{s.name}</span>
+                  <span className="small" style={dim}>{won(s.amount)}</span>
+                  {/* A shared minimum width keeps the amounts in one column whatever follows them. */}
+                  <span style={{ minWidth: 88, flexShrink: 0, display: "flex", justifyContent: "flex-end" }}>
+                    {done ? <span className="badge ok">기록됨</span> : <button className="btn sm" onClick={() => record(s)}>지출로 기록</button>}
+                  </span>
                 </div>
               );
             })}
