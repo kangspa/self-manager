@@ -275,7 +275,8 @@ function HBars({ rows, total, onPick, pickHint }: { rows: HBarRow[]; total: numb
         return onPick ? (
           <button
             // Keyed by the option, not the index: an edit can reorder the bars, and focus must stay on its item.
-            key={r.id ?? `none-${i}`}
+            // GROUP BY puts every no-option row in one bar, so "none" is unique and stable too.
+            key={r.id ?? "none"}
             type="button"
             className="hbar-row row-btn pick"
             onClick={() => onPick(r)}
