@@ -2,9 +2,10 @@ import "@blocknote/mantine/style.css";
 import { Component, lazy, ReactNode, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { ko } from "@blocknote/core/locales";
-import { BlockNoteEditor, BlockNoteSchema, defaultBlockSpecs, filterSuggestionItems, insertOrUpdateBlockForSlashMenu } from "@blocknote/core";
+import { BlockNoteEditor, BlockNoteSchema, createExtension, defaultBlockSpecs, filterSuggestionItems, insertOrUpdateBlockForSlashMenu } from "@blocknote/core";
+import { SuggestionMenu } from "@blocknote/core/extensions";
 import { BlockNoteView } from "@blocknote/mantine";
-import { Selection } from "prosemirror-state";
+import { Plugin, Selection } from "prosemirror-state";
 import type { Node as PmNode } from "prosemirror-model";
 import { createReactBlockSpec, getDefaultReactSlashMenuItems, SuggestionMenuController, useCreateBlockNote } from "@blocknote/react";
 import { api, Attachment, onChange as onDbChange, Table } from "../lib/api";
@@ -84,6 +85,41 @@ const AiNoteBlock = createReactBlockSpec(
 );
 // The block types this editor knows: BlockNote's own plus "aiNote".
 const schema = BlockNoteSchema.create({ blockSpecs: { ...defaultBlockSpecs, aiNote: AiNoteBlock() } });
+
+// Multi-tap keypads (Cheonjiin's ",.-/" key) reach "/" by replacing the
+// character before it, i.e. text input over a range. BlockNote's "/" menu
+// inserts at the cursor and ignores that range, so "-" stayed and "-/" came
+// out. Runs before it: a range turned into "/" is replaced and the menu opened
+// as for a typed "/"; a "/" turned into the next character closes the menu
+// that "/" opened (it would stay open on the wrong character).
+// The meta is the one BlockNote's own handler sets for a typed "/" (0.57), so
+// picking an item deletes the "/" too; openSuggestionMenu would leave it.
+// One transaction each: the text then matches what the keypad already shows.
+const multiTapSlash = createExtension(({ editor }) => ({
+  key: "multiTapSlash",
+  runsBefore: ["suggestionMenu"],
+  prosemirrorPlugins: [
+    new Plugin({
+      props: {
+        handleTextInput(view, from, to, text, deflt) {
+          if (from === to) return false;
+          const menu = editor.getExtension(SuggestionMenu);
+          const key = menu?.prosemirrorPlugins?.[0]?.spec.key;
+          if (!menu || !key) return false;
+          if (text === "/") {
+            view.dispatch(deflt().setMeta(key, { triggerCharacter: "/" }).scrollIntoView());
+            return true;
+          }
+          if (menu.shown() && view.state.doc.textBetween(from, to).includes("/")) {
+            view.dispatch(deflt().setMeta(key, null));
+            return true;
+          }
+          return false;
+        },
+      },
+    }),
+  ],
+}));
 
 // A stored block this editor cannot hold (a type it does not have, children
 // that are not blocks, or one it fails to load): kept as its stored JSON in a
@@ -625,6 +661,7 @@ function EditorBody({ value: given, onChange, owner, ensureOwner, onAiNote, tool
   // Created once per mounted editor; the options are read only at creation.
   const editor = useCreateBlockNote({
     schema,
+    extensions: [multiTapSlash()],
     initialContent: initial && initial.length ? (initial as never) : undefined,
     dictionary: { ...ko, placeholders: { ...ko.placeholders, default: placeholder ?? ko.placeholders.default } },
     // A file put into the text is uploaded as an attachment of the record;
