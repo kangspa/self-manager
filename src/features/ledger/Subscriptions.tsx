@@ -63,6 +63,7 @@ function SubEditor({ row, onClose }: { row: Partial<Row>; onClose: () => void })
   return (
     <Modal
       open
+      wide
       onClose={onClose}
       title={row.id ? "정기 결제 수정" : "정기 결제 추가"}
       footer={
@@ -98,10 +99,10 @@ function SubEditor({ row, onClose }: { row: Partial<Row>; onClose: () => void })
         )}
         <Field label="결제 위치"><OptionSelect options={o.loc} value={d.location_id} onChange={(v) => set("location_id", v)} setKey="expense.location" /></Field>
         <Field label="품목"><OptionSelect options={o.item} value={d.item_id} onChange={(v) => set("item_id", v)} setKey="expense.item" /></Field>
+        <Field label="URL"><input type="url" value={d.url ?? ""} onChange={(e) => set("url", e.target.value)} /></Field>
         <Field label="시작일 (선택)"><input type="date" value={d.start_date ?? ""} onChange={(e) => set("start_date", e.target.value || null)} /></Field>
         <Field label="종료일 (선택)"><input type="date" value={d.end_date ?? ""} onChange={(e) => set("end_date", e.target.value || null)} /></Field>
       </div>
-      <Field label="URL"><input type="url" value={d.url ?? ""} onChange={(e) => set("url", e.target.value)} /></Field>
       <Field label="메모"><RichText value={d.memo ?? ""} onChange={(v) => set("memo", v)} owner={row.id ? { table: "subscriptions", id: row.id } : undefined} /></Field>
       <label className="row"><input type="checkbox" checked={!!d.active} onChange={(e) => set("active", e.target.checked ? 1 : 0)} /> 사용 중</label>
     </Modal>

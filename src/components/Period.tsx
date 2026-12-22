@@ -1,4 +1,4 @@
-import { ReactNode, useState } from "react";
+import { CSSProperties, ReactNode, useState } from "react";
 import { monthGrid, parseYmd, periodLabel, periodRange, shiftPeriod, today, ViewMode, VIEW_LABEL, weekHead, WEEKDAYS } from "../lib/date";
 import { useWeekStart } from "../lib/weekStart";
 import { usePref } from "../lib/uiPrefs";
@@ -77,7 +77,8 @@ const dayClass = (d: string) => {
 };
 
 /**
- * Month calendar (always 6 weeks so the height never jumps).
+ * Month calendar: the weeks the month needs, sharing one height (--weeks in
+ * styles.css) so it stays about as tall from month to month and fits the window.
  * `onPick(day)` on click, `onDouble(day)` on double-click; `render(day)` fills
  * a cell. Days of the neighbouring months get the "other" class (dimmed).
  */
@@ -85,10 +86,11 @@ export function MonthGrid({ anchor, selected, onPick, onDouble, render }: { anch
   useWeekStart();
   const month = parseYmd(anchor).getMonth();
   const t = today();
+  const days = monthGrid(anchor);
   return (
-    <div className="cal">
+    <div className="cal" style={{ "--weeks": days.length / 7 } as CSSProperties}>
       {weekHead().map((w) => <div key={w} className={`cal-h ${w === "일" ? "sun" : w === "토" ? "sat" : ""}`}>{w}</div>)}
-      {monthGrid(anchor).map((d) => (
+      {days.map((d) => (
         <div
           key={d}
           className={`cal-d ${parseYmd(d).getMonth() !== month ? "other" : ""} ${d === t ? "today" : ""} ${d === selected ? "sel" : ""}`}

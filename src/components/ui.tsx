@@ -127,13 +127,16 @@ export function useEscLayer(active: boolean, onEsc: () => void) {
   }, [active]);
 }
 
+/** The colour a .tinted surface (or a memo card) takes on, as a style. */
+export const tintVar = (color: string | null | undefined) => (color ? ({ "--mc": color } as CSSProperties) : undefined);
+
 /**
  * A dialog over the page. Closes (calls `onClose`) on Esc (the topmost dialog
  * only), on the close button, or on a press on the dark backdrop outside it. `wide` = a wider
- * box; `footer` = a button row at the bottom. createPortal draws it directly
+ * box; `footer` = a button row at the bottom; `tint` = a colour the box takes on (see .tinted). createPortal draws it directly
  * under <body>, so no parent's layout or overflow can clip it. Used by: most pages.
  */
-export function Modal({ open, onClose, title, children, wide, footer }: { open: boolean; onClose: () => void; title?: ReactNode; children: ReactNode; wide?: boolean; footer?: ReactNode }) {
+export function Modal({ open, onClose, title, children, wide, footer, tint }: { open: boolean; onClose: () => void; title?: ReactNode; children: ReactNode; wide?: boolean; footer?: ReactNode; tint?: string | null }) {
   useEscLayer(open, onClose);
   const box = useRef<HTMLDivElement>(null);
   const tid = useId();
@@ -174,7 +177,7 @@ export function Modal({ open, onClose, title, children, wide, footer }: { open: 
   };
   return createPortal(
     <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div ref={box} className={`modal ${wide ? "wide" : ""}`} role="dialog" aria-modal="true" aria-labelledby={title ? tid : undefined} tabIndex={-1} onKeyDown={trap}>
+      <div ref={box} className={`modal ${wide ? "wide" : ""} ${tint ? "tinted" : ""}`} style={tintVar(tint)} role="dialog" aria-modal="true" aria-labelledby={title ? tid : undefined} tabIndex={-1} onKeyDown={trap}>
         <div className="modal-head">
           <div className="modal-title" id={tid}>{title}</div>
           <button className="icon-btn" onClick={onClose} aria-label="닫기" title="닫기"><Icon svg={closeIcon} size={20} /></button>

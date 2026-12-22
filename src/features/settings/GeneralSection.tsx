@@ -8,9 +8,10 @@ import { swapped } from "./listEdit";
 import { ColorDialog } from "../../components/ColorField";
 import { DEFAULT_PALETTE, PALETTE_MAX, usePalette } from "../../lib/colors";
 import { MoveButtons } from "../../components/ui";
+import { RadiusSlider } from "../../components/RadiusSlider";
 
 // The 일반 (general) settings tab: theme, first day of the week, the colour
-// palette, and the sidebar menu (hide items, change their order). Each setting is a synced
+// palette, how round text blocks are, and the sidebar menu (hide items, change their order). Each setting is a synced
 // preference handled by its lib/app module; this file only draws the controls.
 // Shown by: Settings.
 
@@ -33,6 +34,7 @@ export default function GeneralSection() {
   const themes: [Theme, string][] = [["light", "기본"], ["dark", "다크"], ["system", "기기 설정 따르기"]];
   return (
     <div className="stack">
+    <div className="grid2">
     <div className="card section">
       <div className="section-title">테마</div>
       <div className="section-hint">같은 프로필의 모든 기기에 동기화됩니다. 기기마다 다르게 쓰려면 "기기 설정 따르기"를 고르세요.</div>
@@ -57,7 +59,20 @@ export default function GeneralSection() {
         ))}
       </div>
     </div>
+    </div>
+    <div className="grid2">
     <PaletteCard />
+    <div className="card section">
+      <div className="section-title">글 블록 모서리</div>
+      <div className="section-hint">메모·일기 등 모든 글에서 배경색을 준 블록과 글자, 코드 블록의 모서리를 둥글게 합니다. 0이면 각진 네모입니다. 글 도구 모음의 배경 색에서도 바꿀 수 있습니다.</div>
+      <RadiusSlider />
+      <div className="radius-sample" aria-hidden>
+        <div className="block">배경색을 준 블록</div>
+        <div>글자 <span>배경색</span> 예시</div>
+        <div className="code">코드 블록</div>
+      </div>
+    </div>
+    </div>
     <div className="card section">
       <div className="section-title">사이드바 메뉴</div>
       <div className="section-hint">쓰지 않는 메뉴는 끄면 사이드바에서 숨겨집니다. 기록은 그대로 남고, 다시 켜면 보입니다. 오른쪽의 위·아래 화살표로 순서를 바꿉니다.</div>

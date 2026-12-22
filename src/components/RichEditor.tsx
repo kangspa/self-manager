@@ -2,15 +2,17 @@ import "@blocknote/mantine/style.css";
 import { Component, lazy, ReactNode, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { ko } from "@blocknote/core/locales";
-import { BlockNoteEditor, BlockNoteSchema, createExtension, defaultBlockSpecs, filterSuggestionItems, insertOrUpdateBlockForSlashMenu } from "@blocknote/core";
+import { BlockNoteEditor, BlockNoteSchema, createExtension, defaultBlockSpecs, defaultStyleSpecs, filterSuggestionItems, insertOrUpdateBlockForSlashMenu } from "@blocknote/core";
 import { SuggestionMenu } from "@blocknote/core/extensions";
 import { BlockNoteView } from "@blocknote/mantine";
 import { Plugin, Selection } from "prosemirror-state";
 import type { Node as PmNode } from "prosemirror-model";
 import { createReactBlockSpec, getDefaultReactSlashMenuItems, SuggestionMenuController, useCreateBlockNote } from "@blocknote/react";
 import { api, Attachment, onChange as onDbChange, Table } from "../lib/api";
-import { ATT_SCHEME, blockIds, fileBlock, newBlockId, parseBlocks, registerInserter, RichBlock, richPlain, uniqueIds } from "../lib/rich";
+import { ATT_SCHEME, blockIds, fileBlock, inlineText, newBlockId, parseBlocks, registerInserter, RichBlock, richPlain, uniqueIds } from "../lib/rich";
+import { pastedSpaces, pasteMarkdown, readMarkdown } from "./richMarkdown";
 import { useDarkTheme } from "../lib/theme";
+import { RadiusSlider } from "./RadiusSlider";
 import { AttachmentEditor, fmtSize } from "./Attachments";
 import { toast } from "./ui";
 import { ColorDialog } from "./ColorField";
@@ -84,7 +86,9 @@ const AiNoteBlock = createReactBlockSpec(
   },
 );
 // The block types this editor knows: BlockNote's own plus "aiNote".
-const schema = BlockNoteSchema.create({ blockSpecs: { ...defaultBlockSpecs, aiNote: AiNoteBlock() } });
+// The background first = outermost: bold inside a highlighted phrase must not cut its background in three.
+const { backgroundColor, ...otherStyles } = defaultStyleSpecs;
+const schema = BlockNoteSchema.create({ blockSpecs: { ...defaultBlockSpecs, aiNote: AiNoteBlock() }, styleSpecs: { backgroundColor, ...otherStyles } });
 
 // Multi-tap keypads (Cheonjiin's ",.-/" key) reach "/" by replacing the
 // character before it, i.e. text input over a range. BlockNote's "/" menu
@@ -120,6 +124,39 @@ const multiTapSlash = createExtension(({ editor }) => ({
     }),
   ],
 }));
+
+// Text turned into a code block keeps its lines. A code block holds plain text
+// only, and BlockNote drops everything else in the block: the line breaks made
+// with Shift+Enter (two lines ran together as one word), and after a typed
+// "```" the whole rest of a text with breaks or styles in it.
+const codeKeepsLines = createExtension(({ editor }) => {
+  const update = editor.updateBlock.bind(editor);
+  editor.updateBlock = (target, to) => {
+    const was = to.type === "codeBlock" && to.content === undefined ? editor.getBlock(target) : undefined;
+    return update(target, was && was.type !== "codeBlock" && Array.isArray(was.content) ? { ...to, content: inlineText(was.content) } : to);
+  };
+  return {
+    key: "codeKeepsLines",
+    prosemirrorPlugins: [
+      new Plugin({
+        props: {
+          handleTextInput(view, from, to, text) {
+            const at = view.state.doc.resolve(from);
+            // Only a text BlockNote's own "```" rule would lose part of.
+            if (!/^\s$/.test(text) || at.parent.type.name !== "paragraph" || at.parent.childCount < 2) return false;
+            const typed = at.parent.textBetween(0, at.parentOffset, "\n", "\n").match(/^```([\w+#.-]*)$/);
+            if (!typed) return false;
+            const rest = at.parent.textBetween(view.state.doc.resolve(to).parentOffset, at.parent.content.size, "\n", "\n");
+            const block = editor.getTextCursorPosition().block;
+            update(block, { type: "codeBlock", props: { language: typed[1] || "text" }, content: rest.replace(/^\n/, "") });
+            editor.setTextCursorPosition(block, "start");
+            return true;
+          },
+        },
+      }),
+    ],
+  };
+});
 
 // A stored block this editor cannot hold (a type it does not have, children
 // that are not blocks, or one it fails to load): kept as its stored JSON in a
@@ -661,7 +698,12 @@ function EditorBody({ value: given, onChange, owner, ensureOwner, onAiNote, tool
   // Created once per mounted editor; the options are read only at creation.
   const editor = useCreateBlockNote({
     schema,
-    extensions: [multiTapSlash()],
+    extensions: [multiTapSlash(), codeKeepsLines(), pastedSpaces()],
+    // The line being typed scrolls clear of a bar stuck to the bottom (.save-bar, about 57px).
+    _tiptapOptions: { editorProps: { scrollThreshold: { top: 0, left: 0, right: 0, bottom: 64 } } },
+    // HTML that is not markdown text keeps its own structure: whether the
+    // text beside it is markdown was decided here.
+    pasteHandler: ({ event, editor: e, defaultPasteHandler }) => pasteMarkdown(e, event.clipboardData) || defaultPasteHandler({ prioritizeMarkdownOverHTML: false }),
     initialContent: initial && initial.length ? (initial as never) : undefined,
     dictionary: { ...ko, placeholders: { ...ko.placeholders, default: placeholder ?? ko.placeholders.default } },
     // A file put into the text is uploaded as an attachment of the record;
@@ -724,7 +766,7 @@ function EditorBody({ value: given, onChange, owner, ensureOwner, onAiNote, tool
   };
   useEffect(() => {
     if (!initial && value.trim()) {
-      replace(editor.tryParseMarkdownToBlocks(value));
+      replace(readMarkdown(editor, value));
     }
     baseHere.current = docText();
     if (autoFocus) editor.focus();
@@ -744,7 +786,7 @@ function EditorBody({ value: given, onChange, owner, ensureOwner, onAiNote, tool
   };
   const toBlocks = (v: string) => {
     const blocks: Blocks = editorBlocks(v);
-    return blocks ?? (v.trim() ? editor.tryParseMarkdownToBlocks(v) : []);
+    return blocks ?? (v.trim() ? readMarkdown(editor, v) : []);
   };
   // Puts the value `v` in place of the document. A block in it the editor
   // fails to load (a newer app's) makes replaceBlocks throw with the document
@@ -929,7 +971,7 @@ function EditorBody({ value: given, onChange, owner, ensureOwner, onAiNote, tool
         // Ids already in the document get new ones (the same template text
         // added to a diary day twice).
         const taken = blockIds(editor.document as unknown[]);
-        const blocks = editorBlocks(more, loads, taken) ?? editor.tryParseMarkdownToBlocks(more);
+        const blocks = editorBlocks(more, loads, taken) ?? readMarkdown(editor, more);
         if (!blocks.length) return;
         const doc = editor.document;
         editor.transact((tr) => {
@@ -1122,6 +1164,7 @@ function Toolbar({ editor, upload, place, dialogOpen }: { editor: Ed; upload: (f
             <button className="btn sm" onClick={() => { setCustom(pop === "text" ? "textColor" : "backgroundColor"); setPop(null); }}>
               <span className="color-more-dot" />다른 색…
             </button>
+            {pop === "bg" && <RadiusSlider />}
           </span>
         )}
       </span>

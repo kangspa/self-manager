@@ -375,7 +375,7 @@ export default function Diary() {
   const search = useDebounced(q);
   const templates = useRows("diary_templates", { order: [["sort", "asc"], ["id", "asc"]] });
   useTemplateRepair(templates.rows);
-  // Month view shows a 6-week grid (42 days), so load all the days in it.
+  // Month view shows whole weeks, so load all the days in them.
   const [from, to] = p.mode === "month" ? monthSpan(p.anchor) : p.range;
   const inRange = useRows("diary_entries", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"]], limit: 100 });
   // The side list in day view, and the search results while searching.

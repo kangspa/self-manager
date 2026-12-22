@@ -5,7 +5,7 @@ import { useAutosave, useMediaQuery } from "../../lib/hooks";
 import { relTs } from "../../lib/date";
 import { isAndroid } from "../../lib/platform";
 import { LooseFiles } from "../../components/Attachments";
-import { confirmDialog, Modal, toast, useEscLayer } from "../../components/ui";
+import { confirmDialog, Modal, tintVar, toast, useEscLayer } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { ColorField } from "../../components/ColorField";
 import { Icon } from "../../components/Icon";
@@ -28,7 +28,7 @@ import backIcon from "@material-symbols/svg-400/rounded/arrow_back.svg?raw";
  *                     leave little room above the on-screen keyboard.
  * Title, toolbar, attachments and the window's head/foot rows start at the
  * body text's left edge (past the editor's drag-handle gutter): .memo-edit in
- * styles.css.
+ * styles.css. The whole editor takes on the memo's color, like its card.
  * Pin and color are saved at once and read back from `memo` (the row the
  * page passes in, which reloads after every save); title and body live in the
  * autosave draft.
@@ -119,7 +119,7 @@ export function MemoEditor({ memo, fresh = false, onClose }: { memo: Row; fresh?
     // 삭제 sits before the spacer, away from 완료 (the dialogs' footer order).
     // A phone shows the saved time under the text instead, so the head stays one line.
     return (
-      <div className="fullpage" role="dialog" aria-modal="true" aria-label="메모">
+      <div className={`fullpage ${memo.color ? "tinted" : ""}`} style={tintVar(memo.color)} role="dialog" aria-modal="true" aria-label="메모">
         <div className="fullpage-head">
           <button className="btn ghost" onClick={close}><Icon svg={backIcon} /> 메모</button>
           {head}
@@ -137,6 +137,7 @@ export function MemoEditor({ memo, fresh = false, onClose }: { memo: Row; fresh?
       open
       onClose={close}
       wide
+      tint={memo.color}
       title={head}
       footer={
         <>

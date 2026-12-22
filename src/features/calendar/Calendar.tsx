@@ -145,7 +145,7 @@ export default function Calendar() {
     if (e) setOpened((n) => n + 1);
     setEditState(e);
   };
-  // The month view shows a fixed 6x7 grid (see monthSpan in lib/date).
+  // The month view shows whole weeks (see monthSpan in lib/date).
   const [from, to] = p.mode === "month" ? monthSpan(p.anchor) : p.range;
   // Events that started up to 40 days before the range can still be running in it.
   // (`${to}T99` sorts after any time on the last day.)

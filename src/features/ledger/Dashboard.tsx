@@ -167,7 +167,7 @@ function Bars({ data }: { data: BarDatum[] }) {
   const unhover = (key: string) => setTip((t) => (t && !t.held && t.key === key ? null : t));
 
   const max = Math.max(1, ...data.map((d) => d.total));
-  if (!data.length) return <Empty>이 기간에 지출이 없습니다</Empty>;
+  if (!data.some((d) => d.total)) return <Empty>이 기간에 지출이 없습니다</Empty>;
   const daily = data[0]?.key.length === 10;
   // Months of different years need the year to tell them apart.
   const years = !daily && data[0].key.slice(0, 4) !== data[data.length - 1].key.slice(0, 4);

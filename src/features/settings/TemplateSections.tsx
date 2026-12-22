@@ -62,17 +62,25 @@ import { AddRow, DeleteButton, HideButton, moveRow, saveLabel } from "./listEdit
 //     optional "must do on" rule (`daily_rules`).
 // Shown by: Settings.
 
+// Edits not saved yet, by template id: leaving the tab keeps them until the app
+// closes, so coming back shows them still waiting to be saved.
+const unsaved = new Map<number, { name: string; body: string; base: { name: string; fields_json: string } }>();
+// Templates being deleted here: their unsaved edits are neither announced nor
+// keep the card listed, but stay in `unsaved` until the delete has worked.
+const deleting = new Set<number>();
+
 /**
  * One diary template as a foldable card: rename, make default, delete, and
  * write its text like a memo (headings, checkboxes, toggles, ...). Unlike
- * most of the app this does not autosave: edits stay local until 저장
- * appears and is pressed (`dirty`). An older template made of fields shows
+ * most of the app this does not autosave: edits stay local (`dirty`) until
+ * 저장 is pressed, so its row stays in view while the text scrolls. An older template made of fields shows
  * as text here and is stored as text when saved.
  */
 function TemplateEditor({ t }: { t: Row }) {
-  const [name, setName] = useState(t.name);
-  const [body, setBody] = useState(() => templateText(t));
-  const [dirty, setDirty] = useState(false);
+  const [kept] = useState(() => unsaved.get(t.id));
+  const [name, setName] = useState(kept?.name ?? t.name);
+  const [body, setBody] = useState(() => kept?.body ?? templateText(t));
+  const [dirty, setDirty] = useState(!!kept);
   const [saving, setSaving] = useState(false);
   // Counts edits: one made while a save runs keeps the card unsaved.
   const rev = useRef(0);
@@ -87,7 +95,19 @@ function TemplateEditor({ t }: { t: Row }) {
   };
   // The stored name and text the edits here started from: a save finding
   // something else stored (changed on another device meanwhile) asks first.
-  const base = useRef({ name: t.name, fields_json: t.fields_json });
+  const base = useRef(kept?.base ?? { name: t.name, fields_json: t.fields_json });
+  const setBase = (b: { name: string; fields_json: string }) => {
+    base.current = b;
+    const k = unsaved.get(t.id);
+    if (k) k.base = b;
+  };
+  useEffect(() => {
+    if (dirty) unsaved.set(t.id, { name, body, base: base.current });
+    else unsaved.delete(t.id);
+  }, [t.id, name, body, dirty]);
+  useEffect(() => () => {
+    if (unsaved.has(t.id) && !deleting.has(t.id)) toast("저장하지 않은 템플릿 수정이 있습니다. 일기 템플릿으로 돌아가면 이어서 저장할 수 있습니다.");
+  }, [t.id]);
   // A change saved elsewhere (another device, 기본으로) is shown unless there are unsaved edits here.
   useEffect(() => {
     if (dirty) return;
@@ -117,8 +137,13 @@ function TemplateEditor({ t }: { t: Row }) {
         }
         return { ops: [{ table: "diary_templates", row }] };
       });
-      base.current = { name: row.name, fields_json: row.fields_json };
-      if (rev.current === at) setDirty(false);
+      setBase({ name: row.name, fields_json: row.fields_json });
+      if (rev.current === at) {
+        // Here too, not only in the effect above: the card may be closed by now.
+        const k = unsaved.get(t.id);
+        if (k && k.name === now.name && k.body === now.body) unsaved.delete(t.id);
+        setDirty(false);
+      }
     } catch (e) {
       if (!found.row) toast(String(e), "error");
     } finally {
@@ -127,14 +152,27 @@ function TemplateEditor({ t }: { t: Row }) {
     const theirs = found.row;
     if (!theirs) return;
     // Saved on another device since the edits here began: never overwritten unasked.
-    base.current = { name: theirs.name, fields_json: theirs.fields_json };
+    setBase({ name: theirs.name, fields_json: theirs.fields_json });
     if (await confirmDialog("다른 기기에서 이 템플릿이 먼저 바뀌었습니다. 지금 적은 내용으로 덮어쓸까요? 취소하면 다른 기기에서 바꾼 내용을 불러오고 여기서 고친 내용은 버립니다.", true)) return save();
     setName(theirs.name);
     setBody(templateText(theirs));
+    unsaved.delete(t.id);
     setDirty(false);
   };
+  const del = async () => {
+    if (!(await confirmDialog(`'${t.name}' 템플릿을 삭제할까요? 이미 쓴 일기 내용은 남습니다.`, true))) return;
+    deleting.add(t.id);
+    try {
+      await deleteTemplate(t);
+      unsaved.delete(t.id);
+    } catch (e) {
+      toast(String(e), "error");
+    } finally {
+      deleting.delete(t.id);
+    }
+  };
   return (
-    <Fold head={<><b>{t.name || "이름 없는 템플릿"}</b> {t.is_default ? <span className="badge ok">기본</span> : null}</>}>
+    <Fold head={<><b>{t.name || "이름 없는 템플릿"}</b> {t.is_default ? <span className="badge ok">기본</span> : null} {dirty && <span className="badge warn">저장 안 됨</span>}</>}>
       <div className="edit-row" style={{ marginBottom: 8 }}>
         <input className="grow" style={{ fontWeight: 650 }} value={name} aria-label="템플릿 이름" onChange={(e) => { setName(e.target.value); latest.current = { ...latest.current, name: e.target.value }; edited(); }} />
         <div className="edit-tools">
@@ -144,14 +182,15 @@ function TemplateEditor({ t }: { t: Row }) {
           if (!before.some((x) => x.id === t.id && !isArchived(x))) throw new Error("이 템플릿은 다른 곳에서 삭제되었습니다.");
           return { ops: before.filter((x) => !!x.is_default !== (x.id === t.id)).map((x) => ({ table: "diary_templates" as const, row: { id: x.id, is_default: x.id === t.id ? 1 : 0 } })) };
         }).catch((e) => toast(String(e), "error"))}>기본으로</button>}
-        <DeleteButton label={`${t.name || "이름 없는"} 템플릿`} onDelete={async () => (await confirmDialog(`'${t.name}' 템플릿을 삭제할까요? 이미 쓴 일기 내용은 남습니다.`, true)) && deleteTemplate(t).catch((e) => toast(String(e), "error"))} />
+        <DeleteButton label={`${t.name || "이름 없는"} 템플릿`} onDelete={del} />
         </div>
       </div>
       {/* No owner: a template holds text only (a file would belong to no diary day). */}
       <RichText value={body} onChange={(v) => { setBody(v); latest.current = { ...latest.current, body: v }; edited(); }} placeholder="새 일기에 미리 채워 둘 내용을 적으세요" toolbar />
-      <div className="row" style={{ marginTop: 8 }}>
+      <div className="row save-bar">
         <span className="spacer" />
-        {dirty && <button className="btn sm primary" onClick={save} disabled={saving}>{saving ? "저장 중…" : "저장"}</button>}
+        {dirty && <span className="small muted">저장하지 않은 변경이 있습니다</span>}
+        <button className="btn primary" onClick={save} disabled={!dirty || saving}>{saving ? "저장 중…" : dirty ? "저장" : "저장됨"}</button>
       </div>
     </Fold>
   );
@@ -173,8 +212,9 @@ const NEW_TEMPLATE = (() => {
 export function DiarySection() {
   const { rows: all } = useRows("diary_templates", { order: [["sort", "asc"], ["id", "asc"]] });
   useTemplateRepair(all);
-  // Archived ones (deleted, kept for the days written with them) are not listed.
-  const rows = all.filter((t) => !isArchived(t));
+  // Archived ones (deleted, kept for the days written with them) are not listed,
+  // but one deleted on another device stays while it has unsaved edits here, to copy them out.
+  const rows = all.filter((t) => !isArchived(t) || (unsaved.has(t.id) && !deleting.has(t.id)));
   // Keyed by id only: a save elsewhere updates the open card in place (see
   // TemplateEditor), so unsaved edits in the other cards survive it.
   return (

@@ -137,7 +137,7 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; }
    shows only its icon (1.25em = 18.125px; on a phone every header button with
    an icon hides its label) would be 32.125px. min-height lifts all of them to 36.5px. */
 .app-header .btn, .app-header .search { min-height: 36.5px; }
-.content { flex: 1; overflow-y: auto; padding: 28px 40px 80px; }
+.content { flex: 1; overflow-y: auto; padding: 24px 40px 40px; }
 .content > * { max-width: 1040px; margin: 0 auto; }
 .drawer-back { display: none; }
 
@@ -414,6 +414,8 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .tbl-wrap { overflow-x: auto; }
 
 .empty { color: var(--text-faint); padding: 28px 8px; text-align: center; }
+.card > .empty { padding: 8px; }
+.card > p:last-child { margin-bottom: 0; }
 .empty-action { margin-top: 10px; display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; }
 
 /* ---------- modal ---------- */
@@ -440,6 +442,12 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 /* ---------- memos ---------- */
 .memo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
 .memo-card { border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; cursor: pointer; min-height: 110px; display: flex; flex-direction: column; gap: 6px; background: color-mix(in srgb, var(--mc, transparent) 10%, var(--surface)); box-shadow: var(--shadow-sm); }
+/* The opened memo in its colour: a dialog or full page with a colour (tintVar in components/ui). */
+.modal.tinted { background: color-mix(in srgb, var(--mc) 12%, var(--surface-2)); }
+.fullpage.tinted { background: color-mix(in srgb, var(--mc) 12%, var(--surface)); }
+/* On the colour, the code background (a pale blue) and the faintest text would get lost. */
+.tinted { --code-bg: color-mix(in srgb, var(--text) 7%, transparent); }
+.tinted .faint { color: var(--text-soft); }
 .memo-card:hover { box-shadow: var(--shadow-sm), 0 4px 14px var(--ring); }
 .memo-card .memo-body { color: var(--text-soft); white-space: pre-wrap; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 6; -webkit-box-orient: vertical; font-size: 13.5px; }
 /* Memo editor (MemoEditor): the title, toolbar, attachments and the window's
@@ -466,7 +474,8 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 /* ---------- calendar ---------- */
 .cal { display: grid; grid-template-columns: repeat(7, 1fr); border-top: 1px solid var(--line); border-left: 1px solid var(--line); background: var(--surface); }
 .cal-h { padding: 6px; font-size: 12px; color: var(--text-soft); text-align: center; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); background: var(--bg-soft); }
-.cal-d { min-height: 104px; padding: 4px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); cursor: pointer; overflow: hidden; display: flex; flex-direction: column; gap: 2px; }
+/* The weeks share what the window leaves under the header and toolbar (and a day's list below), within reason. */
+.cal-d { min-height: clamp(64px, calc((100dvh - 400px) / var(--weeks, 6)), 120px); padding: 4px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); cursor: pointer; overflow: hidden; display: flex; flex-direction: column; gap: 2px; }
 .cal-d:hover { background: var(--hover); }
 .cal-d.other { background: var(--bg-soft); }
 .cal-d.other .cal-n { color: var(--text-faint); }
@@ -541,6 +550,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .hbar-row.pick:hover { background: var(--hover); }
 /* 대시보드: four stat cards in one row (two on a phone), the four detail cards two by two. */
 .dash-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.dash-stats ~ .section { margin-top: 14px; }
 .dash-grid { grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); }
 @media (max-width: 760px) {
   .dash-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
@@ -811,7 +821,8 @@ a.btn { text-decoration: none; color: inherit; }
 .profile-sep { height: 1px; background: var(--line); margin: 2px 4px; }
 a.profile-item { text-decoration: none; }
 /* Cards in a .stack are 10px apart (the stack's gap), not 10px + .section's margin. */
-.stack > .section { margin-top: 0; }
+.stack > .section, .stack > .grid2 > .section { margin-top: 0; }
+.stack > .grid2 { gap: 10px; }
 /* (Settings rows on a phone: see .edit-row near the top.) */
 
 /* Notion-style text fields (BlockNote; see components/RichEditor.tsx). */
@@ -890,10 +901,12 @@ a.profile-item { text-decoration: none; }
 :root[data-theme="dark"] { --code-bg: #161927; --code-text: #e5e7f1; }
 /* The app-wide `code` chip (light background) must not reach inside a code
    block, where BlockNote draws white text: that made code invisible. */
-.rich .bn-block-content[data-content-type="codeBlock"] { background: var(--code-bg); color: var(--code-text); border-radius: 6px; }
+.rich .bn-block-content[data-content-type="codeBlock"] { background: var(--code-bg); color: var(--code-text); }
 .rich .bn-block-content[data-content-type="codeBlock"] pre,
 .rich .bn-block-content[data-content-type="codeBlock"] code { background: transparent; color: inherit; padding: 0; font-size: 13px; }
-.rich .bn-block-content[data-content-type="codeBlock"] select { color: var(--text-soft); background: transparent; }
+.rich .bn-block-content[data-content-type="codeBlock"] pre { padding: 10px 14px; }
+/* The language box (shown on hover) in the right corner, off the first line of code. */
+.rich .bn-block-content[data-content-type="codeBlock"] select { color: var(--text-soft); background: transparent; left: auto; right: 6px; top: 4px; width: auto; }
 .rich .bn-inline-content code { color: inherit; }
 .rich-ai-note { width: 100%; }
 .rich-ai-note .ai-note { margin: 0; }
@@ -927,7 +940,33 @@ a.profile-item { text-decoration: none; }
 .fullpage { position: fixed; inset: 0; z-index: 45; background: var(--surface); display: flex; flex-direction: column; padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); }
 .fullpage-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 18px; border-bottom: 1px solid var(--line); }
 .fullpage-body { flex: 1; overflow-y: auto; padding: 18px max(18px, calc((100% - 900px) / 2)) 40px; }
-.rich-full .bn-editor { min-height: 55vh; }
+/* Fills the window under what stands above it (diary: date, template, stars, toolbar), so an empty page does not scroll. */
+.rich-full .bn-editor { min-height: max(200px, calc(100vh - 370px)); min-height: max(200px, calc(100dvh - 370px)); }
+/* The memo window stops growing at 1000px, so its text does too. */
+.modal .memo-edit .rich-full .bn-editor { min-height: max(200px, min(100vh - 370px, 720px)); min-height: max(200px, min(100dvh - 370px, 720px)); }
+/* A diary template (settings): several cards on one page, so only a few lines
+   tall while empty; its save row stays at the bottom of the screen. */
+.fold-body .rich-full .bn-editor { min-height: 160px; }
+/* Below 0: sticky stops at .content's bottom padding, which would leave the bar floating over the text. */
+.save-bar { position: sticky; bottom: -40px; z-index: 3; margin: 8px -14px -14px; padding: 10px 14px; background: var(--surface); border-top: 1px solid var(--line); border-radius: 0 0 var(--radius) var(--radius); }
+
+/* ---------- Block corners (lib/blockRadius sets --block-radius) ---------- */
+/* A block with a background is painted twice: its own line, and the box around it and its children. */
+.rich .bn-block-content[data-background-color], .rich .bn-block:has(> .bn-block-content[data-background-color]),
+.rich .bn-block-content[data-content-type="codeBlock"], .rich [data-style-type="backgroundColor"],
+.radius-sample .block, .radius-sample .code, .radius-sample span { border-radius: var(--block-radius); }
+/* Room between the text and the (round) edge. */
+.rich .bn-block-content[data-background-color]:not([data-background-color="default"], [data-content-type="codeBlock"]) { padding-left: 8px; padding-right: 8px; }
+/* Text wrapping over lines: every line gets its own corners. */
+.rich [data-style-type="backgroundColor"], .radius-sample span { box-decoration-break: clone; -webkit-box-decoration-break: clone; padding: 1px 3px; }
+@media (max-width: 760px) { .save-bar { bottom: calc(-60px - env(safe-area-inset-bottom)); } }
+.radius-slider { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-soft); }
+.radius-slider input { flex: 1; min-width: 0; max-width: 260px; }
+.radius-slider .tabnum { min-width: 32px; text-align: right; }
+.radius-sample { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; max-width: 360px; }
+.radius-sample .block, .radius-sample span { background: var(--accent-soft); }
+.radius-sample .block { padding: 4px 8px; }
+.radius-sample .code { padding: 8px 12px; background: var(--code-bg); color: var(--code-text); font-size: 13px; }
 
 /* ---------- AI notes ---------- */
 .ai-note-caret { display: inline-flex; flex-shrink: 0; }
@@ -955,6 +994,11 @@ a.profile-item { text-decoration: none; }
 .tt-day-list { border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; background: var(--surface); }
 .tt-row { display: flex; align-items: stretch; min-height: 38px; border-bottom: 1px solid var(--line); cursor: pointer; }
 .tt-row:last-child { border-bottom: 0; }
+/* With a mouse the rows can be tighter: a 9-to-6 day of half hours fits the default window. */
+@media (min-width: 761px) and (pointer: fine) {
+  .tt-row { min-height: 32px; }
+  .tt-row > .tt-time, .tt-row > .tt-cell { padding-top: 4px; padding-bottom: 4px; }
+}
 .tt-time { width: 58px; flex: none; padding: 8px 10px; font-size: 13px; color: var(--text-soft); font-variant-numeric: tabular-nums; border-right: 1px solid var(--line); }
 .tt-cell { flex: 1; min-width: 0; padding: 8px 10px; display: flex; align-items: center; gap: 8px; }
 .tt-row.free:hover { background: var(--hover); }

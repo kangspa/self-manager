@@ -183,20 +183,19 @@ export function daysBetween(a: string, b: string) {
   return out;
 }
 
-/** The 6-week grid that shows the month of `anchor`: 42 days, from the week start on or before the 1st. */
 /**
- * First and last day of the 6-week grid a month view shows (monthGrid()[0] and [41]).
+ * First and last day of the grid a month view shows (see monthGrid).
  * Used by: features/diary/Diary, features/work/ByDate, features/calendar/Calendar, features/timetable/Timetable.
  */
 export function monthSpan(anchor: string) {
   const g = monthGrid(anchor);
-  return [g[0], g[41]] as const;
+  return [g[0], g[g.length - 1]] as const;
 }
 
+/** The whole weeks (4 to 6) that hold the month of `anchor`, as days. */
 export function monthGrid(anchor: string) {
-  const [first] = monthRange(parseYmd(anchor));
-  const start = weekRange(first)[0];
-  return daysBetween(start, addDays(start, 41));
+  const [first, last] = monthRange(parseYmd(anchor));
+  return daysBetween(weekRange(first)[0], weekRange(last)[1]);
 }
 
 /** Whether the date range [s, e] (e optional = single day) touches [a, b]. */

@@ -39,8 +39,8 @@ export function parseBlocks(value: string | null | undefined): RichBlock[] | nul
   }
 }
 
-// The text of a block's inline content (a list of text runs and links; styles dropped).
-function inlineText(content: unknown): string {
+/** The text of a block's inline content (a list of text runs and links; styles dropped). Used by: components/RichEditor and here. */
+export function inlineText(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   return content

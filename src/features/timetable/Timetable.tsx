@@ -34,7 +34,7 @@ export default function Timetable() {
   const { config, save } = useTimetableConfig();
   const [setup, setSetup] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);
-  // Month view: the whole 6-week grid (42 days), so the edge days get counts too.
+  // Month view: every day of its weeks, so the edge days get counts too.
   const [from, to] = p.mode === "month" ? monthSpan(p.anchor) : p.range;
   const { rows } = useRows("bookings", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"], ["start_time", "asc"]], limit: 5000 });
   // useMemo = recompute only when the listed values change (config is a new object each render).

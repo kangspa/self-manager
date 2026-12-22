@@ -39,12 +39,13 @@ src/
     date.ts             날짜 계산·표시 ('YYYY-MM-DD' 문자열 기준)
     filters.ts          지워진 선택값을 필터에서 빼기
     rich.ts             서식 있는 글(노트 본문) 다루기
+    markdown.ts         마크다운 글을 블록 구조로 읽기(들여쓰기 폭은 앞뒤 줄과 비교해 판단)
     colors.ts           색 팔레트(설정 › 일반에서 바꿈, 동기화)
-    platform.ts, theme.ts, weekStart.ts, profiles.ts
+    platform.ts, theme.ts, blockRadius.ts(글 블록 모서리), weekStart.ts, profiles.ts
   components/           여러 페이지가 함께 쓰는 화면 조각
     ui.tsx              토스트, 모달, 확인 창, 탭, 버튼 묶음(Seg), 선택값 고르기 …
     Period.tsx          일/주/월 보기와 이동, 달력·주간 격자
-    RichText.tsx        서식 있는 글 편집기(처음 열 때 불러옴) / RichEditor.tsx 본체
+    RichText.tsx        서식 있는 글 편집기(처음 열 때 불러옴) / RichEditor.tsx 본체, richMarkdown.ts 마크다운 붙여넣기
     ColorField.tsx      색 고르기: 팔레트 점 + "다른 색"(ColorPicker.tsx: 휠·채도·명도·HEX·RGB)
     Attachments.tsx     첨부 파일, MultiFilter.tsx 여러 값 필터, …
   features/             메뉴마다 한 폴더 — 한 기능은 그 폴더만 보면 됩니다
