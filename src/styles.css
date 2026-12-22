@@ -887,7 +887,7 @@ a.profile-item { text-decoration: none; }
 .chat-input textarea { flex: 1; resize: none; min-height: 0; max-height: 50vh; max-height: 50dvh; overflow-y: auto; field-sizing: content; padding: 9px 12px; border-radius: 10px; }
 @media (max-width: 760px) {
   .chat { position: relative; }
-  .chat-side { position: absolute; inset: 0; z-index: 5; width: auto; border-right: 0; display: none; }
+  .chat-side { position: absolute; inset: 0; z-index: 5; width: auto; border-right: 0; display: none; padding-bottom: calc(14px + env(safe-area-inset-bottom)); }
   .chat.list-open .chat-side { display: flex; }
   .chat-list-btn { display: inline-flex; }
   /* 16px sides, like .content on other pages, so the left edge stays put between menus. */
@@ -959,7 +959,8 @@ a.profile-item { text-decoration: none; }
 .rich .bn-block-content[data-background-color]:not([data-background-color="default"], [data-content-type="codeBlock"]) { padding-left: 8px; padding-right: 8px; }
 /* Text wrapping over lines: every line gets its own corners. */
 .rich [data-style-type="backgroundColor"], .radius-sample span { box-decoration-break: clone; -webkit-box-decoration-break: clone; padding: 1px 3px; }
-@media (max-width: 760px) { .save-bar { bottom: calc(-60px - env(safe-area-inset-bottom)); } }
+/* The bar reaches under the phone's navigation bar, so no text shows below it; its button stays above. */
+@media (max-width: 760px) { .save-bar { bottom: calc(-60px - env(safe-area-inset-bottom)); padding-bottom: calc(10px + env(safe-area-inset-bottom)); } }
 .radius-slider { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-soft); }
 .radius-slider input { flex: 1; min-width: 0; max-width: 260px; }
 .radius-slider .tabnum { min-width: 32px; text-align: right; }

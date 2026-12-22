@@ -11,6 +11,7 @@ import { createReactBlockSpec, getDefaultReactSlashMenuItems, SuggestionMenuCont
 import { api, Attachment, onChange as onDbChange, Table } from "../lib/api";
 import { ATT_SCHEME, blockIds, fileBlock, inlineText, newBlockId, parseBlocks, registerInserter, RichBlock, richPlain, uniqueIds } from "../lib/rich";
 import { pastedSpaces, pasteMarkdown, readMarkdown } from "./richMarkdown";
+import { safeInsets } from "../lib/safeArea";
 import { useDarkTheme } from "../lib/theme";
 import { RadiusSlider } from "./RadiusSlider";
 import { AttachmentEditor, fmtSize } from "./Attachments";
@@ -695,12 +696,23 @@ function EditorBody({ value: given, onChange, owner, ensureOwner, onAiNote, tool
   // Reopened after a failure (`fit`): each top-level block that fails to load
   // goes in as a code block holding it (see fitBlocks).
   const initial = useMemo(() => editorBlocks(value, fit ? loads : undefined), []); // eslint-disable-line react-hooks/exhaustive-deps
+  // The line being typed scrolls clear of a bar stuck to the bottom (.save-bar,
+  // about 57px) and of the phone's navigation bar under it. One line more than
+  // the bar, as an empty line is measured by its top edge. The threshold starts
+  // the scroll and the margin is where it stops, so a smaller margin would
+  // scroll the wrong way.
+  const scrollRoom = useMemo(() => {
+    const bottom = 96 + safeInsets().bottom;
+    return {
+      scrollThreshold: { top: 0, left: 0, right: 0, bottom },
+      scrollMargin: { top: 72, left: 0, right: 0, bottom },
+    };
+  }, []);
   // Created once per mounted editor; the options are read only at creation.
   const editor = useCreateBlockNote({
     schema,
     extensions: [multiTapSlash(), codeKeepsLines(), pastedSpaces()],
-    // The line being typed scrolls clear of a bar stuck to the bottom (.save-bar, about 57px).
-    _tiptapOptions: { editorProps: { scrollThreshold: { top: 0, left: 0, right: 0, bottom: 64 } } },
+    _tiptapOptions: { editorProps: scrollRoom },
     // HTML that is not markdown text keeps its own structure: whether the
     // text beside it is markdown was decided here.
     pasteHandler: ({ event, editor: e, defaultPasteHandler }) => pasteMarkdown(e, event.clipboardData) || defaultPasteHandler({ prioritizeMarkdownOverHTML: false }),
