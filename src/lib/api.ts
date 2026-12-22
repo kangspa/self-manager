@@ -267,14 +267,8 @@ export const api = {
     notifyChange("notif_inbox");
     return pending;
   },
-  notifSync: async () => {
-    const n = await invoke<number>("notif_sync");
-    if (n) {
-      notifyChange("expenses");
-      notifyChange("notif_inbox");
-    }
-    return n;
-  },
+  /** Imports what the phone collected; returns how many wait in 확인 필요. The screens refresh on `notif-imported` (app/backendEvents). */
+  notifSync: () => invoke<number>("notif_sync"),
   native: <T = any>(cmd: "listApps" | "notificationAccess" | "openNotificationSettings" | "recentPackages") => invoke<T>("native_call", { cmd }),
   syncStatus: (withDrive: boolean) => invoke<SyncStatus>("sync_status", { withDrive }),
   manualSave: () => invoke<number>("sync_manual_save"),

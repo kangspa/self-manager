@@ -121,6 +121,11 @@ export default function Inbox() {
     api.notifResort().then((n) => n > 0 && toast(`출금 알림이 아닌 알림(카드 승인·입금·광고 등) ${n}건을 무시함으로 옮겼습니다`, "ok"), () => {});
   }, []);
 
+  // 지금 가져오기: when some came in, app/backendEvents says so and refreshes the list.
+  const fetchNow = async () => {
+    if ((await run(api.notifSync)) === 0) toast("새 결제 알림이 없습니다");
+  };
+
   // 무시함 > 전체 삭제: every ignored notification (not only the ones listed).
   // A list read stops at 5000 rows, so it deletes 5000 at a time until none is left.
   const clearIgnored = async () => {
@@ -195,7 +200,7 @@ export default function Inbox() {
             keeps the ledger-wide buttons, the same on every tab); icons only on a phone. */}
         {isAndroid && (
           <>
-            <button className="btn ledger-icon-m" aria-label="지금 가져오기" title="지금 가져오기" onClick={() => run(async () => { const n = await api.notifSync(); return n; }, "알림을 가져왔습니다")}>
+            <button className="btn ledger-icon-m" aria-label="지금 가져오기" title="지금 가져오기" onClick={fetchNow}>
               <Icon svg={syncIcon} /> <span className="btn-label">지금 가져오기</span>
             </button>
             <button className="btn ledger-icon-m" aria-label="문구로 추가" title="문구로 추가" onClick={() => setTest(true)}>

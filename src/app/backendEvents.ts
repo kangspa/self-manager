@@ -26,5 +26,10 @@ export function useBackendEvents() {
   useTauriEvent("files-synced", () => notifyChange("attachments"));
   useTauriEvent("switch-backup", () => toast("계정을 바꾸기 전에 지금 계정의 변경과 새 첨부 파일을 드라이브에 백업합니다…"));
   useTauriEvent<string>("sync-error", (p) => toast(p, "error"));
-  useTauriEvent<number>("notif-imported", (p) => p > 0 && toast(`결제 알림 ${p}건이 가계부 알림함에 들어왔습니다`, "ok"));
+  // Notifications the phone collected were stored (app start, resume, "지금 가져오기").
+  // Always refresh: `p` counts only the ones waiting in 확인 필요, ignored ones may have come in too.
+  useTauriEvent<number>("notif-imported", (p) => {
+    notifyChange("notif_inbox");
+    if (p > 0) toast(`새 결제 알림 ${p}건이 알림함의 '확인 필요'에 들어왔습니다`, "ok");
+  });
 }
