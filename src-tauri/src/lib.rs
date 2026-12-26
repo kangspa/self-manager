@@ -718,7 +718,7 @@ async fn meeting_rec_start(app: AppHandle, id: i64, profile_token: String) -> Re
 /// without blocking other commands. A worker that panicked becomes an error.
 /// `f` may itself return a `Result`; the caller then gets one inside another.
 /// Used by: `meeting_import`, `meeting_transcribe`, `meeting_summarize`,
-/// `att_finish`, `model_import`.
+/// `att_finish`, `att_export`, `model_import`.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
     tauri::async_runtime::spawn_blocking(f)
         .await
@@ -1227,19 +1227,29 @@ fn attachment_source(app: &AppHandle, id: i64) -> Result<(Value, PathBuf, String
 
 /// Saves a copy of an attachment where the user can find it: to `dest` (the
 /// path picked in the save dialog, desktop) or to the phone's Download folder.
-/// Returns where it was saved.
+/// With `open` the saved copy is then opened in the system's default app (a
+/// phone without a default asks which one). Returns where it was saved.
 #[tauri::command]
 async fn att_export(
     app: AppHandle,
     id: i64,
     dest: Option<String>,
+    open: bool,
     profile_token: String,
 ) -> Result<String> {
-    let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
-    let (row, src, name) = attachment_source(&app, id)?;
-    match dest {
+    // The profile is held only while the file is looked up: the phone may ask
+    // for a permission or a place, and a profile switch must not wait for that.
+    let (row, src, name) = {
+        let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
+        attachment_source(&app, id)?
+    };
+    blocking(move || match dest {
         Some(d) => {
             std::fs::copy(&src, &d)?;
+            if open {
+                tauri_plugin_opener::open_path(&d, None::<&str>)
+                    .map_err(|e| Error::msg(format!("저장했지만 열지 못했습니다 ({d}): {e}")))?;
+            }
             Ok(d)
         }
         None => mobile::save_to_downloads(
@@ -1247,8 +1257,10 @@ async fn att_export(
             &src,
             &name,
             row["mime"].as_str().unwrap_or("application/octet-stream"),
+            open,
         ),
-    }
+    })
+    .await?
 }
 
 /// Opens an attachment with the system's default app. Stored files are named by

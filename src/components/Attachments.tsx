@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { api, Attachment, db, onChange, Table } from "../lib/api";
+import { isAndroid } from "../lib/platform";
 import { insertIntoText, richFileIds } from "../lib/rich";
 import { confirmDialog, Modal, run, toast } from "./ui";
 import { Icon } from "./Icon";
@@ -18,6 +19,7 @@ import moreIcon from "@material-symbols/svg-400/rounded/more_horiz.svg?raw";
  * provides:
  *   AttachmentEditor  dialog to rename / delete / choose Drive sync of one file
  *   LooseFiles        the files of a record that are NOT placed in its text
+ *   saveAndOpen       what a click on a file does
  *   fmtSize, useAttachmentList  small helpers for other screens
  * A file's own bytes may be missing on this device (`local` false): then only
  * its name and sync state show.
@@ -49,6 +51,27 @@ export function syncLabel(a: Attachment): { text: string; tone: "ok" | "warn" | 
   if (a.local) return { text: "업로드 대기", tone: "muted" };
   if (a.on_drive) return { text: "드라이브에 있음 · 다음 동기화 때 받음", tone: "muted" };
   return { text: "다른 기기에서 아직 올라오지 않음", tone: "warn" };
+}
+
+// A save dialog or a copy is under way: a double click must not start a second one.
+let opening = false;
+
+/**
+ * A click on a file: a copy is saved (PC asks where, Android puts it in
+ * Download) and opened in the default app; a phone without one asks which app.
+ * Used by: this file, components/RichEditor (files inside the text).
+ */
+export async function saveAndOpen(a: Attachment) {
+  if (opening) return;
+  // Said before the save dialog, not after a place was picked for nothing.
+  if (!a.local) return toast(`이 기기에 파일이 없습니다 (${syncLabel(a).text})`, "error");
+  opening = true;
+  try {
+    const at = await run(() => api.attExport(a, true));
+    if (at) toast(`저장했습니다: ${at}`, "ok");
+  } finally {
+    opening = false;
+  }
 }
 
 // The attachments of record ownerTable:ownerId, re-read when any attachment
@@ -120,7 +143,7 @@ export function AttachmentEditor({ a, limitMb, onClose }: { a: Attachment; limit
         <>
           <button className="btn danger" onClick={async () => { if (await confirmDialog(`'${a.name}'을(를) 삭제할까요?`, true)) { await api.attDelete(a.id); onClose(); } }}>삭제</button>
           <span className="spacer" />
-          {a.local && <button className="btn" onClick={() => run(() => api.attOpen(a.id))}>열기</button>}
+          {a.local && <button className="btn" onClick={() => (isAndroid ? saveAndOpen(a) : run(() => api.attOpen(a.id)))}>열기</button>}
           <button className="btn primary" onClick={async () => { if (name.trim() && name !== a.name) await db.upsert("attachments", { id: a.id, name: name.trim() }); onClose(); }}>완료</button>
         </>
       }
@@ -154,7 +177,8 @@ export function AttachmentEditor({ a, limitMb, onClose }: { a: Attachment; limit
 /**
  * One file tile: preview (image / video / audio player) when the file is on
  * this device, name, size and sync state. `onPlace` adds a "본문에 넣기"
- * (put into the text) button. Clicking an image opens it large.
+ * (put into the text) button. Clicking an image opens it large; clicking the
+ * name saves and opens the file.
  */
 function Item({ a, onEdit, onPlace }: { a: Attachment; onEdit: () => void; onPlace?: () => void }) {
   const press = usePressMenu(onEdit);
@@ -169,11 +193,13 @@ function Item({ a, onEdit, onPlace }: { a: Attachment; onEdit: () => void; onPla
       {src && k === "video" && <video className="att-media" src={src} controls preload="metadata" />}
       {src && k === "audio" && <audio className="att-audio" src={src} controls preload="none" />}
       <div className="att-meta">
-        <span className="att-icon"><Icon svg={ICON[k]} size={20} /></span>
-        <div className="grow" style={{ minWidth: 0 }}>
-          <div className="ellipsis att-name">{a.name}</div>
-          <div className={`small sync-${label.tone}`}>{fmtSize(a.size)} · {label.text}{a.sync_mode !== "auto" && " · 개별 설정"}</div>
-        </div>
+        <button className="att-open grow" title="저장하고 열기" onClick={() => saveAndOpen(a)}>
+          <span className="att-icon"><Icon svg={ICON[k]} size={20} /></span>
+          <span className="grow" style={{ minWidth: 0 }}>
+            <span className="ellipsis att-name">{a.name}</span>
+            <span className={`small sync-${label.tone}`}>{fmtSize(a.size)} · {label.text}{a.sync_mode !== "auto" && " · 개별 설정"}</span>
+          </span>
+        </button>
         {onPlace && <button className="btn sm" onClick={onPlace} title="커서가 있던 자리(없으면 글 끝)에 넣습니다">본문에 넣기</button>}
         <button className="icon-btn" aria-label="설정" title="설정" onClick={onEdit}><Icon svg={moreIcon} size={20} /></button>
       </div>

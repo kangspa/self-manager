@@ -611,6 +611,11 @@ a.btn { text-decoration: none; color: inherit; }
 .att-audio { width: 100%; display: block; }
 .att-meta { display: flex; align-items: center; gap: 8px; padding: 6px 8px; }
 .att-name { font-size: 13.5px; font-weight: 550; }
+/* The name part of a file card: a click saves and opens the file. */
+.att-open { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 40px; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.att-open > .grow > span { display: block; }
+.att-open:hover .att-name, .rich .bn-file-name-with-icon:hover .bn-file-name { text-decoration: underline; }
+.rich .bn-file-name-with-icon { cursor: pointer; }
 .sync-ok { color: var(--ok); }
 .sync-warn { color: #c77700; }
 .sync-muted { color: var(--text-faint); }

@@ -255,19 +255,24 @@ pub fn set_watched(app: &AppHandle, packages: Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// Copies `path` into the phone's Download folder under `name` (Android 10+),
-/// or where the user picks (older). Returns where it went, for the message.
+/// Copies `path` into the phone's Download folder under `name`, or where the
+/// user picks (Android 9 and older, when not opening it or without the storage
+/// permission). `open`: then opens the copy in the default app, or asks which
+/// app; a copy already in Download is opened again instead of saved twice.
+/// Returns where it went, for the message. Blocks while the phone asks.
 pub fn save_to_downloads(
     app: &AppHandle,
     path: &std::path::Path,
     name: &str,
     mime: &str,
+    open: bool,
 ) -> Result<String> {
     #[derive(Serialize)]
     struct A<'a> {
         path: String,
         name: &'a str,
         mime: &'a str,
+        open: bool,
     }
     let r: Value = run(
         app,
@@ -276,6 +281,7 @@ pub fn save_to_downloads(
             path: path.to_string_lossy().into_owned(),
             name,
             mime,
+            open,
         },
     )?;
     Ok(r["place"].as_str().unwrap_or(name).to_string())

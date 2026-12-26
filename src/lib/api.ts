@@ -328,12 +328,15 @@ export const api = {
     }
   },
   attOpen: (id: number) => invoke("att_open", { id }),
-  /** Saves a copy: PC asks where; Android puts it in Download. The place, or null if cancelled. */
-  async attExport(a: { id: number; name: string }) {
-    if (isAndroid) return invoke<string>("att_export", { id: a.id, dest: null });
+  /**
+   * Saves a copy: PC asks where; Android puts it in Download. `open`: then
+   * opens it in the default app. The place, or null if cancelled.
+   */
+  async attExport(a: { id: number; name: string }, open = false) {
+    if (isAndroid) return invoke<string>("att_export", { id: a.id, dest: null, open });
     const { save } = await import("@tauri-apps/plugin-dialog");
     const dest = await save({ defaultPath: a.name });
-    return dest ? invoke<string>("att_export", { id: a.id, dest }) : null;
+    return dest ? invoke<string>("att_export", { id: a.id, dest, open }) : null;
   },
   async attDelete(id: number) {
     await invoke("att_delete", { id });

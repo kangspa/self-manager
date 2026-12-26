@@ -14,7 +14,7 @@ import { pastedSpaces, pasteMarkdown, readMarkdown } from "./richMarkdown";
 import { safeInsets } from "../lib/safeArea";
 import { useDarkTheme } from "../lib/theme";
 import { RadiusSlider } from "./RadiusSlider";
-import { AttachmentEditor, fmtSize } from "./Attachments";
+import { AttachmentEditor, fmtSize, saveAndOpen } from "./Attachments";
 import { toast } from "./ui";
 import { ColorDialog } from "./ColorField";
 import { isHex, usePalette } from "../lib/colors";
@@ -1013,16 +1013,24 @@ function EditorBody({ value: given, onChange, owner, ensureOwner, onAiNote, tool
     editor.updateBlock(block as never, { type: to, content: [] } as never);
   };
 
-  // A file in the text: right click or long press opens its settings (name,
-  // sync, delete), like the file cards.
+  // A file in the text: a click saves and opens it; right click or long press
+  // opens its settings (name, sync, delete), like the file cards.
   const [fileMenu, setFileMenu] = useState<number | null>(null);
   const pressTimer = useRef<number | undefined>(undefined);
+  const pressed = useRef(false);
   // The attachment id of the file block under the event target, or null.
   const fileAt = (t: EventTarget | null) => {
     const el = (t as HTMLElement | null)?.closest?.(`[data-url^="${ATT_SCHEME}"]`);
     return el ? Number(el.getAttribute("data-url")!.slice(ATT_SCHEME.length)) : null;
   };
-  const menuHandlers = {
+  const fileHandlers = {
+    // Only files shown as a name: a click on a picture or player selects,
+    // resizes or plays it. With Shift the click extends the text selection.
+    onClick: (e: React.MouseEvent) => {
+      if (e.shiftKey || !(e.target as HTMLElement).closest(".bn-file-name-with-icon")) return;
+      const a = files.find((f) => f.id === fileAt(e.target));
+      if (a) saveAndOpen(a);
+    },
     onContextMenu: (e: React.MouseEvent) => {
       const id = fileAt(e.target);
       if (id == null) return;
@@ -1030,14 +1038,19 @@ function EditorBody({ value: given, onChange, owner, ensureOwner, onAiNote, tool
       setFileMenu(id);
     },
     onTouchStart: (e: React.TouchEvent) => {
+      pressed.current = false;
       const id = fileAt(e.target);
       if (id == null) return;
       pressTimer.current = window.setTimeout(() => {
+        pressed.current = true;
         navigator.vibrate?.(20);
         setFileMenu(id);
       }, 550);
     },
-    onTouchEnd: () => window.clearTimeout(pressTimer.current),
+    onTouchEnd: (e: React.TouchEvent) => {
+      window.clearTimeout(pressTimer.current);
+      if (pressed.current) e.preventDefault(); // A long press is not also a click.
+    },
     onTouchMove: () => window.clearTimeout(pressTimer.current),
   };
   const menuFile = files.find((f) => f.id === fileMenu);
@@ -1064,7 +1077,7 @@ function EditorBody({ value: given, onChange, owner, ensureOwner, onAiNote, tool
   };
 
   return (
-    <div ref={root} className={`rich ${toolbar ? "rich-full" : ""}`} onKeyDownCapture={editable ? onKeyDownCapture : undefined} onBlur={onBlur} {...menuHandlers}>
+    <div ref={root} className={`rich ${toolbar ? "rich-full" : ""}`} onKeyDownCapture={editable ? onKeyDownCapture : undefined} onBlur={onBlur} {...fileHandlers}>
       {/* Per-file sync notes (see syncStyles) and the colours picked with "다른 색". With the fixed toolbar, BlockNote's floating one is turned off. */}
       <style>{`${syncStyles(files)}\n${hexRules}`}</style>
       {toolbar && editable && <Toolbar editor={editor} upload={upload} place={placeFile} dialogOpen={dialogOpen} />}
