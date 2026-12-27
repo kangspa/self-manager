@@ -891,6 +891,8 @@ a.btn { text-decoration: none; color: inherit; }
      sort and 필터 해제 two by two (all four do not fit one line, and a wrap would change with them). */
   .goals-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; order: 1; flex: 1 1 100%; }
   .goals-filters .btn { width: 100%; justify-content: space-between; }
+  /* The sort keeps the width of its own text, as on PC. */
+  .goals-filters .btn[aria-haspopup] { width: auto; }
   .goals-filters .goals-clear { order: 0; justify-content: center; }
   .goals-count { margin-left: auto; }
 }
@@ -1185,6 +1187,9 @@ a.profile-item { text-decoration: none; }
 .multi-filter-pop { position: fixed; top: auto; right: auto; z-index: 70; overflow-y: auto; }
 .multi-filter-item { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
 .multi-filter-item:hover { background: var(--hover); }
+/* As wide as its button: tighter entries, and a long option name wraps. */
+.multi-filter-pop.fit button { padding: 8px; gap: 4px; }
+.multi-filter-pop.fit .chip { white-space: normal; overflow-wrap: anywhere; min-width: 0; }
 .inbox-guess { margin-top: 4px; font-size: 13px; }
 /* The ledger's toolbars (Expenses, Dashboard): every choice takes the same lines, so what stands below never moves. */
 .range-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 12px; }

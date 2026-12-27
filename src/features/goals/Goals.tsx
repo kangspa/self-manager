@@ -154,16 +154,16 @@ export default function Goals() {
           view and layout switches (.goals-filters). 필터 해제 is always there, so nothing moves with it. */}
       <div className="row goals-bar" style={{ marginBottom: 16 }}>
         <Seg value={view} items={[["board", "상태별"], ["category", "카테고리별"]]} onChange={(v) => { if (lastView === "list") setLayout(layout); setView(v); }} />
-        <div className="goals-filters">
-          <MultiFilter label="카테고리" options={cat} value={fCat} onChange={setFCat} />
-          <MultiFilter label="상태" widthOf="카테고리" options={status} value={fStatus} onChange={setFStatus} />
-          <ChoiceMenu label="정렬" value={sort} items={SORTS} short={GOAL_SORTS_SHORT} onChange={setSort} />
-          <button className="btn ghost goals-clear" disabled={lCat.length + lStatus.length === 0} onClick={() => { setFCat([]); setFStatus([]); }}>필터 해제</button>
-        </div>
         {/* The icon shows what a press changes to. */}
         <button className="btn goals-switch" aria-label={layout === "cards" ? "리스트로 보기" : "카드로 보기"} title={layout === "cards" ? "리스트로 보기" : "카드로 보기"} onClick={() => setLayout(layout === "cards" ? "list" : "cards")}>
           <Icon svg={layout === "cards" ? listIcon : cardsIcon} />
         </button>
+        <div className="goals-filters">
+          <MultiFilter label="카테고리" fit options={cat} value={fCat} onChange={setFCat} />
+          <MultiFilter label="상태" widthOf="카테고리" fit options={status} value={fStatus} onChange={setFStatus} />
+          <ChoiceMenu label="정렬" value={sort} items={SORTS} short={GOAL_SORTS_SHORT} onChange={setSort} />
+          <button className="btn ghost goals-clear" disabled={lCat.length + lStatus.length === 0} onClick={() => { setFCat([]); setFStatus([]); }}>필터 해제</button>
+        </div>
         <span className="faint small tabnum goals-count">{drawn && `${rows.length}개`}</span>
       </div>
       {view !== "board" && empty}

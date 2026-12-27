@@ -13,9 +13,10 @@ import checkIcon from "@material-symbols/svg-400/rounded/check.svg?raw";
  * body cannot cut it off. It goes under the button, or above it when there is
  * more room there, clear of the status and navigation bars, and follows the
  * button while the page scrolls or the window resizes. `height` = the list's
- * expected height; `follow` = values that can move the button while open.
+ * expected height; `follow` = values that can move the button while open;
+ * `fit` = as wide as the button instead of the usual 220px.
  */
-function usePopup(open: boolean, height: number, follow: unknown) {
+function usePopup(open: boolean, height: number, follow: unknown, fit = false) {
   const btn = useRef<HTMLButtonElement>(null);
   const pop = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<CSSProperties>({});
@@ -24,10 +25,11 @@ function usePopup(open: boolean, height: number, follow: unknown) {
     if (!r) return;
     const ins = safeInsets();
     const below = window.innerHeight - ins.bottom - r.bottom - 8, above = r.top - ins.top - 8;
-    const width = 220;
+    const width = fit ? r.width : 220;
+    const size = fit ? { width, minWidth: 0 } : { minWidth: width };
     const left = Math.min(Math.max(8, r.left), window.innerWidth - width - 8);
     const down = below >= Math.min(260, height) || below >= above;
-    setPos(down ? { left, minWidth: width, top: r.bottom + 4, maxHeight: Math.min(320, below) } : { left, minWidth: width, bottom: window.innerHeight - r.top + 4, maxHeight: Math.min(320, above) });
+    setPos(down ? { left, ...size, top: r.bottom + 4, maxHeight: Math.min(320, below) } : { left, ...size, bottom: window.innerHeight - r.top + 4, maxHeight: Math.min(320, above) });
   };
   // Before the first paint of the open pop-up, and again when `follow` changes.
   useLayoutEffect(() => {
@@ -55,15 +57,16 @@ function usePopup(open: boolean, height: number, follow: unknown) {
  * picked. The pop-up closes when the transparent backdrop behind it is clicked.
  * The button has one width whatever is picked (a long name is cut), so the
  * filters beside it stay in place. `widthOf` = the label of a filter beside it
- * whose width it takes too, so the two are drawn equally wide.
+ * whose width it takes too, so the two are drawn equally wide. `fit` = the
+ * pop-up is as wide as the button; a longer option name takes several lines.
  * Used by: features/goals/Goals, features/ledger/Expenses, features/ledger/Lists, home widgets (goals).
  */
-export function MultiFilter({ options, value, onChange, label, widthOf }: { options: OptionItem[]; value: number[]; onChange: (v: number[]) => void; label: string; widthOf?: string }) {
+export function MultiFilter({ options, value, onChange, label, widthOf, fit }: { options: OptionItem[]; value: number[]; onChange: (v: number[]) => void; label: string; widthOf?: string; fit?: boolean }) {
   const [open, setOpen] = useState(false);
   const picked = options.filter((o) => value.includes(o.id));
   const visible = options.filter((o) => !o.archived || value.includes(o.id));
   const toggle = (id: number) => onChange(value.includes(id) ? value.filter((x) => x !== id) : [...value, id]);
-  const { btn, pop, pos } = usePopup(open, visible.length * 36 + 50, value.join());
+  const { btn, pop, pos } = usePopup(open, visible.length * 36 + 50, value.join(), fit);
   const text = picked.length === 0 ? `${label} 전체` : picked.length === 1 ? picked[0].label : `${label} ${picked.length}개`;
 
   return (
@@ -82,7 +85,7 @@ export function MultiFilter({ options, value, onChange, label, widthOf }: { opti
         createPortal(
           <>
             <div className="multi-filter-back" onClick={() => setOpen(false)} />
-            <div ref={pop} className="add-menu-pop multi-filter-pop" style={pos}>
+            <div ref={pop} className={`add-menu-pop multi-filter-pop ${fit ? "fit" : ""}`} style={pos}>
               {visible.length === 0 && <div className="faint small" style={{ padding: 8 }}>선택값이 없습니다</div>}
               {visible.map((o) => (
                 <label key={o.id} className="multi-filter-item">
@@ -104,14 +107,14 @@ export function MultiFilter({ options, value, onChange, label, widthOf }: { opti
  * with the same look and pop-up as MultiFilter beside it (a native <select>
  * looks different on every system). `items` = [key, label] pairs; `short` = a
  * shorter text drawn for some of them (e.g. with an arrow), while the tooltip
- * and screen readers keep the full label.
+ * and screen readers keep the full label. The pop-up is as wide as the button.
  * Keys: Enter/Space/↓ open it on the chosen entry; ↓/↑/Home/End move;
  * Enter/Space choose; Esc or Tab close it and focus goes back to the button.
  * Used by: features/goals/Goals.
  */
 export function ChoiceMenu<T extends string>({ value, items, short, onChange, label }: { value: T; items: readonly (readonly [T, string])[]; short?: Partial<Record<T, string>>; onChange: (v: T) => void; label: string }) {
   const [open, setOpen] = useState(false);
-  const { btn, pop, pos } = usePopup(open, items.length * 38 + 10, null);
+  const { btn, pop, pos } = usePopup(open, items.length * 38 + 10, null, true);
   const close = () => {
     setOpen(false);
     btn.current?.focus();
@@ -162,7 +165,7 @@ export function ChoiceMenu<T extends string>({ value, items, short, onChange, la
         createPortal(
           <>
             <div className="multi-filter-back" onClick={() => setOpen(false)} />
-            <div ref={pop} className="add-menu-pop multi-filter-pop" role="menu" aria-label={label} style={pos} onKeyDown={onKey}>
+            <div ref={pop} className="add-menu-pop multi-filter-pop fit" role="menu" aria-label={label} style={pos} onKeyDown={onKey}>
               {items.map(([k, l]) => (
                 <button
                   key={k}
