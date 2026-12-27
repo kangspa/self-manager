@@ -22,7 +22,7 @@ export const OPTION_SETS: [string, string, string][] = [
   ["expense.location", "가계부 · 결제 위치", "휴대폰의 알림 가계부에서 앱을 고르면 앱 이름으로 자동 추가됩니다"],
   ["expense.item", "가계부 · 품목", ""],
   ["expense.status", "가계부 · 현재 상태", "맨 위 항목이 새 지출의 기본 상태입니다"],
-  ["goal.status", "목표 · 상태", ""],
+  ["goal.status", "목표 · 상태", "맨 위 항목이 새 목표의 기본 상태입니다. 처음 순서(예정, 진행)에서는 목표 화면에 '진행'이 먼저 보입니다"],
   ["goal.category", "목표 · 카테고리", ""],
 ];
 

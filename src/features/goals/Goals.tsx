@@ -7,21 +7,23 @@ import { OptionSetsButton } from "../settings/OptionsSection";
 import { Chip, Empty, OptionChip, PageHeader, pressable, SearchBox, Seg, useDebounced } from "../../components/ui";
 import { ChoiceMenu, MultiFilter } from "../../components/MultiFilter";
 import { firstLive, liveIds } from "../../lib/filters";
-import { useChoice, useIdList } from "../../lib/uiPrefs";
-import { GOAL_ORDER, GOAL_SORTS as SORTS, sortGoals as sorted } from "./goalSort";
+import { useChoice, useIdList, usePref } from "../../lib/uiPrefs";
+import { GOAL_ORDER, GOAL_SORTS as SORTS, GOAL_SORTS_SHORT, shownStatuses, sortGoals as sorted } from "./goalSort";
 import { Icon } from "../../components/Icon";
 import flagIcon from "@material-symbols/svg-400/rounded/flag.svg?raw";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
+import listIcon from "@material-symbols/svg-400/rounded/view_list.svg?raw";
+import cardsIcon from "@material-symbols/svg-400/rounded/grid_view.svg?raw";
 
 /**
- * 목표 page (route /goals): every goal as cards grouped by status
- * ("상태별" board) or by category, or as a plain list.
+ * 목표 page (route /goals): every goal grouped by status ("상태별" board) or by
+ * category, each group drawn as cards or as list rows (one button switches).
  *
  * Flow: category/status filters and a search -> useRows reads the goals in the
  * manual order -> sortGoals applies the chosen date sort -> grouped and drawn.
  * "새 목표" (header) or a board column's "추가" inserts an empty goal right away and
  * opens its page, GoalDetail (/goals/<id>), where it is edited.
- * View, sort and filters are synced preferences (lib/uiPrefs).
+ * Grouping, layout, sort and filters are synced preferences (lib/uiPrefs).
  */
 
 /** "start ~ end" for a card; "?" for a missing start, "" when neither is set. */
@@ -70,13 +72,33 @@ function GoalCard({ g, status, cat, hideStatus, onClick }: { g: Row; status: Opt
   );
 }
 
+/** One goal as a list row. Two lines (title, then chips and period), so a phone row never squeezes the title to nothing. */
+function GoalRow({ g, status, cat, hideStatus, onClick }: { g: Row; status: OptionItem[]; cat: OptionItem[]; hideStatus?: boolean; onClick: () => void }) {
+  return (
+    <div className="list-row click" {...pressable(onClick)}>
+      <div className="grow">
+        <b className="ellipsis" style={{ display: "block" }}>{g.title || "제목 없음"}</b>
+        <div className="row small" style={{ gap: 6, marginTop: 2 }}>
+          <OptionChip options={cat} id={g.category_id} />
+          {!hideStatus && <OptionChip options={status} id={g.status_id} />}
+          <span className="faint">{period(g)}</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** The goals list page. No props. */
 export default function Goals() {
   const nav = useNavigate();
-  const { rows: status, ready: statusReady } = useOptionSet("goal.status");
+  const { rows: stored, ready: statusReady } = useOptionSet("goal.status");
+  const status = shownStatuses(stored);
   const { rows: cat, ready: catReady } = useOptionSet("goal.category");
   // View, filters and order are remembered (and shared by the profile's devices).
-  const [view, setView] = useChoice("goals.view", ["board", "category", "list"] as const, "board");
+  const [view, setView] = useChoice("goals.view", ["board", "category"] as const, "board");
+  // Up to 0.5.5 the list was a third view, "list": who left it there keeps rows, now in groups.
+  const [lastView] = usePref("goals.view");
+  const [layout, setLayout] = useChoice("goals.layout", ["cards", "list"] as const, lastView === "list" ? "list" : "cards");
   const [sort, setSort] = useChoice("goals.sort", SORTS.map(([k]) => k), "manual");
   const [fCat, setFCat] = useIdList("goals.filter.category");
   const [fStatus, setFStatus] = useIdList("goals.filter.status");
@@ -100,19 +122,18 @@ export default function Goals() {
 
   /** Creates an empty goal (in a board column's status, or the first status) and opens it. */
   const add = async (status_id?: number) => {
-    const r = await db.upsert("goals", { title: "", status_id: status_id ?? firstLive(status), start_date: today() });
+    const r = await db.upsert("goals", { title: "", status_id: status_id ?? firstLive(stored), start_date: today() });
     nav(`/goals/${r.id}`);
   };
 
-  // The sections to draw. Board: one per non-archived status (only the filtered
-  // ones), category: one per category; both end with a "none" bucket for goals
-  // whose option is unset or deleted. List: a single unnamed group.
+  // The sections to draw. Board: one per status (only the filtered ones), category:
+  // one per category. A hidden (archived) status has no `id`: it shows only while
+  // goals still have it, without "추가". Both end with a "none" bucket for goals
+  // whose option is unset or deleted.
   const groups: { key: string; label: string; color?: string | null; id?: number; items: Row[] }[] =
     view === "board"
-      ? [...status.filter((s) => !s.archived && (!lStatus.length || lStatus.includes(s.id))).map((s) => ({ key: `s${s.id}`, label: s.label, color: s.color, id: s.id, items: rows.filter((g) => g.status_id === s.id) })), { key: "none", label: "상태 없음", items: rows.filter((g) => !status.some((s) => s.id === g.status_id)) }]
-      : view === "category"
-        ? [...cat.map((c) => ({ key: `c${c.id}`, label: c.label, color: c.color, items: rows.filter((g) => g.category_id === c.id) })), { key: "none", label: "카테고리 없음", items: rows.filter((g) => !cat.some((c) => c.id === g.category_id)) }]
-        : [{ key: "all", label: "", items: rows }];
+      ? [...status.filter((s) => !lStatus.length || lStatus.includes(s.id)).map((s) => ({ key: `s${s.id}`, label: s.label, color: s.color, id: s.archived ? undefined : s.id, items: rows.filter((g) => g.status_id === s.id) })), { key: "none", label: "상태 없음", items: rows.filter((g) => !status.some((s) => s.id === g.status_id)) }]
+      : [...cat.map((c) => ({ key: `c${c.id}`, label: c.label, color: c.color, items: rows.filter((g) => g.category_id === c.id) })), { key: "none", label: "카테고리 없음", items: rows.filter((g) => !cat.some((c) => c.id === g.category_id)) }];
 
   const empty = drawn && rows.length === 0 && <Empty>{filters.length || search ? "조건에 맞는 목표가 없습니다" : "이루고 싶은 목표를 기록하고, 분기·월·주 단위로 진행 상황을 남겨 보세요"}</Empty>;
 
@@ -130,35 +151,23 @@ export default function Goals() {
         }
       />
       {/* A phone draws the filters, the sort and 필터 해제 as a fixed 2 x 2 grid under the
-          view switch (.goals-filters). 필터 해제 is always there, so nothing moves with it. */}
+          view and layout switches (.goals-filters). 필터 해제 is always there, so nothing moves with it. */}
       <div className="row goals-bar" style={{ marginBottom: 16 }}>
-        <Seg value={view} items={[["board", "상태별"], ["category", "카테고리별"], ["list", "목록"]]} onChange={setView} />
+        <Seg value={view} items={[["board", "상태별"], ["category", "카테고리별"]]} onChange={(v) => { if (lastView === "list") setLayout(layout); setView(v); }} />
         <div className="goals-filters">
           <MultiFilter label="카테고리" options={cat} value={fCat} onChange={setFCat} />
-          <MultiFilter label="상태" options={status} value={fStatus} onChange={setFStatus} />
-          <ChoiceMenu label="정렬" value={sort} items={SORTS} onChange={setSort} />
+          <MultiFilter label="상태" widthOf="카테고리" options={status} value={fStatus} onChange={setFStatus} />
+          <ChoiceMenu label="정렬" value={sort} items={SORTS} short={GOAL_SORTS_SHORT} onChange={setSort} />
           <button className="btn ghost goals-clear" disabled={lCat.length + lStatus.length === 0} onClick={() => { setFCat([]); setFStatus([]); }}>필터 해제</button>
         </div>
+        {/* The icon shows what a press changes to. */}
+        <button className="btn goals-switch" aria-label={layout === "cards" ? "리스트로 보기" : "카드로 보기"} title={layout === "cards" ? "리스트로 보기" : "카드로 보기"} onClick={() => setLayout(layout === "cards" ? "list" : "cards")}>
+          <Icon svg={layout === "cards" ? listIcon : cardsIcon} />
+        </button>
         <span className="faint small tabnum goals-count">{drawn && `${rows.length}개`}</span>
       </div>
       {view !== "board" && empty}
-      {!drawn ? null : view === "list" ? (
-        rows.length > 0 && <div className="list">
-          {rows.map((g) => (
-            // Two lines (title, then chips and period), so a phone row never squeezes the title to nothing.
-            <div key={g.id} className="list-row click" {...pressable(() => nav(`/goals/${g.id}`))}>
-              <div className="grow">
-                <b className="ellipsis" style={{ display: "block" }}>{g.title || "제목 없음"}</b>
-                <div className="row small" style={{ gap: 6, marginTop: 2 }}>
-                  <OptionChip options={cat} id={g.category_id} />
-                  <OptionChip options={status} id={g.status_id} />
-                  <span className="faint">{period(g)}</span>
-                </div>
-              </div>
-            </div>
-          ))}
-        </div>
-      ) : (
+      {drawn && (
         // Empty sections are hidden, except board status columns (they keep their "추가" button).
         groups.filter((gr) => gr.items.length || (view === "board" && gr.id)).map((gr) => (
           <div key={gr.key} className="section">
@@ -166,9 +175,14 @@ export default function Goals() {
               <span className="row"><Chip label={gr.label} color={gr.color} /> <span className="faint small">{gr.items.length}</span></span>
               {view === "board" && gr.id && <button className="btn sm ghost" onClick={() => add(gr.id)}><Icon svg={addIcon} /> 추가</button>}
             </div>
-            <div className="grid3">
-              {gr.items.map((g) => <GoalCard key={g.id} g={g} status={status} cat={cat} hideStatus={view === "board"} onClick={() => nav(`/goals/${g.id}`)} />)}
-            </div>
+            {gr.items.length > 0 && (
+              <div className={layout === "cards" ? "grid3" : "list"}>
+                {gr.items.map((g) => {
+                  const Goal = layout === "cards" ? GoalCard : GoalRow;
+                  return <Goal key={g.id} g={g} status={status} cat={cat} hideStatus={view === "board"} onClick={() => nav(`/goals/${g.id}`)} />;
+                })}
+              </div>
+            )}
           </div>
         ))
       )}

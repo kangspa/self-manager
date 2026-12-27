@@ -214,7 +214,7 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; }
 .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 14px; }
 .grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 12px; }
 .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* Read by screen readers, not drawn (e.g. the "정렬:" before ChoiceMenu's value). */
+/* Read by screen readers, not drawn (e.g. "일시정지됨" before the recording clock). */
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 /* A card's hint line right under its .section-title. */
 .section-hint { margin: -6px 0 10px; font-size: 12.5px; color: var(--text-faint); }
@@ -818,6 +818,10 @@ a.btn { text-decoration: none; color: inherit; }
    필터 해제 last, where its state moves nothing. Phone: a grid, see below. */
 .goals-filters { display: contents; }
 .goals-clear { order: 1; }
+/* Icon only: without a text line it takes its height from the controls beside it. */
+.goals-switch { align-self: stretch; padding: 0 9px; }
+/* 상태 is drawn as wide as 카테고리: its shorter text starts at the same place. */
+.goals-filters .steady-now { text-align: left; }
 
 /* Work card controls: delete keeps the top right corner. A card too narrow for the longest row
    (a phase or schedule: two dates and a status) has two lines for every kind, so choosing another

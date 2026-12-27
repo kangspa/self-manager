@@ -54,10 +54,11 @@ function usePopup(open: boolean, height: number, follow: unknown) {
  * caller stores it, usually with useIdList). Archived options only show while
  * picked. The pop-up closes when the transparent backdrop behind it is clicked.
  * The button has one width whatever is picked (a long name is cut), so the
- * filters beside it stay in place.
+ * filters beside it stay in place. `widthOf` = the label of a filter beside it
+ * whose width it takes too, so the two are drawn equally wide.
  * Used by: features/goals/Goals, features/ledger/Expenses, features/ledger/Lists, home widgets (goals).
  */
-export function MultiFilter({ options, value, onChange, label }: { options: OptionItem[]; value: number[]; onChange: (v: number[]) => void; label: string }) {
+export function MultiFilter({ options, value, onChange, label, widthOf }: { options: OptionItem[]; value: number[]; onChange: (v: number[]) => void; label: string; widthOf?: string }) {
   const [open, setOpen] = useState(false);
   const picked = options.filter((o) => value.includes(o.id));
   const visible = options.filter((o) => !o.archived || value.includes(o.id));
@@ -74,7 +75,7 @@ export function MultiFilter({ options, value, onChange, label }: { options: Opti
         title={picked.length ? picked.map((o) => o.label).join(", ") : undefined}
         onClick={() => setOpen(!open)}
       >
-        <SteadyText sizes={[`${label} 전체`, `${label} 88개`]}>{text}</SteadyText>
+        <SteadyText sizes={(widthOf ? [label, widthOf] : [label]).flatMap((l) => [`${l} 전체`, `${l} 88개`])}>{text}</SteadyText>
         <Icon svg={caretDownIcon} size={18} />
       </button>
       {open &&
@@ -101,12 +102,14 @@ export function MultiFilter({ options, value, onChange, label }: { options: Opti
 /**
  * A filter-row button that picks one of a few fixed choices (e.g. the sort),
  * with the same look and pop-up as MultiFilter beside it (a native <select>
- * looks different on every system). `items` = [key, label] pairs.
+ * looks different on every system). `items` = [key, label] pairs; `short` = a
+ * shorter text drawn for some of them (e.g. with an arrow), while the tooltip
+ * and screen readers keep the full label.
  * Keys: Enter/Space/↓ open it on the chosen entry; ↓/↑/Home/End move;
  * Enter/Space choose; Esc or Tab close it and focus goes back to the button.
  * Used by: features/goals/Goals.
  */
-export function ChoiceMenu<T extends string>({ value, items, onChange, label }: { value: T; items: readonly (readonly [T, string])[]; onChange: (v: T) => void; label: string }) {
+export function ChoiceMenu<T extends string>({ value, items, short, onChange, label }: { value: T; items: readonly (readonly [T, string])[]; short?: Partial<Record<T, string>>; onChange: (v: T) => void; label: string }) {
   const [open, setOpen] = useState(false);
   const { btn, pop, pos } = usePopup(open, items.length * 38 + 10, null);
   const close = () => {
@@ -131,7 +134,9 @@ export function ChoiceMenu<T extends string>({ value, items, onChange, label }: 
     e.preventDefault();
     list[to]?.focus();
   };
+  const drawn = ([k, l]: readonly [T, string]) => short?.[k] ?? l;
   const cur = items.find(([k]) => k === value);
+  const name = cur ? `${label}: ${cur[1]}` : label;
   return (
     <div className="add-menu multi-filter">
       <button
@@ -140,7 +145,8 @@ export function ChoiceMenu<T extends string>({ value, items, onChange, label }: 
         className="btn"
         aria-haspopup="menu"
         aria-expanded={open}
-        title={label}
+        aria-label={name}
+        title={name}
         onClick={() => setOpen(!open)}
         onKeyDown={(e) => {
           if (e.key === "ArrowDown" && !open) {
@@ -149,8 +155,7 @@ export function ChoiceMenu<T extends string>({ value, items, onChange, label }: 
           }
         }}
       >
-        <span className="sr-only">{label}: </span>
-        <SteadyText sizes={items.map(([, l]) => l)}>{cur?.[1] ?? label}</SteadyText>
+        <SteadyText sizes={items.map(drawn)}>{cur ? drawn(cur) : label}</SteadyText>
         <Icon svg={caretDownIcon} size={18} />
       </button>
       {open &&
@@ -164,12 +169,14 @@ export function ChoiceMenu<T extends string>({ value, items, onChange, label }: 
                   type="button"
                   role="menuitemradio"
                   aria-checked={k === value}
+                  aria-label={l}
+                  title={short?.[k] && l}
                   onClick={() => {
                     close();
                     if (k !== value) onChange(k);
                   }}
                 >
-                  <span className="grow">{l}</span>
+                  <span className="grow">{drawn([k, l])}</span>
                   {k === value && <span className="opt-check" aria-hidden><Icon svg={checkIcon} size={16} /></span>}
                 </button>
               ))}
