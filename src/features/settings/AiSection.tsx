@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useTauriEvent } from "../../lib/events";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { api, DeviceSettings, ModelInfo, ModelKind, SttConfig } from "../../lib/api";
+import { useUnsaved } from "../../lib/unsaved";
 import { confirmDialog, Field, run, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import deleteIcon from "@material-symbols/svg-400/rounded/delete.svg?raw";
@@ -21,7 +22,9 @@ const gb = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}GB` : `${Math.roun
 
 /**
  * The models of one kind: a radio to pick the one in use (installed only),
- * size and memory estimate (warned when above 70% of this device's RAM),
+ * size and memory estimate (warned when above 70% of this device's RAM), one
+ * status line (in use, installed, downloading, stopped, not downloaded: always
+ * one line, so the rows and buttons stay put while a model changes state),
  * download / resume / stop / delete, plus "download from a URL" and, on PC,
  * "add from a file". `progress` = file -> 0..1 for downloads in progress;
  * `reload` re-reads the list from Rust after a change. `pick` false: no
@@ -33,6 +36,7 @@ function ModelList({ kind, models, selected, onSelect, progress, reload, android
 }) {
   const gguf = kind !== "stt";
   const [url, setUrl] = useState("");
+  useUnsaved(!!url.trim());
   // A listed model by `file`, or any model by URL `u`; resumes a partial download.
   const download = async (file?: string, u?: string) => {
     await run(() => api.modelDownload(kind, file, u), "내려받기를 마쳤습니다");
@@ -63,27 +67,35 @@ function ModelList({ kind, models, selected, onSelect, progress, reload, android
             <div key={m.file} className="list-row">
               {pick && <input type="radio" name={`model-${kind}`} checked={selected === m.file} disabled={!m.installed} onChange={() => onSelect(m.file)} aria-label={`${m.label} 사용`} />}
               <div className="grow">
-                <b>{m.label}</b> {(pick ? selected === m.file : true) && m.installed && <span className="badge ok">{pick ? "사용 중" : "설치됨"}</span>}
+                <b>{m.label}</b>
                 <div className="faint small">디스크 {gb(m.size)} · 실행 시 메모리 약 {gb(m.ram)} · {m.note}</div>
                 {totalRam > 0 && m.ram > totalRam * 0.7 && <div className="small" style={{ color: "var(--danger)" }}>이 기기 RAM {gb(totalRam)}에서는 부족할 수 있습니다 (다른 앱이 쓰는 메모리 포함)</div>}
-                {busy && (
-                  <div className="row nowrap" style={{ marginTop: 4 }}>
-                    <div className="progress grow"><div style={{ width: `${Math.round((p ?? 0) * 100)}%` }} /></div>
-                    <span className="small muted">{Math.round((p ?? 0) * 100)}%</span>
-                  </div>
-                )}
-                {!busy && !m.installed && m.partial > 0 && <div className="faint small">{gb(m.partial)} 받다가 멈춤 · 이어받기 가능</div>}
+                <div className="row nowrap small muted" style={{ height: 22 }}>
+                  {busy ? (
+                    <>
+                      <div className="progress grow"><div style={{ width: `${Math.round((p ?? 0) * 100)}%` }} /></div>
+                      <span className="tabnum" style={{ minWidth: "4.5ch", textAlign: "right" }}>{Math.round((p ?? 0) * 100)}%</span>
+                    </>
+                  ) : m.installed ? (
+                    !pick || selected === m.file ? <span className="badge ok" style={{ marginLeft: 0 }}>{pick ? "사용 중" : "설치됨"}</span> : "설치됨"
+                  ) : (
+                    <span className="ellipsis">{m.partial > 0 ? `${gb(m.partial)} 받다가 멈춤` : "받지 않음"}</span>
+                  )}
+                </div>
               </div>
-              {m.installed ? (
-                <button className="btn sm danger" onClick={() => remove(m)}>삭제</button>
-              ) : busy ? (
-                <button className="btn sm" onClick={() => api.modelCancel(m.file)}>멈춤</button>
-              ) : (
-                <>
-                  <button className="btn sm" onClick={() => download(m.file)}>{m.partial > 0 ? "이어받기" : `받기 ${gb(m.size)}`}</button>
-                  {m.partial > 0 && <button className="icon-btn" aria-label="받던 파일 삭제" title="받던 파일 삭제" onClick={() => remove(m)}><Icon svg={deleteIcon} size={20} /></button>}
-                </>
-              )}
+              {/* One width for every state (이어받기 + 받던 파일 삭제 is the widest), so the text beside it never re-wraps. */}
+              <div className="row nowrap" style={{ width: 116, flexShrink: 0, gap: 4, justifyContent: "flex-end" }}>
+                {m.installed ? (
+                  <button className="btn sm danger" onClick={() => remove(m)}>삭제</button>
+                ) : busy ? (
+                  <button className="btn sm" onClick={() => api.modelCancel(m.file)}>멈춤</button>
+                ) : (
+                  <>
+                    <button className="btn sm" onClick={() => download(m.file)}>{m.partial > 0 ? "이어받기" : `받기 ${gb(m.size)}`}</button>
+                    {m.partial > 0 && <button className="icon-btn" aria-label="받던 파일 삭제" title="받던 파일 삭제" onClick={() => remove(m)}><Icon svg={deleteIcon} size={20} /></button>}
+                  </>
+                )}
+              </div>
             </div>
           );
         })}
@@ -109,10 +121,11 @@ export default function AiSection() {
   const [progress, setProgress] = useState<Record<string, number>>({});
 
   const reload = useCallback(async () => {
-    const d = await api.deviceSettings();
+    // Both before anything is drawn: the cards would else appear with empty lists and grow.
+    const [d, m] = await Promise.all([api.deviceSettings(), api.models()]);
     setDev(d);
     setStt(d.stt);
-    setModels(await api.models());
+    setModels(m);
   }, []);
   useEffect(() => {
     reload();

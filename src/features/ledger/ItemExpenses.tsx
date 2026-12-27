@@ -1,18 +1,22 @@
 import { useEffect, useRef, useState } from "react";
 import type { Filter, Row } from "../../lib/api";
 import { useRows, useStats } from "../../lib/hooks";
-import { addDays, won } from "../../lib/date";
-import { Empty, Modal, Seg } from "../../components/ui";
+import { addDays } from "../../lib/date";
+import { Empty, Modal, Seg, SteadyText } from "../../components/ui";
 import { basisCol, type Basis } from "./ledgerMath";
-import { BASIS_LABEL, paidDay } from "./ledgerShared";
+import { BASIS_LABEL, CapNotice, LedgerTotal, LIST_CAP, paidDay } from "./ledgerShared";
 import { ExpenseTable } from "./ExpenseTable";
-import { LIST_CAP } from "./Expenses";
 
 /** One bar of the dashboard's 품목별 card: `id` null = expenses with no item. */
 export type PickedItem = { id: number | null; label: string | null; color: string | null };
 
 type SortKey = "amount" | "date";
 type Dir = "desc" | "asc";
+/** What each direction is called, by sort key. Both names keep their room, so the buttons stay put. */
+const DIRS: Record<Dir, Record<SortKey, string>> = {
+  desc: { amount: "큰 금액부터", date: "최신부터" },
+  asc: { amount: "작은 금액부터", date: "오래된 것부터" },
+};
 
 /**
  * 가계부 > 대시보드 > 품목별: the expenses of one item in the dashboard's
@@ -63,6 +67,7 @@ export function ItemExpenses({ item, from, to, basis, onClose, onEdit }: {
     <Modal
       open
       wide
+      steady
       onClose={onClose}
       title={
         <span className="row nowrap" style={{ gap: 8 }}>
@@ -76,30 +81,16 @@ export function ItemExpenses({ item, from, to, basis, onClose, onEdit }: {
         <Seg
           title="정렬 방향"
           value={dir}
-          items={key === "amount" ? [["desc", "큰 금액부터"], ["asc", "작은 금액부터"]] : [["desc", "최신부터"], ["asc", "오래된 것부터"]]}
+          items={(["desc", "asc"] as const).map((d) => [d, <SteadyText sizes={Object.values(DIRS[d])}>{DIRS[d][key]}</SteadyText>] as const)}
           onChange={setDir}
         />
       </div>
       {/* Small range text, full-size count and sum: the same as 지출 내역 and 리스트. */}
       <div className="row muted" style={{ marginBottom: 10 }}>
         <span className="small">{from} ~ {to} · {BASIS_LABEL[basis]} 기준</span>
-        <span className="spacer" />
-        {/* While it loads (or after an edit) it says so instead of showing an old figure. */}
-        {!st ? (
-          <span>합계 계산 중…</span>
-        ) : st.ok ? (
-          <span>
-            {st.count.toLocaleString("ko-KR")}건 · <b style={{ color: "var(--text)" }}>{won(st.sum)}</b>
-          </span>
-        ) : (
-          <span style={{ color: "var(--danger)" }}>건수·합계를 계산하지 못했습니다</span>
-        )}
+        <LedgerTotal st={st} />
       </div>
-      {st?.ok && st.count > rows.length && rows.length > 0 && (
-        <div className="notice" style={{ marginBottom: 10 }}>
-          목록은 최근 {rows.length.toLocaleString("ko-KR")}건만 보입니다. 건수와 합계는 전체 {st.count.toLocaleString("ko-KR")}건 기준입니다. 기간을 좁히면 모두 볼 수 있습니다.
-        </div>
-      )}
+      <CapNotice rows={rows} st={st} which="최근"> 기간을 좁히면 모두 볼 수 있습니다.</CapNotice>
       {loading && rows.length === 0 ? (
         <Empty>불러오는 중…</Empty>
       ) : rows.length === 0 ? (

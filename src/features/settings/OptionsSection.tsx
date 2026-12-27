@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { db } from "../../lib/api";
-import { OptionItem, useOptions } from "../../lib/hooks";
+import { OptionItem, useOptionSet } from "../../lib/hooks";
+import { isAndroid } from "../../lib/platform";
 import { confirmDialog, Empty, Fold, Modal, MoveButtons } from "../../components/ui";
 import { ColorField } from "../../components/ColorField";
 import { nthColor, usePalette } from "../../lib/colors";
@@ -10,7 +11,7 @@ import tuneIcon from "@material-symbols/svg-400/rounded/tune.svg?raw";
 
 // User-editable choice lists ("option sets") such as the ledger's payment
 // places or the goals' categories. Each value is a row of `option_items`
-// (set_key, label, color, sort, archived), read with useOptions (lib/hooks).
+// (set_key, label, color, sort, archived), read with useOptionSet (lib/hooks).
 // Three ways in, all sharing OptionSetBody:
 //   - OptionsSection: the 선택값 관리 settings tab (every set).
 //   - OptionSetsButton: "선택값" (tune icon) in a page header (that page's sets).
@@ -48,9 +49,11 @@ function OptionRow({ o, list, i }: { o: OptionItem; list: OptionItem[]; i: numbe
   );
 }
 
-/** The editor of one set: its values (OptionRow each) and a "new value" box (Enter adds, except mid-IME). */
-function OptionSetBody({ setKey, hint, autoFocus }: { setKey: string; hint: string; autoFocus?: boolean }) {
-  const list = useOptions(setKey);
+/**
+ * The editor of one set: its values (OptionRow each) and a "new value" box (Enter adds, except mid-IME).
+ * `list` comes from the caller, `ready` = it is loaded ("no values yet" shows only then).
+ */
+function OptionSetBody({ setKey, hint, list, ready, autoFocus }: { setKey: string; hint: string; list: OptionItem[]; ready: boolean; autoFocus?: boolean }) {
   const [palette] = usePalette();
   const add = (label: string) => db.upsert("option_items", { set_key: setKey, label, color: nthColor(palette, list.length), sort: list.length });
   return (
@@ -58,17 +61,17 @@ function OptionSetBody({ setKey, hint, autoFocus }: { setKey: string; hint: stri
       {hint && <div className="faint small" style={{ marginBottom: 8 }}>{hint}</div>}
       {/* Added above the list, as in 일일 관리 항목. */}
       <AddRow label="새 값" placeholder="새 값 이름" onAdd={add} autoFocus={autoFocus} />
-      {list.length === 0 ? <Empty>아직 값이 없습니다</Empty> : <div className="list" style={{ marginTop: 10 }}>{list.map((o, i) => <OptionRow key={o.id} o={o} list={list} i={i} />)}</div>}
+      {list.length === 0 ? ready && <Empty>아직 값이 없습니다</Empty> : <div className="list" style={{ marginTop: 10 }}>{list.map((o, i) => <OptionRow key={o.id} o={o} list={list} i={i} />)}</div>}
     </>
   );
 }
 
 /** One set as a foldable card (title + count of values in use). */
 function OptionSet({ setKey, title, hint }: { setKey: string; title: string; hint: string }) {
-  const list = useOptions(setKey);
+  const { rows: list, ready } = useOptionSet(setKey);
   return (
-    <Fold head={<><b>{title}</b> <span className="faint small">{list.filter((o) => !o.archived).length}개</span></>}>
-      <OptionSetBody setKey={setKey} hint={hint} />
+    <Fold head={<><b>{title}</b> <span className="faint small">{ready && `${list.filter((o) => !o.archived).length}개`}</span></>}>
+      <OptionSetBody setKey={setKey} hint={hint} list={list} ready={ready} />
     </Fold>
   );
 }
@@ -79,9 +82,11 @@ function OptionSet({ setKey, title, hint }: { setKey: string; title: string; hin
  */
 export function OptionManager({ setKey, onClose }: { setKey: string; onClose: () => void }) {
   const [, title, hint] = OPTION_SETS.find(([k]) => k === setKey) ?? [setKey, "선택값", ""];
+  const { rows: list, ready } = useOptionSet(setKey);
   return (
-    <Modal open onClose={onClose} title={`${title} 관리`} footer={<button className="btn primary" onClick={onClose}>완료</button>}>
-      <OptionSetBody setKey={setKey} hint={hint} autoFocus />
+    <Modal open steady onClose={onClose} title={`${title} 관리`} footer={<button className="btn primary" onClick={onClose}>완료</button>}>
+      {/* No focus on the phone: its keyboard would come up over the dialog that just opened. */}
+      <OptionSetBody setKey={setKey} hint={hint} list={list} ready={ready} autoFocus={!isAndroid} />
     </Modal>
   );
 }
@@ -98,7 +103,7 @@ export function OptionSetsButton({ prefix }: { prefix: string }) {
     <>
       <button className="btn" onClick={() => setOpen(true)} aria-label="선택값" title="이 화면에서 고르는 값을 추가·수정합니다"><Icon svg={tuneIcon} /> <span className="btn-label">선택값</span></button>
       {open && (
-        <Modal open wide onClose={() => setOpen(false)} title="선택값 관리" footer={<button className="btn primary" onClick={() => setOpen(false)}>완료</button>}>
+        <Modal open wide steady onClose={() => setOpen(false)} title="선택값 관리" footer={<button className="btn primary" onClick={() => setOpen(false)}>완료</button>}>
           <div className="stack">{sets.map(([k, t, h]) => <OptionSet key={k} setKey={k} title={t} hint={h} />)}</div>
         </Modal>
       )}

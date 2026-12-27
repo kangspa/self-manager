@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, db } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
 import { isAndroid } from "../../lib/platform";
@@ -37,9 +37,10 @@ export default function NotifSection() {
 /**
  * Android only. The phone's apps as a checklist: ticking one starts reading
  * its notifications, with a payment place named after it; unticking stops
- * (its rules are kept for next time). Top: the apps being read, with their
- * 규칙 연결; below: every installed app, searchable, with apps that posted
- * notifications lately first.
+ * (its rules are kept for next time). Top: every installed app, searchable,
+ * with apps that posted notifications lately first; below: the apps being
+ * read, with their 규칙 연결. In this order, since each tick adds or removes a
+ * rules row: above the list it would move the checkbox just pressed.
  */
 function PhoneApps() {
   const apps = useRows("notif_apps", { order: [["label", "asc"]] });
@@ -48,10 +49,13 @@ function PhoneApps() {
   const [filter, setFilter] = useState("");
   // Whether Android granted notification access (null = not known yet).
   const [access, setAccess] = useState<boolean | null>(null);
+  // It was missing on this visit: the notice then stays (with another text) once granted.
+  const wasOff = useRef(false);
+  if (access === false) wasOff.current = true;
   // The package being switched on/off (its checkbox is disabled meanwhile).
   const [busy, setBusy] = useState<string | null>(null);
 
-  const checkAccess = () => api.native<{ granted: boolean }>("notificationAccess").then((r) => setAccess(r.granted)).catch(() => {});
+  const checkAccess = () => api.native<{ granted: boolean }>("notificationAccess").then((r) => setAccess(r.granted)).catch(() => setAccess((a) => a ?? true)); // cannot tell: no notice, but the cards wait for an answer
   useEffect(() => {
     checkAccess();
     // Back from the system's permission screen.
@@ -60,7 +64,7 @@ function PhoneApps() {
     Promise.all([api.native<{ apps: App[] }>("listApps"), api.native<{ apps: App[] }>("recentPackages").catch(() => ({ apps: [] as App[] }))])
       .then(([list, recent]) => {
         // Apps that posted notifications lately come first: likely card / bank apps.
-                const icons = new Map(list.apps.map((a) => [a.package, a.icon]));
+        const icons = new Map(list.apps.map((a) => [a.package, a.icon]));
         // Only apps that can be opened (the system UI and this app also post notifications).
         const recentApps = recent.apps.filter((a) => icons.has(a.package)).map((a) => ({ ...a, icon: icons.get(a.package) }));
         setInstalled([...recentApps, ...list.apps.filter((a) => !recentApps.some((r) => r.package === a.package))]);
@@ -100,48 +104,56 @@ function PhoneApps() {
   const shown = (installed ?? []).filter((a) => !q || a.label.toLowerCase().includes(q) || a.package.toLowerCase().includes(q));
   const icon = (pkg: string) => installed?.find((a) => a.package === pkg)?.icon;
 
+  const intro = (
+    <p className="muted" style={{ margin: 0 }}>
+      알림을 읽을 앱을 고르면 그 앱의 결제 알림에서 <b>지출명·결제 위치·구매 금액·구매 날짜</b>를 읽어 가계부 <b>알림함</b>에 모아 둡니다. 알림함에서 값을 확인·수정한 뒤 지출로 등록하며, PC와 동기화됩니다.
+    </p>
+  );
+  // The cards wait for the first answer: the notice would else come in above them.
+  if (access === null) return <div className="stack">{intro}</div>;
+
   return (
     <div className="stack">
-      <p className="muted" style={{ margin: 0 }}>
-        알림을 읽을 앱을 고르면 그 앱의 결제 알림에서 <b>지출명·결제 위치·구매 금액·구매 날짜</b>를 읽어 가계부 <b>알림함</b>에 모아 둡니다. 알림함에서 값을 확인·수정한 뒤 지출로 등록하며, PC와 동기화됩니다.
-      </p>
-      {access === false && (
-        <div className="notice row">
-          <b style={{ color: "var(--danger)" }}>알림 접근 권한이 필요합니다.</b>
-          <button className="btn sm primary" onClick={() => api.native("openNotificationSettings")}>권한 설정 열기</button>
-          <span className="faint small">설정에서 Self Manager를 켠 뒤 돌아오세요.</span>
+      {intro}
+      {wasOff.current && (
+        // Both texts in one grid cell, so the box keeps its size when the permission is granted.
+        <div className="notice" style={{ display: "grid", alignItems: "center" }}>
+          <div className="row" style={{ gridArea: "1 / 1", visibility: access ? "hidden" : undefined }}>
+            <b style={{ color: "var(--danger)" }}>알림 접근 권한이 필요합니다.</b>
+            <button className="btn sm primary" onClick={() => api.native("openNotificationSettings")}>권한 설정 열기</button>
+            <span className="faint small">설정에서 Self Manager를 켠 뒤 돌아오세요.</span>
+          </div>
+          {access && <b style={{ gridArea: "1 / 1" }}>알림 접근 권한이 켜져 있습니다.</b>}
         </div>
       )}
       <div className="card section">
-        <div className="section-title">알림을 읽는 앱 · 규칙 연결 <span className="faint small">{on.length}개</span></div>
-        {on.length === 0 ? (
-          <div className="faint small">아직 없습니다. 아래 목록에서 카드사·은행·결제 앱을 체크하세요.</div>
-        ) : (
-          <RuleLinks icon={icon} busy={busy} onStop={(a) => toggle({ package: a.package, label: a.label }, false)} />
-        )}
-      </div>
-      <div className="card section">
         <div className="section-title">이 휴대폰의 앱</div>
         <SearchBox value={filter} onChange={setFilter} placeholder="앱 이름 검색" className="search-full" />
-        {installed === null ? (
-          <div className="faint small">앱 목록을 읽는 중…</div>
+        {/* The box has its height before the list arrives too (.app-pick). */}
+        <div className="list app-pick">
+          {installed === null && <div className="faint small" style={{ padding: "9px 4px" }}>앱 목록을 읽는 중…</div>}
+          {shown.map((a) => {
+            const checked = !!rowOf(a.package)?.enabled;
+            return (
+              <label key={a.package} className="list-row click">
+                <input type="checkbox" checked={checked} disabled={busy === a.package} onChange={(e) => toggle(a, e.target.checked)} />
+                <AppIcon src={a.icon} />
+                <div className="grow" style={{ minWidth: 0 }}>
+                  <div className="ellipsis">{a.label}</div>
+                  <div className="faint small ellipsis">{a.package}</div>
+                </div>
+              </label>
+            );
+          })}
+          {installed !== null && shown.length === 0 && <Empty>찾는 앱이 없습니다</Empty>}
+        </div>
+      </div>
+      <div className="card section">
+        <div className="section-title">알림을 읽는 앱 · 규칙 연결 <span className="faint small">{on.length}개</span></div>
+        {on.length === 0 ? (
+          <div className="faint small">{!apps.loading && "아직 없습니다. 위 목록에서 카드사·은행·결제 앱을 체크하세요."}</div>
         ) : (
-          <div className="list app-pick">
-            {shown.map((a) => {
-              const checked = !!rowOf(a.package)?.enabled;
-              return (
-                <label key={a.package} className="list-row click">
-                  <input type="checkbox" checked={checked} disabled={busy === a.package} onChange={(e) => toggle(a, e.target.checked)} />
-                  <AppIcon src={a.icon} />
-                  <div className="grow" style={{ minWidth: 0 }}>
-                    <div className="ellipsis">{a.label}</div>
-                    <div className="faint small ellipsis">{a.package}</div>
-                  </div>
-                </label>
-              );
-            })}
-            {shown.length === 0 && <Empty>찾는 앱이 없습니다</Empty>}
-          </div>
+          <RuleLinks icon={icon} busy={busy} onStop={(a) => toggle({ package: a.package, label: a.label }, false)} />
         )}
       </div>
     </div>

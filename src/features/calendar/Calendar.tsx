@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { richFirstLine } from "../../lib/rich";
 import { api, db, Row } from "../../lib/api";
 import { useMediaQuery, useRows } from "../../lib/hooks";
@@ -60,6 +60,7 @@ function EventEditor({ ev, onClose }: { ev: Partial<Row>; onClose: () => void })
   return (
     <Modal
       open
+      form
       onClose={onClose}
       title={ev.id ? "일정 수정" : "새 일정"}
       footer={
@@ -73,7 +74,8 @@ function EventEditor({ ev, onClose }: { ev: Partial<Row>; onClose: () => void })
         </>
       }
     >
-      <Field label="제목"><input value={d.title ?? ""} onChange={(e) => set("title", e.target.value)} autoFocus /></Field>
+      {/* An event opened to be read must not bring up a phone's keyboard, which would push the sheet up. */}
+      <Field label="제목"><input value={d.title ?? ""} onChange={(e) => set("title", e.target.value)} autoFocus={!ev.id || matchMedia("(pointer: fine)").matches} /></Field>
       <label className="row" style={{ marginBottom: 10 }}><input type="checkbox" checked={allDay} onChange={(e) => set("all_day", e.target.checked ? 1 : 0)} /> 종일</label>
       <div className="grid2" style={{ gap: "0 12px" }}>
         <Field label="시작">
@@ -149,8 +151,13 @@ export default function Calendar() {
   const [from, to] = p.mode === "month" ? monthSpan(p.anchor) : p.range;
   // Events that started up to 40 days before the range can still be running in it.
   // (`${to}T99` sorts after any time on the last day.)
-  const { rows } = useRows("events", { filters: [{ col: "start_at", op: "<=", value: `${to}T99` }, { col: "start_at", op: ">=", value: addDays(from, -40) }], order: [["all_day", "desc"], ["start_at", "asc"]], limit: 5000 });
-  const onDay = (d: string) => rows.filter((e) => overlaps(e.start_at, e.end_at, d, d));
+  const { rows, loading, fresh } = useRows("events", { filters: [{ col: "start_at", op: "<=", value: `${to}T99` }, { col: "start_at", op: ">=", value: addDays(from, -40) }], order: [["all_day", "desc"], ["start_at", "asc"]], limit: 5000 });
+  // The period drawn: the previous one stays (not usable) until the events of a new
+  // one are read. Drawn empty first, the weeks and lists would shrink and grow back.
+  const drawn = useRef<{ mode: typeof p.mode; anchor: string; from: string; to: string; rows: Row[] } | null>(null);
+  if (fresh || (!loading && !drawn.current)) drawn.current = { mode: p.mode, anchor: p.anchor, from, to, rows };
+  const v = drawn.current;
+  const onDay = (d: string) => (v?.rows ?? []).filter((e) => overlaps(e.start_at, e.end_at, d, d));
   const newAt = (d: string) => setEdit({ start_at: `${d}T09:00`, end_at: `${d}T10:00` });
   // The day "일정" (header) uses: the picked day in month view, else the shown day/week.
   const focus = p.mode === "month" ? sel : p.anchor;
@@ -190,58 +197,63 @@ export default function Calendar() {
         }
       />
       <PeriodNav p={p} />
-      {p.mode === "day" && <EventRows events={onDay(p.anchor)} day={p.anchor} onOpen={setEdit} />}
-      {p.mode === "week" && (
-        <WeekColumns
-          days={daysBetween(from, to)}
-          onPick={p.openDay}
-          action={(d) => <button className="icon-btn" aria-label="일정 추가" title="일정 추가" onClick={() => newAt(d)}><Icon svg={addIcon} size={20} /></button>}
-          render={(d) =>
-            onDay(d).map((e) => (
-              <div key={e.id} className="cal-ev click" style={{ ["--c" as any]: e.color || undefined, whiteSpace: "normal" }} {...pressable(() => setEdit(e))}>
-                <span className="faint">{timeText(e, d)}</span> {e.title}
-              </div>
-            ))
-          }
-        />
-      )}
-      {p.mode === "month" && (
-        <>
-          <MonthGrid
-            anchor={p.anchor}
-            selected={sel}
-            onPick={setSel}
-            onDouble={newAt}
-            render={(d) => {
-              const evs = onDay(d);
-              return (
-                <>
-                  {/* At most three events per cell, then "+N"; the time shows only on the start day.
-                      A chip opens its event with a mouse; on a phone the cell is too small to aim
-                      at a chip, so a tap anywhere picks the day (its list below opens events).
-                      The chips are not Tab stops: the cell is the button, the list has them. */}
-                  {evs.slice(0, 3).map((e) => (
-                    <div key={e.id} className="cal-ev" style={{ ["--c" as any]: e.color || undefined }} onClick={narrow ? undefined : (x) => { x.stopPropagation(); setEdit(e); }}>
-                      {!e.all_day && e.start_at.slice(0, 10) === d && <span className="cal-ev-time">{e.start_at.slice(11, 16)} </span>}{e.title}
-                    </div>
-                  ))}
-                  {evs.length > 3 && <span className="cal-more">+{evs.length - 3}</span>}
-                </>
-              );
-            }}
+      <div inert={!fresh}>
+        {v?.mode === "day" && <EventRows events={onDay(v.anchor)} day={v.anchor} onOpen={setEdit} />}
+        {v?.mode === "week" && (
+          <WeekColumns
+            days={daysBetween(v.from, v.to)}
+            onPick={p.openDay}
+            action={(d) => <button className="icon-btn" aria-label="일정 추가" title="일정 추가" onClick={() => newAt(d)}><Icon svg={addIcon} size={20} /></button>}
+            render={(d) =>
+              onDay(d).map((e) => (
+                <div key={e.id} className="cal-ev click" style={{ ["--c" as any]: e.color || undefined, whiteSpace: "normal" }} {...pressable(() => setEdit(e))}>
+                  <span className="faint">{timeText(e, d)}</span> {e.title}
+                </div>
+              ))
+            }
           />
-          <div className="section">
-            <div className="section-title">
-              {fmtDate(sel)} 일정
-              <span className="row">
-                <button className="btn sm" onClick={() => p.openDay(sel)}>이 날 보기</button>
-                <button className="btn sm" onClick={() => newAt(sel)}><Icon svg={addIcon} /> 추가</button>
-              </span>
+        )}
+        {v?.mode === "month" && (
+          <>
+            <MonthGrid
+              anchor={v.anchor}
+              selected={sel}
+              onPick={setSel}
+              onDouble={newAt}
+              render={(d) => {
+                const evs = onDay(d);
+                return (
+                  <>
+                    {/* At most three events per cell, then "+N"; the time shows only on the start day.
+                        A chip opens its event with a mouse; on a phone the cell is too small to aim
+                        at a chip, so a tap anywhere picks the day (its list below opens events).
+                        The chips are not Tab stops: the cell is the button, the list has them. */}
+                    {evs.slice(0, 3).map((e) => (
+                      <div key={e.id} className="cal-ev" style={{ ["--c" as any]: e.color || undefined }} onClick={narrow ? undefined : (x) => { x.stopPropagation(); setEdit(e); }}>
+                        {!e.all_day && e.start_at.slice(0, 10) === d && <span className="cal-ev-time">{e.start_at.slice(11, 16)} </span>}{e.title}
+                      </div>
+                    ))}
+                    {evs.length > 3 && <span className="cal-more">+{evs.length - 3}</span>}
+                  </>
+                );
+              }}
+            />
+            <div className="section">
+              <div className="section-title">
+                {fmtDate(sel)} 일정
+                <span className="row">
+                  <button className="btn sm" onClick={() => p.openDay(sel)}>이 날 보기</button>
+                  <button className="btn sm" onClick={() => newAt(sel)}><Icon svg={addIcon} /> 추가</button>
+                </span>
+              </div>
+              {/* .cal-day-list: keeps some height, so picking a day with fewer events does not scroll the page. */}
+              <div className="cal-day-list">
+                <EventRows events={onDay(sel)} day={sel} onOpen={setEdit} />
+              </div>
             </div>
-            <EventRows events={onDay(sel)} day={sel} onOpen={setEdit} />
-          </div>
-        </>
-      )}
+          </>
+        )}
+      </div>
       {edit && <EventEditor key={edit.id ?? `new-${opened}`} ev={edit} onClose={() => setEdit(null)} />}
     </div>
   );

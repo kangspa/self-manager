@@ -1,7 +1,8 @@
-import { createContext, CSSProperties, KeyboardEvent as RKeyboardEvent, lazy, MouseEvent as RMouseEvent, ReactNode, Suspense, SyntheticEvent, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createContext, CSSProperties, KeyboardEvent as RKeyboardEvent, lazy, MouseEvent as RMouseEvent, ReactNode, Suspense, SyntheticEvent, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { OptionItem } from "../lib/hooks";
 import { safeInsets } from "../lib/safeArea";
+import { addUnsaved } from "../lib/unsaved";
 import { Icon } from "./Icon";
 import closeIcon from "@material-symbols/svg-400/rounded/close.svg?raw";
 import caretDownIcon from "@material-symbols/svg-400/rounded/keyboard_arrow_down.svg?raw";
@@ -130,16 +131,47 @@ export function useEscLayer(active: boolean, onEsc: () => void) {
 /** The colour a .tinted surface (or a memo card) takes on, as a style. */
 export const tintVar = (color: string | null | undefined) => (color ? ({ "--mc": color } as CSSProperties) : undefined);
 
+/** Tells the dialog around it that its content was edited (see `form` of Modal). Used by: components/RichText. */
+export const FormTouch = createContext<() => void>(() => {});
+
 /**
  * A dialog over the page. Closes (calls `onClose`) on Esc (the topmost dialog
  * only), on the close button, or on a press on the dark backdrop outside it. `wide` = a wider
- * box; `footer` = a button row at the bottom; `tint` = a colour the box takes on (see .tinted). createPortal draws it directly
+ * box; `steady` = the content changes size while it is used (tabs, options that
+ * open more fields, a list that loads): on a phone the sheet is then full height
+ * from the start; `form` = what is typed in it is stored only by its save button (closing the
+ * window asks first, see lib/unsaved); `footer` = a button row at the bottom; `tint` = a colour the box takes on (see .tinted). createPortal draws it directly
  * under <body>, so no parent's layout or overflow can clip it. Used by: most pages.
  */
-export function Modal({ open, onClose, title, children, wide, footer, tint }: { open: boolean; onClose: () => void; title?: ReactNode; children: ReactNode; wide?: boolean; footer?: ReactNode; tint?: string | null }) {
-  useEscLayer(open, onClose);
+export function Modal({ open, onClose, title, children, wide, steady, form, footer, tint }: { open: boolean; onClose: () => void; title?: ReactNode; children: ReactNode; wide?: boolean; steady?: boolean; form?: boolean; footer?: ReactNode; tint?: string | null }) {
   const box = useRef<HTMLDivElement>(null);
+  // Esc and the backdrop do not move the focus, and a box that goes away while it has the focus
+  // gets no blur: one that saves on leaving (a value's name) would lose its text. So it is left first.
+  const dismiss = () => {
+    const at = document.activeElement;
+    if (at instanceof HTMLElement && at !== box.current && box.current?.contains(at)) at.blur();
+    onClose();
+  };
+  useEscLayer(open, dismiss);
   const tid = useId();
+  // Something was typed or picked in this form since it opened. Buttons (a colour, a segment, a
+  // step) fire no input event; a rich text tells its edits itself (FormTouch: a drop, a cut, a moved
+  // block). A press that changed nothing counts too.
+  const touched = useRef(false);
+  const touch = useCallback(() => void (touched.current = true), []);
+  const touchByControl = (e: SyntheticEvent) => {
+    if (e.target instanceof Element && e.target.closest("button, select, [role=button], [role=option], [role=radio], [role=switch], [role=menuitem]")) touch();
+  };
+  const touchByKey = (e: RKeyboardEvent) => {
+    if (e.target instanceof HTMLElement && e.target.isContentEditable && (e.key.length === 1 || ["Enter", "Backspace", "Delete"].includes(e.key))) touch();
+    // OptionSelect picks with these and fires no click.
+    if (e.target instanceof Element && e.target.closest("[role=combobox]") && (e.key === "Enter" || e.key === " ")) touch();
+  };
+  useEffect(() => {
+    if (!open || !form) return;
+    touched.current = false;
+    return addUnsaved(() => touched.current);
+  }, [open, form]);
   // Focus moves into the dialog when it opens (unless a child already took it,
   // e.g. with autoFocus) and goes back to where it was when it closes.
   // The opener is read while rendering the open (state set during render), so
@@ -162,6 +194,9 @@ export function Modal({ open, onClose, title, children, wide, footer, tint }: { 
   if (!open) return null;
   // Tab stays inside the dialog: from the last control it wraps to the first, and back.
   const trap = (e: RKeyboardEvent<HTMLDivElement>) => {
+    // A held Enter presses a button again and again: it would answer the dialog that opens or
+    // comes back under it too. The buttons that end a dialog take only a fresh press.
+    if (e.key === "Enter" && e.repeat && e.target instanceof Element && e.target.closest(".modal-head, .modal-foot")) return e.preventDefault();
     // defaultPrevented: a dialog opened from this one already handled it.
     if (e.key !== "Tab" || e.defaultPrevented || !box.current) return;
     const f = [...box.current.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((x) => x.offsetParent !== null || x === document.activeElement);
@@ -176,13 +211,13 @@ export function Modal({ open, onClose, title, children, wide, footer, tint }: { 
     }
   };
   return createPortal(
-    <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div ref={box} className={`modal ${wide ? "wide" : ""} ${tint ? "tinted" : ""}`} style={tintVar(tint)} role="dialog" aria-modal="true" aria-labelledby={title ? tid : undefined} tabIndex={-1} onKeyDown={trap}>
+    <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && dismiss()}>
+      <div ref={box} className={`modal ${wide ? "wide" : ""} ${steady ? "steady" : ""} ${tint ? "tinted" : ""}`} style={tintVar(tint)} role="dialog" aria-modal="true" aria-labelledby={title ? tid : undefined} tabIndex={-1} onKeyDown={trap}>
         <div className="modal-head">
           <div className="modal-title" id={tid}>{title}</div>
           <button className="icon-btn" onClick={onClose} aria-label="닫기" title="닫기"><Icon svg={closeIcon} size={20} /></button>
         </div>
-        <div className="modal-body">{children}</div>
+        <div className="modal-body" onInput={touch} onPaste={touch} onClick={touchByControl} onKeyDown={touchByKey}><FormTouch.Provider value={touch}>{children}</FormTouch.Provider></div>
         {footer && <div className="modal-foot">{footer}</div>}
       </div>
     </div>,
@@ -199,18 +234,30 @@ let confirmImpl: (msg: string, danger?: boolean) => Promise<boolean> = async (m)
  */
 export const confirmDialog = (msg: string, danger = false) => confirmImpl(msg, danger);
 /**
- * The confirm dialog host (mounted once by app/App). It keeps the question and
- * the Promise's `resolve` function in state; a button press calls resolve,
+ * The confirm dialog host (mounted once by app/App). It keeps each question and
+ * its Promise's `resolve` function in state; a button press calls resolve,
  * which finishes the caller's `await confirmDialog(...)`.
+ * A question can come over an open one (the window's X during another). The
+ * newest is shown, and the one below comes back after it: never answered for
+ * the user (a "no" can throw text away), never left without an answer (its caller waits).
  */
 export function ConfirmHost() {
-  const [st, setSt] = useState<{ msg: string; danger: boolean; resolve: (b: boolean) => void } | null>(null);
+  const [asked, setAsked] = useState<{ msg: string; danger: boolean; resolve: (b: boolean) => void }[]>([]);
+  const st = asked.at(-1);
+  // When the question changed under the pointer: a press meant for the one before (a double
+  // click) must not answer this one. (A held Enter: see `trap` in Modal.)
+  const changedAt = useRef(0);
   useEffect(() => {
-    confirmImpl = (msg, danger = false) => new Promise((resolve) => setSt({ msg, danger, resolve }));
+    confirmImpl = (msg, danger = false) => new Promise((resolve) => setAsked((l) => {
+      if (l.length) changedAt.current = Date.now();
+      return [...l, { msg, danger, resolve }];
+    }));
   }, []);
   const close = (b: boolean) => {
-    st?.resolve(b);
-    setSt(null);
+    if (!st || Date.now() - changedAt.current < 500) return;
+    if (asked.length > 1) changedAt.current = Date.now();
+    st.resolve(b);
+    setAsked((l) => l.filter((x) => x !== st));
   };
   return (
     <Modal
@@ -246,7 +293,8 @@ export const HeaderSlots = createContext<HeaderSlotsT>({ title: null, actions: n
  * page, with its state and context). Used by: every menu page.
  * The `sub` line is one line cut with "..." (the phone header is one row of
  * a fixed height; see the .app-header rules in styles.css for how `actions`
- * become icon-only there).
+ * become icon-only there). A page whose line comes and goes passes "" while
+ * it has none: the line keeps its room and the title stays where it is.
  */
 export function PageHeader({ title, icon, actions, sub }: { title: string; icon?: ReactNode; actions?: ReactNode; sub?: ReactNode }) {
   const slots = useContext(HeaderSlots);
@@ -265,7 +313,7 @@ export function PageHeader({ title, icon, actions, sub }: { title: string; icon?
               {icon && <span className="page-icon">{icon}</span>}
               <span className="ellipsis">{title}</span>
             </h1>
-            {sub && <div className="page-sub">{sub}</div>}
+            {sub !== undefined && <div className="page-sub">{sub || "\u00a0"}</div>}
           </div>,
           slots.title,
         )}
@@ -276,8 +324,8 @@ export function PageHeader({ title, icon, actions, sub }: { title: string; icon?
 
 /**
  * More header buttons from inside a page, e.g. a tab's own "+ 추가" (the
- * ledger's 지출 내역 tab); drawn after the page's own actions, so the
- * current tab's main button is the rightmost. Used by: pages with tabs.
+ * ledger's 지출 내역 tab); drawn before the page's own actions, so those keep
+ * their place at the right end while tabs come and go. Used by: pages with tabs.
  */
 export function HeaderActions({ children }: { children: ReactNode }) {
   const { extra } = useContext(HeaderSlots);
@@ -308,9 +356,10 @@ function useScrollEdges(value: unknown, count: number) {
     const on = el?.querySelector<HTMLElement>(":scope > .on");
     if (el && on && el.scrollWidth > el.clientWidth) {
       const b = el.getBoundingClientRect(), t = on.getBoundingClientRect();
-      // Past the faded edge (styles.css .tabs.more-*, .seg.more-*), but never
-      // more than the room there is (a short row keeps its item whole).
-      const pad = Math.min(48, Math.max(0, (b.width - t.width) / 2));
+      // Clear of the faded edge (styles.css --fade, 20px), but never more than the
+      // room there is (a short row keeps its item whole). An item already in full
+      // view does not move the row.
+      const pad = Math.min(20, Math.max(0, (b.width - t.width) / 2));
       if (t.left < b.left + pad) el.scrollLeft += t.left - b.left - pad;
       else if (t.right > b.right - pad) el.scrollLeft += t.right - b.right + pad;
     }
@@ -358,7 +407,8 @@ export function Tabs<T extends string>({ value, onChange, items, label }: { valu
 }
 
 /**
- * A row of joined toggle buttons where exactly one is on (e.g. 주 | 월).
+ * A row of joined toggle buttons where exactly one is on (e.g. 주 | 월). More
+ * than five ("many") stand closer together on a phone, to fit without sliding.
  * Used by: components/Period, features/daily/Daily, features/goals/Goals,
  * features/ledger (Dashboard, Expenses), features/home/widgets (settings).
  */
@@ -375,7 +425,7 @@ export function Seg<T extends string | number>({ value, items, onChange, title, 
   // view and a faded edge shows there are more buttons that way.
   const { bar, edges, measure } = useScrollEdges(value, items.length);
   return (
-    <div ref={bar} className={`seg ${edges}`} role="group" aria-label={title} title={title} style={style} onScroll={measure}>
+    <div ref={bar} className={`seg ${items.length > 5 ? "many" : ""} ${edges}`} role="group" aria-label={title} title={title} style={style} onScroll={measure}>
       {items.map(([k, label]) => (
         <button key={String(k)} type={buttonType} aria-pressed={value === k} className={value === k ? "on" : ""} onClick={() => onChange(k)}>{label}</button>
       ))}
@@ -464,6 +514,22 @@ export function Chip({ label, color, faded, onClick, icon }: { label: string; co
   );
 }
 
+/**
+ * A text that changes in place (a filter button's choice, a count, 저장 / 저장 중…)
+ * without changing its width: `sizes` = the other texts it can show, drawn
+ * invisibly under it, so what stands beside it never moves. A text longer than
+ * all of them is cut with "…" (give the button a `title` then).
+ * Used by: components/MultiFilter, features.
+ */
+export function SteadyText({ children, sizes }: { children: ReactNode; sizes: readonly string[] }) {
+  return (
+    <span className="steady-text">
+      <span className="steady-now">{children}</span>
+      {sizes.map((s) => <span key={s} className="steady-size" aria-hidden>{s}</span>)}
+    </span>
+  );
+}
+
 // The option-set editor from the settings page, loaded only when first used.
 // (lazy() needs a default export, hence the `.then` that renames it.)
 const OptionManager = lazy(() => import("../features/settings/OptionsSection").then((m) => ({ default: m.OptionManager })));
@@ -490,6 +556,9 @@ export function OptionSelect({ options, value, onChange, placeholder = "선택 �
   const [pos, setPos] = useState<CSSProperties>({});
   const btn = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLDivElement>(null);
+  // The highlight moved by a key (or the list just opened): only then does the
+  // list scroll to it. Under the mouse it would slide away from the pointer.
+  const follow = useRef(true);
   // Focus stays on the button; aria-activedescendant tells a screen reader
   // which entry the arrow keys are on.
   const uid = useId();
@@ -517,6 +586,7 @@ export function OptionSelect({ options, value, onChange, placeholder = "선택 �
   };
   const show = () => {
     place();
+    follow.current = true;
     setActive(chosen);
     setOpen(true);
   };
@@ -547,7 +617,7 @@ export function OptionSelect({ options, value, onChange, placeholder = "선택 �
     };
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
-    if (open) list.current?.children[active]?.scrollIntoView({ block: "nearest" });
+    if (open && follow.current) list.current?.children[active]?.scrollIntoView({ block: "nearest" });
   }, [open, active]);
 
   const onKey = (e: RKeyboardEvent) => {
@@ -563,6 +633,7 @@ export function OptionSelect({ options, value, onChange, placeholder = "선택 �
     const to = { ArrowDown: Math.min(last, active + 1), ArrowUp: Math.max(0, active - 1), Home: 0, End: last }[e.key];
     if (to !== undefined) {
       e.preventDefault();
+      follow.current = true;
       setActive(to);
     } else if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
@@ -587,7 +658,7 @@ export function OptionSelect({ options, value, onChange, placeholder = "선택 �
                 role="option"
                 aria-selected={i === chosen}
                 className={`opt-item ${i === active ? "active" : ""} ${i === chosen ? "on" : ""} ${e.v === MANAGE ? "manage" : ""}`}
-                onMouseEnter={() => setActive(i)}
+                onMouseEnter={() => { follow.current = false; setActive(i); }}
                 onClick={() => choose(i)}
               >
                 {e.v === MANAGE ? <Icon svg={tuneIcon} size={16} /> : e.v === null ? <span className="opt-dot none" /> : <span className="opt-dot" style={{ background: e.color! }} />}

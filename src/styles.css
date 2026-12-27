@@ -111,14 +111,14 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; }
 .brand { font-weight: 700; padding: 4px 10px 14px; font-size: 15px; }
 .nav-item { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: 6px; color: var(--text-soft); text-decoration: none; font-weight: 500; }
 .nav-item:hover { background: var(--side-hover); color: var(--text); }
-.nav-item.on { background: var(--nav-on); color: var(--accent-text); font-weight: 600; }
+.nav-item.on { background: var(--nav-on); color: var(--accent-text); }
 .nav-icon { width: 20px; text-align: center; }
 .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-/* The app header: the page's title and buttons (PageHeader / HeaderActions draw into it). */
+/* The app header: the page's title and buttons (PageHeader / HeaderActions draw into it).
+   One layout for every menu, also those whose page is wider (홈, 챗봇): the title stays in
+   one place when the menu changes. */
 .app-header { flex-shrink: 0; display: flex; align-items: center; min-height: 76px; padding: 14px 40px; background: var(--header); border-bottom: 1px solid var(--line); box-shadow: var(--header-shadow); }
 .app-header-inner { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; width: 100%; max-width: 1040px; margin: 0 auto; }
-.app-header.wide { padding-left: 24px; padding-right: 24px; }
-.app-header.wide .app-header-inner { max-width: none; }
 .app-head-title { flex: 1 1 220px; min-width: 0; }
 /* Tight line-heights keep a title with a .page-sub under it inside the 76px header (27.5 + 2 + 17.55). */
 .head-title h1 { font-size: 22px; line-height: 1.25; display: flex; align-items: center; gap: 10px; min-width: 0; }
@@ -137,9 +137,20 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; }
    shows only its icon (1.25em = 18.125px; on a phone every header button with
    an icon hides its label) would be 32.125px. min-height lifts all of them to 36.5px. */
 .app-header .btn, .app-header .search { min-height: 36.5px; }
-.content { flex: 1; overflow-y: auto; padding: 24px 40px 40px; }
+/* scrollbar-gutter: the scrollbar's room is always kept, so a list growing past the
+   window (or shrinking back) never moves the page sideways. Phones draw it over the page.
+   position: a .sr-only text far down the page scrolls with it, instead of making the window itself scroll. */
+.content { flex: 1; overflow-y: auto; scrollbar-gutter: stable; padding: 24px 40px 40px; position: relative; }
 .content > * { max-width: 1040px; margin: 0 auto; }
 .drawer-back { display: none; }
+/* PC scrollbars are 15px wide and take room: the header gives up the same 15px (its buttons
+   end where the page's content does), and boxes that keep the room get it off their padding. */
+@media (hover: hover) and (pointer: fine) {
+  .app-header { padding-right: 55px; }
+}
+@media (max-width: 760px) and (hover: hover) and (pointer: fine) {
+  .app-header { padding-right: 25px !important; }
+}
 
 @media (max-width: 760px) {
   /* visibility: the closed drawer's links leave the Tab order (it turns hidden
@@ -164,7 +175,7 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; }
        fills the space up to the buttons (min 72px), so its right edge lines
        up with the buttons on every page.
      - When space runs out the title is cut first, never the buttons. */
-  .app-header, .app-header.wide { height: calc(60px + env(safe-area-inset-top)); min-height: 0; padding: calc(10px + env(safe-area-inset-top)) 10px 10px; }
+  .app-header { height: calc(60px + env(safe-area-inset-top)); min-height: 0; padding: calc(10px + env(safe-area-inset-top)) 10px 10px; }
   .app-header-inner { gap: 6px; flex-wrap: nowrap; }
   .app-header .menu-btn { display: inline-flex; margin-left: -4px; }
   .app-head-title { flex: 0 1 auto; min-width: 0; }
@@ -330,15 +341,19 @@ input[type="radio"] { margin: 0; flex-shrink: 0; }
 .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin-bottom: 16px; overflow-x: auto; }
 .tab { border: 0; background: transparent; padding: 8px 12px; cursor: pointer; color: var(--text-soft); border-bottom: 2px solid transparent; margin-bottom: -1px; white-space: nowrap; font-weight: 500; }
 .tab:hover { color: var(--text); }
-.tab.on { color: var(--accent-text); border-bottom-color: var(--accent); font-weight: 600; }
+/* The chosen tab (like .seg, .nav-item, .epick-tabs, .preset-btn) is marked by colour only:
+   a bolder text is wider, and pushed its neighbours aside on every press. 500, not more: Malgun
+   Gothic (a PC without Pretendard) draws anything above it as bold. */
+.tab.on { color: var(--accent-text); border-bottom-color: var(--accent); }
 /* A tab bar wider than the screen scrolls sideways (no scrollbar): Tabs (components/ui)
    adds .more-left / .more-right while tabs are hidden that way, and the edge fades out. */
-/* .seg (Seg) does the same with a shorter fade. */
-.tabs.more-right, .seg.more-right { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - var(--fade, 44px)), transparent); mask-image: linear-gradient(to right, #000 calc(100% - var(--fade, 44px)), transparent); }
-.tabs.more-left, .seg.more-left { -webkit-mask-image: linear-gradient(to left, #000 calc(100% - var(--fade, 44px)), transparent); mask-image: linear-gradient(to left, #000 calc(100% - var(--fade, 44px)), transparent); }
+.tabs.more-right, .seg.more-right { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - var(--fade, 20px)), transparent); mask-image: linear-gradient(to right, #000 calc(100% - var(--fade, 20px)), transparent); }
+.tabs.more-left, .seg.more-left { -webkit-mask-image: linear-gradient(to left, #000 calc(100% - var(--fade, 20px)), transparent); mask-image: linear-gradient(to left, #000 calc(100% - var(--fade, 20px)), transparent); }
 .seg.more-left.more-right { -webkit-mask-image: linear-gradient(to right, transparent, #000 var(--fade), #000 calc(100% - var(--fade)), transparent); mask-image: linear-gradient(to right, transparent, #000 var(--fade), #000 calc(100% - var(--fade)), transparent); }
-.tabs.more-left.more-right { -webkit-mask-image: linear-gradient(to right, transparent, #000 44px, #000 calc(100% - 44px), transparent); mask-image: linear-gradient(to right, transparent, #000 44px, #000 calc(100% - 44px), transparent); }
+.tabs.more-left.more-right { -webkit-mask-image: linear-gradient(to right, transparent, #000 20px, #000 calc(100% - 20px), transparent); mask-image: linear-gradient(to right, transparent, #000 20px, #000 calc(100% - 20px), transparent); }
 .tab { flex-shrink: 0; }
+/* Tighter on a phone, so more tabs fit and fewer presses have to scroll the bar. */
+@media (max-width: 760px) { .tab { padding: 8px 9px; } .seg button { padding: 6px 10px; } .seg.many button { padding: 6px 7px; } }
 /* 가계부 > 리스트: the template row under the ledger tabs (features/ledger/Lists);
    every template has its edit (pencil) button right after its name (faint
    unless it is the chosen one or pointed at). */
@@ -355,21 +370,20 @@ input[type="radio"] { margin: 0; flex-shrink: 0; }
   /* Without its label line the button shrinks; match the header icon buttons and the .seg beside it. */
   .btn.ledger-icon-m { min-height: 36.5px; min-width: 36.5px; padding-left: 8px; padding-right: 8px; gap: 0; justify-content: center; }
   .btn.ledger-icon-m svg.icon { width: 20px; height: 20px; }
-  /* Hidden on a phone only (e.g. a range line that repeats the month box above it). */
-  .hide-m { display: none; }
   /* Table edges line up with the text above it instead of sitting 8px in. */
   .tbl th:first-child, .tbl td:first-child { padding-left: 0; }
   .tbl th:last-child, .tbl td:last-child { padding-right: 0; }
 }
 
 /* Never wider than its container: on a narrow screen it scrolls sideways (no scrollbar) instead of overflowing the page. */
-.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; overflow-y: hidden; max-width: 100%; scrollbar-width: none; --fade: 32px; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; overflow-y: hidden; max-width: 100%; scrollbar-width: none; --fade: 20px; }
 .seg::-webkit-scrollbar { display: none; }
-.seg button { border: 0; background: transparent; padding: 6px 12px; cursor: pointer; color: var(--text-soft); white-space: nowrap; flex-shrink: 0; }
-.seg button.on { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
+.seg button { border: 0; background: transparent; padding: 6px 12px; cursor: pointer; color: var(--text-soft); white-space: nowrap; flex-shrink: 0; font-weight: 500; }
+.seg button.on { background: var(--accent-soft); color: var(--accent-text); }
 
 .chip { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 4px; font-size: 12.5px; white-space: nowrap; background: color-mix(in srgb, var(--c) 18%, transparent); color: color-mix(in srgb, var(--c) var(--chip-ink), var(--text)); font-weight: 550; }
-.chip.faded { opacity: 0.45; border: 1px dashed color-mix(in srgb, var(--c) 60%, transparent); background: transparent; }
+/* An outline, not a border: switching the chip on or off keeps its size. */
+.chip.faded { opacity: 0.45; outline: 1px dashed color-mix(in srgb, var(--c) 60%, transparent); outline-offset: -1px; background: transparent; }
 .chip.clickable { cursor: pointer; }
 .chip.clickable:hover { filter: brightness(0.95); }
 .opt-select { display: inline-flex; align-items: center; gap: 7px; min-width: 120px; border: 1px solid var(--line); background: var(--input); border-radius: 6px; padding: 6px 9px; cursor: pointer; text-align: left; outline: none; }
@@ -412,6 +426,11 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .tbl tr.click:hover td { background: var(--hover); }
 .tbl .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tbl-wrap { overflow-x: auto; }
+/* The expense table (features/ledger/ExpenseTable): fixed column widths, so the headings do not move with
+   the rows' content; a chip wider than its column is cut. */
+.exp-tbl { table-layout: fixed; min-width: 560px; }
+.exp-tbl .chip { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
+@media (max-width: 900px) { .exp-tbl { min-width: 0; } }
 
 .empty { color: var(--text-faint); padding: 28px 8px; text-align: center; }
 .card > .empty { padding: 8px; }
@@ -419,19 +438,26 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .empty-action { margin-top: 10px; display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; }
 
 /* ---------- modal ---------- */
-.modal-back { position: fixed; inset: 0; background: var(--scrim); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
-.modal { background: var(--surface-2); border-radius: 10px; box-shadow: var(--shadow), 0 0 0 1px var(--ring); width: 100%; max-width: 480px; max-height: 92vh; max-height: 92dvh; display: flex; flex-direction: column; }
+/* Hung from the top, not centred: a dialog that gets taller or shorter while it is used
+   then keeps everything above the change where it was. */
+.modal-back { position: fixed; inset: 0; background: var(--scrim); display: flex; align-items: flex-start; justify-content: center; z-index: 50; padding: max(16px, 6vh) 16px 16px; }
+.modal { background: var(--surface-2); border-radius: 10px; box-shadow: var(--shadow), 0 0 0 1px var(--ring); width: 100%; max-width: 480px; max-height: 88vh; max-height: 88dvh; display: flex; flex-direction: column; }
 .modal.wide { max-width: 760px; }
 .modal-head { display: flex; justify-content: space-between; align-items: center; padding: 14px 18px 6px; }
 /* min-width: 0 lets a long one-line title shrink (and ellipsize) instead of pushing the close button off the sheet. */
 .modal-title { font-weight: 650; font-size: 16px; min-width: 0; flex: 1 1 auto; }
-.modal-body { padding: 8px 18px 14px; overflow-y: auto; }
+.modal-body { padding: 8px 18px 14px; overflow-y: auto; scrollbar-gutter: stable; }
+@media (hover: hover) and (pointer: fine) { .modal-body { padding-right: 3px; } }
 .modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--line); flex-wrap: wrap; }
 @media (max-width: 760px) {
   .modal-back { align-items: flex-end; padding: 0; }
   /* dvh: Chrome's vh counts the hidden address bar, pushing the sheet off the top;
      a WebView without dvh keeps the vh line before it. */
   .modal, .modal.wide { max-width: none; border-radius: 14px 14px 0 0; max-height: 94vh; max-height: 94dvh; padding-bottom: env(safe-area-inset-bottom); }
+  /* A bottom sheet grows upwards, moving its title and tabs: a dialog whose content changes
+     size while it is used (Modal `steady`) is full height from the start. */
+  .modal.steady { height: 94vh; height: 94dvh; }
+  .modal.steady .modal-body { flex: 1; }
 }
 
 .toasts { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 60; display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; padding-bottom: env(safe-area-inset-bottom); }
@@ -474,8 +500,9 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 /* ---------- calendar ---------- */
 .cal { display: grid; grid-template-columns: repeat(7, 1fr); border-top: 1px solid var(--line); border-left: 1px solid var(--line); background: var(--surface); }
 .cal-h { padding: 6px; font-size: 12px; color: var(--text-soft); text-align: center; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); background: var(--bg-soft); }
-/* The weeks share what the window leaves under the header and toolbar (and a day's list below), within reason. */
-.cal-d { min-height: clamp(64px, calc((100dvh - 400px) / var(--weeks, 6)), 120px); padding: 4px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); cursor: pointer; overflow: hidden; display: flex; flex-direction: column; gap: 2px; }
+/* The weeks share what the window leaves under the header and toolbar (and a day's list below), within
+   reason. The whole month has one height, 4, 5 or 6 weeks alike: what stands below it never moves. */
+.cal-d { min-height: calc(clamp(384px, 100dvh - 400px, 720px) / var(--weeks, 6)); padding: 4px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); cursor: pointer; overflow: hidden; display: flex; flex-direction: column; gap: 2px; }
 .cal-d:hover { background: var(--hover); }
 .cal-d.other { background: var(--bg-soft); }
 .cal-d.other .cal-n { color: var(--text-faint); }
@@ -486,10 +513,16 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .cal-d.today .cal-n { background: var(--danger-solid); color: #fff !important; }
 .cal-ev { font-size: 11.5px; padding: 1px 5px; border-radius: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: color-mix(in srgb, var(--c, var(--accent)) 18%, transparent); color: var(--text); }
 .cal-more { font-size: 11px; color: var(--text-soft); padding-left: 4px; }
+/* The picked day's events under the month, the last thing on the page: room for two of them (a
+   phone, where the page scrolls to reach them: about half the screen), so a day with fewer
+   does not shorten the page and slide the month under the finger. On a PC no more than the 400px
+   in .cal-d leave for it: 114px made the page scroll by a pixel. */
+.cal-day-list { min-height: 110px; }
+@media (max-width: 760px) { .cal-day-list { min-height: 45vh; min-height: 45dvh; } }
 .sun { color: var(--danger) !important; }
 .sat { color: var(--accent) !important; }
 @media (max-width: 760px) {
-  .cal-d { min-height: 62px; padding: 2px; }
+  .cal-d { min-height: calc(372px / var(--weeks, 6)); padding: 2px; }
   /* Up to 5 stars must stay on one line in a ~45px phone day cell. */
   .cal-d .diary-stars { font-size: 8.5px; letter-spacing: -1.5px; white-space: nowrap; overflow: hidden; }
   /* Month cells are ~58px wide: drop the start time (the day list below shows it)
@@ -500,7 +533,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
   .week-day .cal-ev { font-size: 13px; padding: 4px 8px; border-radius: 4px; }
   /* Diary month: a taller cell with "★4" and a two-line preview, so a day is readable
      (6 weeks x 76px still fits a phone screen). The calendar page keeps the rules above. */
-  .diary-month .cal-d { min-height: 76px; }
+  .diary-month .cal-d { min-height: calc(456px / var(--weeks, 6)); }
   .diary-month .cal-d .diary-stars { font-size: 11px; letter-spacing: 0; }
   .diary-month .stars-long { display: none; }
   .diary-month .stars-short { display: inline; }
@@ -517,14 +550,22 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .daily-day-h { font-size: 12.5px; font-weight: 650; display: flex; justify-content: space-between; }
 .daily-note { font-size: 12px; color: var(--text-soft); white-space: pre-wrap; border-left: 2px solid var(--c, var(--line)); padding-left: 6px; }
 .preset-pick { display: flex; flex-wrap: wrap; gap: 8px; }
-.preset-btn { border: 1px solid var(--btn-line); background: var(--btn); border-radius: 18px; padding: 6px 14px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
+.preset-btn { border: 1px solid var(--btn-line); background: var(--btn); border-radius: 18px; padding: 6px 14px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; font-weight: 500; }
 .preset-btn:hover { background: var(--btn-hover); }
 .preset-btn.planned { border-style: dashed; opacity: 0.65; }
-.preset-btn.done { background: color-mix(in srgb, var(--c) 20%, var(--surface)); border-color: var(--c); font-weight: 600; }
+.preset-btn.done { background: color-mix(in srgb, var(--c) 20%, var(--surface)); border-color: var(--c); }
+/* DayModal on a PC: one height, so its 완료 button stays put while checks and notes are added
+   (on a phone Modal `steady` does this). */
+@media (min-width: 761px) {
+  .modal:has(.day-log) { height: min(88vh, 560px); height: min(88dvh, 560px); }
+  .modal:has(.day-log) .modal-body { flex: 1; }
+}
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--c, var(--accent)); display: inline-block; flex-shrink: 0; }
 
 /* ---------- charts ---------- */
 .bars { display: flex; align-items: flex-end; gap: 3px; height: 160px; padding-top: 8px; }
+/* A period without spending keeps the chart's height. */
+.bars-empty { height: 160px; display: grid; place-items: center; }
 .bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 4px; min-width: 0; height: 100%; justify-content: flex-end; }
 .bar { width: 100%; max-width: 38px; background: var(--accent); border-radius: 4px 4px 0 0; min-height: 2px; }
 .bar-label { font-size: 11px; color: var(--text-soft); white-space: nowrap; }
@@ -579,7 +620,14 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .kv { display: grid; grid-template-columns: 170px 1fr; gap: 6px 12px; font-size: 13.5px; }
 .kv > :nth-child(odd) { color: var(--text-soft); }
 @media (max-width: 760px) { .kv { grid-template-columns: 1fr; } .kv > :nth-child(odd) { margin-top: 6px; } }
-.sync-table { width: 100%; border-collapse: collapse; }
+/* Set column widths, and one row height whatever the cells say (SyncSection): the times and the
+   "같음 / 최신" badge change with every edit and save, and the buttons below must not move. */
+.sync-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.sync-table th { width: 29%; }
+.sync-table th:last-child { width: 42%; }
+.sync-same { min-height: 1.55em; }
+.sync-same .badge { margin-left: 0; }
+@media (max-width: 760px) { .sync-when { min-height: 3.1em; } }
 .sync-table td, .sync-table th { padding: 8px 6px; border-bottom: 1px solid var(--line); text-align: left; font-size: 13.5px; vertical-align: top; }
 .sync-table th { color: var(--text-soft); font-weight: 600; font-size: 12.5px; }
 .badge { display: inline-block; font-size: 11.5px; padding: 0 6px; border-radius: 4px; background: var(--bg-hover); color: var(--text-soft); margin-left: 6px; }
@@ -607,7 +655,7 @@ a.btn { text-decoration: none; color: inherit; }
 .att { border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; background: var(--surface); -webkit-touch-callout: none; user-select: none; }
 .att.absent { border-style: dashed; opacity: 0.75; }
 .att-thumb { width: 100%; height: 140px; object-fit: cover; display: block; cursor: zoom-in; background: var(--bg-soft); }
-.att-media { width: 100%; max-height: 200px; display: block; background: #000; }
+.att-media { width: 100%; height: 200px; display: block; background: #000; }
 .att-audio { width: 100%; display: block; }
 .att-meta { display: flex; align-items: center; gap: 8px; padding: 6px 8px; }
 .att-name { font-size: 13.5px; font-weight: 550; }
@@ -626,7 +674,8 @@ a.btn { text-decoration: none; color: inherit; }
 
 /* ---------- day / week / month views ---------- */
 .period-nav { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
-.period-label { font-size: 16px; min-width: 9em; text-align: center; white-space: nowrap; }
+/* Wide enough for the longest label ("2026년 12월 27일 (일)"), so ‹ › 오늘 stay put. */
+.period-label { font-size: 16px; min-width: 11.5em; text-align: center; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .link-btn { border: 0; background: transparent; padding: 0; cursor: pointer; font: inherit; color: inherit; font-weight: 650; }
 .link-btn:hover { text-decoration: underline; }
 .week-cols { display: grid; grid-template-columns: repeat(7, minmax(120px, 1fr)); gap: 8px; overflow-x: auto; }
@@ -653,7 +702,9 @@ a.btn { text-decoration: none; color: inherit; }
 
 /* ---------- checklist ---------- */
 .task-list { border-top: 1px solid var(--line); }
-.task-row { display: grid; grid-template-columns: 28px minmax(0, 1fr) 70px 120px; gap: 10px; align-items: center; padding: 9px 4px; min-height: 44px; }
+/* Everything stands on the title's first line, not in the row's middle: the row gets lower or higher when it
+   is opened (its note line goes), and what was pressed must stay under the pointer. */
+.task-row { display: grid; grid-template-columns: 28px minmax(0, 1fr) 70px 120px; gap: 10px; align-items: start; padding: 11px 4px 10px; min-height: 44px; }
 .task-row.click:hover { background: var(--hover); }
 .task-head { color: var(--text-soft); font-size: 12px; font-weight: 600; min-height: 0; padding: 6px 4px; border-bottom: 1px solid var(--line); }
 .task-item { border-bottom: 1px solid var(--line); }
@@ -662,15 +713,15 @@ a.btn { text-decoration: none; color: inherit; }
 .task-note { max-width: 100%; }
 /* The 14px note mark in the 12.5px line: centred on the text, a little gap before it. */
 .task-note .icon { vertical-align: -0.15em; margin-right: 3px; }
-.task-date { font-size: 12.5px; color: var(--text-soft); white-space: nowrap; }
+.task-date { font-size: 12.5px; line-height: 22.5px; color: var(--text-soft); white-space: nowrap; }
 .task-memo { padding: 2px 12px 12px 42px; display: flex; flex-direction: column; gap: 6px; }
 .task-title-edit { font-weight: 600; width: 100%; }
 @media (max-width: 760px) {
-  .task-row { grid-template-columns: 26px minmax(0, 1fr) auto; row-gap: 0; }
+  /* Second row 1fr: a title of several lines grows there, so "마감" stays right under "생성". */
+  .task-row { grid-template-columns: 26px minmax(0, 1fr) auto; grid-template-rows: auto 1fr; row-gap: 0; }
   .task-row > input, .task-row > .task-main { grid-row: 1 / span 2; }
   .task-row > .task-date { grid-column: 3; text-align: right; font-size: 12px; }
-  /* Without a due date only "생성" is left: centre it on the row's two lines. */
-  .task-row > .task-date:only-of-type { grid-row: 1 / span 2; }
+  .task-row > .task-date + .task-date { line-height: 18px; }
   .task-row > .task-date::before { content: attr(data-label) " "; color: var(--text-faint); }
   .task-head { display: none; }
   /* The head row is hidden, so the tab underline is the only rule above the list. */
@@ -683,7 +734,7 @@ a.btn { text-decoration: none; color: inherit; }
 .work-item.kind-phase { background: var(--bg-soft); }
 .work-item-head { display: flex; align-items: center; gap: 6px; padding: 6px 10px 6px 4px; min-width: 0; }
 .work-item-title { font-weight: 650; font-size: 15px; min-width: 0; }
-/* Date / note / child counts of a closed card: inline on PC, own line on a phone (below). */
+/* Date / note / child counts of a card: inline in a wide window, own line in a narrow one (below). */
 .work-item-sub { display: contents; }
 .work-item-body { padding: 0 14px 12px 14px; display: flex; flex-direction: column; gap: 6px; }
 .work-item-meta { gap: 6px; }
@@ -693,7 +744,7 @@ a.btn { text-decoration: none; color: inherit; }
 /* Text on one line. On a .row it only keeps the items on one line (.row.nowrap):
    the text inside them may still wrap (a checkbox label beside its box). */
 .nowrap:not(.row) { white-space: nowrap; }
-.phase-strip { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.phase-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 14px; }
 .add-menu { position: relative; display: inline-flex; }
 .add-menu-back { position: fixed; inset: 0; z-index: 20; }
 .add-menu-pop { position: absolute; right: 0; top: calc(100% + 4px); z-index: 21; background: var(--surface-2); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow); display: flex; flex-direction: column; padding: 4px; min-width: 220px; }
@@ -701,6 +752,8 @@ a.btn { text-decoration: none; color: inherit; }
 .add-menu-pop button { border: 0; background: transparent; text-align: left; padding: 8px 10px; border-radius: 6px; cursor: pointer; white-space: nowrap; display: flex; align-items: center; gap: 8px; }
 .add-menu-pop button:hover { background: var(--hover); }
 .work-item-body .add-menu-pop { left: 0; right: auto; }
+/* No room under the button (WorkItem AddMenu). */
+.add-menu-pop.up { top: auto; bottom: calc(100% + 4px); }
 .ai-note { border: 1px solid var(--line); border-radius: var(--radius); background: color-mix(in srgb, var(--accent) 5%, var(--surface)); margin: 2px 0 6px; }
 .ai-note-head { display: flex; align-items: center; gap: 8px; padding: 6px 10px; min-width: 0; }
 .ai-note-preview { padding: 0 12px 8px 34px; }
@@ -727,9 +780,9 @@ a.btn { text-decoration: none; color: inherit; }
 .icon-edit { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; }
 @media (max-width: 760px) { .icon-edit { grid-template-columns: 1fr; } }
 .epick-tabs { display: flex; gap: 2px; flex-wrap: wrap; margin-bottom: 6px; }
-.epick-tabs button { border: 0; background: transparent; padding: 3px 8px; border-radius: 5px; cursor: pointer; color: var(--text-soft); font-size: 12.5px; }
-.epick-tabs button.on { background: var(--bg-hover); color: var(--text); font-weight: 600; }
-.epick-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(38px, 1fr)); gap: 2px; margin-bottom: 8px; }
+.epick-tabs button { border: 0; background: transparent; padding: 3px 8px; border-radius: 5px; cursor: pointer; color: var(--text-soft); font-size: 12.5px; font-weight: 500; }
+.epick-tabs button.on { background: var(--bg-hover); color: var(--text); }
+.epick-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(38px, 1fr)); gap: 2px; margin-bottom: 8px; min-height: 158px; align-content: start; }
 .epick-grid button { border: 0; background: transparent; font-size: 22px; height: 38px; border-radius: 6px; cursor: pointer; }
 .epick-grid button:hover { background: var(--hover); }
 .epick-grid button.on { background: var(--accent-soft); box-shadow: inset 0 0 0 2px var(--accent); }
@@ -757,34 +810,88 @@ a.btn { text-decoration: none; color: inherit; }
 .colors.wrap { flex-wrap: wrap; align-items: center; }
 .color-more { display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--btn-line); background: var(--btn); border-radius: 12px; padding: 1px 9px 1px 3px; font-size: 12.5px; cursor: pointer; height: 24px; }
 .color-more:hover { background: var(--btn-hover); }
+/* The chosen colour is not in the palette: this button shows it. */
+.color-more.on { border-color: var(--text); }
 .color-more-dot { width: 16px; height: 16px; border-radius: 50%; background: conic-gradient(red, yellow, lime, aqua, blue, magenta, red); }
 
-/* ---------- phone layout fixes ---------- */
-.split.split-left { grid-template-columns: 220px minmax(0, 1fr); }
-@media (max-width: 760px) {
-  .split.split-left { grid-template-columns: minmax(0, 1fr); }
+/* Goals toolbar (features/goals/Goals). PC: one line with the view switch and the count,
+   필터 해제 last, where its state moves nothing. Phone: a grid, see below. */
+.goals-filters { display: contents; }
+.goals-clear { order: 1; }
+
+/* Work card controls: delete keeps the top right corner. A card too narrow for the longest row
+   (a phase or schedule: two dates and a status) has two lines for every kind, so choosing another
+   kind moves nothing. Phones have lines of their own, see below. */
+.work-item-metabox { container: workmeta / inline-size; }
+@media (min-width: 761px) {
+  .work-item-meta { position: relative; padding-right: 40px; }
+  .work-item-meta > .spacer { display: none; }
+  .work-item-meta > .icon-btn { position: absolute; top: 2px; right: 0; }
+  @container workmeta (max-width: 675px) {
+    /* The line break. */
+    .work-item-meta > .spacer { display: block; order: 1; flex: 1 1 100%; }
+    .work-item-meta > :is(.date-range, .wi-status) { order: 2; }
+  }
+  @container workmeta (max-width: 434px) {
+    /* The status is on a third line here; a 업무 기록 has none, but keeps the room. */
+    .work-item-meta { min-height: 129px; align-content: flex-start; }
+  }
+  @container workmeta (max-width: 821px) {
+    .work-item-meta:has(> .wi-project) > .spacer { display: block; order: 1; flex: 1 1 100%; }
+    .work-item-meta:has(> .wi-project) > :is(.date-range, .wi-status) { order: 2; }
+  }
+}
+
+/* Two-line heads on phones and in windows whose column (beside the sidebar and the project list)
+   is too narrow for one line: the title would shrink to nothing or the line leave the card. */
+@media (max-width: 1200px) {
   /* Work cards: the title gets its own full line; dates and chips wrap below. */
   .work-item-head { flex-wrap: wrap; row-gap: 2px; }
   .work-item-head .work-item-title { flex: 1 1 60%; }
   /* Second line starts under the title: 30px toggle + 6px gap + kind icon (1.25em) + 6px gap. */
   .work-item-sub { display: flex; align-items: center; gap: 6px; flex: 1 1 100%; padding-left: calc(42px + 1.25em); }
+  /* Two lines: title / state, date and the recording button. The running controls need the
+     second line for themselves; a third one would push the open note down. */
+  .ai-note-head { flex-wrap: wrap; column-gap: 6px; }
+  .ai-note-head > .badge { order: 1; }
+  /* Takes what the two beside it leave, and is cut there: in a narrow (nested) card a wrap would
+     make a third line, gone again while recording. */
+  .ai-note-head > .ai-note-date { order: 2; flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: left; }
+  .ai-note-head > .rec-start, .ai-note-head > .rec-controls { order: 3; margin-left: auto; }
+  .ai-note-head:has(> .rec-controls) > :is(.badge, .ai-note-date) { display: none; }
+}
+
+/* ---------- phone layout fixes ---------- */
+.split.split-left { grid-template-columns: 220px minmax(0, 1fr); }
+@media (max-width: 760px) {
+  .split.split-left { grid-template-columns: minmax(0, 1fr); }
   /* Project "전체 일정": label on its own line, the two dates fill the line below. */
   .proj-range > .date-range { flex: 1 1 100%; }
   .proj-range .date-range input { flex: 1 1 0; width: auto; }
   .work-item-body { padding: 0 10px 10px; }
   .work-item-meta select { width: auto !important; max-width: 100%; }
+  /* Three lines whatever the kind: kind (+ project) with delete at the right end / phase with
+     status / dates. So choosing another kind moves none of them, and the text below stays too.
+     The phase box's width leaves no room for it on line 1 and enough for the status beside it. */
+  .work-item-meta > .spacer { display: none; }
+  .work-item-meta > .wi-project { flex: 1 1 110px; }
+  .work-item-meta > .icon-btn { order: 1; margin-left: auto; }
+  .work-item-meta > .wi-phase { order: 2; flex: 1 1 calc(100% - 100px); }
+  .work-item-meta > .wi-status { order: 3; }
+  .work-item-meta > .date-range { order: 4; }
   /* Android shows dates as "2026. 11. 22." - wider than on PC. */
   .date-range input { width: 152px; }
   .work-children { margin-left: -4px; }
-  .ai-note-head { flex-wrap: wrap; }
-
   .ai-note-preview { padding-left: 12px; }
-  /* Goals toolbar: line 1 = view switch + count at the right end, line 2 = filters and sort together. */
-  .goals-filters { order: 1; flex: 1 1 100%; }
+  /* Goals toolbar: line 1 = view switch + count at the right end, below it the two filters, the
+     sort and 필터 해제 two by two (all four do not fit one line, and a wrap would change with them). */
+  .goals-filters { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; order: 1; flex: 1 1 100%; }
+  .goals-filters .btn { width: 100%; justify-content: space-between; }
+  .goals-filters .goals-clear { order: 0; justify-content: center; }
   .goals-count { margin-left: auto; }
 }
 /* Touch phones: the card toggle is 36px (see the pointer: coarse block), so shift the line by 6px more. */
-@media (max-width: 760px) and (pointer: coarse) {
+@media (max-width: 1200px) and (pointer: coarse) {
   .work-item-sub { padding-left: calc(48px + 1.25em); }
 }
 
@@ -794,12 +901,8 @@ a.btn { text-decoration: none; color: inherit; }
 
 /* Account (profile) switcher at the top of the sidebar. */
 .profile { position: relative; margin: auto 2px 0; padding-top: 12px; }
-.profile-current, .profile-item { display: flex; align-items: center; gap: 10px; width: 100%; padding: 7px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.profile-current, .profile-item { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 48px; padding: 7px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; text-align: left; cursor: pointer; }
 .profile-current:hover { background: var(--btn-hover); }
-/* The account button and the 설정 (gear) link beside it. */
-.profile-bar { display: flex; align-items: center; gap: 4px; }
-.profile-bar .profile-current { flex: 1; min-width: 0; }
-.profile-bar .icon-btn { width: 36px; height: 36px; }
 .profile-item:hover { background: var(--hover); }
 .profile-current:disabled, .profile-item:disabled { opacity: 0.6; cursor: default; }
 .profile-avatar { width: 26px; height: 26px; border-radius: 50%; background: var(--accent); color: var(--on-accent); display: inline-flex; align-items: center; justify-content: center; font-weight: 700; font-size: 13px; flex-shrink: 0; }
@@ -835,25 +938,32 @@ a.profile-item { text-decoration: none; }
 .rich .bn-container, .rich .bn-editor { background: transparent; color: var(--text); font-family: var(--font); }
 .rich .bn-editor { padding: 6px 4px 10px 30px; }
 .rich .bn-editor img { max-width: 100%; border-radius: 6px; }
-.rich-loading { white-space: pre-wrap; padding: 8px 10px; color: var(--text); }
-@media (max-width: 760px) { .rich .bn-editor { padding-left: 24px; } }
+/* Where the editor's own text will be. */
+.rich-loading { white-space: pre-wrap; padding: 9px 4px 13px 30px; color: var(--text); }
+@media (max-width: 760px) { .rich .bn-editor, .rich-loading { padding-left: 24px; } }
 
 /* ---------- chatbot ---------- */
-.content.full { padding: 0; overflow: hidden; display: flex; }
+.content.full { padding: 0; overflow: hidden; scrollbar-gutter: auto; display: flex; }
 .content.full > * { max-width: none; margin: 0; flex: 1; min-width: 0; }
 .chat { display: flex; height: 100%; min-height: 0; }
 .chat-side { width: 250px; flex-shrink: 0; border-right: 1px solid var(--line); display: flex; flex-direction: column; padding: 14px 10px; gap: 10px; background: var(--surface); }
-.chat-sessions { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
-.chat-session { display: flex; align-items: center; gap: 2px; padding: 6px 8px; border-radius: 6px; cursor: pointer; color: var(--text-soft); }
+.chat-sessions { flex: 1; overflow-y: auto; scrollbar-gutter: stable; margin-right: -6px; display: flex; flex-direction: column; gap: 2px; }
+.chat-session { display: flex; align-items: center; gap: 2px; min-height: 42px; padding: 6px 8px; border-radius: 6px; cursor: pointer; color: var(--text-soft); }
 .chat-session:hover { background: var(--hover); color: var(--text); }
 .chat-session.on { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
 .chat-session .icon-btn { visibility: hidden; padding: 2px 4px; font-size: 13px; }
 .chat-session:hover .icon-btn, .chat-session.on .icon-btn { visibility: visible; }
-.chat-session input { width: 100%; }
+/* Renaming: as high as the row's buttons, its text where the title's was (padding + border pulled out). */
+.chat-session input { flex: 1; height: 30px; padding: 2px 6px; margin: 0 -7px; }
+@media (pointer: coarse) {
+  .chat-session { min-height: 48px; }
+  .chat-session input { height: 36px; }
+}
 .chat-privacy { line-height: 1.45; }
 .chat-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .chat-list-btn { display: none; }
-.chat-log { flex: 1; overflow-y: auto; padding: 20px 24px; display: flex; flex-direction: column; gap: 14px; }
+.chat-log { flex: 1; overflow-y: auto; scrollbar-gutter: stable; padding: 20px 24px; display: flex; flex-direction: column; gap: 14px; }
+@media (hover: hover) and (pointer: fine) { .chat-log { padding-right: 9px; } }
 .chat-log > * { max-width: 760px; width: 100%; margin: 0 auto; }
 .chat-msg.user { display: flex; justify-content: flex-end; }
 .chat-bubble { background: var(--accent-soft); padding: 8px 12px; border-radius: 14px 14px 4px 14px; white-space: pre-wrap; max-width: 80%; overflow-wrap: anywhere; }
@@ -883,7 +993,8 @@ a.profile-item { text-decoration: none; }
    (web toggle above send, 6px apart); field-sizing grows it with the text up
    to half the screen, then it scrolls inside. The buttons stay at the bottom. */
 .chat-input { display: flex; gap: 8px; align-items: stretch; padding: 10px 24px 16px; border-top: 1px solid var(--line); }
-.chat-input-btns { display: flex; flex-direction: column; justify-content: flex-end; gap: 6px; flex-shrink: 0; }
+/* min-width: room for 멈추기 with its icon, so 보내기 turning into it never moves the input's edge. */
+.chat-input-btns { display: flex; flex-direction: column; justify-content: flex-end; gap: 6px; flex-shrink: 0; min-width: 98px; }
 /* The web toggle's 12px label made it shorter than send: one header-button height for both. */
 .chat-input-btns .btn { justify-content: center; min-height: 36.5px; }
 .chat-web { gap: 4px; opacity: 0.55; }
@@ -944,11 +1055,12 @@ a.profile-item { text-decoration: none; }
 
 .fullpage { position: fixed; inset: 0; z-index: 45; background: var(--surface); display: flex; flex-direction: column; padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); }
 .fullpage-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 10px 18px; border-bottom: 1px solid var(--line); }
-.fullpage-body { flex: 1; overflow-y: auto; padding: 18px max(18px, calc((100% - 900px) / 2)) 40px; }
+.fullpage-body { flex: 1; overflow-y: auto; scrollbar-gutter: stable; padding: 18px max(18px, calc((100% - 900px) / 2)) 40px; }
+@media (hover: hover) and (pointer: fine) { .fullpage-body { padding-right: max(3px, calc((100% - 900px) / 2 - 15px)); } }
 /* Fills the window under what stands above it (diary: date, template, stars, toolbar), so an empty page does not scroll. */
-.rich-full .bn-editor { min-height: max(200px, calc(100vh - 370px)); min-height: max(200px, calc(100dvh - 370px)); }
+.rich-full .bn-editor { min-height: max(200px, calc(100vh - 370px)); min-height: max(200px, calc(var(--full-h, 100dvh) - 370px)); }
 /* The memo window stops growing at 1000px, so its text does too. */
-.modal .memo-edit .rich-full .bn-editor { min-height: max(200px, min(100vh - 370px, 720px)); min-height: max(200px, min(100dvh - 370px, 720px)); }
+.modal .memo-edit .rich-full .bn-editor { min-height: max(200px, min(100vh - 370px, 720px)); min-height: max(200px, min(var(--full-h, 100dvh) - 370px, 720px)); }
 /* A diary template (settings): several cards on one page, so only a few lines
    tall while empty; its save row stays at the bottom of the screen. */
 .fold-body .rich-full .bn-editor { min-height: 160px; }
@@ -977,28 +1089,43 @@ a.profile-item { text-decoration: none; }
 /* ---------- AI notes ---------- */
 .ai-note-caret { display: inline-flex; flex-shrink: 0; }
 .ai-note-title { min-width: 120px; }
+/* While the note loads: about its folded head's height (two lines on a phone, below). */
+.ai-note-wait { min-height: 44px; display: flex; align-items: center; padding: 0 12px; }
+/* The width of the longest state and of a date with minutes: another state moves nothing beside it. */
+.ai-note-head > .badge { min-width: 7.6em; text-align: center; margin-left: 0; flex-shrink: 0; }
+.ai-note-date { min-width: 8.6em; text-align: right; }
 .ai-note-tools { margin-bottom: 8px; }
+.ai-note-status { min-height: 34px; }
 .ai-note-tools input[type="date"] { width: auto; }
 .ai-note-tabs { margin: 10px 0; }
-.ai-note-audio { margin-bottom: 8px; }
+.ai-note-audio { margin-bottom: 8px; min-height: 36px; }
 .ai-note-audio audio { min-width: 200px; height: 36px; }
+/* The player's place until the file is known. */
+.ai-note-audio-wait { flex: 1; min-width: 200px; height: 36px; display: flex; align-items: center; }
 .ai-note-minutes { padding: 4px 6px; }
-.rec-controls { gap: 6px; }
+.rec-controls { gap: 6px; flex-shrink: 0; }
+.rec-controls .steady-now { text-align: center; }
 .rec-start { color: var(--danger); }
 .tabnum { font-variant-numeric: tabular-nums; }
 .rec-pill { position: fixed; right: 16px; bottom: calc(16px + env(safe-area-inset-bottom)); z-index: 40; display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface-2); color: var(--text); box-shadow: var(--shadow); cursor: pointer; }
+@media (max-width: 1200px) {
+  /* The whole first line beside the toggle and the icon (68px with the gaps), at any width. */
+  .ai-note-title { flex: 1 1 calc(100% - 76px); }
+  .ai-note-wait { min-height: 86px; }
+}
 @media (max-width: 760px) {
-  .ai-note-title { flex: 1 1 60%; }
   .fullpage-head { padding: 8px 12px; }
   .fullpage-body { padding: 12px 12px 40px; }
 }
 .app-icon { width: 32px; height: 32px; border-radius: 8px; flex: none; }
 .app-icon.blank { background: var(--bg-hover); }
-.app-pick { max-height: 60vh; overflow-y: auto; }
+/* A height, not a maximum: typing in the search box shortens the list, not the dialog. */
+.app-pick { height: 60vh; overflow-y: auto; }
 
 /* ---------- timetable ---------- */
 .tt-day-list { border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; background: var(--surface); }
-.tt-row { display: flex; align-items: stretch; min-height: 38px; border-bottom: 1px solid var(--line); cursor: pointer; }
+/* 40px: as tall as a booked row with one line of memo, so free and booked rows line up from day to day. */
+.tt-row { display: flex; align-items: stretch; min-height: 40px; border-bottom: 1px solid var(--line); cursor: pointer; }
 .tt-row:last-child { border-bottom: 0; }
 /* With a mouse the rows can be tighter: a 9-to-6 day of half hours fits the default window. */
 @media (min-width: 761px) and (pointer: fine) {
@@ -1021,7 +1148,8 @@ a.profile-item { text-decoration: none; }
 .tt-entry { display: flex; align-items: center; gap: 8px; }
 .tt-bar { position: sticky; bottom: 8px; margin-top: 10px; display: flex; align-items: center; gap: 8px; padding: 10px 12px; background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
 .tt-week-wrap { overflow-x: auto; }
-.tt-week { width: 100%; min-width: 520px; border-collapse: collapse; font-size: 12px; }
+.tt-week { width: 100%; min-width: 520px; border-collapse: collapse; font-size: 12px; table-layout: fixed; }
+.tt-week tr > :first-child { width: 52px; }
 .tt-week th { padding: 6px 4px; font-weight: 600; color: var(--text-soft); white-space: nowrap; }
 .tt-week th.today { text-decoration: underline; text-underline-offset: 3px; }
 .tt-week td.tt-time { width: 52px; padding: 2px 6px; border-right: 0; }
@@ -1040,6 +1168,13 @@ a.profile-item { text-decoration: none; }
 .tt-day.full { background: var(--danger-solid); color: #fff; }
 .tt-day.some { background: var(--ok-solid); color: #fff; }
 .tt-day.open { border: 1px solid var(--ok); color: var(--ok); }
+/* SteadyText (components/ui): the text over invisible copies of its other forms, in one grid cell,
+   so the box is as wide as the widest of them whichever shows. A longer text is cut with "…". */
+.steady-text { display: inline-grid; min-width: 0; max-width: 100%; }
+.steady-text > * { grid-area: 1 / 1; white-space: nowrap; }
+.steady-now { width: 0; min-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.steady-size { visibility: hidden; height: 0; overflow: hidden; }
+.add-menu-pop button:disabled { opacity: 0.45; cursor: default; background: transparent; }
 .multi-filter .btn.on { border-color: var(--accent); color: var(--accent); }
 /* Drawn into <body> above dialogs (z-index like .opt-pop); MultiFilter sets left/top/bottom/max-height. */
 .multi-filter-back { position: fixed; inset: 0; z-index: 69; }
@@ -1047,12 +1182,43 @@ a.profile-item { text-decoration: none; }
 .multi-filter-item { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px; cursor: pointer; }
 .multi-filter-item:hover { background: var(--hover); }
 .inbox-guess { margin-top: 4px; font-size: 13px; }
-.range-end { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+/* The ledger's toolbars (Expenses, Dashboard): every choice takes the same lines, so what stands below never moves. */
+.range-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 12px; }
+.range-ctl { display: flex; align-items: center; gap: 8px; }
+.range-boxes { display: inline-flex; align-items: center; gap: 8px; }
+.range-ctl { min-height: 36.5px; }
+/* One width with and without a day in it (the browser draws an empty date box wider). */
+.range-ctl input, .range-boxes input { height: 36.5px; }
+.range-boxes input { width: 154px; }
+.range-open { display: inline-flex; gap: 12px; }
+.range-open .link-btn:disabled { opacity: 0.45; cursor: default; text-decoration: none; }
+/* At the right end: the controls before it are not equally wide in every mode. */
+.range-text { min-height: 19.5px; margin-left: auto; }
+/* The count and total (ledgerShared LedgerTotal), with "필터 해제" at the other end in 지출 내역. */
+.ledger-sum { flex: 1 1 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ledger-sum .link-btn { white-space: nowrap; }
+.ledger-total { margin-left: auto; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ledger-total.stale { opacity: 0.5; }
+/* No room for the days beside the longest controls: a line of their own in every mode. */
+@media (max-width: 960px) { .range-text { flex: 1 1 100%; text-align: right; } }
+@media (max-width: 760px) {
+  .range-ctl, .range-boxes { flex: 1 1 100%; }
+  .range-boxes input { flex: 1 1 0; width: auto; min-width: 0; }
+  /* The second line: the days covered, then the two buttons at the right end. */
+  .range-text { order: 1; flex: 1; margin-left: 0; text-align: left; line-height: 22.5px; } /* as tall as .range-open, which 월별 does not have */
+  .range-open { order: 2; }
+  /* A finger-sized press without a taller line. */
+  .range-open .link-btn { padding: 8px 4px; margin: -8px -4px; }
+  .ledger-sum, .ledger-total { flex: 1 1 100%; }
+}
+/* 정기 결제 dialog: the day controls of any cycle, one line of one height. */
+.sub-day { display: flex; align-items: center; gap: 8px; }
+.sub-day > input, .sub-day > select { flex: 1; min-width: 0; height: 36.5px; }
 
 /* ---------- home widgets ---------- */
-.content.home-content { display: flex; flex-direction: column; padding: 22px 24px 24px; }
+.content.home-content { display: flex; flex-direction: column; padding: 22px 40px 24px; }
 .content.home-content > * { max-width: none; margin: 0; }
-.home { flex: 1 0 auto; display: flex; flex-direction: column; }
+.home { position: relative; flex: 1 0 auto; display: flex; flex-direction: column; }
 /* Every row the same height: the screen split evenly, never less than --row-min (then the page scrolls). */
 .home-grid { --gap: 10px; flex: 1 1 0; min-height: calc(var(--rows) * var(--row-min) + (var(--rows) - 1) * var(--gap)); display: grid; gap: var(--gap); grid-template-columns: repeat(var(--cols), minmax(0, 1fr)); grid-template-rows: repeat(var(--rows), minmax(0, 1fr)); }
 .home-cell { border: 1px dashed var(--line); border-radius: var(--radius); }
@@ -1068,12 +1234,15 @@ a.profile-item { text-decoration: none; }
    scrolls the page (pan-y); a finger moves the widget only after a short hold (WidgetFrame
    ARRANGE_HOLD_MS), and Home then cancels touchmove so the drag is not taken for a scroll.
    The handles resize at once, so they allow no panning at all (touch-action: none below). */
-.home.arranging { padding-bottom: 80px; }
+/* Room to scroll the last rows out from under the edit bar. It hangs below the page instead of
+   being padding, which took its height from the grid: every widget changed size with the mode. */
+.home.arranging::after { content: ""; position: absolute; top: 100%; left: 0; width: 1px; height: 125px; }
 /* z-index 1 makes each widget its own stacking context, so its handles (z-index 3) only rise above its
    own content; the selected (= dragged) widget, z-index 2, then draws over every other widget and its handles. */
 .widget.editing { outline: 2px dashed color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: -1px; overflow: visible; cursor: move; touch-action: pan-y; z-index: 1; }
 .widget.editing.selected { outline: 2px solid var(--accent); z-index: 2; box-shadow: var(--shadow); }
-.widget.editing .widget-body { pointer-events: none; overflow: hidden; }
+/* It keeps its scrollbar: without it the text would re-wrap with the mode. */
+.widget.editing .widget-body { pointer-events: none; }
 .widget.editing.bad { outline: 2px solid var(--danger); }
 .widget:focus-visible, .w-row[data-go]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .work-item.flash { animation: work-flash 1.6s ease-out; }
@@ -1166,7 +1335,12 @@ a.profile-item { text-decoration: none; }
 .ctx-menu button { display: block; width: 100%; text-align: left; padding: 9px 12px; border: 0; border-radius: 6px; background: transparent; cursor: pointer; }
 .ctx-menu button:hover { background: var(--hover); }
 .ctx-menu button.danger { color: var(--danger); }
-.home-editbar { position: fixed; z-index: 40; left: 50%; transform: translateX(-50%); bottom: calc(16px + env(safe-area-inset-bottom)); display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; max-width: calc(100vw - 24px); padding: 10px 14px; background: var(--surface-2); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); }
+.home-editbar { position: fixed; z-index: 40; left: 50%; transform: translateX(-50%); bottom: calc(16px + env(safe-area-inset-bottom)); display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; width: min(720px, calc(100vw - 24px)); padding: 10px 14px; background: var(--surface-2); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); }
+/* A fixed width and always the same parts, so the bar (anchored at the bottom) never grows and 완료
+   stays put. PC: title, sizes and 완료 on one line, the hint below. Phone: see the media block below. */
+.home-editbar-title { flex: 1 1 0; min-width: 0; }
+.home-editbar-hint { flex: 1 1 100%; }
+.home-steps b { min-width: 2ch; text-align: center; }
 .widget-picker { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px; }
 .widget-pick { display: flex; gap: 10px; align-items: flex-start; text-align: left; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); cursor: pointer; }
 .widget-pick:hover { background: var(--bg-soft); }
@@ -1175,8 +1349,15 @@ a.profile-item { text-decoration: none; }
 @media (max-width: 760px) {
   /* 16px sides like .content on other pages: the left edge stays put between menus. */
   .content.home-content { padding: 16px 16px calc(16px + env(safe-area-inset-bottom)); }
+  /* The screen under the 60px header, less this padding, without the keyboard (--full-h: lib/safeArea):
+     the widgets keep their size while the quick memo is typed. */
+  .home { min-height: calc(var(--full-h, 0px) - 92px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); }
   .home-grid { --gap: 8px; }
-  .home.arranging { padding-bottom: 150px; }
+  .home.arranging::after { height: calc(200px + env(safe-area-inset-bottom)); }
+  /* Title and 완료, then the hint, then both sizes on one line. */
+  .home-editbar > .btn { order: 1; }
+  .home-editbar-hint { order: 2; }
+  .home-steps { order: 3; gap: 6px; }
   .widget-head { padding: 6px 10px 2px; }
   .widget-body { padding: 0 10px 8px; }
 }

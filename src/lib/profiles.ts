@@ -1,7 +1,10 @@
 import { writeStore } from "./storage";
-import { api, dbPending, ProfileInfo, settleDb } from "./api";
+import { api, dbFailures, dbPending, ProfileInfo, settleDb } from "./api";
 import { flushAllSaves, savesFailed, savesPending } from "./hooks";
 import { flushPrefs, nextProfile, prefsPending } from "./uiPrefs";
+import { missingWrite } from "./failedWrites";
+import { unsavedLines } from "./unsaved";
+import { confirmDialog } from "../components/ui";
 
 /*
  * Switching and adding profiles (one profile = one Google account's data).
@@ -24,32 +27,53 @@ export function profileLabel(p: ProfileInfo) {
  * Waits until everything typed or picked is stored in the current profile:
  * autosaved edits and settings (lib/hooks) and screen preferences
  * (lib/uiPrefs). One can start while another is awaited, so it repeats until
- * neither has anything left. Used by: switchProfile, addProfile.
+ * neither has anything left. False: something is not stored, be it an autosaved
+ * edit or a write a button or a box started, now or earlier (lib/failedWrites).
+ * It stays false until that is stored, so asking again never gets a wrong "yes".
+ * Used by: readyToLeave, app/backendEvents (before the window closes).
  */
-async function drainSaves() {
+export async function saveAll() {
+  const failures = dbFailures();
   do {
     await flushAllSaves();
     await flushPrefs();
     await settleDb();
+    // What a finished call leads to on screen (an uploaded file put into its text) counts as well.
+    await new Promise((r) => setTimeout(r, 30));
   } while (savesPending() || prefsPending() || dbPending());
-  // An edit whose save failed again just now: switching would lose it (it
-  // would be refused in the other profile), so stay here.
-  if (savesFailed()) throw new Error("저장하지 못한 내용이 있어 계정을 바꾸지 않았습니다. 잠시 후 다시 시도해 주세요");
+  // A read or an upload failed on the way: what should have followed it cannot be known, so this stays.
+  if (dbFailures() !== failures) cutShort = true;
+  return !savesFailed() && missingWrite() === null && !cutShort;
+}
+let cutShort = false;
+
+/**
+ * What would be lost by leaving now, as the start of a question (`saved` = what
+ * saveAll said); null = nothing. Names both kinds: agreeing to lose one must not
+ * lose the other unsaid. Used by: this file, app/backendEvents.
+ */
+export function lossText(saved: boolean) {
+  const why = missingWrite();
+  const lines = [];
+  if (!saved) lines.push(`저장하지 못한 내용이 있습니다.${why ? ` (${why})` : ""}`);
+  lines.push(...unsavedLines());
+  return lines.length ? lines.join("\n") + "\n\n" : null;
 }
 
 /**
- * Covers the screen while the profile changes, so nothing new can be typed or
- * picked into the old profile between the last save and the switch. The box
+ * Covers the screen while the profile changes or the window closes, so nothing
+ * new can be typed or picked between the last save and the end. The box
  * being typed in loses focus first: one that saves on leaving saves now (and
- * drainSaves waits for it). Everything under the cover is made `inert` (no
+ * readyToLeave waits for it). Everything under the cover is made `inert` (no
  * clicks, no keyboard focus, not reachable with Tab). Returns the function
- * that removes the cover.
+ * that removes the cover. `text` = what the cover says.
+ * Used by: this file, app/backendEvents.
  */
-function blockInput() {
+export function blockInput(text: string) {
   (document.activeElement as HTMLElement | null)?.blur?.();
   const el = document.createElement("div");
   el.className = "switch-block";
-  el.textContent = "계정을 바꾸는 중…";
+  el.textContent = text;
   const under = [...document.body.children].filter((c): c is HTMLElement => c instanceof HTMLElement && !c.inert);
   under.forEach((c) => (c.inert = true));
   // A dialog or toast opened meanwhile (added to <body>) is inert too.
@@ -81,14 +105,28 @@ function blockInput() {
 }
 
 /**
+ * Before the profile changes: stores everything and covers the screen; returns
+ * the function that removes the cover. What is not stored would be gone (it
+ * would be refused in the other profile): asks first, and throws to stay.
+ */
+async function readyToLeave() {
+  const text = "계정을 바꾸는 중…";
+  const unblock = blockInput(text);
+  const loss = lossText(await saveAll().catch(() => false));
+  if (!loss) return unblock;
+  unblock();
+  if (!(await confirmDialog(`${loss}저장하지 않고 계정을 바꿀까요?`, true))) throw new Error("계정을 바꾸지 않았습니다");
+  return blockInput(text);
+}
+
+/**
  * Pending edits are written into the current profile first; after the switch
  * the whole screen starts over on the other profile's data (nothing on screen
  * may carry over into it).
  */
 export async function switchProfile(id: string) {
-  const unblock = blockInput();
+  const unblock = await readyToLeave();
   try {
-    await drainSaves();
     await api.profileSwitch(id);
   } catch (e) {
     unblock(); // stays on this profile: the screen is usable again
@@ -101,9 +139,8 @@ export async function switchProfile(id: string) {
 
 /** A new, empty profile; it opens on the Google login for its account. */
 export async function addProfile() {
-  const unblock = blockInput();
+  const unblock = await readyToLeave();
   try {
-    await drainSaves();
     nextProfile(await api.profileAdd());
   } catch (e) {
     unblock();

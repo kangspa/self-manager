@@ -32,6 +32,7 @@ export function ConfigModal({ w, def, onSave, onClose }: { w: Widget; def: Widge
   return (
     <Modal
       open
+      form
       onClose={onClose}
       title={
         <span className="row nowrap" style={{ gap: 6 }}>
@@ -71,6 +72,7 @@ export function GridModal({ layout, onSave, onReset, onClose }: { layout: Layout
   return (
     <Modal
       open
+      form
       onClose={onClose}
       title="홈 격자"
       footer={

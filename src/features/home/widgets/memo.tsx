@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useRows } from "../../../lib/hooks";
+import { useUnsaved } from "../../../lib/unsaved";
 import { relTs } from "../../../lib/date";
 import { onEnter, run } from "../../../components/ui";
 import { Icon } from "../../../components/Icon";
@@ -28,6 +29,7 @@ const Pin = () => <Icon svg={pinnedIcon} size="1em" label="고정됨" className=
 /** Input + 저장: the text becomes the body of a new untitled memo. */
 function QuickMemo() {
   const [v, setV] = useState("");
+  useUnsaved(!!v.trim());
   const go = useNavigate();
   const save = async () => {
     const t = v.trim();

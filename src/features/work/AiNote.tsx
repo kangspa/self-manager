@@ -6,10 +6,11 @@ import { api, db, Row } from "../../lib/api";
 import { useAutosave, useLoad } from "../../lib/hooks";
 import { appendRich, richToMarkdown } from "../../lib/rich";
 import { fmtDate, today } from "../../lib/date";
-import { fmtClock, pauseRecording, startRecording, stopRecording, useRecording } from "./recordings";
+import { deleteNote, fmtClock, importAudio, pauseRecording, startRecording, stopRecording, useRecording } from "./recordings";
 import { fmtSize, LooseFiles, useAttachmentList } from "../../components/Attachments";
 import { RichText } from "../../components/RichText";
-import { confirmDialog, Empty, run, Tabs, toast } from "../../components/ui";
+import { confirmDialog, Empty, run, SteadyText, Tabs, toast } from "../../components/ui";
+import { DayBox } from "../../components/DayBox";
 import { Icon } from "../../components/Icon";
 import micIcon from "@material-symbols/svg-400/rounded/mic.svg?raw";
 import recordIcon from "@material-symbols/svg-400/rounded/fiber_manual_record.svg?raw";
@@ -64,7 +65,8 @@ const stop = (e: React.SyntheticEvent) => e.stopPropagation();
  */
 export function AiNoteById({ id, defaultOpen }: { id: number; defaultOpen?: boolean }) {
   const { data: m } = useLoad(async () => (await db.get("meetings", id)) ?? undefined, [id], ["meetings"]);
-  if (m === null) return <div className="ai-note faint small">AI 노트 불러오는 중…</div>;
+  // As tall as the folded note's head, so the text under it hardly moves when the note arrives.
+  if (m === null) return <div className="ai-note ai-note-wait faint small">AI 노트 불러오는 중…</div>;
   if (!m) return <div className="ai-note faint small" style={{ padding: "8px 12px" }}><Icon svg={micIcon} /> 삭제된 AI 노트입니다. 이 줄은 지워도 됩니다.</div>;
   return <AiNote m={m} defaultOpen={defaultOpen} />;
 }
@@ -73,6 +75,7 @@ export function AiNoteById({ id, defaultOpen }: { id: number; defaultOpen?: bool
  * Record / pause / stop, usable while the note is folded. Shows a "녹음"
  * button when idle, or the running clock with pause and stop while this note
  * records. Re-recording a note that has audio asks first (the old audio goes).
+ * Pausing changes nothing's size or place: the dot only turns invisible.
  */
 function RecordControls({ m }: { m: Row }) {
   const rec = useRecording(m.id);
@@ -96,9 +99,9 @@ function RecordControls({ m }: { m: Row }) {
   if (rec) {
     return (
       <span className="row nowrap rec-controls" onClick={stop}>
-        {!rec.paused && <span className="rec-dot" />}
-        <span className="tabnum">{rec.paused ? "일시정지 " : ""}{fmtClock(rec.seconds)}</span>
-        <button className="btn sm" onClick={() => pauseRecording(m.id, !rec.paused)}>{rec.paused ? "계속" : "일시정지"}</button>
+        <span className="rec-dot" style={rec.paused ? { visibility: "hidden" } : undefined} />
+        <span className="tabnum">{rec.paused && <span className="sr-only">일시정지됨 </span>}{fmtClock(rec.seconds)}</span>
+        <button className="btn sm" onClick={() => pauseRecording(m.id, !rec.paused)}><SteadyText sizes={["일시정지", "계속"]}>{rec.paused ? "계속" : "일시정지"}</SteadyText></button>
         <button className="btn sm primary" onClick={end} disabled={busy}><Icon svg={stopIcon} /> 종료</button>
       </span>
     );
@@ -139,9 +142,12 @@ export function AiNote({ m, defaultOpen }: { m: Row; defaultOpen?: boolean }) {
         </button>
         <Icon svg={micIcon} />
         <input className="bare grow ai-note-title" value={title} placeholder="AI 노트 제목" onClick={stop} onKeyDown={stop} onChange={(e) => setTitle(e.target.value)} aria-label="AI 노트 제목" />
-        <span className="faint small nowrap">{fmtDate(m.date)}{m.duration_sec ? ` · ${Math.max(1, Math.round(m.duration_sec / 60))}분` : ""}</span>
-        <span className={`badge ${m.status === "done" ? "ok" : m.status === "error" ? "warn" : ""}`}>{MEETING_STATUS[m.status] ?? m.status}</span>
+        {/* The controls right after the title (it gives way when they grow), so the date and
+            the state at the end never move; those two have a fixed width in styles.css.
+            On a phone they stand first in the second line, and leave it to the running controls. */}
         <RecordControls m={m} />
+        <span className="faint small nowrap tabnum ai-note-date">{m.duration_sec ? `${Math.max(1, Math.round(m.duration_sec / 60))}분 · ` : ""}{fmtDate(m.date)}</span>
+        <span className={`badge ${m.status === "done" ? "ok" : m.status === "error" ? "warn" : ""}`}>{MEETING_STATUS[m.status] ?? m.status}</span>
       </div>
       {!open && preview && <div className="faint small ellipsis ai-note-preview">{preview}</div>}
       {open && <AiNoteBody m={m} />}
@@ -151,9 +157,10 @@ export function AiNote({ m, defaultOpen }: { m: Row; defaultOpen?: boolean }) {
 
 /**
  * The unfolded note: step buttons (transcribe, summarize, import audio), date,
- * delete, progress bars, then two tabs: 회의록 (minutes, editable) and 전체 대화
- * (audio player + transcript). Mounted only while the note is open, so the
- * progress listeners below exist only then.
+ * delete, one status line (progress, an error, or what to do next), then two
+ * tabs: 회의록 (minutes, editable) and 전체 대화 (audio player + transcript).
+ * Mounted only while the note is open, so the progress listeners below exist
+ * only then.
  */
 function AiNoteBody({ m }: { m: Row }) {
   const mid = m.id;
@@ -165,7 +172,10 @@ function AiNoteBody({ m }: { m: Row }) {
   const [busy, setBusy] = useState(false);
   const [summary, setSummary] = useAutosave(m.summary_md ?? "", (v) => db.upsert("meetings", { id: mid, summary_md: v }));
   // The work item this note belongs to (null for a project-level note).
-  const { data: item } = useLoad(async () => (m.work_log_id ? db.get("work_logs", m.work_log_id) : null), [m.work_log_id], ["work_logs"]);
+  // `id` tells "not read yet" (the button below waits) from "gone" (deleted on another device: row is null).
+  const { data: owner } = useLoad(async () => ({ id: m.work_log_id ?? null, row: m.work_log_id ? ((await db.get("work_logs", m.work_log_id)) ?? null) : null }), [m.work_log_id], ["work_logs"]);
+  const ownerKnown = !!owner && owner.id === (m.work_log_id ?? null);
+  const item = ownerKnown ? owner.row : null;
   const files = useAttachmentList("meetings", mid);
   // The recording is stored as an attachment with role "audio"; its `local`
   // flag is false when the file has not reached this device (sync).
@@ -191,7 +201,7 @@ function AiNoteBody({ m }: { m: Row }) {
     const path = await openDialog({ multiple: false, filters: [{ name: "오디오", extensions: ["mp3", "m4a", "aac", "wav", "flac", "ogg", "mp4"] }] });
     if (typeof path !== "string") return;
     setBusy(true);
-    await run(() => api.meetingImport(mid, path), "오디오를 가져왔습니다");
+    await run(() => importAudio(mid, path), "오디오를 가져왔습니다");
     setBusy(false);
   };
   // Each "할 일" line of the minutes becomes a checklist task, in one write.
@@ -224,25 +234,36 @@ function AiNoteBody({ m }: { m: Row }) {
         <button className="btn sm primary" disabled={working || segs.length === 0} onClick={() => run(() => api.meetingSummarize(mid), "회의록을 정리했습니다")}>② AI 요약·정리</button>
         <button className="btn sm" onClick={importFile} disabled={busy || working}>오디오 파일 가져오기</button>
         <span className="spacer" />
-        <input type="date" value={m.date ?? ""} onChange={(e) => db.upsert("meetings", { id: mid, date: e.target.value })} aria-label="날짜" />
-        <button className="icon-btn danger" aria-label="AI 노트 삭제" title="AI 노트 삭제" onClick={async () => (await confirmDialog("이 AI 노트와 녹음 파일을 삭제할까요?", true)) && api.meetingDelete(mid)}><Icon svg={deleteIcon} size={20} /></button>
+        <DayBox value={m.date ?? ""} onChange={(v) => v && db.upsert("meetings", { id: mid, date: v })} aria-label="날짜" />
+        <button className="icon-btn danger" aria-label="AI 노트 삭제" title="AI 노트 삭제" onClick={async () => (await confirmDialog("이 AI 노트와 녹음 파일을 삭제할까요?", true)) && deleteNote(mid)}><Icon svg={deleteIcon} size={20} /></button>
       </div>
-      {m.status === "transcribing" && (
-        <div className="row">
-          <div className="progress grow"><div style={{ width: `${Math.round((progress ?? 0) * 100)}%` }} /></div>
-          <span className="small muted">받아쓰는 중 {Math.round((progress ?? 0) * 100)}%</span>
-          <button className="btn sm" onClick={() => api.meetingCancel(mid)}>취소</button>
-        </div>
-      )}
-      {m.status === "summarizing" && (
-        <div className="row">
-          <div className="progress grow"><div style={{ width: `${llm && llm.total ? Math.round((llm.done / llm.total) * 100) : 5}%` }} /></div>
-          <span className="small muted">{llm?.stage ?? "모델 불러오는 중…"}</span>
-          <button className="btn sm" onClick={() => api.meetingCancel(mid)}>취소</button>
-        </div>
-      )}
-      {m.status === "importing" && <div className="muted small">오디오 변환 중…</div>}
-      {m.error && <div className="notice" style={{ color: "var(--danger)" }}>{m.error}</div>}
+      {/* Always one line of one height: a step starting, ending or failing never
+          moves the tabs and the minutes under it. */}
+      <div className="row nowrap ai-note-status">
+        {m.status === "transcribing" ? (
+          <>
+            <div className="progress grow"><div style={{ width: `${Math.round((progress ?? 0) * 100)}%` }} /></div>
+            <span className="small muted nowrap tabnum"><SteadyText sizes={["받아쓰는 중 100%"]}>받아쓰는 중 {Math.round((progress ?? 0) * 100)}%</SteadyText></span>
+            <button className="btn sm" onClick={() => api.meetingCancel(mid)}>취소</button>
+          </>
+        ) : m.status === "summarizing" ? (
+          <>
+            <div className="progress grow"><div style={{ width: `${llm && llm.total ? Math.round((llm.done / llm.total) * 100) : 5}%` }} /></div>
+            <span className="small muted ellipsis">{llm?.stage ?? "모델 불러오는 중…"}</span>
+            <button className="btn sm" onClick={() => api.meetingCancel(mid)}>취소</button>
+          </>
+        ) : m.status === "importing" ? (
+          <span className="muted small">오디오 변환 중…</span>
+        ) : m.error ? (
+          <>
+            <span className="small grow ellipsis" style={{ color: "var(--danger)" }} title={m.error}>{m.error}</span>
+            {/* The line cuts a long error; a phone has no hover to read the rest. */}
+            <button className="btn sm" onClick={() => toast(String(m.error), "error")}>자세히</button>
+          </>
+        ) : (
+          <span className="faint small ellipsis">{m.status === "recording" ? "녹음을 종료하면 글로 옮길 수 있습니다" : !(m.duration_sec > 0) && !segs.length ? "녹음하거나 오디오 파일을 가져오세요" : !segs.length ? "①을 누르면 녹음을 글로 옮깁니다" : !summary ? "②를 누르면 요약·결정 사항·할 일을 정리합니다" : "회의록은 직접 고쳐도 됩니다"}</span>
+        )}
+      </div>
 
       {/* The shared tab bar (roles, ←/→ keys). Its own 16px bottom margin less 6px
           gives the 10px gap .ai-note-tabs had. */}
@@ -260,13 +281,13 @@ function AiNoteBody({ m }: { m: Row }) {
 
       {tab === "minutes" && (
         <div>
-          {(items.length > 0 || summary) && (
-            <div className="row" style={{ marginBottom: 6 }}>
-              {items.length > 0 && <button className="btn sm" onClick={toTasks}>할 일 {items.length}개 → 체크리스트</button>}
-              {summary && <button className="btn sm" onClick={toWorkLog}>{item ? "업무 내용에 요약 붙이기" : "업무 기록으로 추가"}</button>}
-            </div>
-          )}
-          {!summary && <div className="faint small" style={{ marginBottom: 6 }}>받아쓰기 후 ‘AI 요약·정리’를 누르면 요약, 결정 사항, 할 일이 정리됩니다. 직접 적거나 고쳐도 됩니다.</div>}
+          {/* Both always there (disabled with nothing to use): coming with the first letter or
+              the first to-do, they would push the editor being typed in. The count is last,
+              and work_log_id (known at once, unlike `item`) names the first one. */}
+          <div className="row" style={{ marginBottom: 6 }}>
+            <button className="btn sm" disabled={!summary || !ownerKnown} onClick={toWorkLog}>{m.work_log_id && !(ownerKnown && !item) ? "업무 내용에 요약 붙이기" : "업무 기록으로 추가"}</button>
+            <button className="btn sm tabnum" disabled={!items.length} onClick={toTasks}>할 일 {items.length}개 → 체크리스트</button>
+          </div>
           <div className="card ai-note-minutes">
             <RichText value={summary} onChange={setSummary} owner={{ table: "meetings", id: mid }} placeholder="회의록을 적거나 AI 요약을 받으세요" />
           </div>
@@ -282,6 +303,13 @@ function AiNoteBody({ m }: { m: Row }) {
                 {audio.local && audio.path ? <audio className="grow" src={convertFileSrc(audio.path)} controls preload="none" /> : <span className="faint small grow">녹음 파일이 이 기기에 없습니다 (동기화 대기 또는 동기화 안 함)</span>}
                 <span className="faint small nowrap">{fmtClock(m.duration_sec || 0)} · {fmtSize(audio.size)}</span>
                 <button className="btn sm" disabled={!audio.local} onClick={download}><Icon svg={downloadIcon} /> 녹음 파일 받기</button>
+              </>
+            ) : m.duration_sec > 0 ? (
+              // Recorded, but the file list is not in yet: the same row, so the transcript stays put.
+              <>
+                <span className="faint small ai-note-audio-wait">녹음 파일</span>
+                <span className="faint small nowrap">{fmtClock(m.duration_sec)}</span>
+                <button className="btn sm" disabled><Icon svg={downloadIcon} /> 녹음 파일 받기</button>
               </>
             ) : (
               <span className="faint small">아직 녹음이 없습니다. 위의 ‘녹음’ 버튼으로 시작하세요.</span>

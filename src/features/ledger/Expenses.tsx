@@ -6,13 +6,14 @@ import { Filter, Row } from "../../lib/api";
 import { useRows, useStats } from "../../lib/hooks";
 import { basisCol, monthsAgo } from "./ledgerMath";
 import { useIdList, usePref, usePrefJson } from "../../lib/uiPrefs";
-import { monthRange, today, won, ym } from "../../lib/date";
+import { monthRange, today, ym } from "../../lib/date";
 import { MultiFilter } from "../../components/MultiFilter";
 import { Empty, SearchBox, Seg, useDebounced } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import prevIcon from "@material-symbols/svg-400/rounded/chevron_left.svg?raw";
 import nextIcon from "@material-symbols/svg-400/rounded/chevron_right.svg?raw";
-import { BasisToggle, useBasis, useLedgerOptions } from "./ledgerShared";
+import { BasisToggle, CapNotice, LedgerTotal, LIST_CAP, useBasis, useLedgerOptions } from "./ledgerShared";
+import { RangeBoxes } from "../../components/DayBox";
 import { ExpenseTable } from "./ExpenseTable";
 
 /**
@@ -29,6 +30,10 @@ import { ExpenseTable } from "./ExpenseTable";
  *
  * Remembered: range, filters, basis and order are synced preferences
  * (lib/uiPrefs); the month being browsed lives only for this session.
+ *
+ * The toolbar above the list keeps its lines whatever is chosen: every range
+ * mode has one line of controls and the days it covers, "필터 해제" is always
+ * there (invisible without a filter), and the total has its own room.
  */
 
 type Order = "desc" | "asc";
@@ -66,9 +71,6 @@ function useMonth() {
   return [m, set] as const;
 }
 
-/** The most rows one list shows (the backend's cap); totals still count all. Also used by Lists. */
-export const LIST_CAP = 5000;
-
 /** The expense list screen. All state comes from preferences and the database; `onEdit` opens a row. */
 export default function Expenses({ onEdit }: { onEdit: (r: Row) => void }) {
   const [month, setMonth] = useMonth();
@@ -103,16 +105,19 @@ export default function Expenses({ onEdit }: { onEdit: (r: Row) => void }) {
   if (lLoc.length) filters.push({ col: "location_id", op: "in", value: lLoc });
   if (lItem.length) filters.push({ col: "item_id", op: "in", value: lItem });
   if (lStatus.length) filters.push({ col: "status_id", op: "in", value: lStatus });
-  const { rows } = useRows("expenses", { filters, search, order: [[col, order], ["id", order]], limit: LIST_CAP });
+  const { rows, loading, fresh } = useRows("expenses", { filters, search, order: [[col, order], ["id", order]], limit: LIST_CAP });
+  // Nothing is drawn until the first list of the remembered filters is here:
+  // not "지출 내역이 없습니다", and not the unfiltered list the query gives
+  // while the option lists load. From then on the old rows stay until the new come.
+  const [drawn, setDrawn] = useState(false);
+  if (!drawn && o.ready && !loading && fresh) setDrawn(true);
   // Count and total over everything matched, not only the rows listed.
-  // While the next ones load (other filters, or an expense changed) the figure
-  // says so instead of showing the previous one or the listed rows' sum.
-  const cur = useStats("expenses", { filters, search }, "amount", col);
+  const stats = useStats("expenses", { filters, search }, "amount", col);
+  const cur = drawn ? stats : null;
   const filtered = lLoc.length + lItem.length + lStatus.length > 0;
   // The days actually covered, for open ends ("처음" / "마지막").
-  const edge = (v: string | null | undefined, open: string) => (cur?.ok ? v ?? open : "…");
+  const edge = (v: string | null | undefined, open: string) => (cur?.ok && !cur.stale ? v ?? open : "…");
   const shown = search ? "전체 기간 검색" : `${from ?? edge(cur?.ok ? cur.first : null, "처음")} ~ ${to ?? edge(cur?.ok ? cur.last : null, "마지막")}`;
-  const count = cur?.ok ? cur.count : null;
   /** Moves the browsed month by `n` (previous = -1, next = +1). */
   const shift = (n: number) => {
     const d = new Date(`${month}-01T00:00`);
@@ -136,66 +141,47 @@ export default function Expenses({ onEdit }: { onEdit: (r: Row) => void }) {
         />
         <SearchBox value={q} onChange={setQ} placeholder="전체 기간 검색" />
       </div>
-      <div className="row" style={{ marginBottom: 12 }}>
-        {range.mode === "month" && (
-          <>
+      {/* Controls, then the days covered (a line of its own on a phone): the same height in every mode. */}
+      <div className="range-bar">
+        {range.mode === "month" ? (
+          <span className="range-ctl">
             <button className="icon-btn" aria-label="이전 달" title="이전 달" onClick={() => shift(-1)} disabled={!!search}><Icon svg={prevIcon} size={20} /></button>
             <input type="month" aria-label="조회할 달" value={month} onChange={(e) => e.target.value && setMonth(e.target.value)} disabled={!!search} />
             <button className="icon-btn" aria-label="다음 달" title="다음 달" onClick={() => shift(1)} disabled={!!search}><Icon svg={nextIcon} size={20} /></button>
             {/* Back to now, like PeriodNav's "오늘". */}
             <button className="btn" onClick={() => setMonth(ym(new Date()))} disabled={!!search || month === ym(new Date())}>이번 달</button>
-          </>
-        )}
-        {/* Each end: a <label> for the date only; "미정으로" sits after it (a button inside a label is invalid). */}
-        {range.mode === "custom" && (
+          </span>
+        ) : (
           <>
-            <span className="range-end">
-              <label className="label-pair">
-                <span className="muted small">시작일</span>
-                <input type="date" value={range.from ?? ""} max={range.to ?? undefined} onChange={(e) => setRange({ ...range, from: e.target.value || null })} disabled={!!search} />
-              </label>
-              {range.from ? <button className="link-btn small" onClick={() => setRange({ ...range, from: null })}>미정으로</button> : <span className="faint small">미정 (처음부터)</span>}
+            {/* The last N months show their days in the same boxes; changing one makes it "기간 지정". */}
+            <span className="range-ctl">
+              <RangeBoxes from={from} to={to} onFrom={(v) => setRange({ mode: "custom", from: v, to })} onTo={(v) => setRange({ mode: "custom", from, to: v })} disabled={!!search} />
             </span>
-            <span className="faint">~</span>
-            <span className="range-end">
-              <label className="label-pair">
-                <span className="muted small">종료일</span>
-                <input type="date" value={range.to ?? ""} min={range.from ?? undefined} onChange={(e) => setRange({ ...range, to: e.target.value || null })} disabled={!!search} />
-              </label>
-              {range.to ? <button className="link-btn small" onClick={() => setRange({ ...range, to: null })}>미정으로</button> : <span className="faint small">미정 (마지막까지)</span>}
+            {/* Leaves an end open (no first / no last day). */}
+            <span className="range-open">
+              <button className="link-btn small" title="시작일을 비워 처음부터 봅니다" onClick={() => setRange({ mode: "custom", from: null, to })} disabled={!!search || !from}>처음부터</button>
+              <button className="link-btn small" title="종료일을 비워 마지막까지 봅니다" onClick={() => setRange({ mode: "custom", from, to: null })} disabled={!!search || !to}>끝까지</button>
             </span>
           </>
         )}
-        {/* In month mode the month box already says this; a phone drops the repeat line. */}
-        <span className={`muted small${range.mode === "month" && !search ? " hide-m" : ""}`}>{shown}</span>
+        <span className="range-text muted small">{shown}</span>
       </div>
       <div className="row" style={{ marginBottom: 12 }}>
         <MultiFilter label="결제 위치" options={o.loc} value={fLoc} onChange={setFLoc} />
         <MultiFilter label="품목" options={o.item} value={fItem} onChange={setFItem} />
         <MultiFilter label="상태" options={o.status} value={fStatus} onChange={setFStatus} />
-        {filtered && <button className="link-btn small" onClick={() => (setFLoc([]), setFItem([]), setFStatus([]))}>필터 해제</button>}
       </div>
       <div className="row" style={{ marginBottom: 12 }}>
         <BasisToggle value={basis} onChange={setBasis} withDelivery />
         <Seg title="날짜 정렬" value={order} items={[["desc", "최신순"], ["asc", "오래된순"]]} onChange={setOrder} />
-        <span className="spacer" />
-        <span className="muted">
-          {!cur ? "합계 계산 중…" : cur.ok ? (
-            <>
-              {cur.count.toLocaleString("ko-KR")}건 · <b style={{ color: "var(--text)" }}>{won(cur.sum)}</b>
-            </>
-          ) : (
-            <span style={{ color: "var(--danger)" }}>건수·합계를 계산하지 못했습니다 (다시 열어 보세요)</span>
-          )}
+        {/* Here, not beside the filters: it would add a line there whenever a filter is chosen. */}
+        <span className="ledger-sum">
+          <button className="link-btn small" style={{ visibility: filtered ? undefined : "hidden" }} onClick={() => (setFLoc([]), setFItem([]), setFStatus([]))}>필터 해제</button>
+          <LedgerTotal st={cur} />
         </span>
       </div>
-      {/* More rows matched than LIST_CAP: say the list is cut but the totals are not. */}
-      {count !== null && count > rows.length && rows.length > 0 && (
-        <div className="notice" style={{ marginBottom: 10 }}>
-          목록은 정렬 순서대로 앞의 {rows.length.toLocaleString("ko-KR")}건만 보입니다. 건수와 합계는 전체 {count.toLocaleString("ko-KR")}건 기준입니다. 기간이나 필터를 좁히면 모두 볼 수 있습니다.
-        </div>
-      )}
-      {rows.length === 0 ? (
+      <CapNotice rows={drawn ? rows : []} st={cur} which="정렬 순서대로 앞의"> 기간이나 필터를 좁히면 모두 볼 수 있습니다.</CapNotice>
+      {!drawn ? null : rows.length === 0 ? (
         <Empty>{basis === "delivery" && !search ? "이 기간에 도착 예정인 지출이 없습니다 (예상 배송일을 넣은 지출만 보입니다)" : "지출 내역이 없습니다"}</Empty>
       ) : (
         <ExpenseTable rows={rows} basis={basis} onEdit={onEdit} />

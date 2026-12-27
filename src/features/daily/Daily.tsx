@@ -36,8 +36,12 @@ export default function Daily() {
   const presets = useRows("daily_presets", { filters: [{ col: "archived", op: "=", value: 0 }], order: [["sort", "asc"], ["id", "asc"]] });
   // The days drawn: the week, or the month padded out to whole weeks.
   const [from, to] = mode === "week" ? weekRange(anchor) : (() => { const [a, b] = monthRange(parseYmd(anchor)); return [weekRange(a)[0], weekRange(b)[1]] as const; })();
-  const { data } = useLoad(() => api.dailyView(from, to), [from, to], ["daily_logs", "daily_rules", "daily_presets"]);
-  const days = daysBetween(from, to);
+  // The result carries its own period, and the grid draws that one: the previous week or
+  // month stays (not usable) until the new one is read, instead of boxes that empty and refill.
+  const { data } = useLoad(() => api.dailyView(from, to).then((days) => ({ mode, anchor, from, to, days })), [from, to], ["daily_logs", "daily_rules", "daily_presets"]);
+  // The chips need the items as well.
+  const v = presets.loading ? null : data;
+  const days = v ? daysBetween(v.from, v.to) : [];
   const pmap = new Map(presets.rows.map((p) => [p.id, p]));
   const t = today();
   // The shared period bar (as in 일정, 타임테이블, 업무). The mode stays in the
@@ -50,13 +54,13 @@ export default function Daily() {
     openDay: setOpen,
     range: [from, to] as const,
   };
-  const a = parseYmd(anchor);
+  const a = parseYmd(v?.anchor ?? anchor);
 
   // One day box. `compact` (month view): just the date, icon-only chips and a
   // memo count; days of the neighbouring months are faded.
   // Logs with a note are memos; logs without one are checks.
   const cell = (d: string, compact: boolean) => {
-    const day = data?.[d] ?? EMPTY_DAY;
+    const day = v?.days[d] ?? EMPTY_DAY;
     const loggedIds = new Set(day.logs.map((l) => l.preset_id));
     const pending = day.planned.filter((id) => !loggedIds.has(id));
     const checks = day.logs.filter((l) => !l.note);
@@ -77,7 +81,7 @@ export default function Daily() {
         className={`daily-day ${d === t ? "today" : ""}`}
         {...pressable(() => setOpen(d))}
         title={compact && narrow && pending.length > 0 ? `${pending.length}개 남음` : undefined}
-        style={compact ? { minHeight: 96, minWidth: 0, overflow: "hidden", opacity: mode === "month" && dd.getMonth() !== a.getMonth() ? 0.45 : 1 } : undefined}
+        style={compact ? { minHeight: 96, minWidth: 0, overflow: "hidden", opacity: dd.getMonth() !== a.getMonth() ? 0.45 : 1 } : undefined}
       >
         <div className="daily-day-h">
           <span className={dd.getDay() === 0 ? "sun" : dd.getDay() === 6 ? "sat" : ""}>{compact ? dd.getDate() : `${dd.getMonth() + 1}/${dd.getDate()} ${WEEKDAYS[dd.getDay()]}`}</span>
@@ -105,19 +109,23 @@ export default function Daily() {
     <div>
       <PageHeader title="일일 관리" icon={<DailyIcon size="1.25em" />} sub="매일 할 일과 한 일을 한눈에" actions={<Link to="/settings#daily" className="btn" aria-label="항목·반복 설정" title="항목·반복 설정"><Icon svg={tuneIcon} /> <span className="btn-label">항목·반복 설정</span></Link>} />
       <PeriodNav p={period} modes={["week", "month"]} />
-      {presets.rows.length === 0 && (
+      {!presets.loading && presets.rows.length === 0 && (
         <Empty action={<Link to="/settings#daily" className="btn primary"><Icon svg={tuneIcon} /> 항목 만들기</Link>}>매일 체크할 항목(운동, 독서 등)을 먼저 만들어 주세요</Empty>
       )}
-      {mode === "week" ? (
-        <div className="daily-week">{days.map((d) => cell(d, false))}</div>
-      ) : (
-        // minmax(0, 1fr): seven columns always fit a phone (44px minimums did not at 360px).
-        <div className="daily-week month" style={{ gridTemplateColumns: "repeat(7, minmax(0, 1fr))", gap: 4 }}>
-          {weekHead().map((w) => <div key={w} className="faint small" style={{ textAlign: "center" }}>{w}</div>)}
-          {days.map((d) => cell(d, true))}
+      {v && (
+        <div inert={v.from !== from || v.to !== to}>
+          {v.mode === "week" ? (
+            <div className="daily-week">{days.map((d) => cell(d, false))}</div>
+          ) : (
+            // minmax(0, 1fr): seven columns always fit a phone (44px minimums did not at 360px).
+            <div className="daily-week month" style={{ gridTemplateColumns: "repeat(7, minmax(0, 1fr))", gap: 4 }}>
+              {weekHead().map((w) => <div key={w} className="faint small" style={{ textAlign: "center" }}>{w}</div>)}
+              {days.map((d) => cell(d, true))}
+            </div>
+          )}
         </div>
       )}
-      {open && <DayModal date={open} day={data?.[open] ?? EMPTY_DAY} presets={presets.rows} onClose={() => setOpen(null)} />}
+      {open && <DayModal date={open} day={v?.days[open] ?? EMPTY_DAY} presets={presets.rows} onClose={() => setOpen(null)} />}
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { richPlain } from "../../lib/rich";
 import { db, Row } from "../../lib/api";
+import { useUnsaved } from "../../lib/unsaved";
 import { fmtDate } from "../../lib/date";
 import { Chip, confirmDialog, Empty, Modal } from "../../components/ui";
 import { RichText } from "../../components/RichText";
@@ -55,6 +56,7 @@ export function DayModal({ date, day, presets, onClose }: { date: string; day: D
   // a number = a memo for that preset.
   const [memoFor, setMemoFor] = useState<number | null | undefined>(undefined);
   const [note, setNote] = useState("");
+  useUnsaved(memoFor !== undefined && !!note.trim());
   const noteLabelId = useId();
   const logsOf = (pid: number) => day.logs.filter((l) => l.preset_id === pid);
 
@@ -76,7 +78,8 @@ export function DayModal({ date, day, presets, onClose }: { date: string; day: D
   };
 
   return (
-    <Modal open onClose={onClose} title={`${fmtDate(date)} 기록`} footer={<button className="btn primary" onClick={onClose}>완료</button>}>
+    // steady (and .day-log on a PC): checks and notes change the content's height, not the dialog's.
+    <Modal open steady onClose={onClose} title={`${fmtDate(date)} 기록`} footer={<button className="btn primary" onClick={onClose}>완료</button>}>
       <p className="muted small" style={{ marginTop: 0 }}>눌러서 오늘 한 일로 기록합니다. 점선 항목은 이 날 하기로 정해 둔 일입니다.</p>
       <div className="preset-pick">
         {presets.map((p) => {
@@ -86,9 +89,10 @@ export function DayModal({ date, day, presets, onClose }: { date: string; day: D
             <button key={p.id} className={`preset-btn ${done ? "done" : planned ? "planned" : ""}`} style={{ ["--c" as any]: p.color || "var(--accent)" }} aria-pressed={p.kind === "memo" ? undefined : done} onClick={() => toggle(p)}>
               <PresetIcon emoji={p.emoji} color={p.color} />
               {p.label}
-              {/* Marks: a memo item opens a note box; a done check item shows a check. */}
+              {/* Marks: a memo item opens a note box; a done check item shows a check
+                  (its place is kept, so checking never pushes the buttons after it). */}
               {p.kind === "memo" && <Icon svg={noteIcon} size={18} label="메모 항목" />}
-              {done && p.kind !== "memo" && <Icon svg={checkIcon} size={18} label="완료" />}
+              {p.kind !== "memo" && <Icon svg={checkIcon} size={18} label="완료" style={{ visibility: done ? undefined : "hidden" }} />}
             </button>
           );
         })}
@@ -108,7 +112,7 @@ export function DayModal({ date, day, presets, onClose }: { date: string; day: D
           </div>
         </div>
       )}
-      <div className="section">
+      <div className="section day-log">
         <div className="section-title">이 날의 기록</div>
         {day.logs.length === 0 && <Empty>아직 기록이 없습니다</Empty>}
         {day.logs.map((l) => {

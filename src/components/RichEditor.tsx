@@ -9,6 +9,7 @@ import { Plugin, Selection } from "prosemirror-state";
 import type { Node as PmNode } from "prosemirror-model";
 import { createReactBlockSpec, getDefaultReactSlashMenuItems, SuggestionMenuController, useCreateBlockNote } from "@blocknote/react";
 import { api, Attachment, onChange as onDbChange, Table } from "../lib/api";
+import { userWrite } from "../lib/failedWrites";
 import { ATT_SCHEME, blockIds, fileBlock, inlineText, newBlockId, parseBlocks, registerInserter, RichBlock, richPlain, uniqueIds } from "../lib/rich";
 import { pastedSpaces, pasteMarkdown, readMarkdown } from "./richMarkdown";
 import { safeInsets } from "../lib/safeArea";
@@ -79,7 +80,7 @@ const AiNoteBlock = createReactBlockSpec(
   {
     render: ({ block }) => (
       <div className="rich-ai-note" contentEditable={false}>
-        <Suspense fallback={<div className="faint small">AI 노트 불러오는 중…</div>}>
+        <Suspense fallback={<div className="ai-note ai-note-wait faint small">AI 노트 불러오는 중…</div>}>
           <AiNote id={Number(block.props.meetingId)} />
         </Suspense>
       </div>
@@ -673,7 +674,12 @@ function EditorBody({ value: given, onChange, owner, ensureOwner, onAiNote, tool
   // if needed). Errors are shown and re-thrown, so BlockNote drops the block.
   const upload = async (file: File) => {
     let o = ownerRef.current;
-    if (!o && ensureRef.current) o = await ensureRef.current();
+    const ensure = ensureRef.current;
+    // The record could not be read or made: the file is not in the text.
+    if (!o && ensure) o = await userWrite(`file:${file.name}:${file.size}`, ensure).catch((e) => {
+      toast(String(e), "error");
+      throw e;
+    });
     if (!o) {
       const msg = "저장한 뒤에 파일을 넣을 수 있습니다";
       toast(msg, "error");
@@ -1194,8 +1200,10 @@ function Toolbar({ editor, upload, place, dialogOpen }: { editor: Ed; upload: (f
         )}
       </span>
       <span className="rich-toolbar-sep" />
-      <button className="tb-btn wide" title="파일 첨부 (커서 위치에 들어갑니다)" onClick={() => input.current?.click()} disabled={!!busy}>
-        <Icon svg={attachIcon} size={18} /> {busy ? `올리는 중: ${busy}` : "파일"}
+      {/* The button keeps its text while a file goes in (its name is in the tooltip and read out): a longer one would push the toolbar. */}
+      <span className="sr-only" role="status">{busy ? `올리는 중: ${busy}` : ""}</span>
+      <button className="tb-btn wide" title={busy ? `올리는 중: ${busy}` : "파일 첨부 (커서 위치에 들어갑니다)"} onClick={() => input.current?.click()} disabled={!!busy}>
+        <Icon svg={attachIcon} size={18} /> 파일
       </button>
       <input ref={input} type="file" multiple hidden onChange={(e) => addFiles(e.target.files)} />
     </div>

@@ -49,3 +49,32 @@ export function placePopup(el: HTMLElement, x: number, y: number) {
   el.style.left = `${left}px`;
   el.style.top = `${top}px`;
 }
+
+/**
+ * Keeps the CSS variable --full-h: the window's height without the on-screen
+ * keyboard, in px (system bars included, like 100dvh). The keyboard makes the WebView (and 100dvh)
+ * shorter; boxes sized to the screen (the home grid, an empty diary page) use
+ * this height instead, so they do not shrink under the finger that tapped them.
+ * Used by: main.tsx (Android only; a PC window has no such keyboard).
+ */
+export function trackFullHeight() {
+  let width = 0;
+  const set = () => {
+    // Shorter while a text is being edited = the keyboard. Any other change
+    // (rotation, split screen) counts.
+    const typing = document.activeElement?.matches("input:not([type='checkbox'], [type='radio'], [type='range'], [type='date']), textarea, [contenteditable='true']");
+    if (typing && window.innerWidth === width && window.innerHeight <= full) return;
+    width = window.innerWidth;
+    full = window.innerHeight;
+    document.documentElement.style.setProperty("--full-h", `${full}px`);
+  };
+  set();
+  window.addEventListener("resize", set);
+  // The keyboard can be closed while the box keeps the focus: a change made then is read once it loses it.
+  window.addEventListener("focusout", () => setTimeout(set, 500));
+}
+// The height last stored in --full-h (0 on a PC).
+let full = 0;
+
+/** How much of the window the on-screen keyboard takes now, in px (0 on a PC). Used by: lib/keepScroll. */
+export const keyboardHeight = () => Math.max(0, full - window.innerHeight);

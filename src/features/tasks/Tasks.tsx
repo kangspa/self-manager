@@ -3,8 +3,11 @@ import { useChoice } from "../../lib/uiPrefs";
 import { db, Row } from "../../lib/api";
 import { useAutosave, useMediaQuery, useRows } from "../../lib/hooks";
 import { daysUntil } from "../../lib/date";
+import { isAndroid } from "../../lib/platform";
+import { DayBox } from "../../components/DayBox";
+import { useHeldRows } from "../../lib/heldRows";
 import { LooseFiles } from "../../components/Attachments";
-import { confirmDialog, Empty, Field, Modal, PageHeader, SearchBox, Tabs, toast, useDebounced } from "../../components/ui";
+import { confirmDialog, Empty, Field, Modal, PageHeader, run, SearchBox, Tabs, toast, useDebounced } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { richFirstLine } from "../../lib/rich";
 import { Icon } from "../../components/Icon";
@@ -16,7 +19,10 @@ import noteIcon from "@material-symbols/svg-400/rounded/sticky_note_2.svg?raw";
  * The checklist page (route "/tasks"): the header's add button (a dialog with
  * title + optional due date), tabs 진행 중 / 완료 / 전체 (remembered as a synced preference), and the
  * task table. Clicking a row unfolds TaskMemo under it to edit the title,
- * note, due date and attachments.
+ * note, due date and attachments; several can be open at once (closing another
+ * one above would pull the pressed row away).
+ * The list keeps its order, and a task ticked or unticked its place, until
+ * another tab or search is chosen or the page is left (useHeldRows).
  *
  * Used by: app/App.tsx (route). The home "할 일" widget reads the same table.
  */
@@ -30,31 +36,35 @@ const created = (ms: number) => {
 /**
  * The due-date cell: "M/D", plus "N일 지남" / "오늘" / "내일" for open tasks,
  * colored red when overdue and orange when due today or tomorrow.
+ * `keepRoom`: a task ticked just now keeps the tail's room (invisible), so its
+ * title does not wrap differently.
  */
-function Due({ due, done }: { due?: string | null; done: boolean }) {
+function Due({ due, done, keepRoom }: { due?: string | null; done: boolean; keepRoom?: boolean }) {
   if (!due) return <span className="faint">-</span>;
   const n = daysUntil(due);
   const date = `${Number(due.slice(5, 7))}/${Number(due.slice(8, 10))}`;
-  const tail = done ? "" : n < 0 ? ` · ${-n}일 지남` : n === 0 ? " · 오늘" : n === 1 ? " · 내일" : "";
-  return <span style={{ color: done ? undefined : n < 0 ? "var(--danger)" : n <= 1 ? "#d9822b" : undefined }}>{date}{tail}</span>;
+  const tail = n < 0 ? ` · ${-n}일 지남` : n === 0 ? " · 오늘" : n === 1 ? " · 내일" : "";
+  return <span style={{ color: done ? undefined : n < 0 ? "var(--danger)" : n <= 1 ? "#d9822b" : undefined }}>{date}{(!done || keepRoom) && <span style={done ? { visibility: "hidden" } : undefined}>{tail}</span>}</span>;
 }
 
 /**
  * Inline memo editor shown under a row when it is clicked. Title and note are
  * autosaved while typing; the due date and delete are saved at once.
- * `focusTitle`: put the cursor in the title (a task just made without one).
+ * `focus`: what gets the cursor when it appears. "title" is for a task just made
+ * without one, "note" for one just opened (not on Android, where the on-screen
+ * keyboard would take half the window from someone who only looks at a task).
  */
-function TaskMemo({ task, focusTitle }: { task: Row; focusTitle?: boolean }) {
+function TaskMemo({ task, focus }: { task: Row; focus?: "title" | "note" }) {
   const [d, setD] = useAutosave({ title: task.title ?? "", note: task.note ?? "" }, (v) => db.upsert("tasks", { id: task.id, ...v }));
   return (
     // stopPropagation: clicks while editing stay in the editor (not passed to the list around it).
     <div className="task-memo" onClick={(e) => e.stopPropagation()}>
-      <input className="bare task-title-edit" aria-label="할 일 제목" value={d.title} onChange={(e) => setD((x) => ({ ...x, title: e.target.value }))} placeholder="할 일" autoFocus={focusTitle} />
-      <RichText value={d.note} onChange={(v) => setD((x) => ({ ...x, note: v }))} placeholder="메모를 적어 두세요" autoFocus={!focusTitle} owner={{ table: "tasks", id: task.id }} />
+      <input className="bare task-title-edit" aria-label="할 일 제목" value={d.title} onChange={(e) => setD((x) => ({ ...x, title: e.target.value }))} placeholder="할 일" autoFocus={focus === "title"} />
+      <RichText value={d.note} onChange={(v) => setD((x) => ({ ...x, note: v }))} placeholder="메모를 적어 두세요" autoFocus={focus === "note" && !isAndroid} owner={{ table: "tasks", id: task.id }} />
       <div className="row">
         <label className="row small muted">
           마감일
-          <input type="date" value={(task.due_at ?? "").slice(0, 10)} onChange={(e) => db.upsert("tasks", { id: task.id, due_at: e.target.value || null })} />
+          <DayBox value={(task.due_at ?? "").slice(0, 10)} onChange={(v) => db.upsert("tasks", { id: task.id, due_at: v || null })} />
         </label>
         <span className="spacer" />
         <button className="btn sm danger" onClick={async () => (await confirmDialog("이 할 일을 삭제할까요?", true)) && db.remove("tasks", task.id)}>삭제</button>
@@ -94,6 +104,7 @@ function AddTask({ onClose, onAdded }: { onClose: () => void; onAdded: (row: Row
   return (
     <Modal
       open
+      form
       onClose={onClose}
       title="할 일 추가"
       footer={
@@ -145,20 +156,21 @@ function AddTask({ onClose, onAdded }: { onClose: () => void; onAdded: (row: Row
   );
 }
 
-/** The checklist page. `openId`: the task unfolded for editing (null = none). */
+/** The checklist page. `openIds`: the tasks unfolded for editing. */
 export default function Tasks() {
   const [tab, setTab] = useChoice("tasks.tab", ["open", "done", "all"] as const, "open");
   const [adding, setAdding] = useState(false);
   const [q, setQ] = useState("");
-  const [openId, setOpenId] = useState<number | null>(null);
-  // A task added with no title opens with its title field focused.
-  const [freshId, setFreshId] = useState<number | null>(null);
+  const [openIds, setOpenIds] = useState<ReadonlySet<number>>(new Set());
+  // Which open task takes the cursor when its editor appears: the one just opened
+  // or added. Editors that only come back with a tab or search must not take it.
+  const [focus, setFocus] = useState<{ id: number; at: "title" | "note" } | null>(null);
   const search = useDebounced(q);
   // The phone layout (styles.css .task-row, max-width 760px) puts each row on two lines.
   const narrow = useMediaQuery("(max-width: 760px)");
   // A task is done when it has a done_at time (null = still open).
   const filters = tab === "open" ? [{ col: "done_at", op: "null" as const }] : tab === "done" ? [{ col: "done_at", op: "notnull" as const }] : [];
-  const { rows } = useRows("tasks", { filters, search, order: [["done_at", "asc"], ["due_at", "asc"], ["id", "desc"]], limit: 2000 });
+  const { rows, fresh } = useRows("tasks", { filters, search, order: [["done_at", "asc"], ["due_at", "asc"], ["id", "desc"]], limit: 2000 });
   // Dated tasks first (soonest due on top), then undated ones, newest first.
   // (Open before done; the 완료 tab lists the most recently done first.)
   // Sorted here because SQL would put the undated (null) ones first.
@@ -168,6 +180,26 @@ export default function Tasks() {
     if (!!a.due_at !== !!b.due_at) return a.due_at ? -1 : 1;
     return (a.due_at ?? "").localeCompare(b.due_at ?? "") || b.id - a.id;
   });
+  const { rows: list, keep } = useHeldRows("tasks", sorted, `${tab}|${search}`, fresh);
+  /** Ticks or unticks a task: saved at once, while its row stays where it is. */
+  const tick = async (t: Row) => {
+    const done_at = t.done_at ? null : Date.now();
+    keep({ ...t, done_at });
+    // Not saved (run says why): show the row as it is stored again.
+    if (!(await run(() => db.upsert("tasks", { id: t.id, done_at })))) keep(t);
+  };
+  const toggleOpen = (t: Row) => {
+    // An open task stays too when its new title no longer matches the search.
+    if (!openIds.has(t.id)) {
+      keep(t);
+      setFocus({ id: t.id, at: "note" });
+    }
+    setOpenIds((s) => {
+      const next = new Set(s);
+      if (!next.delete(t.id)) next.add(t.id);
+      return next;
+    });
+  };
 
   // Make sure a new task is on screen: not filtered out by the 완료 tab or a search.
   const added = (row: Row, untitled: boolean) => {
@@ -175,8 +207,8 @@ export default function Tasks() {
     if (q) setQ("");
     // Saved without a title: unfold it with the title field focused.
     if (untitled) {
-      setOpenId(row.id);
-      setFreshId(row.id);
+      setOpenIds((s) => new Set(s).add(row.id));
+      setFocus({ id: row.id, at: "title" });
     }
   };
 
@@ -187,14 +219,15 @@ export default function Tasks() {
         icon={<Icon svg={checklistIcon} />}
         actions={
           <>
-            <SearchBox value={q} onChange={setQ} />
+            <SearchBox value={q} onChange={(v) => { setFocus(null); setQ(v); }} />
             <button className="btn primary" aria-label="할 일 추가" title="할 일 추가" onClick={() => setAdding(true)}><Icon svg={addIcon} /> <span className="btn-label">추가</span></button>
           </>
         }
       />
       {adding && <AddTask onClose={() => setAdding(false)} onAdded={added} />}
-      <Tabs value={tab} onChange={setTab} items={[["open", "진행 중"], ["done", "완료"], ["all", "전체"]]} />
-      {sorted.length === 0 ? (
+      <Tabs value={tab} onChange={(v) => { setFocus(null); setTab(v); }} items={[["open", "진행 중"], ["done", "완료"], ["all", "전체"]]} />
+      {/* "Nothing here" only once this tab's own rows are read. */}
+      {list.length === 0 ? fresh && (
         <Empty action={!search && tab !== "done" && <button className="btn primary" onClick={() => setAdding(true)}>할 일 추가</button>}>
           {search ? "검색 결과가 없습니다" : tab === "done" ? "완료한 할 일이 없습니다" : "할 일이 없습니다"}
         </Empty>
@@ -206,34 +239,37 @@ export default function Tasks() {
             <span>생성일</span>
             <span>마감일</span>
           </div>
-          {sorted.map((t) => {
+          {list.map((t) => {
             const done = !!t.done_at;
-            const opened = openId === t.id;
+            const opened = openIds.has(t.id);
             return (
               <div key={t.id} className={`task-item ${opened ? "open" : ""}`}>
-                <div className="task-row click" onClick={() => setOpenId(opened ? null : t.id)}>
+                <div className="task-row click" onClick={() => toggleOpen(t)}>
                   {/* A 36px tap area around the box (a near miss must not unfold the row);
                       ticking it must not also unfold the row (stopPropagation). On a phone
-                      it spans the row's two lines, as the bare checkbox did (styles.css .task-row > input). */}
-                  <label onClick={(e) => e.stopPropagation()} style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 36, height: 36, margin: "-4px -5px", cursor: "pointer", gridRow: narrow ? "1 / span 2" : undefined }}>
-                    <input type="checkbox" checked={done} aria-label={`${t.title || "제목 없음"} 완료`} onChange={() => db.upsert("tasks", { id: t.id, done_at: done ? null : Date.now() })} />
+                      it spans the row's two lines, as the title does. The margins put the box on the
+                      title's first line, which stays put when the row's height changes. */}
+                  <label onClick={(e) => e.stopPropagation()} style={{ display: "inline-flex", alignItems: "center", justifyContent: "center", width: 36, height: 36, margin: "-7px -5px", cursor: "pointer", gridRow: narrow ? "1 / span 2" : undefined }}>
+                    <input type="checkbox" checked={done} aria-label={`${t.title || "제목 없음"} 완료`} onChange={() => tick(t)} />
                   </label>
                   {/* The keyboard way to unfold: a real button (its click bubbles to the row's). */}
                   <button type="button" className="row-btn task-main" aria-expanded={opened}>
-                    <span className={done ? "done-text" : ""}>{t.title || <span className="faint">제목 없음</span>}</span>
+                    {/* One line while open: the title typed below must not wrap here and push its own box down. */}
+                    <span className={`${done ? "done-text" : ""} ${opened ? "ellipsis" : ""}`}>{t.title || <span className="faint">제목 없음</span>}</span>
                     {t.note && !opened && <span className="faint small ellipsis task-note"><Icon svg={noteIcon} size={14} />{richFirstLine(t.note)}</span>}
                   </button>
                   <span className="task-date" data-label="생성">{created(t.created_at)}</span>
-                  {/* A phone row drops an empty "마감 -" line; the PC table keeps the column. */}
-                  {(t.due_at || !narrow) && <span className="task-date" data-label="마감"><Due due={t.due_at} done={done} /></span>}
+                  {/* A phone row drops an empty "마감 -" line; the PC table keeps the column. An open
+                      phone row keeps the line's room: a day set below must not push the box it is set in. */}
+                  {(t.due_at || !narrow || opened) && <span className="task-date" data-label="마감" style={narrow && !t.due_at ? { visibility: "hidden" } : undefined}><Due due={t.due_at} done={done} keepRoom={tab === "open"} /></span>}
                 </div>
-                {opened && <TaskMemo key={t.id} task={t} focusTitle={freshId === t.id} />}
+                {opened && <TaskMemo key={t.id} task={t} focus={focus?.id === t.id ? focus.at : undefined} />}
               </div>
             );
           })}
         </div>
       )}
-      {sorted.length > 0 && <div className="faint small" style={{ marginTop: 10 }}>할 일을 누르면 메모를 적을 수 있습니다.</div>}
+      {list.length > 0 && <div className="faint small" style={{ marginTop: 10 }}>할 일을 누르면 메모를 적을 수 있습니다.</div>}
     </div>
   );
 }

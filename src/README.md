@@ -29,10 +29,14 @@ src/
     Sidebar.tsx         왼쪽 메뉴
     ProfileSwitcher.tsx 아래쪽 계정(프로필) 전환
     SyncConflict.tsx    동기화 충돌 때 어느 쪽을 쓸지 묻는 창
-    backendEvents.ts    Rust가 먼저 보내는 알림(동기화 완료 등) 처리
+    backendEvents.ts    Rust가 먼저 보내는 알림(동기화 완료 등) 처리, 창을 닫기 전에 저장
   lib/                  화면이 없는 공용 코드
     api.ts              Rust 호출(invoke)과 "이 테이블이 바뀌었다" 알림
     hooks.ts            useRows(목록 읽기), useAutosave(자동 저장), useStats(건수·합계) …
+    failedWrites.ts     저장에 실패한 내용을 다시 저장될 때까지 기억 (창 닫기·계정 전환 때 물음)
+    unsaved.ts          저장 버튼을 눌러야 저장되는 입력이 남아 있는지 (위와 같은 때 물음)
+    heldRows.ts, keepScroll.ts   눌러도 목록의 줄과 화면 위치가 움직이지 않게 함
+    preload.tsx         화면 코드를 앱이 쉴 때 미리 받아 두기
     uiPrefs.ts          화면 설정(탭, 정렬, 보기 방식) 저장과 기기 간 동기화
     links.ts            항목 하나로 바로 가는 주소(#/memos?open=5)와 그 처리
     storage.ts          브라우저 저장소를 안전하게 읽고 쓰기
@@ -47,6 +51,7 @@ src/
     Period.tsx          일/주/월 보기와 이동, 달력·주간 격자
     RichText.tsx        서식 있는 글 편집기(처음 열 때 불러옴) / RichEditor.tsx 본체, richMarkdown.ts 마크다운 붙여넣기
     ColorField.tsx      색 고르기: 팔레트 점 + "다른 색"(ColorPicker.tsx: 휠·채도·명도·HEX·RGB)
+    DayBox.tsx          날짜 칸: 입력이 끝난 날짜만 넘겨줌
     Attachments.tsx     첨부 파일, MultiFilter.tsx 여러 값 필터, …
   features/             메뉴마다 한 폴더 — 한 기능은 그 폴더만 보면 됩니다
     home/               홈 화면 위젯

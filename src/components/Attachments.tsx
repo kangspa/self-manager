@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { api, Attachment, db, onChange, Table } from "../lib/api";
+import { useUnsaved } from "../lib/unsaved";
 import { isAndroid } from "../lib/platform";
 import { insertIntoText, richFileIds } from "../lib/rich";
 import { confirmDialog, Modal, run, toast } from "./ui";
@@ -131,6 +132,7 @@ function usePressMenu(open: () => void) {
  */
 export function AttachmentEditor({ a, limitMb, onClose }: { a: Attachment; limitMb: number; onClose: () => void }) {
   const [name, setName] = useState(a.name);
+  useUnsaved(!!name.trim() && name !== a.name);
   const autoSyncs = a.size <= limitMb * 1024 * 1024;
   const setMode = (sync_mode: Attachment["sync_mode"]) => db.upsert("attachments", { id: a.id, sync_mode });
   const label = syncLabel(a);

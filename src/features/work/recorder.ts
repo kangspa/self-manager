@@ -1,4 +1,6 @@
 import { api } from "../../lib/api";
+import { notStored, writeStarted } from "../../lib/failedWrites";
+import { toast } from "../../components/ui";
 
 // Microphone capture for AI notes (meeting recordings). Flow:
 //   getUserMedia (mic) -> AudioContext at 16 kHz -> AudioWorklet "sm-tap"
@@ -35,6 +37,7 @@ export class MeetingRecorder {
   private wake?: { release: () => Promise<void> };
   // The chain of chunk uploads; each new chunk waits for the previous one.
   private sending = Promise.resolve();
+  private told = false;
   /** Seconds of audio recorded so far (pauses excluded). */
   seconds = 0;
   /** Smoothed input loudness 0..1 (kept for a level meter; no screen reads it at present). */
@@ -107,8 +110,16 @@ export class MeetingRecorder {
     this.bufLen = 0;
     const bytes = new Uint8Array(pcm.buffer);
     // Keep chunks in order.
-    this.sending = this.sending.then(() => api.recAppend(this.meetingId, this.token, bytes).then(() => undefined)).catch((e) => console.error(e));
+    this.sending = this.sending.then(() => api.recAppend(this.meetingId, this.token, bytes).then(() => undefined)).catch((e) => this.lost(e));
     this.onTick();
+  }
+
+  /** A piece of audio that could not be written: told once, and before the app closes (lib/failedWrites). */
+  private lost(e: unknown) {
+    console.error(e);
+    if (!this.told) toast(`녹음의 일부를 저장하지 못했습니다: ${e}`, "error");
+    this.told = true;
+    notStored("recording", { id: this.meetingId, audio: 1 }, String(e), writeStarted());
   }
 
   /** Pause sends what is buffered; frames arriving while paused are dropped in `push`. */

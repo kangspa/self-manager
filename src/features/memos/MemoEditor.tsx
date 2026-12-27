@@ -26,6 +26,8 @@ import backIcon from "@material-symbols/svg-400/rounded/arrow_back.svg?raw";
  *   phone (Android in either orientation, or <= 760px)
  *                     always the full-screen page: a window with margins would
  *                     leave little room above the on-screen keyboard.
+ * The body has the cursor at once, except in an existing memo on Android: the
+ * keyboard would take half the screen from someone who only reads it.
  * Title, toolbar, attachments and the window's head/foot rows start at the
  * body text's left edge (past the editor's drag-handle gutter): .memo-edit in
  * styles.css. The whole editor takes on the memo's color, like its card.
@@ -93,8 +95,10 @@ export function MemoEditor({ memo, fresh = false, onClose }: { memo: Row; fresh?
   // The same header and fields are placed in either the dialog or the full page.
   const head = (
     <div className="row">
-      <button className="btn sm" onClick={() => db.upsert("memos", { id: memo.id, pinned: memo.pinned ? 0 : 1 })} aria-pressed={!!memo.pinned}>
-        <Icon svg={memo.pinned ? pinnedIcon : pinIcon} /> {memo.pinned ? "고정 해제" : "고정"}
+      {/* "고정" either way (the filled, coloured icon and aria-pressed say it is on): a longer
+          text would push the colours and 삭제 along. */}
+      <button className="btn sm" onClick={() => db.upsert("memos", { id: memo.id, pinned: memo.pinned ? 0 : 1 })} aria-pressed={!!memo.pinned} title={memo.pinned ? "고정 해제" : "맨 앞에 고정"}>
+        <Icon svg={memo.pinned ? pinnedIcon : pinIcon} style={memo.pinned ? { color: "var(--accent)" } : undefined} /> 고정
       </button>
       {/* A phone gets the one-dot picker, so the head stays one line above the keyboard. */}
       <ColorField value={memo.color} onChange={(c) => db.upsert("memos", { id: memo.id, color: c })} none="var(--bg-hover)" compact={phone} label="메모 색" />
@@ -108,7 +112,7 @@ export function MemoEditor({ memo, fresh = false, onClose }: { memo: Row; fresh?
   const fields = (
     <div className="memo-edit">
       <input className="title-input" style={{ fontSize: full ? 28 : 22 }} placeholder="제목" aria-label="메모 제목" value={draft.title} onChange={(e) => setDraft((d) => ({ ...d, title: e.target.value }))} />
-      <RichText value={draft.body} onChange={(v) => setDraft((d) => ({ ...d, body: v }))} placeholder="내용을 입력하세요" autoFocus owner={{ table: "memos", id: memo.id }} toolbar />
+      <RichText value={draft.body} onChange={(v) => setDraft((d) => ({ ...d, body: v }))} placeholder="내용을 입력하세요" autoFocus={fresh || !isAndroid} owner={{ table: "memos", id: memo.id }} toolbar />
       <div className="memo-edit-files">
         <LooseFiles ownerTable="memos" ownerId={memo.id} texts={[draft.body]} />
         {phone && <div style={{ marginTop: 8 }}>{saved}</div>}

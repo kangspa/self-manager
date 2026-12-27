@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useTauriEvent } from "../lib/events";
 import { api, SyncOutcome } from "../lib/api";
 import { fmtTs } from "../lib/date";
-import { Modal, toast } from "../components/ui";
+import { Modal, SteadyText, toast } from "../components/ui";
 
 /*
  * The dialog that asks which side wins a Drive sync conflict.
@@ -57,8 +57,9 @@ export function SyncConflictHost() {
       title="동기화: 어느 쪽을 우선할까요?"
       footer={
         <>
-          <span className="faint small grow">{busy ? "합치는 중…" : "나중에 고르면 그때까지는 이 기기 내용을 그대로 씁니다."}</span>
-          <button className="btn" disabled={busy} onClick={() => setC(null)}>나중에</button>
+          {/* The progress shows in the button: swapping this text would change the dialog's height. */}
+          <span className="faint small grow">나중에 고르면 그때까지는 이 기기 내용을 그대로 씁니다.</span>
+          <button className="btn" disabled={busy} onClick={() => setC(null)}><SteadyText sizes={["나중에", "합치는 중…"]}>{busy ? "합치는 중…" : "나중에"}</SteadyText></button>
         </>
       }
     >

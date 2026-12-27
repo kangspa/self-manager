@@ -50,7 +50,7 @@ function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
     }
   };
   return (
-    <Modal open wide onClose={close} title={`${app.label || app.package} · 규칙 연결`} footer={<><button className="btn" onClick={close} disabled={saving}>취소</button><button className="btn primary" onClick={save} disabled={saving}>{saving ? "저장 중…" : "저장"}</button></>}>
+    <Modal open form wide onClose={close} title={`${app.label || app.package} · 규칙 연결`} footer={<><button className="btn" onClick={close} disabled={saving}>취소</button><button className="btn primary" onClick={save} disabled={saving}>저장</button></>}>
       {/* Edits made while saving would not be in what is saved. */}
       <fieldset disabled={saving} className="bare-fieldset">
       <div className="grid2" style={{ gap: "0 12px" }}>
@@ -69,6 +69,9 @@ function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
   );
 }
 
+/** The notif_apps list, the same query everywhere here (so an earlier read of it is reused). */
+const useApps = () => useRows("notif_apps", { order: [["label", "asc"]] });
+
 /**
  * The apps being read, one row each: the 설정값 it links to, and a button
  * to open its RuleEditor.
@@ -76,7 +79,7 @@ function RuleEditor({ app, onClose }: { app: Row; onClose: () => void }) {
  * (on the phone, which does the reading).
  */
 export function RuleLinks({ icon, onStop, busy }: { icon?: (pkg: string) => string | undefined; onStop?: (app: Row) => void; busy?: string | null }) {
-  const apps = useRows("notif_apps", { order: [["label", "asc"]] });
+  const apps = useApps();
   const o = useLedgerOptions();
   const [edit, setEdit] = useState<Row | null>(null);
   const on = apps.rows.filter((a) => a.enabled);
@@ -88,7 +91,8 @@ export function RuleLinks({ icon, onStop, busy }: { icon?: (pkg: string) => stri
   };
   return (
     <>
-      {on.length === 0 ? (
+      {/* Until both are loaded: no "none chosen" message, and no rows that all say "없음". */}
+      {apps.loading || !o.ready ? null : on.length === 0 ? (
         <Empty>알림을 읽는 앱이 없습니다. 휴대폰의 설정 › 알림 가계부에서 카드사·은행 앱을 고르면 여기에 나옵니다.</Empty>
       ) : (
         <div className="list">
@@ -114,6 +118,8 @@ export function RuleLinks({ icon, onStop, busy }: { icon?: (pkg: string) => stri
 /** The ledger header's "규칙 연결" button: RuleLinks in a dialog. */
 export function RuleLinksButton() {
   const [open, setOpen] = useState(false);
+  // Read with the page, so the dialog is complete when it opens instead of growing.
+  useApps();
   return (
     <>
       <button className="btn" onClick={() => setOpen(true)} aria-label="규칙 연결" title="알림으로 만든 지출에 처음부터 채울 선택값을 앱마다 정합니다"><Icon svg={linkIcon} /> <span className="btn-label">규칙 연결</span></button>

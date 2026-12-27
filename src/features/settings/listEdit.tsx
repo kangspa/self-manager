@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { db, Table } from "../../lib/api";
+import { useUnsaved } from "../../lib/unsaved";
 import { onEnter } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import visibilityIcon from "@material-symbols/svg-400/rounded/visibility.svg?raw";
@@ -29,14 +30,16 @@ export function swapped<T>(list: readonly T[], i: number, d: number): T[] | null
 
 /**
  * Saves a list's order: every row's `sort` rewritten as 0, 1, 2... in one write,
- * so the order stays clean even if old sort values clashed.
+ * so the order stays clean even if old sort values clashed. Rows already at
+ * their place are left alone.
  */
-export function saveOrder(table: Table, rows: readonly { id: number }[]) {
-  return db.bulk(rows.map((x, k) => ({ table, row: { id: x.id, sort: k } })));
+export async function saveOrder(table: Table, rows: readonly { id: number; sort?: unknown }[]) {
+  const ops = rows.map((x, k) => ({ x, k })).filter(({ x, k }) => x.sort !== k).map(({ x, k }) => ({ table, row: { id: x.id, sort: k } }));
+  if (ops.length) await db.bulk(ops);
 }
 
 /** Moves row `i` of `list` one place (`d`) and saves the order. */
-export async function moveRow(table: Table, list: readonly { id: number }[], i: number, d: number) {
+export async function moveRow(table: Table, list: readonly { id: number; sort?: unknown }[], i: number, d: number) {
   const next = swapped(list, i, d);
   if (next) await saveOrder(table, next);
 }
@@ -87,6 +90,7 @@ export function DeleteButton({ label, onDelete }: { label: string; onDelete: () 
  */
 export function AddRow({ label, placeholder, onAdd, autoFocus }: { label: string; placeholder?: string; onAdd: (name: string) => Promise<unknown> | void; autoFocus?: boolean }) {
   const [name, setName] = useState("");
+  useUnsaved(!!name.trim());
   const add = async () => {
     const v = name.trim();
     if (!v) return;

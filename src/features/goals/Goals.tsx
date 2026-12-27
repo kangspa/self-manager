@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { db, Row } from "../../lib/api";
-import { OptionItem, useOptions, useRows } from "../../lib/hooks";
+import { OptionItem, useOptionSet, useRows } from "../../lib/hooks";
 import { today } from "../../lib/date";
 import { OptionSetsButton } from "../settings/OptionsSection";
 import { Chip, Empty, OptionChip, PageHeader, pressable, SearchBox, Seg, useDebounced } from "../../components/ui";
@@ -73,8 +73,8 @@ function GoalCard({ g, status, cat, hideStatus, onClick }: { g: Row; status: Opt
 /** The goals list page. No props. */
 export default function Goals() {
   const nav = useNavigate();
-  const status = useOptions("goal.status");
-  const cat = useOptions("goal.category");
+  const { rows: status, ready: statusReady } = useOptionSet("goal.status");
+  const { rows: cat, ready: catReady } = useOptionSet("goal.category");
   // View, filters and order are remembered (and shared by the profile's devices).
   const [view, setView] = useChoice("goals.view", ["board", "category", "list"] as const, "board");
   const [sort, setSort] = useChoice("goals.sort", SORTS.map(([k]) => k), "manual");
@@ -91,6 +91,12 @@ export default function Goals() {
   ];
   const loaded = useRows("goals", { search, filters, order: GOAL_ORDER, limit: 5000 });
   const rows = sorted(loaded.rows, sort);
+  // Nothing is drawn until the first goals for the real filters are there (the
+  // filters need the option sets). After that a changed filter or search keeps
+  // the goals before it on screen until its own arrive.
+  const first = useRef(false);
+  if (statusReady && catReady && loaded.fresh) first.current = true;
+  const drawn = first.current;
 
   /** Creates an empty goal (in a board column's status, or the first status) and opens it. */
   const add = async (status_id?: number) => {
@@ -108,6 +114,8 @@ export default function Goals() {
         ? [...cat.map((c) => ({ key: `c${c.id}`, label: c.label, color: c.color, items: rows.filter((g) => g.category_id === c.id) })), { key: "none", label: "카테고리 없음", items: rows.filter((g) => !cat.some((c) => c.id === g.category_id)) }]
         : [{ key: "all", label: "", items: rows }];
 
+  const empty = drawn && rows.length === 0 && <Empty>{filters.length || search ? "조건에 맞는 목표가 없습니다" : "이루고 싶은 목표를 기록하고, 분기·월·주 단위로 진행 상황을 남겨 보세요"}</Empty>;
+
   return (
     <div>
       <PageHeader
@@ -121,19 +129,20 @@ export default function Goals() {
           </>
         }
       />
-      {/* Filters and sort are one group, so a phone wraps them together onto a second line. */}
+      {/* A phone draws the filters, the sort and 필터 해제 as a fixed 2 x 2 grid under the
+          view switch (.goals-filters). 필터 해제 is always there, so nothing moves with it. */}
       <div className="row goals-bar" style={{ marginBottom: 16 }}>
         <Seg value={view} items={[["board", "상태별"], ["category", "카테고리별"], ["list", "목록"]]} onChange={setView} />
-        <div className="row goals-filters">
+        <div className="goals-filters">
           <MultiFilter label="카테고리" options={cat} value={fCat} onChange={setFCat} />
           <MultiFilter label="상태" options={status} value={fStatus} onChange={setFStatus} />
-          {lCat.length + lStatus.length > 0 && <button className="link-btn small" onClick={() => (setFCat([]), setFStatus([]))}>필터 해제</button>}
           <ChoiceMenu label="정렬" value={sort} items={SORTS} onChange={setSort} />
+          <button className="btn ghost goals-clear" disabled={lCat.length + lStatus.length === 0} onClick={() => { setFCat([]); setFStatus([]); }}>필터 해제</button>
         </div>
-        <span className="faint small goals-count">{rows.length}개</span>
+        <span className="faint small tabnum goals-count">{drawn && `${rows.length}개`}</span>
       </div>
-      {rows.length === 0 && <Empty>{filters.length || search ? "조건에 맞는 목표가 없습니다" : "이루고 싶은 목표를 기록하고, 분기·월·주 단위로 진행 상황을 남겨 보세요"}</Empty>}
-      {view === "list" ? (
+      {view !== "board" && empty}
+      {!drawn ? null : view === "list" ? (
         rows.length > 0 && <div className="list">
           {rows.map((g) => (
             // Two lines (title, then chips and period), so a phone row never squeezes the title to nothing.
@@ -163,6 +172,8 @@ export default function Goals() {
           </div>
         ))
       )}
+      {/* The board keeps its status columns with nothing in them, so the message goes below them. */}
+      {view === "board" && empty}
     </div>
   );
 }

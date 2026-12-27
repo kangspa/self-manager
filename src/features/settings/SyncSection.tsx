@@ -1,9 +1,9 @@
 import { readStore, removeStore } from "../../lib/storage";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { useTauriEvent } from "../../lib/events";
-import { api, DeviceSettings, onChange, SyncStatus } from "../../lib/api";
+import { api, DeviceSettings, onChange, ProfileList, SyncStatus } from "../../lib/api";
 import { fmtTs } from "../../lib/date";
-import { confirmDialog, run, toast } from "../../components/ui";
+import { confirmDialog, run, SteadyText, toast } from "../../components/ui";
 import { describe } from "../../app/SyncConflict";
 import FileSyncCard from "./FileSyncCard";
 import ProfilesCard from "./ProfilesCard";
@@ -31,6 +31,9 @@ function Same({ a, b }: { a?: number | null; b?: number | null }) {
   return a === b ? <span className="badge ok">현재 화면과 같음</span> : a > b ? <span className="badge warn">현재보다 최신 내용</span> : <span className="badge">현재보다 이전 내용</span>;
 }
 
+/** A time in the 저장 상태 table: on a phone always two lines high, as a date with a time is ("없음" is one). */
+const When = ({ children }: { children: ReactNode }) => <div className="sync-when">{children}</div>;
+
 /**
  * The backup & sync tab. `st` = the sync status from Rust (times, login,
  * Drive info), `dev` = device settings (platform, data folder, Google client).
@@ -40,6 +43,18 @@ export default function SyncSection() {
   const [dev, setDev] = useState<DeviceSettings | null>(null);
   // The key of the action running ("manual", "drive-up", "login", ...); buttons are disabled meanwhile.
   const [busy, setBusy] = useState<string | null>(null);
+  const [profiles, setProfiles] = useState<ProfileList | null>(null);
+  const loadProfiles = useCallback(
+    () =>
+      api.profileList().then(setProfiles, (e) => {
+        toast(String(e), "error");
+        // The tab waits for the first list: an empty one, so the rest still shows.
+        setProfiles((p) => p ?? { active: "", profiles: [] });
+      }),
+    [],
+  );
+  // How many Google Drive queries are running ("확인 중…" until the first answer).
+  const [asking, setAsking] = useState(0);
 
   // Requests finish out of order (a Drive query is slow, the others are not),
   // so each part of the screen takes only its newest answer: the status from
@@ -70,7 +85,8 @@ export default function SyncSection() {
   // Re-read status and device settings; `withDrive` also asks Google Drive (slow, needs network).
   const load = useCallback(async (withDrive: boolean) => {
     const n = ++issued.current;
-    const [s, d] = await Promise.all([api.syncStatus(withDrive).catch((e) => (toast(String(e), "error"), null)), api.deviceSettings()]);
+    if (withDrive) setAsking((k) => k + 1);
+    const [s, d] = await Promise.all([api.syncStatus(withDrive).catch((e) => (toast(String(e), "error"), null)), api.deviceSettings()]).finally(() => withDrive && setAsking((k) => k - 1));
     if (s) show(n, s, withDrive);
     // Only requests that read the device settings count here (the light ones
     // on DB changes do not), so the first answer always lands.
@@ -80,6 +96,9 @@ export default function SyncSection() {
     }
   }, [show]);
   useEffect(() => {
+    loadProfiles();
+    // The local part first: the tab shows at once and only the Drive times follow.
+    load(false);
     load(true);
     // Keep the "자동 저장" time live while this screen is open.
     const off = onChange(() => {
@@ -87,7 +106,7 @@ export default function SyncSection() {
       api.syncStatus(false).then((s) => show(n, s, false));
     });
     return () => off();
-  }, [load, show]);
+  }, [load, show, loadProfiles]);
   // The session can end in the background (expired login during an auto
   // sync): show the logged-out state and the 구글 로그인 button right away.
   useTauriEvent("google-session-ended", () => load(false));
@@ -112,8 +131,9 @@ export default function SyncSection() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loaded]);
 
-  if (!st || !dev) return <div className="empty">불러오는 중…</div>;
+  if (!st || !dev || !profiles) return <div className="empty">불러오는 중…</div>;
   const android = dev.platform === "android";
+  const checking = asking > 0 && st.logged_in && !st.drive && !st.drive_error;
 
   return (
     // .stack: every card 10px apart, as on the other settings tabs.
@@ -128,24 +148,31 @@ export default function SyncSection() {
           <tbody>
             <tr>
               <td><b>자동 저장</b><div className="faint small">현재 화면에 보이는 내용</div></td>
-              <td>{fmtTs(st.auto_saved_at)}</td>
-              <td>{fmtTs(st.auto_saved_at)}</td>
+              <td><When>{fmtTs(st.auto_saved_at)}</When></td>
+              <td><When>{fmtTs(st.auto_saved_at)}</When></td>
             </tr>
             <tr>
               <td><b>수동 저장</b><div className="faint small">이 기기에 직접 저장한 DB</div></td>
-              <td>{fmtTs(st.manual_saved_at)}</td>
-              <td>{st.manual_saved_at ? fmtTs(st.manual_local_modified) : "없음"} <Same a={st.manual_saved_at ? st.manual_local_modified : null} b={st.auto_saved_at} /></td>
+              <td><When>{fmtTs(st.manual_saved_at)}</When></td>
+              <td><When>{st.manual_saved_at ? fmtTs(st.manual_local_modified) : "없음"}</When><div className="sync-same"><Same a={st.manual_saved_at ? st.manual_local_modified : null} b={st.auto_saved_at} /></div></td>
             </tr>
             <tr>
               <td><b>구글 드라이브</b><div className="faint small">{st.drive?.device ? `${st.drive.device === "android" ? "폰" : "PC"}에서 올림` : "백업 파일"}</div></td>
-              <td>{!st.logged_in ? "로그인 필요" : st.drive_error ? <span style={{ color: "var(--danger)" }}>확인 실패</span> : st.drive?.modified_time ? fmtTs(new Date(st.drive.modified_time).getTime()) : "없음"}</td>
-              <td>{st.drive ? fmtTs(st.drive.local_modified) : "없음"} <Same a={st.drive?.local_modified} b={st.auto_saved_at} /></td>
+              <td><When>{!st.logged_in ? "로그인 필요" : checking ? "확인 중…" : st.drive_error ? <span style={{ color: "var(--danger)" }}>확인 실패</span> : st.drive?.modified_time ? fmtTs(new Date(st.drive.modified_time).getTime()) : "없음"}</When></td>
+              <td><When>{st.drive ? fmtTs(st.drive.local_modified) : checking ? "확인 중…" : "없음"}</When><div className="sync-same"><Same a={st.drive?.local_modified} b={st.auto_saved_at} /></div></td>
             </tr>
           </tbody>
         </table>
         </div>
-        {st.drive_error && <div className="small" style={{ color: "var(--danger)", marginTop: 6 }}>{st.drive_error}</div>}
-        {st.logged_in && st.unsynced && <div className="small muted" style={{ marginTop: 6 }}>이 기기에 드라이브로 아직 백업하지 않은 변경이 있습니다.</div>}
+        {/* One line, always there: every edit and backup changes it, and the buttons below stay put.
+            A long Drive error is cut; a press shows all of it (a tooltip never shows on touch). */}
+        <div className="small muted" style={{ minHeight: "1.55em", marginTop: 6 }}>
+          {st.drive_error ? (
+            <button type="button" className="row-btn ellipsis" style={{ color: "var(--danger)" }} title="전체 내용 보기" onClick={() => toast(st.drive_error ?? "", "error")}>{st.unsynced ? "백업하지 않은 변경 있음 · " : ""}{st.drive_error}</button>
+          ) : (
+            <div className="ellipsis">{!st.logged_in ? "" : st.unsynced ? "드라이브에 아직 올리지 않은 변경이 있습니다" : "드라이브에 올리지 않은 변경이 없습니다"}</div>
+          )}
+        </div>
         <div className="row" style={{ marginTop: 10 }}>
           <button className="btn sm" onClick={() => load(true)}><Icon svg={refreshIcon} /> 새로고침</button>
         </div>
@@ -156,8 +183,8 @@ export default function SyncSection() {
           <div className="section-title">저장</div>
           <div className="row">
             <button className="btn" disabled={!!busy} onClick={() => act("manual", () => api.manualSave(), "현재 내용을 수동 저장했습니다")}><Icon svg={saveIcon} /> 이 기기에 수동 저장</button>
-            <button className="btn primary" disabled={!!busy || !st.logged_in} onClick={() => act("drive-up", async () => { const o = await api.driveBackup(); if (o.kind !== "needs_choice") toast(describe(o), "ok"); }, "")}><Icon svg={cloudUploadIcon} /> {busy === "drive-up" ? "백업 중…" : "드라이브에 백업"}</button>
-            <button className="btn" disabled={!!busy || !st.logged_in} onClick={() => act("drive-sync", async () => { const o = await api.syncNow(); if (o.kind !== "needs_choice") toast(describe(o), "ok"); }, "")}><Icon svg={syncIcon} /> {busy === "drive-sync" ? "동기화 중…" : "지금 동기화"}</button>
+            <button className="btn primary" disabled={!!busy || !st.logged_in} onClick={() => act("drive-up", async () => { const o = await api.driveBackup(); if (o.kind !== "needs_choice") toast(describe(o), "ok"); }, "")}><Icon svg={cloudUploadIcon} /> <SteadyText sizes={["백업 중…", "드라이브에 백업"]}>{busy === "drive-up" ? "백업 중…" : "드라이브에 백업"}</SteadyText></button>
+            <button className="btn" disabled={!!busy || !st.logged_in} onClick={() => act("drive-sync", async () => { const o = await api.syncNow(); if (o.kind !== "needs_choice") toast(describe(o), "ok"); }, "")}><Icon svg={syncIcon} /> <SteadyText sizes={["동기화 중…", "지금 동기화"]}>{busy === "drive-sync" ? "동기화 중…" : "지금 동기화"}</SteadyText></button>
           </div>
           <div className="faint small" style={{ marginTop: 6 }}>
             드라이브에도 다른 기기의 새 변경이 있으면 덮어쓰지 않고 양쪽을 합친 뒤 올립니다. 같은 항목이 양쪽에서 다르게 바뀐 경우에만 어느 쪽을 우선할지 묻습니다.
@@ -167,7 +194,7 @@ export default function SyncSection() {
           <div className="section-title">불러오기 (현재 내용 덮어쓰기)</div>
           <div className="row">
             <button className="btn" disabled={!!busy || !st.manual_saved_at} onClick={async () => (await confirmDialog(`수동 저장본(${fmtTs(st.manual_saved_at)})으로 현재 내용을 덮어씁니다.\n지금 화면의 내용은 사라집니다. 계속할까요?`, true)) && act("load-manual", () => api.loadManual(), "")}>수동 저장본 불러오기</button>
-            <button className="btn" disabled={!!busy || !st.drive} onClick={async () => (await confirmDialog(`드라이브 백업(${fmtTs(st.drive?.local_modified)} 내용)으로 현재 내용을 덮어씁니다.\n지금 화면의 내용은 사라집니다. 계속할까요?`, true)) && act("drive-down", () => api.driveLoad(), "")}>{busy === "drive-down" ? "불러오는 중…" : "드라이브 백업 불러오기"}</button>
+            <button className="btn" disabled={!!busy || !st.drive} onClick={async () => (await confirmDialog(`드라이브 백업(${fmtTs(st.drive?.local_modified)} 내용)으로 현재 내용을 덮어씁니다.\n지금 화면의 내용은 사라집니다. 계속할까요?`, true)) && act("drive-down", () => api.driveLoad(), "")}><SteadyText sizes={["불러오는 중…", "드라이브 백업 불러오기"]}>{busy === "drive-down" ? "불러오는 중…" : "드라이브 백업 불러오기"}</SteadyText></button>
           </div>
           <div className="faint small" style={{ marginTop: 6 }}>덮어쓰기 직전 내용은 데이터 폴더의 <code>live.db.before-load</code>에 한 벌 남겨 둡니다.</div>
         </div>
@@ -192,10 +219,19 @@ export default function SyncSection() {
         </div>
       </div>
 
-      <ProfilesCard />
+      <ProfilesCard list={profiles} reload={loadProfiles} />
 
       <div className="card section" id="google">
-        <div className="section-title">구글 연동 {st.email && (st.logged_in ? <span className="badge ok">{st.email}</span> : <span className="badge warn">{st.email} · 다시 로그인 필요</span>)}</div>
+        {/* One line whatever it says (a long address is cut), so 로그인 / 로그아웃 below stays put. */}
+        <div className="section-title">
+          <span className="nowrap">구글 연동</span>
+          {st.email && (
+            <span className="row nowrap" style={{ minWidth: 0, gap: 0 }}>
+              <span className={`badge ellipsis ${st.logged_in ? "ok" : ""}`} title={st.email}>{st.email}</span>
+              {!st.logged_in && <span className="badge warn nowrap" style={{ flexShrink: 0 }}>다시 로그인 필요</span>}
+            </span>
+          )}
+        </div>
         {!android && !dev.google.env_client && (
           <p className="notice" style={{ marginTop: 0 }}>이 빌드에는 구글 클라이언트 정보가 들어 있지 않아 로그인할 수 없습니다. 프로젝트 루트 <code>.env</code>를 채운 뒤 다시 빌드하세요.</p>
         )}
@@ -204,8 +240,9 @@ export default function SyncSection() {
           {st.logged_in ? (
             <button className="btn" onClick={async () => (await confirmDialog("구글 로그아웃할까요? 자동 백업·로드도 꺼집니다.")) && act("logout", () => api.googleLogout(), "로그아웃했습니다")}>로그아웃</button>
           ) : (
-            <button className="btn primary" disabled={!!busy || (!android && !dev.google.env_client)} onClick={() => act("login", () => api.googleLogin(), "구글 로그인 완료")}>{busy === "login" ? "브라우저에서 로그인하세요…" : "구글 로그인"}</button>
+            <button className="btn primary" disabled={!!busy || (!android && !dev.google.env_client)} onClick={() => act("login", () => api.googleLogin(), "구글 로그인 완료")}>구글 로그인</button>
           )}
+          {busy === "login" && <span className="small muted">브라우저에서 로그인하세요…</span>}
         </div>
       </div>
       <div className="faint small section">데이터 폴더: <code>{dev.data_dir}</code></div>

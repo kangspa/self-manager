@@ -1,5 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { db, Row } from "../../lib/api";
+import { useUnsaved } from "../../lib/unsaved";
+import { userWrite } from "../../lib/failedWrites";
 import { useRows } from "../../lib/hooks";
 import { daysBetween, fmtDate, monthSpan, parseYmd, today, WEEKDAYS } from "../../lib/date";
 import { MonthGrid, PeriodNav, usePeriod } from "../../components/Period";
@@ -31,20 +33,27 @@ const endLabel = (t: string) => (t === "24:00" ? "자정" : t);
 /** The timetable page. No props; holds the period, the config and the open dialog. */
 export default function Timetable() {
   const p = usePeriod("timetable", "day");
-  const { config, save } = useTimetableConfig();
+  const { config, save, loading: configLoading } = useTimetableConfig();
   const [setup, setSetup] = useState(false);
   const [draft, setDraft] = useState<Draft | null>(null);
   // Month view: every day of its weeks, so the edge days get counts too.
   const [from, to] = p.mode === "month" ? monthSpan(p.anchor) : p.range;
-  const { rows } = useRows("bookings", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"], ["start_time", "asc"]], limit: 5000 });
+  const { rows, loading, fresh } = useRows("bookings", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"], ["start_time", "asc"]], limit: 5000 });
+  // The period drawn: the previous one stays (not usable) until the bookings of a new
+  // one are read. Drawn as all free first, its rows would grow a moment later.
+  const drawn = useRef<{ mode: typeof p.mode; anchor: string; from: string; to: string; rows: Row[] } | null>(null);
+  if (fresh || (!loading && !drawn.current)) drawn.current = { mode: p.mode, anchor: p.anchor, from, to, rows };
+  // Nothing until the hours are known too: the default ones have another number of rows.
+  const v = configLoading ? null : drawn.current;
+  const shown = v?.rows;
   // useMemo = recompute only when the listed values change (config is a new object each render).
   const slots = useMemo(() => slotsOf(config), [config.unit, config.start, config.end]);
   // Bookings grouped by day: { "YYYY-MM-DD": [rows...] }.
   const byDay = useMemo(() => {
     const m: Record<string, Row[]> = {};
-    for (const r of rows) (m[r.date] ??= []).push(r);
+    for (const r of shown ?? []) (m[r.date] ??= []).push(r);
     return m;
-  }, [rows]);
+  }, [shown]);
   const freeCount = (d: string) => slots.filter((s) => !bookingAt(byDay[d] ?? [], s)).length;
 
   return (
@@ -52,34 +61,37 @@ export default function Timetable() {
       <PageHeader
         title="타임테이블"
         icon={<Icon svg={scheduleIcon} />}
-        sub={`${unitLabel(config.unit)} 단위 · ${config.start} ~ ${endLabel(config.end)} · 하루 ${slots.length}타임`}
+        sub={configLoading ? "" : `${unitLabel(config.unit)} 단위 · ${config.start} ~ ${endLabel(config.end)} · 하루 ${slots.length}타임`}
         actions={<button className="btn" aria-label="타임테이블 설정" title="타임테이블 설정" onClick={() => setSetup(true)}><Icon svg={settingsIcon} /> <span className="btn-label">설정</span></button>}
       />
       <PeriodNav p={p} />
-      {p.mode === "day" && <DayView day={p.anchor} slots={slots} list={byDay[p.anchor] ?? []} onNew={(runs) => setDraft({ kind: "new", date: p.anchor, runs })} onOpen={(row) => setDraft({ kind: "edit", row })} />}
-      {p.mode === "week" && <WeekGrid days={daysBetween(from, to)} slots={slots} byDay={byDay} onPick={p.openDay} />}
-      {p.mode === "month" && (
-        <>
-          <MonthGrid
-            anchor={p.anchor}
-            onPick={p.openDay}
-            render={(d) => {
-              // A past day only matters for what was booked on it.
-              if (!slots.length || (d < today() && !byDay[d]?.length)) return null;
-              const free = freeCount(d);
-              const used = slots.length - free;
-              return free === 0 ? <span className="tt-day full">마감</span> : <FreeChip kind={used ? "some" : "open"} n={free} />;
-            }}
-          />
-          {/* Each sample stays with its text when the line wraps. */}
-          <div className="row small muted" style={{ marginTop: 8, columnGap: 14 }}>
-            <span className="label-pair"><span className="tt-day full">마감</span><span>더 넣을 수 없는 날</span></span>
-            <span className="label-pair"><FreeChip kind="some" n="N" /><span>예약이 있고 빈 타임도 있는 날</span></span>
-            <span className="label-pair"><FreeChip kind="open" n="N" /><span>예약이 없는 날</span></span>
-          </div>
-        </>
-      )}
-      {setup && <SetupModal config={config} onSave={save} onClose={() => setSetup(false)} />}
+      <div inert={!fresh}>
+        {/* key: another day starts with nothing picked. */}
+        {v?.mode === "day" && <DayView key={v.anchor} slots={slots} list={byDay[v.anchor] ?? []} onNew={(runs) => setDraft({ kind: "new", date: v.anchor, runs })} onOpen={(row) => setDraft({ kind: "edit", row })} />}
+        {v?.mode === "week" && <WeekGrid days={daysBetween(v.from, v.to)} slots={slots} byDay={byDay} onPick={p.openDay} />}
+        {v?.mode === "month" && (
+          <>
+            <MonthGrid
+              anchor={v.anchor}
+              onPick={p.openDay}
+              render={(d) => {
+                // A past day only matters for what was booked on it.
+                if (!slots.length || (d < today() && !byDay[d]?.length)) return null;
+                const free = freeCount(d);
+                const used = slots.length - free;
+                return free === 0 ? <span className="tt-day full">마감</span> : <FreeChip kind={used ? "some" : "open"} n={free} />;
+              }}
+            />
+            {/* Each sample stays with its text when the line wraps. */}
+            <div className="row small muted" style={{ marginTop: 8, columnGap: 14 }}>
+              <span className="label-pair"><span className="tt-day full">마감</span><span>더 넣을 수 없는 날</span></span>
+              <span className="label-pair"><FreeChip kind="some" n="N" /><span>예약이 있고 빈 타임도 있는 날</span></span>
+              <span className="label-pair"><FreeChip kind="open" n="N" /><span>예약이 없는 날</span></span>
+            </div>
+          </>
+        )}
+      </div>
+      {setup && !configLoading && <SetupModal config={config} onSave={save} onClose={() => setSetup(false)} />}
       {draft && <BookingModal draft={draft} onClose={() => setDraft(null)} />}
     </div>
   );
@@ -101,10 +113,10 @@ function FreeChip({ kind, n }: { kind: "some" | "open"; n: number | string }) {
 }
 
 /** One day: every slot with its booking memo; free slots can be picked (several at once). */
-function DayView({ day, slots, list, onNew, onOpen }: { day: string; slots: Slot[]; list: Row[]; onNew: (runs: Slot[]) => void; onOpen: (r: Row) => void }) {
-  // Picked free slots, by start minute; cleared when the day changes.
+function DayView({ slots, list, onNew, onOpen }: { slots: Slot[]; list: Row[]; onNew: (runs: Slot[]) => void; onOpen: (r: Row) => void }) {
+  // Picked free slots, by start minute.
   const [sel, setSel] = useState<number[]>([]);
-  useEffect(() => setSel([]), [day]);
+  useUnsaved(sel.length > 0);
   // A slot that got booked meanwhile (another device, a sync) leaves the selection.
   useEffect(
     () =>
@@ -133,7 +145,7 @@ function DayView({ day, slots, list, onNew, onOpen }: { day: string; slots: Slot
     <div>
       <div className="row small muted" style={{ marginBottom: 8 }}>
         {/* One span, so the "·" has a plain space on each side (not the row gap on one side). */}
-        <span>예약 <b style={{ color: "var(--text)" }}>{slots.length - free}</b>타임 · 빈 타임 <b style={{ color: "var(--ok)" }}>{free}</b></span>
+        <span className="tabnum">예약 <b style={{ color: "var(--text)" }}>{slots.length - free}</b>타임 · 빈 타임 <b style={{ color: "var(--ok)" }}>{free}</b></span>
         <span className="spacer" />
         <span className="faint">빈 타임을 눌러 여러 개 고른 뒤 예약을 추가하세요</span>
       </div>
@@ -185,16 +197,19 @@ function DayView({ day, slots, list, onNew, onOpen }: { day: string; slots: Slot
           ))}
         </div>
       )}
-      {/* Bottom bar while slots are picked: the merged ranges, clear, and "예약 추가". */}
-      {sel.length > 0 && (
-        <div className="tt-bar">
-          <span className="ellipsis grow">
-            <b>{sel.length}타임</b> <span className="muted">{runs.map(rangeText).join(", ")}</span>
-          </span>
-          <button className="btn sm" onClick={() => setSel([])}>선택 해제</button>
-          <button className="btn sm primary" onClick={() => onNew(runs)}>예약 추가</button>
-        </div>
-      )}
+      {/* Bottom bar: the picked slots as merged ranges, clear, and "예약 추가". Always there,
+          so picking the first slot (or clearing) does not change the page's height. */}
+      <div className="tt-bar">
+        <span className="ellipsis grow">
+          {sel.length > 0 ? (
+            <><b>{sel.length}타임</b> <span className="muted">{runs.map(rangeText).join(", ")}</span></>
+          ) : (
+            <span className="muted">고른 타임 없음</span>
+          )}
+        </span>
+        <button className="btn sm" disabled={!sel.length} onClick={() => setSel([])}>선택 해제</button>
+        <button className="btn sm primary" disabled={!sel.length} onClick={() => onNew(runs)}>예약 추가</button>
+      </div>
     </div>
   );
 }
@@ -261,6 +276,7 @@ function SetupModal({ config, onSave, onClose }: { config: TtConfig; onSave: (c:
   return (
     <Modal
       open
+      form
       onClose={onClose}
       title="타임테이블 설정"
       footer={
@@ -320,16 +336,18 @@ function BookingModal({ draft, onClose }: { draft: Draft; onClose: () => void })
   const [busy, setBusy] = useState(false);
   const endN = endFromInput(end);
 
+  // A booking whose check could not read is not stored either.
+  const free = (...a: Parameters<typeof clash>) => userWrite("booking:" + (draft.kind === "new" ? JSON.stringify([draft.date, draft.runs]) : draft.row.id), () => clash(...a));
   const save = async () => {
     setBusy(true);
     try {
       if (draft.kind === "new") {
-        const hit = await clash(draft.date, draft.runs);
+        const hit = await free(draft.date, draft.runs);
         if (hit) return toast(bookedMsg(hit), "error");
         await db.bulk(draft.runs.map((r) => ({ table: "bookings" as const, row: { date: draft.date, start_time: toHm(r.start), end_time: toHm(r.end), memo } })));
       } else {
         if (!date || !start || !end || toMin(start) >= toMin(endN)) return toast("종료 시각은 시작 시각보다 늦어야 합니다", "error");
-        const hit = await clash(date, [{ start: toMin(start), end: toMin(endN) }], row!.id);
+        const hit = await free(date, [{ start: toMin(start), end: toMin(endN) }], row!.id);
         if (hit) return toast(bookedMsg(hit), "error");
         await db.upsert("bookings", { id: row!.id, date, start_time: start, end_time: endN, memo });
       }
@@ -344,6 +362,7 @@ function BookingModal({ draft, onClose }: { draft: Draft; onClose: () => void })
   return (
     <Modal
       open
+      form
       onClose={onClose}
       title={draft.kind === "new" ? "예약 추가" : "예약"}
       footer={
@@ -369,8 +388,9 @@ function BookingModal({ draft, onClose }: { draft: Draft; onClose: () => void })
           <Field label="종료"><input type="time" value={end} onChange={(e) => setEnd(e.target.value)} /></Field>
         </div>
       )}
+      {/* A booking opened to be read must not bring up a phone's keyboard, which would push the sheet up. */}
       <Field label="메모">
-        <textarea rows={4} value={memo} onChange={(e) => setMemo(e.target.value)} placeholder="누구와 어떤 일을 하는지 (예: 김OO 학생 수학 과외)" autoFocus />
+        <textarea rows={4} value={memo} onChange={(e) => setMemo(e.target.value)} placeholder="누구와 어떤 일을 하는지 (예: 김OO 학생 수학 과외)" autoFocus={!row || matchMedia("(pointer: fine)").matches} />
       </Field>
     </Modal>
   );

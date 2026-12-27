@@ -33,10 +33,21 @@ function DailyWeekView({ w, h }: ViewProps) {
   // and much wider on a PC, so the widget's size in units says too little).
   const box = useRef<HTMLDivElement>(null);
   const [colW, setColW] = useState(0);
+  // Items unticked here, per day: an item that was not planned would vanish at
+  // once and the next chip slide under the pointer, so it stays (faded, can be
+  // ticked again) until the page is left.
+  const unticked = useRef(new Map<string, Set<number>>());
   useLayoutEffect(() => {
     const el = box.current;
     if (!el) return;
-    const read = () => setColW(el.clientWidth / 7);
+    // The widget body's own width, not what its scrollbar leaves: chips tall
+    // enough to scroll would else shrink the column, turn into dots, stop
+    // scrolling, and turn back into chips, over and over.
+    const read = () => {
+      const body = el.parentElement ?? el;
+      const cs = getComputedStyle(body);
+      setColW((body.offsetWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight)) / 7);
+    };
     read();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(read);
@@ -52,7 +63,11 @@ function DailyWeekView({ w, h }: ViewProps) {
       {daysBetween(from, to).map((d) => {
         const day = data?.[d] ?? EMPTY_DAY;
         const done = new Set(day.logs.map((l) => l.preset_id));
-        const shown = presets.filter((p) => day.planned.includes(p.id) || done.has(p.id));
+        const shown = presets.filter((p) => day.planned.includes(p.id) || done.has(p.id) || unticked.current.get(d)?.has(p.id));
+        const tick = (id: number) => {
+          if (done.has(id)) unticked.current.set(d, new Set(unticked.current.get(d)).add(id));
+          void run(() => toggleCheck(d, id, day.logs));
+        };
         // Each day is a <button>, so the widget frame leaves its clicks alone
         // (no page change) and it opens the day dialog instead. The chips inside
         // are <span role="button">: HTML does not allow a button in a button.
@@ -72,13 +87,13 @@ function DailyWeekView({ w, h }: ViewProps) {
                       if (p.kind === "memo") return; // the day dialog opens for the memo
                       // Keep the click from reaching the day button (which opens the dialog).
                       e.stopPropagation();
-                      void run(() => toggleCheck(d, p.id, day.logs));
+                      tick(p.id);
                     }}
                     onKeyDown={(e) => {
                       if ((e.key !== "Enter" && e.key !== " ") || p.kind === "memo") return;
                       e.preventDefault();
                       e.stopPropagation();
-                      void run(() => toggleCheck(d, p.id, day.logs));
+                      tick(p.id);
                     }}
                   >
                     <PresetChip p={p} size={14} faded={!done.has(p.id)} />

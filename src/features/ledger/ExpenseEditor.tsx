@@ -9,6 +9,7 @@ import { RichText } from "../../components/RichText";
 import { Icon } from "../../components/Icon";
 import openIcon from "@material-symbols/svg-400/rounded/open_in_new.svg?raw";
 import { Block, paidDay, useLedgerOptions } from "./ledgerShared";
+import { DayBox } from "../../components/DayBox";
 
 /**
  * The expense dialog (지출 추가 / 지출 상세): name, amount, purchase and
@@ -79,7 +80,9 @@ export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onC
   return (
     <Modal
       open
+      form={isNew}
       wide
+      steady
       onClose={isNew ? onClose : save}
       title={isNew ? "지출 추가" : "지출 상세"}
       footer={
@@ -99,7 +102,7 @@ export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onC
           <MoneyInput value={d.amount} onChange={(v) => set("amount", v)} />
         </Field>
         <Field label="구매 날짜">
-          <input type="date" value={(d.purchased_at ?? "").slice(0, 10)} onChange={(e) => e.target.value && set("purchased_at", e.target.value)} />
+          <DayBox value={(d.purchased_at ?? "").slice(0, 10)} onChange={(v) => v && set("purchased_at", v)} />
         </Field>
         {/* Block, not Field (a <label>): its hint holds a button. */}
         <Block
@@ -112,7 +115,7 @@ export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onC
             )
           }
         >
-          <input type="date" aria-label="출금 날짜" value={paidDay(d)} onChange={(e) => e.target.value && set("paid_at", e.target.value)} />
+          <DayBox aria-label="출금 날짜" value={paidDay(d)} onChange={(v) => v && set("paid_at", v)} />
         </Block>
         <Field label="결제 위치">
           <OptionSelect options={o.loc} value={d.location_id} onChange={(v) => set("location_id", v)} setKey="expense.location" />
@@ -124,14 +127,24 @@ export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onC
           <OptionSelect options={o.status} value={d.status_id} onChange={(v) => set("status_id", v)} setKey="expense.status" />
         </Field>
         <Field label="예상 배송일">
-          <input type="date" value={d.expected_delivery ?? ""} onChange={(e) => set("expected_delivery", e.target.value || null)} />
+          <DayBox value={d.expected_delivery ?? ""} onChange={(v) => set("expected_delivery", v || null)} />
         </Field>
         <Block label="URL">
           <div className="row nowrap" style={{ gap: 6 }}>
             <input type="url" aria-label="URL" value={d.url ?? ""} placeholder="https://" onChange={(e) => set("url", e.target.value)} style={{ flex: 1, minWidth: 0 }} />
-            {webUrl(d.url) && (
-              <button type="button" className="btn sm" title="브라우저에서 열기" onClick={() => openUrl(webUrl(d.url)!).catch((e) => toast(`열 수 없습니다: ${e}`, "error"))}><Icon svg={openIcon} /> 열기</button>
-            )}
+            {/* Always there: coming and going with the text, it would resize the box being typed in. */}
+            <button
+              type="button"
+              className="btn sm"
+              title="브라우저에서 열기"
+              disabled={!webUrl(d.url)}
+              onClick={() => {
+                const u = webUrl(d.url);
+                if (u) openUrl(u).catch((e) => toast(`열 수 없습니다: ${e}`, "error"));
+              }}
+            >
+              <Icon svg={openIcon} /> 열기
+            </button>
           </div>
         </Block>
       </div>

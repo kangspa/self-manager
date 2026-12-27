@@ -5,6 +5,8 @@ import "./styles.css";
 import { initTheme } from "./lib/theme";
 import { initBlockRadius } from "./lib/blockRadius";
 import { startPrefSync } from "./lib/uiPrefs";
+import { isAndroid } from "./lib/platform";
+import { trackFullHeight } from "./lib/safeArea";
 
 /*
  * Entry point of the screen (index.html loads this file).
@@ -18,6 +20,7 @@ import { startPrefSync } from "./lib/uiPrefs";
 initTheme();
 initBlockRadius();
 startPrefSync();
+if (isAndroid) trackFullHeight();
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>

@@ -44,7 +44,7 @@ mod sync;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
@@ -113,11 +113,21 @@ pub struct AppState {
     /// Also holds recording saves, imports and deletes of a meeting (see
     /// `job_start_inner`): an entry means "someone is working on this meeting".
     ai_jobs: Mutex<HashMap<i64, Arc<AtomicBool>>>,
-    /// The window was closed and the app is backing up before it exits.
+    /// The window was closed and the app is saving and backing up before it exits.
     closing: AtomicBool,
+    /// Counts how often the app was opened again while closing: a close that
+    /// began before that must not end the app, even when it is closing anew.
+    close_round: AtomicU64,
+    /// Where the screen's answer to "save-before-close" goes (`close_ready`).
+    close_reply: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
 }
 
 impl AppState {
+    /// The close that began in `round` still goes on (see `close_round`).
+    fn still_closing(&self, round: u64) -> bool {
+        self.closing.load(Ordering::SeqCst) && self.close_round.load(Ordering::SeqCst) == round
+    }
+
     /// The active profile's data folder (DB, files, recordings, device.json).
     pub fn profile_dir(&self) -> PathBuf {
         self.profile_root
@@ -241,6 +251,85 @@ async fn profile_add(app: AppHandle) -> Result<String> {
 #[tauri::command]
 async fn profile_remove(app: AppHandle, id: String) -> Result<()> {
     profiles::remove(&app, &id)
+}
+
+/// The screen's answer to "save-before-close": `saved` = everything typed is
+/// stored and the window may go; false keeps it open (the screen asks what to
+/// do). True when nothing waits for an answer: the user chose to close without
+/// saving, so it closes now.
+/// No `profile_token`: it is about the window, not a profile's data.
+#[tauri::command]
+async fn close_ready(window: tauri::Window, state: State<'_, AppState>, saved: bool) -> Result<()> {
+    let waiting = state.close_reply.locked().take();
+    match waiting {
+        Some(reply) => {
+            let _ = reply.send(saved);
+        }
+        None if saved && !state.closing.swap(true, Ordering::SeqCst) => {
+            let round = state.close_round.load(Ordering::SeqCst);
+            tauri::async_runtime::spawn(finish_close(window, round));
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// Asks the screen to store what is still being typed (text is saved half a
+/// second after the last key) and waits for its answer: Some(true) = the
+/// window may close, Some(false) = it stays, None = no longer closing (the app
+/// was opened again). A save that takes long, or a screen that does not
+/// answer, never closes the window by itself: every 10 seconds the user is
+/// asked. A file being added gets longer (its text is saved after it).
+async fn save_before_close(window: &tauri::Window, round: u64) -> Option<bool> {
+    let app = window.app_handle();
+    let state = app.state::<AppState>();
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    *state.close_reply.locked() = Some(tx);
+    let mut quiet = 0;
+    let mut uploading = 0;
+    loop {
+        // Again every second: a screen still loading misses the first ones,
+        // and one already saving ignores them.
+        let _ = app.emit("save-before-close", ());
+        match tokio::time::timeout(std::time::Duration::from_secs(1), &mut rx).await {
+            Ok(Ok(saved)) => return Some(saved),
+            Ok(Err(_)) => return None,
+            Err(_) => {}
+        }
+        if !state.still_closing(round) {
+            return None;
+        }
+        if state.uploads.busy() && uploading < 120 {
+            uploading += 1;
+            continue;
+        }
+        quiet += 1;
+        if quiet >= 10 {
+            quiet = 0;
+            if ask_close_unsaved(window).await {
+                return Some(true);
+            }
+        }
+    }
+}
+
+/// The system's own question box (the screen may be the part that hangs):
+/// close although the save has not finished? True = close.
+async fn ask_close_unsaved(window: &tauri::Window) -> bool {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let question = window
+        .dialog()
+        .message("저장이 아직 끝나지 않았습니다. 지금 닫으면 방금 입력한 내용이 사라질 수 있습니다.\n\n확인: 저장하지 않고 닫기\n취소: 저장이 끝날 때까지 기다리기")
+        .title("Self Manager")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancel);
+    #[cfg(desktop)]
+    let question = question.parent(window);
+    question.show(move |close| {
+        let _ = tx.send(close);
+    });
+    rx.await.unwrap_or(false)
 }
 
 // ---------------- Generic data commands ----------------
@@ -1452,6 +1541,74 @@ async fn db_and_files_before_leaving(app: &AppHandle) -> bool {
     true
 }
 
+/// Everything is stored (or the user gave it up): backs up to Drive when
+/// something changed, then ends the app. The window goes away at once and the
+/// backup finishes out of sight. Opened again meanwhile (`closing` is false,
+/// see single_instance), the app stays.
+async fn finish_close(window: tauri::Window, round: u64) {
+    let app = window.app_handle().clone();
+    let state = app.state::<AppState>();
+    // A file still being added from the screen finishes first, so its record
+    // is in the DB (bounded: a stalled one is dropped like any cut-off upload).
+    if state.uploads.busy() {
+        let _ = window.hide();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while state.uploads.busy() && std::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+    if !state.still_closing(round) {
+        return;
+    }
+    let cfg = state.device.get();
+    // Also when nothing changed but a file sync is moving files right
+    // now: quitting would cut its upload off.
+    // Or a file being added from the screen: its record is written
+    // when it finishes, after which the DB must still go up.
+    // Or only the conversations changed (their own file, chat_sync.rs).
+    let syncing_files = state.file_sync.busy() || state.uploads.busy();
+    let needs = cfg.auto_backup
+        && sync::logged_in(&app)
+        && (cfg.synced_local_modified != state.db.last_modified().ok()
+            || syncing_files
+            || chat_sync::unsynced(&state.profile_dir()));
+    if !needs {
+        app.exit(0);
+        return;
+    }
+    let _ = window.hide();
+    // The window is gone already: large files get time to finish,
+    // and a file sync already running is let finish before exit.
+    let r = tokio::time::timeout(std::time::Duration::from_secs(30 * 60), async {
+        // Files only when the DB went up cleanly (no conflict
+        // waiting, Drive not newer), as in every backup.
+        let r = async {
+            let files_ok = sync::backup_db(&app).await?;
+            if files_ok {
+                attachments::upload_files_before_exit(&app).await?;
+            }
+            Ok::<bool, Error>(files_ok)
+        }
+        .await;
+        // The conversations last, whatever the DB's result was.
+        if let Err(e) = sync::backup_chat(&app).await {
+            eprintln!("chat backup on close: {e}");
+        }
+        r
+    })
+    .await;
+    if !matches!(r, Ok(Ok(_))) {
+        eprintln!(
+            "auto backup on close failed: {:?}",
+            r.map(|x| x.map_err(|e| e.to_string()))
+        );
+    }
+    // Unless the app was opened again meanwhile (see single_instance).
+    if state.still_closing(round) {
+        app.exit(0);
+    }
+}
+
 /// Builds and runs the app (main.rs on desktop; the Android entry point on
 /// mobile). Registers plugins, opens the active profile in `setup`, hooks the
 /// window events, lists every command, then runs until the app exits.
@@ -1467,7 +1624,10 @@ pub fn run() {
         // Opened again while the closed window was still backing up: stay open.
         if let Some(state) = app.try_state::<AppState>() {
             state.closing.store(false, Ordering::SeqCst);
+            state.close_round.fetch_add(1, Ordering::SeqCst);
         }
+        // The screen is covered while it closes: usable again.
+        let _ = app.emit("close-cancelled", ());
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.unminimize();
             let _ = w.show();
@@ -1523,6 +1683,8 @@ pub fn run() {
                 sync_lock: tokio::sync::Mutex::new(()),
                 ai_jobs: Mutex::new(HashMap::new()),
                 closing: AtomicBool::new(false),
+                close_round: AtomicU64::new(0),
+                close_reply: Mutex::new(None),
             });
             #[cfg(desktop)]
             calendar::spawn_reminder_loop(app.handle().clone());
@@ -1533,70 +1695,35 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| match event {
-            // Desktop: back up to Drive when the window's X is pressed. The
+            // Desktop: when the window's X is pressed, the screen first saves what
+            // is still being typed, then changes are backed up to Drive. The
             // window goes away at once and the backup finishes out of sight.
             tauri::WindowEvent::CloseRequested { api, .. } => {
-                let app = window.app_handle().clone();
-                let state = app.state::<AppState>();
-                if state.closing.load(Ordering::SeqCst) {
-                    return;
-                }
-                let cfg = state.device.get();
-                // Also when nothing changed but a file sync is moving files right
-                // now: quitting would cut its upload off.
-                // Or a file being added from the screen: its record is written
-                // when it finishes, after which the DB must still go up.
-                // Or only the conversations changed (their own file, chat_sync.rs).
-                let syncing_files = state.file_sync.busy() || state.uploads.busy();
-                let needs = cfg.auto_backup
-                    && sync::logged_in(&app)
-                    && (cfg.synced_local_modified != state.db.last_modified().ok()
-                        || syncing_files
-                        || chat_sync::unsynced(&state.profile_dir()));
-                if !needs {
-                    return;
-                }
+                // Always: closing at once would cut off the save or the backup.
+                // The app exits by itself (see finish_close).
                 api.prevent_close();
-                state.closing.store(true, Ordering::SeqCst);
-                let _ = window.hide();
+                if window
+                    .state::<AppState>()
+                    .closing
+                    .swap(true, Ordering::SeqCst)
+                {
+                    return;
+                }
+                let window = window.clone();
                 tauri::async_runtime::spawn(async move {
-                    // The window is gone already: large files get time to finish,
-                    // and a file sync already running is let finish before exit.
-                    let r = tokio::time::timeout(std::time::Duration::from_secs(30 * 60), async {
-                        // A file still being added from the screen finishes first,
-                        // so its record is in the DB that goes up (bounded: a
-                        // stalled one is dropped like any cut-off upload).
-                        let st = app.state::<AppState>();
-                        let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
-                        while st.uploads.busy() && std::time::Instant::now() < until {
-                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                        }
-                        // Files only when the DB went up cleanly (no conflict
-                        // waiting, Drive not newer), as in every backup.
-                        let r = async {
-                            let files_ok = sync::backup_db(&app).await?;
-                            if files_ok {
-                                attachments::upload_files_before_exit(&app).await?;
+                    let round = window
+                        .state::<AppState>()
+                        .close_round
+                        .load(Ordering::SeqCst);
+                    match save_before_close(&window, round).await {
+                        Some(true) => finish_close(window, round).await,
+                        Some(false) => {
+                            let state = window.state::<AppState>();
+                            if state.still_closing(round) {
+                                state.closing.store(false, Ordering::SeqCst);
                             }
-                            Ok::<bool, Error>(files_ok)
                         }
-                        .await;
-                        // The conversations last, whatever the DB's result was.
-                        if let Err(e) = sync::backup_chat(&app).await {
-                            eprintln!("chat backup on close: {e}");
-                        }
-                        r
-                    })
-                    .await;
-                    if !matches!(r, Ok(Ok(_))) {
-                        eprintln!(
-                            "auto backup on close failed: {:?}",
-                            r.map(|x| x.map_err(|e| e.to_string()))
-                        );
-                    }
-                    // Unless the app was opened again meanwhile (see single_instance).
-                    if app.state::<AppState>().closing.load(Ordering::SeqCst) {
-                        app.exit(0);
+                        None => {}
                     }
                 });
             }
@@ -1640,6 +1767,7 @@ pub fn run() {
             sync_set_auto,
             profile_list,
             profile_switch,
+            close_ready,
             profile_add,
             profile_remove,
             google_login,

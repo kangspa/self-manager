@@ -3,6 +3,7 @@ import { monthGrid, parseYmd, periodLabel, periodRange, shiftPeriod, today, View
 import { useWeekStart } from "../lib/weekStart";
 import { usePref } from "../lib/uiPrefs";
 import { readStore, writeStore } from "../lib/storage";
+import { toTop } from "../lib/keepScroll";
 import { Seg } from "./ui";
 import { Icon } from "./Icon";
 import prevIcon from "@material-symbols/svg-400/rounded/chevron_left.svg?raw";
@@ -39,6 +40,8 @@ export function usePeriod(key: string, def: ViewMode = "day") {
   const openDay = (d: string) => {
     setAnchor(d);
     setMode("day");
+    // From the top, not from where the week or month was scrolled to.
+    toTop();
   };
   return { mode, setMode, anchor, setAnchor, openDay, range: periodRange(mode, anchor) };
 }

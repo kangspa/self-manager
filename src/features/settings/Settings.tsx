@@ -32,20 +32,24 @@ export default function Settings() {
   // A link to a section (#sync, ...) opens it; otherwise the section last open
   // (useChoice: a synced preference limited to the listed values).
   const [tab, setTab] = useChoice<T>("settings.tab", TABS.map(([k]) => k), "general");
+  const linked = TABS.some(([k]) => k === fromHash);
   useEffect(() => {
-    if (TABS.some(([k]) => k === fromHash) && fromHash !== tab) setTab(fromHash);
+    if (linked && fromHash !== tab) setTab(fromHash);
   }, [fromHash]);
+  // The address decides already in the first draw; the effect above only
+  // remembers it (else the last open tab would show for a moment).
+  const shown = linked ? fromHash : tab;
   return (
     <div>
       <PageHeader title="설정" icon={<Icon svg={settingsIcon} />} />
-      <Tabs<T> value={tab} onChange={(t) => { setTab(t); nav(`/settings#${t}`, { replace: true }); }} items={TABS} label="설정 항목" />
-      {tab === "general" && <GeneralSection />}
-      {tab === "sync" && <SyncSection />}
-      {tab === "options" && <OptionsSection />}
-      {tab === "notif" && <NotifSection />}
-      {tab === "diary" && <DiarySection />}
-      {tab === "daily" && <DailySection />}
-      {tab === "ai" && <AiSection />}
+      <Tabs<T> value={shown} onChange={(t) => { setTab(t); nav(`/settings#${t}`, { replace: true }); }} items={TABS} label="설정 항목" />
+      {shown === "general" && <GeneralSection />}
+      {shown === "sync" && <SyncSection />}
+      {shown === "options" && <OptionsSection />}
+      {shown === "notif" && <NotifSection />}
+      {shown === "diary" && <DiarySection />}
+      {shown === "daily" && <DailySection />}
+      {shown === "ai" && <AiSection />}
     </div>
   );
 }

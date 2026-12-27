@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { db, isRowChanged, onChange, Row } from "../../lib/api";
+import { writeOwner } from "../../lib/failedWrites";
 import { flushAllSaves } from "../../lib/hooks";
 import { toast } from "../../components/ui";
 import { byListOrder, isArchived } from "./template";
@@ -67,10 +68,15 @@ export function repairDiaryTemplates(): Promise<void> {
  * 5 times.
  */
 export async function retrying<T>(work: () => Promise<T>): Promise<T> {
+  const owner = writeOwner(true);
   for (let i = 0; ; i++) {
+    const t = owner.start();
     try {
-      return await work();
+      const r = await work();
+      t.ok();
+      return r;
     } catch (e) {
+      t.fail(e);
       if (!isRowChanged(e) || i >= 4) throw e;
     }
   }

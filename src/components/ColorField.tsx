@@ -1,5 +1,6 @@
 import { ReactNode, useState } from "react";
 import { Modal } from "./ui";
+import { useUnsaved } from "../lib/unsaved";
 import { ColorPicker } from "./ColorPicker";
 import { isHex, usePalette } from "../lib/colors";
 
@@ -18,6 +19,8 @@ import { isHex, usePalette } from "../lib/colors";
  */
 export function ColorDialog({ title = "색 선택", value, onApply, onClose, palette, extra }: { title?: string; value: string | null; onApply: (hex: string) => void; onClose: () => void; palette?: string[]; extra?: ReactNode }) {
   const [draft, setDraft] = useState(isHex(value) ? value.toLowerCase() : palette?.[0] ?? "#4b8bf5");
+  const [first] = useState(draft);
+  useUnsaved(draft !== first);
   return (
     <Modal
       open
@@ -77,15 +80,15 @@ export function ColorField({ value, onChange, none, compact, label }: { value: s
       </>
     );
   }
-  // A colour chosen with the picker (not in the palette) shows as its own dot, selected.
+  // A colour chosen with the picker (not in the palette) shows inside the "다른 색" button:
+  // a dot of its own would push that button along the row.
   const custom = cur && !palette.includes(cur) ? cur : null;
   return (
     <div className="colors wrap">
       {none !== undefined && <Dot color="" fill={none} on={!cur} title="색 없음" onClick={() => onChange(null)} />}
       {palette.map((c) => <Dot key={c} color={c} on={cur === c} onClick={() => onChange(c)} />)}
-      {custom && <Dot color={custom} on title={`${custom} (다른 색)`} onClick={() => setOpen(true)} />}
-      <button type="button" className="color-more" onClick={() => setOpen(true)} title="팔레트에 없는 색을 고릅니다">
-        <span className="color-more-dot" />다른 색
+      <button type="button" className={`color-more ${custom ? "on" : ""}`} onClick={() => setOpen(true)} title={custom ? `지금 색: ${custom}` : "팔레트에 없는 색을 고릅니다"}>
+        <span className="color-more-dot" style={custom ? { background: custom } : undefined} />다른 색
       </button>
       {dialog}
     </div>

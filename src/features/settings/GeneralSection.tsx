@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { getWeekStart, WeekStart } from "../../lib/date";
 import { useWeekStartSetting } from "../../lib/weekStart";
 import { orderNav, useHiddenNav, useNavOrder } from "../../app/navPrefs";
@@ -11,17 +12,18 @@ import { MoveButtons } from "../../components/ui";
 import { RadiusSlider } from "../../components/RadiusSlider";
 
 // The 일반 (general) settings tab: theme, first day of the week, the colour
-// palette, how round text blocks are, and the sidebar menu (hide items, change their order). Each setting is a synced
+// palette, how round text blocks are, the sidebar menu (hide items, change their order), and the
+// app's version at the bottom. Each setting is a synced
 // preference handled by its lib/app module; this file only draws the controls.
 // Shown by: Settings.
 
-/** Theme, week start and sidebar-menu cards; every change is saved at once. */
+/** Theme, week start, palette, block corner and sidebar-menu cards (every change is saved at once), then the version. */
 export default function GeneralSection() {
   const { saved, save } = useWeekStartSetting();
   // Nothing saved yet: show the default the app is using.
   const value = saved ?? getWeekStart();
   const opts: [WeekStart, string][] = [[0, "일요일"], [1, "월요일"]];
-  const { hidden, save: saveHidden } = useHiddenNav();
+  const { hidden, hide } = useHiddenNav();
   const [order, setOrder] = useNavOrder();
   // The menu in its current order (`order` = saved paths; empty = default order).
   const nav = orderNav(NAV, order);
@@ -80,18 +82,32 @@ export default function GeneralSection() {
         {nav.map(([to, icon, label], i) => (
           <div key={to} className="list-row">
             <label className="row grow click" style={{ minWidth: 0 }}>
-              <input type="checkbox" checked={!hidden.includes(to)} onChange={(e) => saveHidden(e.target.checked ? hidden.filter((h) => h !== to) : [...hidden, to])} />
+              <input type="checkbox" checked={!hidden.includes(to)} onChange={(e) => void hide(to, !e.target.checked)} />
               <span className="nav-icon">{icon}</span>
               {label}
             </label>
             <MoveButtons index={i} count={nav.length} label={label} onMove={(d) => move(i, d)} />
           </div>
         ))}
-        {order.length > 0 && (
-          <button className="btn sm ghost" style={{ marginTop: 8 }} onClick={() => setOrder([])}>기본 순서로</button>
-        )}
+        {/* Always there, so the card below does not move with the first change. */}
+        <button className="btn sm ghost" style={{ marginTop: 8 }} disabled={order.length === 0} onClick={() => setOrder([])}>기본 순서로</button>
       </div>
     </div>
+    <VersionCard />
+    </div>
+  );
+}
+
+/** Which version of the app is running (tauri.conf.json's number, from the running program itself). */
+function VersionCard() {
+  const [version, setVersion] = useState("");
+  useEffect(() => {
+    getVersion().then(setVersion, () => setVersion("확인할 수 없음"));
+  }, []);
+  return (
+    <div className="card section">
+      <div className="section-title">프로그램 정보</div>
+      <div className="row"><span className="muted">현재 버전</span><b className="tabnum">{version || "…"}</b></div>
     </div>
   );
 }
@@ -118,7 +134,7 @@ function PaletteCard() {
         {palette.map((c, i) => <button key={c} type="button" className="color-dot" title={c} aria-label={`${c} 바꾸기`} style={{ background: c }} onClick={() => setEdit(i)} />)}
         {palette.length < PALETTE_MAX && <button type="button" className="color-more" onClick={() => setEdit("new")}><span className="color-more-dot" />색 추가</button>}
       </div>
-      {!same && <button className="btn sm ghost" style={{ marginTop: 8 }} onClick={() => save(DEFAULT_PALETTE)}>기본 팔레트로</button>}
+      <button className="btn sm ghost" style={{ marginTop: 8 }} disabled={same} onClick={() => save(DEFAULT_PALETTE)}>기본 팔레트로</button>
       {edit !== null && (
         <ColorDialog
           title={edit === "new" ? "팔레트에 색 추가" : "팔레트 색 바꾸기"}

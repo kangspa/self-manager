@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { db, Row } from "../../lib/api";
 import { useRows, useSettingRow } from "../../lib/hooks";
+import { addUnsaved, useUnsaved } from "../../lib/unsaved";
+import { userWrite } from "../../lib/failedWrites";
 import { askNotifyPermission, parseTimes, remindKey } from "../daily/reminders";
 import { isAndroid } from "../../lib/platform";
 import { WEEKDAYS } from "../../lib/date";
-import { confirmDialog, Empty, Fold, HeaderActions, Modal, MoveButtons, toast } from "../../components/ui";
+import { confirmDialog, Empty, Fold, HeaderActions, Modal, MoveButtons, SteadyText, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import closeIcon from "@material-symbols/svg-400/rounded/close.svg?raw";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
@@ -21,10 +23,11 @@ type BulkOps = Parameters<typeof db.bulk>[0];
  * template only fills a new day, and a written day never changes with one
  * (see deleteTemplate). Every row written must still be as read (`expect`);
  * if one changed meanwhile (a sync), it all starts again from a fresh read
- * (see retrying).
+ * (see retrying). `action` names what the user did (see userWrite).
  */
-function changeTemplates(plan: (before: Row[]) => { ops: BulkOps }) {
-  return retrying(async () => {
+function changeTemplates(action: string, plan: (before: Row[]) => { ops: BulkOps }) {
+  // A card's text needs no note when its read fails: the card keeps it as unsaved.
+  return userWrite("template:" + action, () => retrying(async () => {
     const before = await db.list("diary_templates");
     const { ops } = plan(before);
     const asRead = new Map(before.map((t) => [t.id, { name: t.name, fields_json: t.fields_json, is_default: t.is_default, sort: t.sort }]));
@@ -34,7 +37,7 @@ function changeTemplates(plan: (before: Row[]) => { ops: BulkOps }) {
       return was ? { ...o, expect: was } : o;
     });
     await db.bulk(checked);
-  });
+  }), action.startsWith("save"));
 }
 
 /**
@@ -44,7 +47,7 @@ function changeTemplates(plan: (before: Row[]) => { ops: BulkOps }) {
  * (which this device cannot know of now). No diary entry is written.
  */
 function deleteTemplate(t: Row) {
-  return changeTemplates((before) => {
+  return changeTemplates("delete" + t.id, (before) => {
     const cur = before.find((x) => x.id === t.id);
     if (!cur) return { ops: [] };
     return { ops: [{ table: "diary_templates", row: { id: cur.id, fields_json: archivedFields(cur), is_default: 0 } }] };
@@ -63,11 +66,12 @@ import { AddRow, DeleteButton, HideButton, moveRow, saveLabel } from "./listEdit
 // Shown by: Settings.
 
 // Edits not saved yet, by template id: leaving the tab keeps them until the app
-// closes, so coming back shows them still waiting to be saved.
+// closes (which asks first), so coming back shows them still waiting to be saved.
 const unsaved = new Map<number, { name: string; body: string; base: { name: string; fields_json: string } }>();
 // Templates being deleted here: their unsaved edits are neither announced nor
 // keep the card listed, but stay in `unsaved` until the delete has worked.
 const deleting = new Set<number>();
+addUnsaved(() => [...unsaved.keys()].some((id) => !deleting.has(id)));
 
 /**
  * One diary template as a foldable card: rename, make default, delete, and
@@ -122,7 +126,7 @@ function TemplateEditor({ t }: { t: Row }) {
     const found: { row: Row | null } = { row: null };
     setSaving(true);
     try {
-      await changeTemplates((before) => {
+      await changeTemplates("save" + t.id, (before) => {
         const cur = before.find((x) => x.id === t.id);
         // Deleted (archived) meanwhile, in another window or on another
         // device: a save here must not bring it back.
@@ -172,16 +176,25 @@ function TemplateEditor({ t }: { t: Row }) {
     }
   };
   return (
-    <Fold head={<><b>{t.name || "이름 없는 템플릿"}</b> {t.is_default ? <span className="badge ok">기본</span> : null} {dirty && <span className="badge warn">저장 안 됨</span>}</>}>
+    // One line, and "저장 안 됨" keeps its place at the end while it is not shown:
+    // the head must not grow over the box being typed in.
+    <Fold head={
+      <span className="row nowrap grow">
+        <b className="ellipsis">{t.name || "이름 없는 템플릿"}</b>
+        {t.is_default ? <span className="badge ok nowrap" style={{ flexShrink: 0 }}>기본</span> : null}
+        <span className="badge warn nowrap" style={{ flexShrink: 0, marginLeft: "auto", visibility: dirty ? undefined : "hidden" }}>저장 안 됨</span>
+      </span>
+    }>
       <div className="edit-row" style={{ marginBottom: 8 }}>
         <input className="grow" style={{ fontWeight: 650 }} value={name} aria-label="템플릿 이름" onChange={(e) => { setName(e.target.value); latest.current = { ...latest.current, name: e.target.value }; edited(); }} />
         <div className="edit-tools">
-        {/* "기본으로" (make default) rewrites is_default, in one write, on the templates where it changes, so exactly one is default. */}
-        {t.is_default ? <span className="badge ok">기본</span> : <button className="btn sm" onClick={() => changeTemplates((before) => {
+        {/* "기본으로" (make default) rewrites is_default, in one write, on the templates where it changes, so exactly one is default.
+            The default's own button stays, disabled and as wide, so the name box beside it keeps its width. */}
+        <button className="btn sm" disabled={!!t.is_default} onClick={() => changeTemplates("default", (before) => {
           // Deleted (archived) meanwhile: never made default again.
           if (!before.some((x) => x.id === t.id && !isArchived(x))) throw new Error("이 템플릿은 다른 곳에서 삭제되었습니다.");
           return { ops: before.filter((x) => !!x.is_default !== (x.id === t.id)).map((x) => ({ table: "diary_templates" as const, row: { id: x.id, is_default: x.id === t.id ? 1 : 0 } })) };
-        }).catch((e) => toast(String(e), "error"))}>기본으로</button>}
+        }).catch((e) => toast(String(e), "error"))}><SteadyText sizes={["기본으로"]}>{t.is_default ? "기본" : "기본으로"}</SteadyText></button>
         <DeleteButton label={`${t.name || "이름 없는"} 템플릿`} onDelete={del} />
         </div>
       </div>
@@ -189,8 +202,8 @@ function TemplateEditor({ t }: { t: Row }) {
       <RichText value={body} onChange={(v) => { setBody(v); latest.current = { ...latest.current, body: v }; edited(); }} placeholder="새 일기에 미리 채워 둘 내용을 적으세요" toolbar />
       <div className="row save-bar">
         <span className="spacer" />
-        {dirty && <span className="small muted">저장하지 않은 변경이 있습니다</span>}
-        <button className="btn primary" onClick={save} disabled={!dirty || saving}>{saving ? "저장 중…" : dirty ? "저장" : "저장됨"}</button>
+        <span className="small muted" style={{ visibility: dirty ? undefined : "hidden" }}>저장하지 않은 변경이 있습니다</span>
+        <button className="btn primary" onClick={save} disabled={!dirty || saving}><SteadyText sizes={["저장 중…"]}>{saving ? "저장 중…" : dirty ? "저장" : "저장됨"}</SteadyText></button>
       </div>
     </Fold>
   );
@@ -210,7 +223,7 @@ const NEW_TEMPLATE = (() => {
  * template made becomes the default).
  */
 export function DiarySection() {
-  const { rows: all } = useRows("diary_templates", { order: [["sort", "asc"], ["id", "asc"]] });
+  const { rows: all, loading } = useRows("diary_templates", { order: [["sort", "asc"], ["id", "asc"]] });
   useTemplateRepair(all);
   // Archived ones (deleted, kept for the days written with them) are not listed,
   // but one deleted on another device stays while it has unsaved edits here, to copy them out.
@@ -221,14 +234,14 @@ export function DiarySection() {
     <div>
       <HeaderActions>
         <button className="btn primary" onClick={() =>
-            changeTemplates((before) => {
+            changeTemplates("add", (before) => {
               // Last in the list order (sort), so it never becomes the one an older app falls back to.
               const row = { name: "새 템플릿", fields_json: templateFields(NEW_TEMPLATE), is_default: before.some((t) => !isArchived(t)) ? 0 : 1, sort: before.reduce((m, r) => Math.max(m, Number(r.sort) || 0), -1) + 1 };              return { ops: [{ table: "diary_templates", row }] };
             }).catch((e) => toast(String(e), "error"))
           } aria-label="템플릿 추가" title="템플릿 추가"><Icon svg={addIcon} /> <span className="btn-label">템플릿 추가</span></button>
       </HeaderActions>
       <p className="tab-intro">새 일기를 쓸 때 미리 채워 둘 글 양식입니다. 메모처럼 제목, 체크박스, 토글 등을 넣어 자유롭게 꾸미세요. 기본 템플릿이 새 날짜에 채워지고, 일기 화면에서 다른 템플릿을 고를 수도 있습니다.</p>
-      {rows.length === 0 && <Empty>템플릿이 없습니다. 일기는 빈 페이지로 시작합니다</Empty>}
+      {!loading && rows.length === 0 && <Empty>템플릿이 없습니다. 일기는 빈 페이지로 시작합니다</Empty>}
       {rows.map((t) => <TemplateEditor key={t.id} t={t} />)}
     </div>
   );
@@ -245,32 +258,37 @@ type RuleType = "" | "daily" | "weekday" | "monthday" | "date";
 
 /**
  * The reminder times of a daily item with a "must do on" rule (none by
- * default): each time is a chip that removes itself when pressed, and a time
- * box adds one. Stored and fired as described in features/daily/reminders.
+ * default): a time box adds one, and each time is a chip after it that removes
+ * itself when pressed (before it, every added time would push the button just
+ * pressed along). Stored and fired as described in features/daily/reminders.
  */
 function RemindRow({ presetId }: { presetId: number }) {
-  const { value, save } = useSettingRow(remindKey(presetId));
+  const { value, loading, save } = useSettingRow(remindKey(presetId));
   const times = parseTimes(value);
   const [time, setTime] = useState("09:00");
+  // Changed since the last 알림 추가 (the box keeps its time after one).
+  const [typed, setTyped] = useState(false);
+  useUnsaved(typed && parseTimes(time).some((x) => !times.includes(x)));
   const add = async () => {
     if (!parseTimes(time).length) return;
     if (!(await askNotifyPermission())) toast("알림 권한이 꺼져 있어 이 폰에서는 울리지 않습니다. 휴대폰 설정에서 Self Manager 알림을 허용해 주세요.", "error");
+    setTyped(false); // from here the save itself is waited for, or noted if it fails
     await save((stored) => parseTimes([...parseTimes(stored), time].join(",")).join(","));
   };
   return (
     <div className="row" style={{ marginTop: 8 }}>
       <span className="muted small">알림</span>
-      {times.length === 0 && <span className="faint small">알림 없음</span>}
+      {/* Its own width (no fixed one): Android shows "오전 09:00" plus a clock icon, wider than on a PC. */}
+      <span className="row nowrap" style={{ gap: 6 }}>
+        <input type="time" value={time} onChange={(e) => { setTime(e.target.value); setTyped(true); }} aria-label="알림 시각" style={{ flex: "none", minWidth: 130 }} />
+        <button type="button" className="btn sm" onClick={add}><Icon svg={addIcon} /> 알림 추가</button>
+      </span>
+      {!loading && times.length === 0 && <span className="faint small">알림 없음</span>}
       {times.map((x) => (
         <button key={x} className="btn sm" onClick={() => save((stored) => parseTimes(stored).filter((y) => y !== x).join(","))} aria-label={`${x} 알림 빼기`} title="빼기">
           {x} <Icon svg={closeIcon} />
         </button>
       ))}
-      {/* Its own width (no fixed one): Android shows "오전 09:00" plus a clock icon, wider than on a PC. */}
-      <span className="row nowrap" style={{ gap: 6 }}>
-        <input type="time" value={time} onChange={(e) => setTime(e.target.value)} aria-label="알림 시각" style={{ flex: "none", minWidth: 130 }} />
-        <button type="button" className="btn sm" onClick={add}><Icon svg={addIcon} /> 알림 추가</button>
-      </span>
     </div>
   );
 }
@@ -279,7 +297,7 @@ function RemindRow({ presetId }: { presetId: number }) {
 function IconModal({ p, onClose }: { p: Row; onClose: () => void }) {
   const set = (row: Record<string, unknown>) => db.upsert("daily_presets", { id: p.id, ...row });
   return (
-    <Modal open wide onClose={onClose} title={`${p.label} 아이콘과 색`} footer={<button className="btn primary" onClick={onClose}>완료</button>}>
+    <Modal open wide steady onClose={onClose} title={`${p.label} 아이콘과 색`} footer={<button className="btn primary" onClick={onClose}>완료</button>}>
       <div className="row" style={{ marginBottom: 12 }}>
         <span className="muted small">미리 보기</span>
         <span className="preset-btn done" style={{ ["--c" as any]: p.color || "var(--accent)" }}><PresetIcon emoji={p.emoji} color={p.color} />{p.label}</span>
@@ -321,7 +339,8 @@ function PresetRow({ p, rules, i, list }: { p: Row; rules: Row[]; i: number; lis
   // Swap with the neighbour and save the whole order (see listEdit).
   const move = (d: number) => moveRow("daily_presets", list, i, d);
   return (
-    <Fold faded={!!p.archived} head={<><PresetIcon emoji={p.emoji} color={p.color} /> <b>{p.label}</b> <span className="faint small">{p.kind === "memo" ? "메모형" : "체크형"}{p.archived ? " · 숨김" : ""}</span></>}>
+    // One line (a long name is cut): the head must not wrap when " · 숨김" is added, over the button just pressed.
+    <Fold faded={!!p.archived} head={<span className="row nowrap grow"><PresetIcon emoji={p.emoji} color={p.color} /> <b className="ellipsis">{p.label}</b> <span className="faint small nowrap" style={{ flexShrink: 0 }}>{p.kind === "memo" ? "메모형" : "체크형"}{p.archived ? " · 숨김" : ""}</span></span>}>
       {/* .edit-row: on a phone the icon + name take the first line and the controls wrap below (see styles.css). */}
       <div className="edit-row">
         <button type="button" className="btn icon-pick" onClick={() => setIconOpen(true)} aria-label={`${p.label} 이모지·배경색`} title="이모지·배경색"><PresetIcon emoji={p.emoji} color={p.color} /></button>
@@ -387,7 +406,7 @@ export function DailySection() {
       <div style={{ marginBottom: 12 }}>
         <AddRow label="새 항목" placeholder="새 항목 (예: 영양제, 스트레칭)" onAdd={add} />
       </div>
-      {presets.rows.length === 0 && <Empty>아직 항목이 없습니다. 위에서 추가하세요</Empty>}
+      {!presets.loading && presets.rows.length === 0 && <Empty>아직 항목이 없습니다. 위에서 추가하세요</Empty>}
       {presets.rows.map((p, i) => <PresetRow key={p.id} p={p} i={i} list={presets.rows} rules={rules.rows.filter((r) => r.preset_id === p.id)} />)}
     </div>
   );

@@ -11,9 +11,12 @@ import { Icon } from "../../components/Icon";
  * start / latest end among the items. Positions are percentages of that span;
  * a vertical marker shows today when it falls inside. Logs (single-day
  * records) are left out. Renders nothing when there is nothing dated.
+ * Which items have a bar goes by `place(item)`, the item as it was when the
+ * project was opened: the chart stands above the cards, so a bar added or
+ * dropped while a card's 종류 is changed would move that card.
  */
-export function Timeline({ project, items }: { project: Row; items: Row[] }) {
-  const dated = items.filter((i) => kindOf(i) !== "log");
+export function Timeline({ project, items, place }: { project: Row; items: Row[]; place: (r: Row) => Row }) {
+  const dated = items.filter((i) => kindOf(place(i)) !== "log");
   const starts = [project.start_date, ...dated.map((i) => i.date)].filter(Boolean) as string[];
   const ends = [project.end_date, ...dated.map((i) => i.end_date || i.date)].filter(Boolean) as string[];
   if (!dated.length || !starts.length) return null;

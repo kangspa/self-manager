@@ -60,11 +60,17 @@ export function EmojiPicker({ value, onChange }: { value: string | null; onChang
 
 /**
  * How a daily item is marked everywhere: its emoji (on a circle of its
- * colour when it has one), or just a coloured dot when there is no emoji.
+ * colour when it has one), or just a coloured dot when there is no emoji. Both
+ * take the same room, so names line up and stay put when an emoji is chosen.
  * Used by: features/daily (Daily, DayModal), home widget daily, features/settings/TemplateSections.
  */
 export function PresetIcon({ emoji, color, size = 22 }: { emoji?: string | null; color?: string | null; size?: number }) {
-  if (!emoji) return <span className="dot" style={{ ["--c" as any]: color || "var(--accent)", width: Math.round(size * 0.4), height: Math.round(size * 0.4) }} />;
+  if (!emoji)
+    return (
+      <span className="preset-emoji" style={{ width: size, height: size }}>
+        <span className="dot" style={{ ["--c" as any]: color || "var(--accent)", width: Math.round(size * 0.4), height: Math.round(size * 0.4) }} />
+      </span>
+    );
   return (
     <span className={`preset-emoji ${color ? "filled" : ""}`} style={{ width: size, height: size, fontSize: Math.round(size * (color ? 0.62 : 0.8)), background: color || undefined }}>
       {emoji}

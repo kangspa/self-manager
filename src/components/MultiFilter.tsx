@@ -2,7 +2,7 @@ import { CSSProperties, KeyboardEvent as RKeyboardEvent, useEffect, useLayoutEff
 import { createPortal } from "react-dom";
 import { OptionItem } from "../lib/hooks";
 import { safeInsets } from "../lib/safeArea";
-import { Chip, useEscLayer } from "./ui";
+import { Chip, SteadyText, useEscLayer } from "./ui";
 import { Icon } from "./Icon";
 import caretDownIcon from "@material-symbols/svg-400/rounded/keyboard_arrow_down.svg?raw";
 import checkIcon from "@material-symbols/svg-400/rounded/check.svg?raw";
@@ -53,6 +53,8 @@ function usePopup(open: boolean, height: number, follow: unknown) {
  * `value` holds the picked option ids and `onChange` gets the new list (the
  * caller stores it, usually with useIdList). Archived options only show while
  * picked. The pop-up closes when the transparent backdrop behind it is clicked.
+ * The button has one width whatever is picked (a long name is cut), so the
+ * filters beside it stay in place.
  * Used by: features/goals/Goals, features/ledger/Expenses, features/ledger/Lists, home widgets (goals).
  */
 export function MultiFilter({ options, value, onChange, label }: { options: OptionItem[]; value: number[]; onChange: (v: number[]) => void; label: string }) {
@@ -60,9 +62,8 @@ export function MultiFilter({ options, value, onChange, label }: { options: Opti
   const picked = options.filter((o) => value.includes(o.id));
   const visible = options.filter((o) => !o.archived || value.includes(o.id));
   const toggle = (id: number) => onChange(value.includes(id) ? value.filter((x) => x !== id) : [...value, id]);
-  // Picking a value renames the button, which can move it (the filter row
-  // wraps differently): the pop-up follows it.
   const { btn, pop, pos } = usePopup(open, visible.length * 36 + 50, value.join());
+  const text = picked.length === 0 ? `${label} 전체` : picked.length === 1 ? picked[0].label : `${label} ${picked.length}개`;
 
   return (
     <div className="add-menu multi-filter">
@@ -70,9 +71,10 @@ export function MultiFilter({ options, value, onChange, label }: { options: Opti
         ref={btn}
         type="button"
         className={`btn ${picked.length ? "on" : ""}`}
+        title={picked.length ? picked.map((o) => o.label).join(", ") : undefined}
         onClick={() => setOpen(!open)}
       >
-        {picked.length === 0 ? `${label} 전체` : picked.length === 1 ? picked[0].label : `${label} ${picked.length}개`}
+        <SteadyText sizes={[`${label} 전체`, `${label} 88개`]}>{text}</SteadyText>
         <Icon svg={caretDownIcon} size={18} />
       </button>
       {open &&
@@ -87,7 +89,7 @@ export function MultiFilter({ options, value, onChange, label }: { options: Opti
                   <Chip label={o.label} color={o.color} />
                 </label>
               ))}
-              {value.length > 0 && <button type="button" onClick={() => onChange([])}>모두 해제</button>}
+              {visible.length > 0 && <button type="button" disabled={value.length === 0} onClick={() => onChange([])}>모두 해제</button>}
             </div>
           </>,
           document.body,
@@ -148,7 +150,7 @@ export function ChoiceMenu<T extends string>({ value, items, onChange, label }: 
         }}
       >
         <span className="sr-only">{label}: </span>
-        {cur?.[1] ?? label}
+        <SteadyText sizes={items.map(([, l]) => l)}>{cur?.[1] ?? label}</SteadyText>
         <Icon svg={caretDownIcon} size={18} />
       </button>
       {open &&

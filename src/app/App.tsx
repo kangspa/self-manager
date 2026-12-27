@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { HashRouter, Route, Routes, useLocation } from "react-router-dom";
 import { ConfirmHost, HeaderSlots, Toasts, useEscLayer } from "../components/ui";
 import { SyncConflictHost } from "./SyncConflict";
@@ -6,10 +6,13 @@ import { PageGuard } from "./PageGuard";
 import { useDailyReminders } from "../features/daily/reminders";
 import Home from "../features/home/Home";
 import { setWeekStart } from "../lib/date";
+import { keepScroll, toTop } from "../lib/keepScroll";
+import { preloadable, whenIdle } from "../lib/preload";
 import { useWeekStartSetting } from "../lib/weekStart";
 import { RecordingPill } from "../features/work/RecordingPill";
 import { pageIcon, pageTitle } from "./nav";
 import { Sidebar } from "./Sidebar";
+import { preloadEditor } from "../components/RichText";
 import { useBackendEvents } from "./backendEvents";
 import { Icon } from "../components/Icon";
 import menuIcon from "@material-symbols/svg-400/rounded/menu.svg?raw";
@@ -27,21 +30,31 @@ const MENU_ICON = <Icon svg={menuIcon} size={22} />;
  * a menu entry in app/nav.tsx.
  */
 
-// Each page's code loads the first time it is opened (faster start).
+// Each page's code is fetched after the start (faster start), one page at a
+// time while the app is idle, or when it is opened before its turn.
 // The home page is part of the start bundle: it is the first screen.
-const Memos = lazy(() => import("../features/memos/Memos"));
-const Tasks = lazy(() => import("../features/tasks/Tasks"));
-const Ledger = lazy(() => import("../features/ledger/Ledger"));
-const Goals = lazy(() => import("../features/goals/Goals"));
-const GoalDetail = lazy(() => import("../features/goals/GoalDetail"));
-const Diary = lazy(() => import("../features/diary/Diary"));
-const Daily = lazy(() => import("../features/daily/Daily"));
-const Calendar = lazy(() => import("../features/calendar/Calendar"));
-const Timetable = lazy(() => import("../features/timetable/Timetable"));
-const Work = lazy(() => import("../features/work/Work"));
-const MeetingDetail = lazy(() => import("../features/work/MeetingDetail"));
-const Settings = lazy(() => import("../features/settings/Settings"));
-const Chat = lazy(() => import("../features/chat/Chat"));
+const Memos = preloadable(() => import("../features/memos/Memos"));
+const Tasks = preloadable(() => import("../features/tasks/Tasks"));
+const Ledger = preloadable(() => import("../features/ledger/Ledger"));
+const Goals = preloadable(() => import("../features/goals/Goals"));
+const GoalDetail = preloadable(() => import("../features/goals/GoalDetail"));
+const Diary = preloadable(() => import("../features/diary/Diary"));
+const Daily = preloadable(() => import("../features/daily/Daily"));
+const Calendar = preloadable(() => import("../features/calendar/Calendar"));
+const Timetable = preloadable(() => import("../features/timetable/Timetable"));
+const Work = preloadable(() => import("../features/work/Work"));
+const MeetingDetail = preloadable(() => import("../features/work/MeetingDetail"));
+const Settings = preloadable(() => import("../features/settings/Settings"));
+const Chat = preloadable(() => import("../features/chat/Chat"));
+
+/** Fetches the pages' code one after another, each when the app is idle; the large text editor last. Starts once the first screen has settled. */
+function preloadPages() {
+  const next = ([page, ...rest]: { preload: () => Promise<void> }[]) => {
+    if (page) whenIdle(() => void page.preload().then(() => next(rest)));
+  };
+  const timer = setTimeout(() => next([Memos, Tasks, Ledger, Goals, Diary, Daily, Calendar, Timetable, Work, Chat, Settings, GoalDetail, MeetingDetail, { preload: preloadEditor }]), 1500);
+  return () => clearTimeout(timer);
+}
 
 /**
  * Everything inside the router: sidebar, the header and the current page.
@@ -74,14 +87,17 @@ function Shell() {
     return () => setClaimed((n) => n - 1);
   }, []);
   const slots = useMemo(() => ({ title: titleEl, actions: actionsEl, extra: extraEl, claim }), [titleEl, actionsEl, extraEl, claim]);
-  // The chat fills the page; the home grid uses the full width and height.
-  const wide = loc.pathname.startsWith("/chat") || loc.pathname === "/";
+  // Another page starts at its top: the scroller below is shared, and would keep
+  // the last page's position. The ledger's tabs are paths of one page: pressing
+  // one leaves the tab bar where it is.
+  const pageKey = loc.pathname.startsWith("/ledger") ? "/ledger" : loc.pathname;
+  useLayoutEffect(toTop, [pageKey]);
   return (
     <div className="app">
       <Sidebar open={drawer} onNavigate={() => setDrawer(false)} />
       {drawer && <div className="drawer-back" onClick={() => setDrawer(false)} />}
       <div className="main">
-        <header className={`app-header ${wide ? "wide" : ""}`}>
+        <header className="app-header">
           <div className="app-header-inner">
             <button className="icon-btn menu-btn" onClick={() => setDrawer(true)} aria-label="메뉴" aria-expanded={drawer} aria-controls="app-sidebar">{MENU_ICON}</button>
             <div className="app-head-title">
@@ -96,12 +112,14 @@ function Shell() {
               <div ref={setTitleEl} className="head-slot" />
             </div>
             <div className="app-head-actions">
-              <div ref={setActionsEl} className="head-slot" />
+              {/* A tab's own buttons first: the page's stay at the right end when they come and go. */}
               <div ref={setExtraEl} className="head-slot" />
+              <div ref={setActionsEl} className="head-slot" />
             </div>
           </div>
         </header>
-        <div className={`content ${loc.pathname.startsWith("/chat") ? "full" : loc.pathname === "/" ? "home-content" : ""}`}>
+        {/* The chat fills the page; the home grid uses the full width and height. */}
+        <div onClickCapture={keepScroll} className={`content ${loc.pathname.startsWith("/chat") ? "full" : loc.pathname === "/" ? "home-content" : ""}`}>
           <HeaderSlots.Provider value={slots}>
           {/* Suspense shows the fallback while a lazy page's code is still loading. */}
           {/* PageGuard: one page failing shows an error there, not a blank window. */}
@@ -139,6 +157,7 @@ function Shell() {
 export default function App() {
   useBackendEvents();
   useDailyReminders();
+  useEffect(preloadPages, []);
   return (
     <HashRouter>
       <Shell />

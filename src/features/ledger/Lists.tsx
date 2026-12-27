@@ -3,16 +3,14 @@ import { useNavigate } from "react-router-dom";
 import type { Row } from "../../lib/api";
 import { useMediaQuery, useRows, useStats } from "../../lib/hooks";
 import { usePref } from "../../lib/uiPrefs";
-import { won } from "../../lib/date";
 import { liveIds } from "../../lib/filters";
 import { MultiFilter } from "../../components/MultiFilter";
 import { confirmDialog, Empty, Field, Modal, Seg } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 import editIcon from "@material-symbols/svg-400/rounded/edit.svg?raw";
-import { BasisToggle, Block, useLedgerOptions } from "./ledgerShared";
+import { BasisToggle, Block, CapNotice, LedgerTotal, LIST_CAP, useLedgerOptions } from "./ledgerShared";
 import { ExpenseTable } from "./ExpenseTable";
-import { LIST_CAP } from "./Expenses";
 import { DEFAULT_TEMPLATE, ListTemplate, listPath, newTemplateId, ORDERS, PASTS, templateQuery, templateSummary, useTemplates } from "./ledgerTemplates";
 
 /**
@@ -66,7 +64,8 @@ export default function Lists({ tid, onEdit }: { tid?: string; onEdit: (r: Row) 
         <button className="tab tpl-add" aria-label="템플릿 추가" title="템플릿 추가" onClick={add}><Icon svg={addIcon} size={18} /></button>
       </div>
       {cur ? (
-        <TemplateList key={cur.id} t={cur} onEdit={onEdit} />
+        // No `key`: the shown list stays until the next template's rows are there.
+        <TemplateList t={cur} onEdit={onEdit} />
       ) : (
         <Empty>
           템플릿이 없습니다. <button className="link-btn" onClick={add}>템플릿 추가</button>로 자주 보는 기간·필터·정렬을 저장해 두세요.
@@ -98,10 +97,13 @@ export default function Lists({ tid, onEdit }: { tid?: string; onEdit: (r: Row) 
 function TemplateList({ t, onEdit }: { t: ListTemplate; onEdit: (r: Row) => void }) {
   const o = useLedgerOptions();
   const { col, filters, order } = templateQuery(t, o);
-  const { rows } = useRows("expenses", { filters, order, limit: LIST_CAP });
-  const st = useStats("expenses", { filters }, "amount", col);
+  const { rows, loading, fresh } = useRows("expenses", { filters, order, limit: LIST_CAP });
+  // Nothing is drawn until the first list is here (see Expenses).
+  const [drawn, setDrawn] = useState(false);
+  if (!drawn && o.ready && !loading && fresh) setDrawn(true);
+  const stats = useStats("expenses", { filters }, "amount", col);
+  const st = drawn ? stats : null;
   const nFilters = liveIds(t.loc, o.loc).length + liveIds(t.item, o.item).length + liveIds(t.status, o.status).length;
-  const count = st?.ok ? st.count : null;
   return (
     <div>
       <div className="row" style={{ marginBottom: 12 }}>
@@ -109,23 +111,10 @@ function TemplateList({ t, onEdit }: { t: ListTemplate; onEdit: (r: Row) => void
           {templateSummary(t)}
           {nFilters > 0 && ` · 필터 ${nFilters}개`}
         </span>
-        <span className="spacer" />
-        <span className="muted">
-          {!st ? "합계 계산 중…" : st.ok ? (
-            <>
-              {st.count.toLocaleString("ko-KR")}건 · <b style={{ color: "var(--text)" }}>{won(st.sum)}</b>
-            </>
-          ) : (
-            <span style={{ color: "var(--danger)" }}>건수·합계를 계산하지 못했습니다</span>
-          )}
-        </span>
+        <LedgerTotal st={st} />
       </div>
-      {count !== null && count > rows.length && rows.length > 0 && (
-        <div className="notice" style={{ marginBottom: 10 }}>
-          목록은 정렬 순서대로 앞의 {rows.length.toLocaleString("ko-KR")}건만 보입니다. 건수와 합계는 전체 {count.toLocaleString("ko-KR")}건 기준입니다.
-        </div>
-      )}
-      {rows.length === 0 ? <Empty>이 템플릿에 맞는 지출이 없습니다</Empty> : <ExpenseTable rows={rows} basis={t.basis} onEdit={onEdit} />}
+      <CapNotice rows={drawn ? rows : []} st={st} which="정렬 순서대로 앞의" />
+      {!drawn ? null : rows.length === 0 ? <Empty>이 템플릿에 맞는 지출이 없습니다</Empty> : <ExpenseTable rows={rows} basis={t.basis} onEdit={onEdit} />}
     </div>
   );
 }
@@ -143,6 +132,7 @@ function TemplateEditor({ tpl, isNew, onSave, onDelete, onClose }: { tpl: ListTe
   return (
     <Modal
       open
+      form
       onClose={onClose}
       title={isNew ? "템플릿 추가" : "템플릿 편집"}
       footer={
@@ -155,7 +145,7 @@ function TemplateEditor({ tpl, isNew, onSave, onDelete, onClose }: { tpl: ListTe
       }
     >
       <Field label="템플릿 이름">
-        <input value={d.name} onChange={(e) => set({ name: e.target.value })} onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && save()} autoFocus placeholder="예: 이번 분기 식비" />
+        <input value={d.name} onChange={(e) => set({ name: e.target.value })} onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && save()} autoFocus={isNew} placeholder="예: 이번 분기 식비" />
       </Field>
       <Block label="조회 기간" hint="오늘부터 거슬러 올라갈 기간입니다. 오늘 이후 날짜의 지출은 항상 포함됩니다.">
         <Seg buttonType="button" value={d.past} items={PASTS} onChange={(past) => set({ past })} style={{ flexWrap: "wrap" }} />

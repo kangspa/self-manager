@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import { Filter, Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
 
@@ -31,11 +32,77 @@ export const Capped = ({ on }: { on: boolean }) => (on ? <div className="notice"
 /**
  * AI notes inside the given items, plus `extra` ones (loaded by the DB, not filtered in memory).
  * The query re-runs whenever the item list changes; with no items it matches nothing (NONE).
+ * `fresh` is false until the notes of the current item list have arrived.
+ * Notes keep the order they were first shown in while `key` (the view) stays, like the
+ * cards in useKept: a note given another date must not change places while it is open.
  */
-export function useNotes(items: Row[], extra: Row[]) {
+export function useNotes(key: string, items: Row[], extra: Row[]) {
   const ids = items.map((i) => i.id);
   const linked = useMeetings(ids.length ? [{ col: "work_log_id", op: "in", value: ids }] : NONE);
-  return uniq(linked.rows, extra);
+  const first = useRef<{ key: string; map: Map<number, Row> }>({ key, map: new Map() });
+  if (first.current.key !== key) first.current = { key, map: new Map() };
+  const { map } = first.current;
+  for (const r of linked.rows) if (!map.has(r.id)) map.set(r.id, r);
+  const sorted = [...linked.rows].sort((a, b) => byDateAsc(map.get(a.id) ?? a, map.get(b.id) ?? b));
+  return { rows: uniq(sorted, extra), fresh: linked.fresh };
+}
+
+/**
+ * Keeps every card where it was first shown while the user stays on one view.
+ * Changing a card's date, kind, phase or text can make it sort, group or match
+ * differently: without this it would jump, or leave the list, under the pointer
+ * while it is still being edited. The new place is taken on the next visit.
+ *
+ * `key` names the view (a day, a project, a search text): another key starts
+ * over. `rows` are the query's rows, valid only while `fresh`. Returns `rows`
+ * (always the newest content, plus rows the query no longer matches, sorted by
+ * `cmp` as they were at first; deleted ones go) and `place`, a row as it was at
+ * first, for the caller's own grouping.
+ */
+export function useKept(table: "work_logs" | "meetings", key: string, rows: Row[], fresh: boolean, cmp: (a: Row, b: Row) => number) {
+  type Seen = Map<number, { first: Row; now: Row }>;
+  const seen = useRef<{ key: string; map: Seen }>({ key, map: new Map() });
+  // A new Map, not a cleared one: a view still drawing the old key keeps its `place`.
+  if (fresh && seen.current.key !== key) seen.current = { key, map: new Map() };
+  const { map } = seen.current;
+  const matched = new Set<number>();
+  if (fresh)
+    for (const r of rows) {
+      matched.add(r.id);
+      const s = map.get(r.id);
+      if (s) s.now = r;
+      else map.set(r.id, { first: r, now: r });
+    }
+  // Rows the query dropped are read by id: gone from there too = deleted. Until
+  // that answer comes (or when it fails) they stay as last seen, so an open card is never unmounted.
+  const lost = fresh ? [...map.keys()].filter((id) => !matched.has(id)) : [];
+  const back = useRows(table, { filters: lost.length ? [{ col: "id", op: "in", value: lost }] : NONE, limit: LIMIT });
+  const found = new Map(back.rows.map((r) => [r.id, r]));
+  const out: Row[] = [];
+  for (const [id, s] of map) {
+    if (fresh && !matched.has(id) && back.fresh && !back.failed && lost.length <= LIMIT) {
+      const r = found.get(id);
+      if (!r) continue;
+      s.now = r;
+    }
+    out.push(s.now);
+  }
+  const place = (r: Row) => map.get(r.id)?.first ?? r;
+  return { rows: out.sort((a, b) => cmp(place(a), place(b))), place };
+}
+
+/**
+ * Draws a view only when all of it is there. Its parts come from several
+ * queries that finish one by one; drawn as they arrive, the page would jump for
+ * each. `ready` = every part belongs to `key`. Until then the previous key's
+ * view is returned with `stale: true` (make it `inert`: it is not the one the
+ * header names), or null before the first one. Once a key was ready, its later
+ * reloads (after an edit) are drawn as they come.
+ */
+export function useSettled<T>(key: string, view: T, ready: boolean): { view: T | null; stale: boolean } {
+  const last = useRef<{ key: string; view: T } | null>(null);
+  if (ready || last.current?.key === key) last.current = { key, view };
+  return { view: last.current?.view ?? null, stale: !!last.current && last.current.key !== key };
 }
 
 /** Every phase (for the "단계" selects); phases are few compared with items. */

@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { useTauriEvent } from "../../lib/events";
 import { api, onChange } from "../../lib/api";
+import { useUnsaved } from "../../lib/unsaved";
 import { fmtSize } from "../../components/Attachments";
-import { run, toast } from "../../components/ui";
+import { run, SteadyText, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import folderIcon from "@material-symbols/svg-400/rounded/folder.svg?raw";
 
@@ -36,10 +37,12 @@ export default function FileSyncCard({ loggedIn }: { loggedIn: boolean }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useTauriEvent<{ stage: string; name: string; done: number; total: number }>("files-progress", (p) =>
-    setProgress(`${p.stage === "upload" ? "올리는 중" : "받는 중"}: ${p.name} (${p.done + 1}/${p.total})`),
+    // The count first: a long file name is cut at the end of the line.
+    setProgress(`${p.stage === "upload" ? "올리는 중" : "받는 중"} (${p.done + 1}/${p.total}): ${p.name}`),
   );
   useTauriEvent("files-synced", () => { setProgress(null); load(); });
 
+  useUnsaved(!!sum && Number(mb) !== sum.limit_mb);
   const saveLimit = async () => {
     const v = Number(mb);
     if (!Number.isFinite(v) || v < 0) return toast("0 이상의 숫자를 입력하세요", "error");
@@ -60,22 +63,22 @@ export default function FileSyncCard({ loggedIn }: { loggedIn: boolean }) {
         기본값은 이 기준을 따르고, 파일마다 <b>길게 누르기(우클릭)</b>로 "항상 동기화 / 동기화 안 함"을 따로 정할 수 있습니다.
         이 기준은 모든 기기에 함께 적용됩니다. 동기화하지 않는 파일은 다른 기기에서 이름과 "동기화되지 않음"만 보입니다.
       </p>
-      {sum && (
-        <div className="kv" style={{ marginBottom: 10 }}>
-          <span>첨부 파일</span><span>{sum.files}개</span>
-          <span>동기화 대상</span><span>{sum.synced}개 · {fmtSize(sum.synced_bytes)}</span>
-          <span>이 기기에만 보관</span><span>{sum.local_only}개</span>
-          <span>이 기기에 없음</span><span>{sum.not_here}개</span>
-        </div>
-      )}
+      {/* Drawn before the counts are read too ("–"), so the button below is in its place from the start. */}
+      <div className="kv" style={{ marginBottom: 10 }}>
+        <span>첨부 파일</span><span>{sum ? `${sum.files}개` : "–"}</span>
+        <span>동기화 대상</span><span>{sum ? `${sum.synced}개 · ${fmtSize(sum.synced_bytes)}` : "–"}</span>
+        <span>이 기기에만 보관</span><span>{sum ? `${sum.local_only}개` : "–"}</span>
+        <span>이 기기에 없음</span><span>{sum ? `${sum.not_here}개` : "–"}</span>
+      </div>
       <div className="row">
         <button className="btn" disabled={busy || !loggedIn} onClick={async () => { setBusy(true); const r = await run(() => api.filesSync()); setBusy(false); setProgress(null); if (r) toast(`파일 동기화: 올림 ${r.uploaded} · 받음 ${r.downloaded} · 드라이브에서 정리 ${r.removed_from_drive}${r.failed.length ? `
 실패 ${r.failed.length}건 (다음 동기화 때 다시 시도): ${r.failed[0]}` : ""}`, r.failed.length ? "error" : "ok"); load(); }}>
-          <Icon svg={folderIcon} /> {busy ? "파일 동기화 중…" : "파일 지금 동기화"}
+          <Icon svg={folderIcon} /> <SteadyText sizes={["파일 동기화 중…", "파일 지금 동기화"]}>{busy ? "파일 동기화 중…" : "파일 지금 동기화"}</SteadyText>
         </button>
-        {progress && <span className="small muted">{progress}</span>}
       </div>
-      <p className="faint small">
+      {/* One line, always there: every file has another name length, and the text below must not jump with it. */}
+      <div className="small muted ellipsis" style={{ minHeight: "1.55em", marginTop: 6 }}>{progress}</div>
+      <p className="faint small" style={{ marginTop: 4 }}>
         파일은 내용(해시)으로 구분해서, 드라이브와 이 기기 중 <b>없는 쪽에만</b> 올리거나 받습니다. 이미 있는 파일은 다시 전송하지 않습니다.
         DB 동기화가 끝나면 백그라운드에서 자동으로 진행됩니다.
       </p>

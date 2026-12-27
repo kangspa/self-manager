@@ -1,5 +1,6 @@
 import { useSettingRow } from "../lib/hooks";
 import { parseJson } from "../lib/json";
+import { userWrite } from "../lib/failedWrites";
 import { usePrefJson } from "../lib/uiPrefs";
 
 /*
@@ -14,15 +15,19 @@ const KEY = "hidden_nav";
 
 /**
  * Sidebar menus the user hid (paths), saved in app_settings so every device of the profile agrees.
- * `save(paths)` stores them deduplicated and sorted (stable text, so equal sets compare equal).
+ * `hide(path, on)` changes that one menu in the list as stored (deduplicated and sorted, so equal
+ * sets compare equal): two quick clicks both count, and one that failed stays known (lib/failedWrites).
  */
 export function useHiddenNav() {
   const { value, save: write } = useSettingRow(KEY);
   // A broken value shows every menu.
-  const v = parseJson<unknown>(value, []);
-  const hidden = Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
-  const save = (next: string[]) => write(JSON.stringify([...new Set(next)].sort()));
-  return { hidden, save };
+  const list = (text: string | null) => {
+    const v = parseJson<unknown>(text, []);
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  };
+  const hide = (path: string, on: boolean) =>
+    userWrite("nav:" + path, () => write((stored) => JSON.stringify([...new Set([...list(stored).filter((p) => p !== path), ...(on ? [path] : [])])].sort())));
+  return { hidden: list(value), hide };
 }
 
 /**

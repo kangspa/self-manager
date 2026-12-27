@@ -75,7 +75,7 @@ function TemplateView({ t }: { t: ListTemplate }) {
   if (!(loc.ready && item.ready && status.ready) || !fresh) return null;
   return (
     <>
-      <div className="w-sum">{!st ? "계산 중…" : st.ok ? <>{st.count.toLocaleString("ko-KR")}건 · <b>{won(st.sum)}</b></> : "합계를 계산하지 못했습니다"}</div>
+      <div className="w-sum" style={{ opacity: st?.stale ? 0.5 : undefined }}>{!st ? "계산 중…" : st.ok ? <>{st.count.toLocaleString("ko-KR")}건 · <b>{won(st.sum)}</b></> : "합계를 계산하지 못했습니다"}</div>
       {rows.length === 0 && <Note>지출이 없습니다</Note>}
       {rows.map((r) => (
         <div key={r.id} className="w-row" tabIndex={0} data-go={`${listPath(t.id)}?edit=${r.id}`}>
@@ -106,7 +106,9 @@ function ExpensesConfig({ cfg, set }: ConfigProps) {
           {list.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
         </select>
       </F>
-      <div className="faint small">{shown ? `${templateSummary(shown)}. ` : ""}템플릿은 가계부 › 리스트에서 만들고 고칩니다.</div>
+      {/* Its own line, kept while empty: choosing a template must not move the dialog's buttons. */}
+      <div className="faint small ellipsis" style={{ minHeight: "1.55em" }} title={shown ? templateSummary(shown) : undefined}>{shown ? templateSummary(shown) : ""}</div>
+      <div className="faint small">템플릿은 가계부 › 리스트에서 만들고 고칩니다.</div>
     </div>
   );
 }
@@ -158,7 +160,7 @@ function LegacyExpensesView({ cfg }: ViewProps) {
   if (!ready || !fresh) return null;
   return (
     <>
-      <div className="w-sum">{!st ? "계산 중…" : st.ok ? <>{st.count.toLocaleString("ko-KR")}건 · <b>{won(st.sum)}</b></> : "합계를 계산하지 못했습니다"}</div>
+      <div className="w-sum" style={{ opacity: st?.stale ? 0.5 : undefined }}>{!st ? "계산 중…" : st.ok ? <>{st.count.toLocaleString("ko-KR")}건 · <b>{won(st.sum)}</b></> : "합계를 계산하지 못했습니다"}</div>
       {rows.length === 0 && <Note>지출이 없습니다</Note>}
       {rows.map((r) => (
         <div key={r.id} className="w-row" tabIndex={0} data-go={link.expense(r.id)}>

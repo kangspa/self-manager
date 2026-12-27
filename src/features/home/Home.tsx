@@ -33,7 +33,9 @@ import { ConfigModal, GridModal } from "./HomeDialogs";
  *                     = the two swap; by touch only after a short hold, so a
  *                     swipe still scrolls) or by a side / corner handle to
  *                     resize it (at once); a tap selects it; the edit bar has
- *                     −/+ and "완료", the arrow keys work too.
+ *                     −/+ and "완료", the arrow keys work too. The grid keeps
+ *                     its size: the room the bar covers is added below it
+ *                     (.home.arranging::after in styles.css).
  * "위젯 추가" (header) puts a new widget in the first free spot; "격자" opens GridModal.
  *
  * Used by: app/App.tsx (the home route).
@@ -68,6 +70,27 @@ const MENU_GRACE_MS = POPUP_GRACE_MS;
  * land now (drawn live, saved only on release).
  */
 type Drag = { id: string; mode: "move" | Edge; pid: number; sx: number; sy: number; cw: number; ch: number; start: Widget; cur: Widget };
+
+/**
+ * One "가로 − 3 +" group of the edit bar. Always drawn, also with no widget
+ * selected (`v` undefined: "–" and disabled buttons), so the bar keeps one size
+ * and "완료" one place. `can(n)`: whether that size would fit.
+ */
+function CellSteps({ label, v, can, set }: { label: string; v: number | undefined; can: (n: number) => boolean; set: (n: number) => void }) {
+  const step = (d: -1 | 1) => (
+    <button className="btn sm" disabled={v === undefined || !can(v + d)} onClick={() => v !== undefined && set(v + d)} aria-label={`${label} ${d < 0 ? "줄이기" : "늘리기"}`} title={`${label} ${d < 0 ? "줄이기" : "늘리기"}`}>
+      <Icon svg={d < 0 ? removeIcon : addIcon} size={18} />
+    </button>
+  );
+  return (
+    <span className="row nowrap home-steps">
+      {label}
+      {step(-1)}
+      <b className="tabnum">{v ?? "–"}</b>
+      {step(1)}
+    </span>
+  );
+}
 
 /**
  * The home page component. State kept here: the layout, which widget's menu is
@@ -361,7 +384,7 @@ export default function Home() {
             <button className={`btn ${arranging ? "primary" : ""}`} onClick={() => (arranging ? stopArranging() : arrange(null))} aria-pressed={arranging} aria-label={arranging ? "배치 완료" : "위젯 배치"} title="위젯 크기·위치 바꾸기">
               <Icon svg={arranging ? checkIcon : arrangeIcon} /> <span className="btn-label">{arranging ? "완료" : "배치"}</span>
             </button>
-            <button className="btn" onClick={() => setGridOpen(true)} aria-label={`홈 격자 크기 ${layout.cols}×${layout.rows}`} title="홈 격자 크기"><Icon svg={gridIcon} /> <span className="btn-label">격자 {layout.cols}×{layout.rows}</span></button>
+            <button className="btn" onClick={() => setGridOpen(true)} aria-label={`홈 격자 크기 ${layout.cols}×${layout.rows}`} title="홈 격자 크기"><Icon svg={gridIcon} /> <span className="btn-label">격자 <span className="tabnum" style={{ display: "inline-block", minWidth: "5ch", textAlign: "center" }}>{layout.cols}×{layout.rows}</span></span></button>
             <button className="btn primary" onClick={() => setAdding(true)} aria-label="위젯 추가" title="위젯 추가"><Icon svg={addIcon} /> <span className="btn-label">위젯 추가</span></button>
           </>
         }
@@ -405,30 +428,16 @@ export default function Home() {
         )}
       </div>
 
-      {/* Arrange mode: the bar with the hint, −/+ buttons for the selected widget, and 완료. */}
+      {/* Arrange mode: the bar with the −/+ buttons for the selected widget, 완료 and the hint. */}
       {arranging && (
         <div className="home-editbar">
-          <b className="ellipsis">{editW ? `${defOf(editW.type)?.label ?? "위젯"} 크기·위치` : "배치 바꾸기"}</b>
-          <span className="faint small">
+          <b className="ellipsis home-editbar-title">{editW ? `${defOf(editW.type)?.label ?? "위젯"} 크기·위치` : "배치 바꾸기"}</b>
+          <CellSteps label="가로" v={editW?.w} can={(w) => can({ w })} set={(w) => editW && patch(editW.id, { w })} />
+          <CellSteps label="세로" v={editW?.h} can={(h) => can({ h })} set={(h) => editW && patch(editW.id, { h })} />
+          <button className="btn primary sm" onClick={stopArranging}>완료</button>
+          <span className="faint small home-editbar-hint">
             {moveHint()}(같은 크기 위젯 위에 놓으면 자리 바꿈), 테두리나 모서리를 끌어 크기를 바꿉니다{isAndroid ? "" : " (키보드: 방향키로 옮기기, Shift+방향키로 크기)"}
           </span>
-          {editW && (
-            <>
-              <span className="row nowrap">
-                가로
-                <button className="btn sm" disabled={!can({ w: editW.w - 1 })} onClick={() => patch(editW.id, { w: editW.w - 1 })} aria-label="가로 줄이기" title="가로 줄이기"><Icon svg={removeIcon} size={18} /></button>
-                <b className="tabnum">{editW.w}</b>
-                <button className="btn sm" disabled={!can({ w: editW.w + 1 })} onClick={() => patch(editW.id, { w: editW.w + 1 })} aria-label="가로 늘리기" title="가로 늘리기"><Icon svg={addIcon} size={18} /></button>
-              </span>
-              <span className="row nowrap">
-                세로
-                <button className="btn sm" disabled={!can({ h: editW.h - 1 })} onClick={() => patch(editW.id, { h: editW.h - 1 })} aria-label="세로 줄이기" title="세로 줄이기"><Icon svg={removeIcon} size={18} /></button>
-                <b className="tabnum">{editW.h}</b>
-                <button className="btn sm" disabled={!can({ h: editW.h + 1 })} onClick={() => patch(editW.id, { h: editW.h + 1 })} aria-label="세로 늘리기" title="세로 늘리기"><Icon svg={addIcon} size={18} /></button>
-              </span>
-            </>
-          )}
-          <button className="btn primary sm" onClick={stopArranging}>완료</button>
         </div>
       )}
 

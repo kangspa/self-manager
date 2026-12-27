@@ -1,6 +1,8 @@
-import { db } from "../../../lib/api";
+import { db, Row } from "../../../lib/api";
 import { useRows } from "../../../lib/hooks";
 import { addDays, daysUntil, today } from "../../../lib/date";
+import { run } from "../../../components/ui";
+import { useHeldRows } from "../../../lib/heldRows";
 import { F, labelOf, Note, pick, Seg } from "./shared";
 import type { ConfigProps, ViewProps, WidgetDef } from "./types";
 import checklistIcon from "@material-symbols/svg-400/rounded/checklist.svg?raw";
@@ -8,8 +10,9 @@ import checklistIcon from "@material-symbols/svg-400/rounded/checklist.svg?raw";
 /**
  * 할 일: 마감이 가까운(또는 남은 전체) 할 일, 체크하면 완료.
  * Checklist widget: open tasks due within 3 days (overdue included), or all
- * open tasks (setting `mode`). Ticking a box marks the task done right here;
- * a tap elsewhere opens the checklist page.
+ * open tasks (setting `mode`). Ticking a box marks the task done right here and
+ * the row stays, struck through, until the page is left; a tap elsewhere opens
+ * the checklist page.
  * Used by: widgets/index.ts.
  */
 
@@ -19,22 +22,33 @@ const TASK_MODES = [["due", "3일 안 마감"], ["all", "미완료 전체"]] as 
 function TasksView({ cfg }: ViewProps) {
   const mode = pick(cfg.mode, TASK_MODES, "due");
   const t = today();
-  const { rows, loading } = useRows("tasks", { filters: [{ col: "done_at", op: "null" }], order: [["due_at", "asc"], ["id", "desc"]], limit: 300 });
+  const { rows, loading, fresh } = useRows("tasks", { filters: [{ col: "done_at", op: "null" }], order: [["due_at", "asc"], ["id", "desc"]], limit: 300 });
   // Dated ones first (soonest), then the rest. The query already sorts by
   // due_at, but puts undated (null) ones first; the stable sort below only
   // moves those to the end. "due" mode compares the date part as text.
-  const list = (mode === "all" ? [...rows] : rows.filter((x) => x.due_at && x.due_at.slice(0, 10) <= addDays(t, 3))).sort((a, b) => (a.due_at ? 0 : 1) - (b.due_at ? 0 : 1));
+  const open = (mode === "all" ? [...rows] : rows.filter((x) => x.due_at && x.due_at.slice(0, 10) <= addDays(t, 3))).sort((a, b) => (a.due_at ? 0 : 1) - (b.due_at ? 0 : 1));
+  // The query drops a task ticked here, but its row keeps its place: with it
+  // gone the next one would slide under the finger, and a tick by mistake could
+  // not be taken back.
+  const { rows: list, keep } = useHeldRows("tasks", open, mode, fresh);
+  const tick = async (x: Row) => {
+    const done_at = x.done_at ? null : Date.now();
+    keep({ ...x, done_at });
+    // Not saved (the error shows as a toast): back to how it was.
+    if (!(await run(() => db.upsert("tasks", { id: x.id, done_at })))) keep(x);
+  };
   if (!list.length) return loading ? null : <Note>{mode === "all" ? "남은 할 일이 없습니다" : "3일 안에 마감인 할 일이 없습니다"}</Note>;
   return (
     <>
       {list.map((x) => {
         const n = x.due_at ? daysUntil(x.due_at) : null;
+        const done = !!x.done_at;
         return (
           <div key={x.id} className="w-row">
             {/* The label widens the tap area: a near miss ticks instead of opening the page. */}
-            <label className="w-tick"><input type="checkbox" onChange={() => db.upsert("tasks", { id: x.id, done_at: Date.now() })} aria-label={`${x.title} 완료`} /></label>
-            <span className="ellipsis grow">{x.title || "제목 없음"}</span>
-            {n !== null && <span className="meta" style={{ color: n < 0 ? "var(--danger)" : undefined }}>{n < 0 ? `${-n}일 지남` : n === 0 ? "오늘" : `D-${n}`}</span>}
+            <label className="w-tick"><input type="checkbox" checked={done} onChange={() => void tick(x)} aria-label={`${x.title} 완료`} /></label>
+            <span className={`ellipsis grow ${done ? "done-text" : ""}`}>{x.title || "제목 없음"}</span>
+            {n !== null && <span className="meta" style={{ color: n < 0 && !done ? "var(--danger)" : undefined }}>{n < 0 ? `${-n}일 지남` : n === 0 ? "오늘" : `D-${n}`}</span>}
           </div>
         );
       })}

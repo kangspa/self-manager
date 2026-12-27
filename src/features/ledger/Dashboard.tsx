@@ -1,10 +1,11 @@
 import { useChoice, usePrefJson } from "../../lib/uiPrefs";
-import { api, type Row } from "../../lib/api";
+import { api, onChange, type Row, type Table } from "../../lib/api";
 import { ItemExpenses, type PickedItem } from "./ItemExpenses";
 import { useLoad } from "../../lib/hooks";
 import { addDays, dayDiff, fmtDate, today, won } from "../../lib/date";
 import { Empty, Seg } from "../../components/ui";
 import { BasisToggle, useBasis } from "./ledgerShared";
+import { RangeBoxes } from "../../components/DayBox";
 import { dashRange, DASH_PERIODS, DashPeriod } from "./ledgerMath";
 import { isDay } from "../../lib/links";
 import { placePopup, POPUP_GRACE_MS } from "../../lib/safeArea";
@@ -20,12 +21,31 @@ import { createPortal } from "react-dom";
  * top 5, monthly subscription cost, subscriptions due in the next 30 days) ->
  * stat cards, a bar chart over time and horizontal bars per category.
  * The data reloads when expenses, subscriptions or option lists change.
+ * Everything drawn comes from the loaded result (its own days, basis and kind
+ * of bars), so the old period stays whole until the new one is there.
  */
 
 type Period = DashPeriod | "custom";
 
 /** The [from, to] days of a period; "custom" uses the remembered pair. */
 const range = (p: Period, custom: [string, string]): [string, string] => (p === "custom" ? custom : dashRange(p));
+
+/** What the figures are computed from; a write to one of these reloads them. */
+const TABLES: Table[] = ["expenses", "subscriptions", "option_items"];
+
+/** A loaded dashboard (`d`, from Rust) with the choice it answers: its days, basis and whether the bars are days. */
+type Loaded = { key: string; from: string; to: string; byPaid: boolean; daily: boolean; d: any };
+
+// The last result, so coming back to this tab draws it at once instead of
+// "불러오는 중…". Dropped as soon as one of its tables is written ("*": another
+// profile, a merge); `writes` keeps out a result read before such a write.
+let last: Loaded | null = null;
+let writes = 0;
+onChange((t) => {
+  if (t !== "*" && !(TABLES as string[]).includes(t)) return;
+  last = null;
+  writes++;
+});
 
 /** Every month from `a` to `b` ('YYYY-MM-DD'), as 'YYYY-MM'. */
 function monthsBetween(a: string, b: string) {
@@ -167,7 +187,8 @@ function Bars({ data }: { data: BarDatum[] }) {
   const unhover = (key: string) => setTip((t) => (t && !t.held && t.key === key ? null : t));
 
   const max = Math.max(1, ...data.map((d) => d.total));
-  if (!data.some((d) => d.total)) return <Empty>이 기간에 지출이 없습니다</Empty>;
+  // As tall as the chart, so the cards below stay where they are.
+  if (!data.some((d) => d.total)) return <div className="bars-empty"><Empty>이 기간에 지출이 없습니다</Empty></div>;
   const daily = data[0]?.key.length === 10;
   // Months of different years need the year to tell them apart.
   const years = !daily && data[0].key.slice(0, 4) !== data[data.length - 1].key.slice(0, 4);
@@ -304,98 +325,106 @@ export default function Dashboard({ onEdit }: { onEdit: (r: Row) => void }) {
   const [from, to] = range(p, custom);
   const [basis, setBasis] = useBasis();
   const byPaid = basis === "paid";
+  // Bars per day for month-sized ranges (custom up to 45 days), else per month.
+  const daily = p === "month" || p === "last" || (p === "custom" && dayDiff(from, to) < 45);
+  const key = [from, to, byPaid, daily].join();
   // useLoad(fn, deps, tables): rerun fn when deps change or any listed table is edited.
-  const { data } = useLoad(() => api.expenseDashboard(from, to, byPaid), [from, to, byPaid], ["expenses", "subscriptions", "option_items"]);
+  const loaded = useLoad(async (): Promise<Loaded> => {
+    const at = writes;
+    const r: Loaded = { key, from, to, byPaid, daily, d: await api.expenseDashboard(from, to, byPaid) };
+    if (at === writes) last = r;
+    return r;
+  }, [key], TABLES).data;
+  const shown = loaded ?? (last?.key === key ? last : null);
+  // An end moved past the other one takes the other along, so the range is never
+  // backwards; an emptied box is ignored (the saved pair needs two days).
+  // Changing a day of any period makes it 기간 지정.
+  const pick = (a: string | null, b: string | null) => {
+    if (!a || !b) return;
+    setCustom([a, b]);
+    if (p !== "custom") setP("custom");
+  };
+
+  return (
+    <div>
+      <div className="row" style={{ marginBottom: 14 }}>
+        <Seg title="기간" value={p} items={[...DASH_PERIODS, ["custom", "기간 지정"]] as [Period, string][]} onChange={setP} />
+        {/* Every period shows its days in the boxes, so 기간 지정 adds nothing to the row. */}
+        <RangeBoxes from={from} to={to} onFrom={(v) => pick(v, v && v > to ? v : to)} onTo={(v) => pick(v && v < from ? v : from, v)} />
+        <span className="spacer" />
+        <BasisToggle value={basis} onChange={setBasis} />
+      </div>
+      {/* Another choice's figures are dimmed; the delay keeps a quick answer from flickering. */}
+      {shown ? (
+        <div aria-busy={shown.key !== key} style={shown.key !== key ? { opacity: 0.5, transition: "opacity .15s .15s" } : undefined}>
+          <Figures v={shown} onPick={setPicked} />
+        </div>
+      ) : <Empty>불러오는 중…</Empty>}
+      {picked && <ItemExpenses item={picked} from={from} to={to} basis={basis} onClose={() => setPicked(null)} onEdit={onEdit} />}
+    </div>
+  );
+}
+
+/** The cards and charts of a loaded dashboard. `onPick`: an item bar was pressed. */
+function Figures({ v, onPick }: { v: Loaded; onPick: (item: PickedItem) => void }) {
+  const { from, to, byPaid, daily, d: data } = v;
   // Average over days that have actually passed (this month so far, not all 30).
   const end = to < today() ? to : today();
   const days = Math.max(1, dayDiff(from, end) + 1);
-  const span = dayDiff(from, to) + 1;
-  // Bars per day for month-sized ranges (custom up to 45 days), else per month.
-  const daily = p === "month" || p === "last" || (p === "custom" && span <= 45);
   // Show every day (or month) of the range, including ones with no spending,
   // each with its split by item.
   const splits = new Map<string, Split[]>();
-  for (const r of (daily ? data?.by_day_item : data?.by_month_item) ?? []) {
+  for (const r of (daily ? data.by_day_item : data.by_month_item) ?? []) {
     const list = splits.get(r.key) ?? [];
     list.push(r);
     splits.set(r.key, list);
   }
   const bar = (k: string, rows: any[] | undefined): BarDatum => ({ key: k, total: rows?.find((d: any) => d.key === k)?.total ?? 0, items: splits.get(k) ?? [] });
   const series = daily
-    ? Array.from({ length: Math.max(0, span) }, (_, i) => bar(addDays(from, i), data?.by_day))
-    : monthsBetween(from, to).map((k) => bar(k, data?.by_month));
-
+    ? Array.from({ length: Math.max(0, dayDiff(from, to) + 1) }, (_, i) => bar(addDays(from, i), data.by_day))
+    : monthsBetween(from, to).map((k) => bar(k, data.by_month));
   return (
-    <div>
-      <div className="row" style={{ marginBottom: 14 }}>
-        <Seg title="기간" value={p} items={[...DASH_PERIODS, ["custom", "기간 지정"]] as [Period, string][]} onChange={setP} />
-        {/* The same labelled ends as 지출 내역's 기간 지정. A cleared field is ignored
-            (the saved pair needs two days), and an end moved past the other one
-            takes the other along, so the range is never backwards. */}
-        {p === "custom" && (
-          <>
-            <label className="range-end">
-              <span className="muted small">시작일</span>
-              <input type="date" value={custom[0]} max={custom[1]} onChange={(e) => { const v = e.target.value; if (isDay(v)) setCustom([v, v > custom[1] ? v : custom[1]]); }} />
-            </label>
-            <span className="faint">~</span>
-            <label className="range-end">
-              <span className="muted small">종료일</span>
-              <input type="date" value={custom[1]} min={custom[0]} onChange={(e) => { const v = e.target.value; if (isDay(v)) setCustom([v < custom[0] ? v : custom[0], v]); }} />
-            </label>
-          </>
-        )}
-        <span className="muted small">{from} ~ {to}</span>
-        <span className="spacer" />
-        <BasisToggle value={basis} onChange={setBasis} />
+    <>
+      <div className="dash-stats">
+        <div className="card stat"><span className="stat-label">총 지출</span><span className="stat-value">{won(data.total)}</span></div>
+        <div className="card stat"><span className="stat-label">건수</span><span className="stat-value">{data.count}건</span></div>
+        <div className="card stat"><span className="stat-label">하루 평균</span><span className="stat-value">{won(data.total / days)}</span></div>
+        <div className="card stat"><span className="stat-label">정기 결제 (월 환산)</span><span className="stat-value">{won(data.subscription_monthly)}</span></div>
       </div>
-      {!data ? (
-        <Empty>불러오는 중…</Empty>
-      ) : (
-        <>
-          <div className="dash-stats">
-            <div className="card stat"><span className="stat-label">총 지출</span><span className="stat-value">{won(data.total)}</span></div>
-            <div className="card stat"><span className="stat-label">건수</span><span className="stat-value">{data.count}건</span></div>
-            <div className="card stat"><span className="stat-label">하루 평균</span><span className="stat-value">{won(data.total / days)}</span></div>
-            <div className="card stat"><span className="stat-label">정기 결제 (월 환산)</span><span className="stat-value">{won(data.subscription_monthly)}</span></div>
-          </div>
-          <div className="card section">
-            <div className="section-title">{daily ? "일별 지출" : "월별 지출"} <span className="muted small">{byPaid ? "출금일 기준" : "구매일 기준"}</span></div>
-            <Bars data={series} />
-          </div>
-          <div className="grid2 dash-grid section">
-            <div className="card">
-              <div className="section-title">품목별 <span className="faint small">눌러서 내역 보기</span></div>
-              <HBars rows={data.by_item} total={data.total} pickHint="이 품목의 지출 내역 보기" onPick={(r) => setPicked({ id: r.id ?? null, label: r.label, color: r.color })} />
+      <div className="card section">
+        <div className="section-title">{daily ? "일별 지출" : "월별 지출"} <span className="muted small">{byPaid ? "출금일 기준" : "구매일 기준"}</span></div>
+        <Bars data={series} />
+      </div>
+      <div className="grid2 dash-grid section">
+        <div className="card">
+          <div className="section-title">품목별 <span className="faint small">눌러서 내역 보기</span></div>
+          <HBars rows={data.by_item} total={data.total} pickHint="이 품목의 지출 내역 보기" onPick={(r) => onPick({ id: r.id ?? null, label: r.label, color: r.color })} />
+        </div>
+        <div className="card"><div className="section-title">결제 위치별</div><HBars rows={data.by_location} total={data.total} /></div>
+        <div className="card"><div className="section-title">상태별</div><HBars rows={data.by_status} total={data.total} /></div>
+        <div className="card">
+          <div className="section-title">큰 지출 TOP 5</div>
+          {data.top.length === 0 && <Empty>이 기간에 지출이 없습니다</Empty>}
+          {data.top.map((t: any) => (
+            <div key={t.id} className="row nowrap" style={{ padding: "4px 0" }}>
+              <span className="meta" style={{ width: 70 }}>{fmtDate(t.day)}</span>
+              <span className="ellipsis grow">{t.name}</span>
+              <b className="small">{won(t.amount)}</b>
             </div>
-            <div className="card"><div className="section-title">결제 위치별</div><HBars rows={data.by_location} total={data.total} /></div>
-            <div className="card"><div className="section-title">상태별</div><HBars rows={data.by_status} total={data.total} /></div>
-            <div className="card">
-              <div className="section-title">큰 지출 TOP 5</div>
-              {data.top.length === 0 && <Empty>이 기간에 지출이 없습니다</Empty>}
-              {data.top.map((t: any) => (
-                <div key={t.id} className="row nowrap" style={{ padding: "4px 0" }}>
-                  <span className="meta" style={{ width: 70 }}>{fmtDate(t.day)}</span>
-                  <span className="ellipsis grow">{t.name}</span>
-                  <b className="small">{won(t.amount)}</b>
-                </div>
-              ))}
-            </div>
+          ))}
+        </div>
+      </div>
+      <div className="card section">
+        <div className="section-title">앞으로 30일 정기 결제 <span className="muted small">{won(data.upcoming.reduce((s: number, u: any) => s + (u.amount ?? 0), 0))}</span></div>
+        {data.upcoming.length === 0 && <Empty>앞으로 30일 안에 나갈 정기 결제가 없습니다</Empty>}
+        {data.upcoming.map((u: any, i: number) => (
+          <div key={i} className="row nowrap" style={{ padding: "4px 0" }}>
+            <span className="meta" style={{ width: 70 }}>{fmtDate(u.date)}</span>
+            <span className="ellipsis grow">{u.name}</span>
+            <span className="small">{won(u.amount)}</span>
           </div>
-          <div className="card section">
-            <div className="section-title">앞으로 30일 정기 결제 <span className="muted small">{won(data.upcoming.reduce((s: number, u: any) => s + (u.amount ?? 0), 0))}</span></div>
-            {data.upcoming.length === 0 && <Empty>앞으로 30일 안에 나갈 정기 결제가 없습니다</Empty>}
-            {data.upcoming.map((u: any, i: number) => (
-              <div key={i} className="row nowrap" style={{ padding: "4px 0" }}>
-                <span className="meta" style={{ width: 70 }}>{fmtDate(u.date)}</span>
-                <span className="ellipsis grow">{u.name}</span>
-                <span className="small">{won(u.amount)}</span>
-              </div>
-            ))}
-          </div>
-        </>
-      )}
-      {picked && <ItemExpenses item={picked} from={from} to={to} basis={basis} onClose={() => setPicked(null)} onEdit={onEdit} />}
-    </div>
+        ))}
+      </div>
+    </>
   );
 }

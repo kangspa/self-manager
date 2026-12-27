@@ -79,7 +79,8 @@ export default function Work() {
       <PageHeader title="업무" icon={<Icon svg={workIcon} />} actions={narrow ? undefined : searchBox()} />
       {narrow && searchBox("search-full")}
       <Tabs<View> value={view} onChange={change} items={[["project", "프로젝트별"], ["date", "날짜별"]]} />
-      {search ? <SearchResults q={search} projects={projects.rows} /> : view === "project" ? <ByProject projects={projects.rows} /> : <ByDate key={jump} projects={projects.rows} focus={focus} onLeave={() => setFocus(null)} />}
+      {/* Nothing until the projects are known: "프로젝트를 만들고…" would flash first. */}
+      {projects.loading ? null : search ? <SearchResults q={search} projects={projects.rows} /> : view === "project" ? <ByProject projects={projects.rows} /> : <ByDate key={jump} projects={projects.rows} focus={focus} onLeave={() => setFocus(null)} />}
     </div>
   );
 }

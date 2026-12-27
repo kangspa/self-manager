@@ -6,7 +6,8 @@ import { confirmDialog, Empty, Field, Modal, MoneyInput, OptionChip, OptionSelec
 import { Icon } from "../../components/Icon";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 import { RichText } from "../../components/RichText";
-import { useLedgerOptions } from "./ledgerShared";
+import { Block, useLedgerOptions } from "./ledgerShared";
+import { DayBox } from "../../components/DayBox";
 import { firstLive } from "../../lib/filters";
 
 /**
@@ -63,7 +64,9 @@ function SubEditor({ row, onClose }: { row: Partial<Row>; onClose: () => void })
   return (
     <Modal
       open
+      form
       wide
+      steady
       onClose={onClose}
       title={row.id ? "정기 결제 수정" : "정기 결제 추가"}
       footer={
@@ -75,7 +78,7 @@ function SubEditor({ row, onClose }: { row: Partial<Row>; onClose: () => void })
         </>
       }
     >
-      <Field label="이름"><input value={d.name ?? ""} onChange={(e) => set("name", e.target.value)} autoFocus placeholder="예: 넷플릭스, 통신비" /></Field>
+      <Field label="이름"><input value={d.name ?? ""} onChange={(e) => set("name", e.target.value)} autoFocus={!row.id} placeholder="예: 넷플릭스, 통신비" /></Field>
       <div className="grid2" style={{ gap: "0 12px" }}>
         <Field label="금액 (원)"><MoneyInput value={d.amount} onChange={(v) => set("amount", v)} /></Field>
         <Field label="주기">
@@ -83,25 +86,32 @@ function SubEditor({ row, onClose }: { row: Partial<Row>; onClose: () => void })
             {CYCLES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
           </select>
         </Field>
-        {d.cycle === "yearly" && (
-          <Field label="월"><input type="number" min={1} max={12} value={d.month ?? 1} onChange={(e) => set("month", Number(e.target.value))} /></Field>
-        )}
-        {d.cycle === "weekly" ? (
-          <Field label="요일">
-            <select value={d.day ?? 1} onChange={(e) => set("day", Number(e.target.value))}>
-              {WEEKDAYS.map((w, i) => <option key={i} value={i}>{w}요일</option>)}
-            </select>
-          </Field>
-        ) : (
-          <Field label="결제일" hint="말일보다 크면 그 달 말일에 결제된 것으로 봅니다">
-            <input type="number" min={1} max={31} value={d.day ?? 1} onChange={(e) => set("day", Number(e.target.value))} />
-          </Field>
-        )}
+        {/* One cell with one hint line for every cycle, so the fields after it stay where they are. */}
+        <Block label="결제일" hint={d.cycle === "weekly" ? "매주 이 요일에 결제됩니다" : "말일보다 크면 그 달 말일에 결제된 것으로 봅니다"}>
+          <div className="sub-day">
+            {d.cycle === "yearly" && (
+              <>
+                <input type="number" aria-label="결제 월" min={1} max={12} value={d.month ?? 1} onChange={(e) => set("month", Number(e.target.value))} />
+                <span>월</span>
+              </>
+            )}
+            {d.cycle === "weekly" ? (
+              <select aria-label="결제 요일" value={d.day ?? 1} onChange={(e) => set("day", Number(e.target.value))}>
+                {WEEKDAYS.map((w, i) => <option key={i} value={i}>{w}요일</option>)}
+              </select>
+            ) : (
+              <>
+                <input type="number" aria-label="결제일" min={1} max={31} value={d.day ?? 1} onChange={(e) => set("day", Number(e.target.value))} />
+                <span>일</span>
+              </>
+            )}
+          </div>
+        </Block>
         <Field label="결제 위치"><OptionSelect options={o.loc} value={d.location_id} onChange={(v) => set("location_id", v)} setKey="expense.location" /></Field>
         <Field label="품목"><OptionSelect options={o.item} value={d.item_id} onChange={(v) => set("item_id", v)} setKey="expense.item" /></Field>
         <Field label="URL"><input type="url" value={d.url ?? ""} onChange={(e) => set("url", e.target.value)} /></Field>
-        <Field label="시작일 (선택)"><input type="date" value={d.start_date ?? ""} onChange={(e) => set("start_date", e.target.value || null)} /></Field>
-        <Field label="종료일 (선택)"><input type="date" value={d.end_date ?? ""} onChange={(e) => set("end_date", e.target.value || null)} /></Field>
+        <Field label="시작일 (선택)"><DayBox value={d.start_date ?? ""} onChange={(v) => set("start_date", v || null)} /></Field>
+        <Field label="종료일 (선택)"><DayBox value={d.end_date ?? ""} onChange={(v) => set("end_date", v || null)} /></Field>
       </div>
       <Field label="메모"><RichText value={d.memo ?? ""} onChange={(v) => set("memo", v)} owner={row.id ? { table: "subscriptions", id: row.id } : undefined} /></Field>
       <label className="row"><input type="checkbox" checked={!!d.active} onChange={(e) => set("active", e.target.checked ? 1 : 0)} /> 사용 중</label>
@@ -109,18 +119,28 @@ function SubEditor({ row, onClose }: { row: Partial<Row>; onClose: () => void })
   );
 }
 
+/** The payments between two days; none (with the error shown) when they cannot be read, so the lists still draw. */
+const schedule = (from: string, to: string) =>
+  api.subscriptionSchedule(from, to).catch((e) => {
+    toast(String(e), "error");
+    return [];
+  });
+
 /** The subscriptions screen. No props. */
 export default function Subscriptions() {
   const o = useLedgerOptions();
   const [edit, setEdit] = useState<Partial<Row> | null>(null);
-  const { rows } = useRows("subscriptions", { order: [["active", "desc"], ["day", "asc"]] });
+  const { rows, loading } = useRows("subscriptions", { order: [["active", "desc"], ["day", "asc"]] });
   const t = today();
   const [mFrom, mTo] = monthRange(new Date());
   // Payments from today on; 400 days so even a yearly one has its next date.
-  const next = useLoad(() => api.subscriptionSchedule(t, addDays(t, 400)), [t], ["subscriptions"]);
-  const month = useLoad(() => api.subscriptionSchedule(mFrom, mTo), [mFrom], ["subscriptions"]);
+  const next = useLoad(() => schedule(t, addDays(t, 400)), [t], ["subscriptions"]);
+  const month = useLoad(() => schedule(mFrom, mTo), [mFrom], ["subscriptions"]);
   // Expenses already recorded from a subscription this month (for the 기록됨 badge).
   const recorded = useRows("expenses", { filters: [{ col: "subscription_id", op: "notnull" }, { col: "purchased_at", op: ">=", value: mFrom }] });
+  // Both lists are drawn once, whole: no "nothing yet" message first, and no
+  // next payment day or 기록됨 mark that comes a moment later and moves the rows.
+  const ready = !loading && !!next.data && !!month.data && !recorded.loading;
   const nextOf = (id: number) => next.data?.find((s) => s.subscription_id === id)?.date;
   // Same monthly equivalent as Rust's dashboard figure (queries.rs): yearly / 12, weekly * 52 / 12.
   const monthlyTotal = rows.filter((r) => r.active).reduce((s, r) => s + (r.cycle === "yearly" ? r.amount / 12 : r.cycle === "weekly" ? (r.amount * 52) / 12 : r.amount), 0);
@@ -138,7 +158,7 @@ export default function Subscriptions() {
       {/* The add button sits at the right end of the total's row (the app header
           keeps the ledger-wide buttons, the same on every tab). */}
       <div className="row nowrap" style={{ marginBottom: 14 }}>
-        <span className="muted">월 환산 합계 <b style={{ color: "var(--text)" }}>{won(monthlyTotal)}</b></span>
+        <span className="muted">월 환산 합계 <b style={{ color: "var(--text)" }}>{loading ? "…" : won(monthlyTotal)}</b></span>
         <span className="spacer" />
         <button className="btn primary" onClick={() => setEdit({})}>
           <Icon svg={addIcon} /> 정기 결제 추가
@@ -147,8 +167,8 @@ export default function Subscriptions() {
       <div className="grid2">
         <div>
           <div className="section-title">등록된 정기 결제</div>
-          {rows.length === 0 && <Empty action={<button className="btn primary" onClick={() => setEdit({})}>정기 결제 추가</button>}>매달 나가는 구독·통신비·보험료 등을 등록해 두세요</Empty>}
-          {rows.length > 0 && <div className="list">
+          {ready && rows.length === 0 && <Empty action={<button className="btn primary" onClick={() => setEdit({})}>정기 결제 추가</button>}>매달 나가는 구독·통신비·보험료 등을 등록해 두세요</Empty>}
+          {ready && rows.length > 0 && <div className="list">
             {rows.map((s) => {
               const n = nextOf(s.id);
               return (
@@ -165,8 +185,8 @@ export default function Subscriptions() {
         </div>
         <div>
           <div className="section-title">이번 달 결제 일정</div>
-          {(month.data ?? []).length === 0 && <Empty>이번 달 결제 일정이 없습니다</Empty>}
-          {(month.data ?? []).length > 0 && <div className="list">
+          {ready && (month.data ?? []).length === 0 && <Empty>이번 달 결제 일정이 없습니다</Empty>}
+          {ready && (month.data ?? []).length > 0 && <div className="list">
             {(month.data ?? []).map((s, i) => {
               const done = isRecorded(s.subscription_id, s.date);
               const past = s.date <= t;
@@ -177,9 +197,11 @@ export default function Subscriptions() {
                   <span className="meta" style={{ width: 70, ...dim }}>{fmtDate(s.date)}</span>
                   <span className="grow ellipsis" style={dim}>{s.name}</span>
                   <span className="small" style={dim}>{won(s.amount)}</span>
-                  {/* A shared minimum width keeps the amounts in one column whatever follows them. */}
-                  <span style={{ minWidth: 88, flexShrink: 0, display: "flex", justifyContent: "flex-end" }}>
-                    {done ? <span className="badge ok">기록됨</span> : <button className="btn sm" onClick={() => record(s)}>지출로 기록</button>}
+                  {/* A shared minimum width keeps the amounts in one column. The mark is drawn over
+                      the (then invisible) button, so a recorded row keeps its width and height. */}
+                  <span style={{ minWidth: 88, flexShrink: 0, display: "grid", justifyItems: "end", alignItems: "center" }}>
+                    <button className="btn sm" style={{ gridArea: "1 / 1", visibility: done ? "hidden" : undefined }} onClick={() => record(s)}>지출로 기록</button>
+                    {done && <span className="badge ok" style={{ gridArea: "1 / 1" }}>기록됨</span>}
                   </span>
                 </div>
               );

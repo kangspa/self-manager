@@ -32,7 +32,7 @@ function Avatar({ p, small }: { p?: ProfileInfo; small?: boolean }) {
 /**
  * Account menu at the bottom of the sidebar: the current account (Google
  * picture), and above it on click the other accounts, adding one, logging in
- * or out, and the settings.
+ * or out, and the settings (the only way there from the sidebar).
  */
 export default function ProfileSwitcher({ onNavigate }: { onNavigate?: () => void }) {
   const [list, setList] = useState<ProfileList | null>(null);
@@ -104,7 +104,7 @@ export default function ProfileSwitcher({ onNavigate }: { onNavigate?: () => voi
           {current && !current.logged_in && (
             <button className="profile-item add" disabled={busy} onClick={() => go(() => api.googleLogin().then(() => toast("구글 로그인 완료", "ok")), false)}>
               <span className="profile-avatar sm"><Icon svg={loginIcon} size={15} /></span>
-              <span className="profile-name">{busy ? "브라우저에서 로그인하세요…" : "구글 로그인"}</span>
+              <span className="profile-name">{busy ? "브라우저에서 로그인…" : "구글 로그인"}</span>
             </button>
           )}
           {current?.logged_in && (
@@ -130,21 +130,16 @@ export default function ProfileSwitcher({ onNavigate }: { onNavigate?: () => voi
           </NavLink>
         </div>
       )}
-      <div className="profile-bar">
-        <button ref={btn} className="profile-current" onClick={() => setOpen((o) => !o)} aria-expanded={open} aria-label={current ? `계정: ${profileLabel(current)}` : undefined} disabled={!current}>
-          <Avatar p={current} />
-          <span className="profile-name">
-            <span className="profile-label" title={current ? profileLabel(current) : undefined}>{current ? profileLabel(current) : "불러오는 중…"}</span>
-            {current && !current.logged_in && <span className="profile-sub">로그인 안 됨</span>}
-          </span>
-          {/* Points the way the menu will move: up to open it (it opens above), down to close. */}
-          <span className="profile-caret" aria-hidden><Icon svg={open ? caretDownIcon : caretUpIcon} size={18} /></span>
-        </button>
-        {/* 설정 in one press (it is also in the account menu). */}
-        <NavLink to="/settings" className={({ isActive }) => `icon-btn ${isActive ? "on" : ""}`} aria-label="설정" title="설정" onClick={() => { setOpen(false); onNavigate?.(); }}>
-          <Icon svg={settingsIcon} size={20} />
-        </NavLink>
-      </div>
+      {/* Works without the list too (not read yet, or the read failed): the menu holds 설정, and opening it reads the list again. */}
+      <button ref={btn} className="profile-current" onClick={() => setOpen((o) => !o)} aria-expanded={open} aria-label={current ? `계정: ${profileLabel(current)}, 메뉴와 설정` : "계정 메뉴와 설정"}>
+        <Avatar p={current} />
+        <span className="profile-name">
+          <span className="profile-label" title={current ? profileLabel(current) : undefined}>{current ? profileLabel(current) : "불러오는 중…"}</span>
+          {current && !current.logged_in && <span className="profile-sub">로그인 안 됨</span>}
+        </span>
+        {/* Points the way the menu will move: up to open it (it opens above), down to close. */}
+        <span className="profile-caret" aria-hidden><Icon svg={open ? caretDownIcon : caretUpIcon} size={18} /></span>
+      </button>
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api, ProfileList } from "../../lib/api";
 import { addProfile, profileLabel, switchProfile } from "../../lib/profiles";
 import { confirmDialog, toast } from "../../components/ui";
@@ -12,14 +12,11 @@ import personAddIcon from "@material-symbols/svg-400/rounded/person_add.svg?raw"
 /**
  * Every account on this device: switch, add, or delete one that is not in use.
  * The active account and the default one cannot be deleted from here.
+ * `list` is read by SyncSection before the tab shows (a card that fills later
+ * would push down the Google login below it); `reload` reads it again.
  */
-export default function ProfilesCard() {
-  const [list, setList] = useState<ProfileList | null>(null);
+export default function ProfilesCard({ list, reload }: { list: ProfileList; reload: () => Promise<unknown> }) {
   const [busy, setBusy] = useState(false);
-  const load = () => api.profileList().then(setList).catch((e) => toast(String(e), "error"));
-  useEffect(() => {
-    load();
-  }, []);
 
   // Run one account action with the buttons disabled. `reloads`: the action
   // reloads the whole screen (switch / add, see lib/profiles.ts), so the
@@ -30,7 +27,7 @@ export default function ProfilesCard() {
     try {
       await fn();
       if (!reloads) {
-        await load();
+        await reload();
         setBusy(false);
       }
     } catch (e) {
@@ -39,7 +36,6 @@ export default function ProfilesCard() {
     }
   };
 
-  if (!list) return null;
   return (
     <div className="card section">
       <div className="section-title">계정</div>

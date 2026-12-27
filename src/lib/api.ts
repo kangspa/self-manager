@@ -2,6 +2,7 @@ import { invoke as coreInvoke, InvokeArgs, InvokeOptions } from "@tauri-apps/api
 import { writeStore } from "./storage";
 import { isAndroid } from "./platform";
 import { clientClock } from "./date";
+import { notStored, removed, stored, WriteError, writeStarted } from "./failedWrites";
 
 /*
  * The one door from the screen to the Rust backend.
@@ -35,7 +36,27 @@ const SCREEN_STALE = "다른 계정으로 바뀌어 이 화면의 요청은 처�
  * answers with SCREEN_STALE (the user switched account in another window),
  * the whole screen reloads on the new account.
  */
-async function invoke<T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions): Promise<T> {
+function invoke<T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions): Promise<T> {
+  const call = send<T>(cmd, args, options);
+  if (!SHORT_WRITES.has(cmd)) return call;
+  // One "row" per command and what it is about. The newest choice replaces an
+  // earlier one, except a text: a name or a typed notification only itself.
+  const a = (args ?? {}) as Record<string, unknown>;
+  const what = `${cmd}:${a.id ?? a.session ?? a.inboxId ?? ""}`;
+  // Not the moment it was typed: the same text added again later makes the first try good.
+  const row = { id: 0, args: JSON.stringify(a, (k, v) => (k === "posted_at" ? undefined : v)) };
+  const text = cmd === "chat_rename" || cmd === "notif_add_typed";
+  const gone = cmd === "event_delete" ? "events" : cmd === "meeting_delete" ? "meetings" : cmd === "att_delete" ? "attachments" : null;
+  return written(
+    call,
+    (at) => {
+      stored(what, row, at, !text);
+      if (gone) removed(gone, a.id as number);
+    },
+    (why, at) => [notStored(what, row, why, at)],
+  );
+}
+async function send<T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions): Promise<T> {
   const plain = args === undefined || (typeof args === "object" && !ArrayBuffer.isView(args) && !(args instanceof ArrayBuffer) && !Array.isArray(args));
   // Binary chunks (recording, upload) go as they are; those commands take no profile.
   const withScreen = plain ? { ...(args as Record<string, unknown> | undefined), profileToken: await screenProfile } : args;
@@ -111,14 +132,54 @@ const binaryBody = (bytes: Uint8Array): any => (isAndroid ? { b64: toB64(bytes) 
 // action that reads first and then writes (e.g. "기본으로" on a diary template)
 // has not started its write yet while its read runs.
 const calls = new Set<Promise<unknown>>();
-function tracked<T>(p: Promise<T>): Promise<T> {
+// How many of them failed since the screen loaded (see dbFailures).
+let failures = 0;
+function tracked<T>(p: Promise<T>, failed: (e: unknown) => void = () => failures++): Promise<T> {
   calls.add(p);
-  const done = () => calls.delete(p);
-  p.then(done, done);
+  p.then(
+    () => calls.delete(p),
+    (e) => {
+      calls.delete(p);
+      failed(e);
+    },
+  );
   return p;
 }
+// A tracked write: `ok` / `failed` note what became of it (lib/failedWrites). What
+// `failed` noted goes with the error; null = not noted, the error stays as it is.
+function written<T>(p: Promise<T>, ok: (at: number) => void, failed: (why: string, at: number) => WriteError["missing"] | null): Promise<T> {
+  const at = writeStarted();
+  const noting = p.then(
+    (r) => {
+      ok(at);
+      return r;
+    },
+    (e) => {
+      const missing = failed(String(e), at);
+      throw missing ? new WriteError(String(e), missing) : e;
+    },
+  );
+  return tracked(noting, () => undefined);
+}
+// Settings are noted where they are saved: lib/hooks useSettingRow; lib/uiPrefs keeps unsent ones itself.
+const noted = (table: Table) => table !== "app_settings";
+const DELETE = "(delete)";
+/** Closing the window and changing the account wait for `p` (see settleDb). Used by: features/work/recordings. */
+export const waitedFor = <T>(p: Promise<T>) => tracked(p, () => undefined);
+// Quick writes that do not go through `db` below. The long jobs (sync, models,
+// AI) are not here: nothing waits for those.
+const SHORT_WRITES = new Set([
+  "work_move", "notif_register", "notif_add_typed", "event_delete", "meeting_delete", "meeting_rec_stop", "att_delete", "att_set_limit",
+  "chat_rename", "chat_delete", "chat_set_web", "device_set_llm", "device_set_stt", "sync_set_auto",
+]);
 /** A database call started from this screen is still running. Used by: lib/profiles. */
 export const dbPending = () => calls.size > 0;
+/**
+ * Grows with every such call that failed and is not a write noted in
+ * lib/failedWrites (so a read): compared before and after, it tells whether one
+ * did in between. Used by: lib/profiles.
+ */
+export const dbFailures = () => failures;
 /** Waits until no database call is running (new ones started meanwhile too). Used by: lib/profiles. */
 export async function settleDb() {
   while (calls.size) await Promise.allSettled([...calls]);
@@ -138,12 +199,16 @@ export const db = {
   get: <T extends Row = Row>(table: Table, id: number) => tracked(invoke<T | null>("db_get", { table, id })),
   /** Insert (no `id`) or update (with `id`, only the given columns); returns the saved row (null if it was deleted meanwhile). */
   async upsert<T extends Row = Row>(table: Table, row: Partial<T> & Record<string, unknown>): Promise<T> {
-    const r = await tracked(invoke<T>("db_upsert", { table, row }));
+    const r = await written(
+      invoke<T>("db_upsert", { table, row }),
+      (at) => stored(table, row, at),
+      (why, at) => (noted(table) ? [notStored(table, row, why, at)] : null),
+    );
     notifyChange(table);
     return r;
   },
   async remove(table: Table, id: number) {
-    await tracked(invoke("db_delete", { table, id }));
+    await written(invoke("db_delete", { table, id }), () => removed(table, id), (why, at) => [notStored(table, { id, [DELETE]: 1 }, why, at)]);
     notifyChange(table);
   },
   /** Every row of `table` (a list stops at 5000): read in pages by id. */
@@ -167,11 +232,33 @@ export const db = {
    * isRowChanged) - for writes computed from an earlier read.
    */
   async bulk(ops: { table: Table; row?: Record<string, unknown>; delete?: number; expect?: Record<string, unknown> }[]) {
-    const r = await tracked(invoke<Row[]>("db_bulk", { ops }));
+    const r = await written(
+      invoke<Row[]>("db_bulk", { ops }),
+      (at) => ops.forEach((o) => (o.delete !== undefined ? removed(o.table, o.delete) : stored(o.table, o.row ?? {}, at))),
+      (why, at) => ops.filter((o) => noted(o.table)).map((o) => notStored(o.table, o.delete !== undefined ? { id: o.delete, [DELETE]: 1 } : (o.row ?? {}), why, at)),
+    );
     new Set(ops.map((o) => o.table)).forEach((t) => notifyChange(t));
     return r;
   },
 };
+
+async function uploadFile(ownerTable: Table, ownerId: number, file: File, onProgress?: (p: number) => void) {
+  const token = await invoke<string>("att_begin", { ownerTable, ownerId, name: file.name, mime: file.type || null });
+  try {
+    const CHUNK = (isAndroid ? 2 : 4) * 1024 * 1024;
+    for (let off = 0; off < file.size; off += CHUNK) {
+      const buf = new Uint8Array(await file.slice(off, off + CHUNK).arrayBuffer());
+      await invoke("att_chunk", binaryBody(buf), { headers: { "x-upload": token } });
+      onProgress?.(Math.min(1, (off + CHUNK) / Math.max(1, file.size)));
+    }
+    const row = await invoke<Row>("att_finish", { token });
+    notifyChange("attachments");
+    return row;
+  } catch (e) {
+    await invoke("att_cancel", { token }).catch(() => {});
+    throw e;
+  }
+}
 
 /** One per Google account; each has its own data (see src-tauri/src/profiles.rs). */
 export type ProfileInfo = { id: string; email: string | null; picture: string | null; logged_in: boolean; active: boolean; default: boolean };
@@ -282,6 +369,11 @@ export const api = {
   googleLogout: () => invoke("google_logout"),
   profileList: () => invoke<ProfileList>("profile_list"),
   profileSwitch: (id: string) => invoke("profile_switch", { id }),
+  /**
+   * The answer to "save-before-close" (app/backendEvents): true = the window may go, false = it stays.
+   * True without being asked closes it (the user chose to close unsaved).
+   */
+  closeReady: (saved: boolean) => invoke("close_ready", { saved }),
   profileAdd: () => invoke<string>("profile_add"),
   profileRemove: (id: string) => invoke("profile_remove", { id }),
   gcalSync: async () => {
@@ -309,23 +401,13 @@ export const api = {
   },
   meetingCancel: (id: number) => invoke("meeting_cancel", { id }),
   attList: (ownerTable: Table, ownerId: number) => invoke<Attachment[]>("att_list", { ownerTable, ownerId }),
-  /** Streams a picked file to Rust in 4MB chunks (same path on PC and Android). */
-  async attUpload(ownerTable: Table, ownerId: number, file: File, onProgress?: (p: number) => void) {
-    const token = await invoke<string>("att_begin", { ownerTable, ownerId, name: file.name, mime: file.type || null });
-    try {
-      const CHUNK = (isAndroid ? 2 : 4) * 1024 * 1024;
-      for (let off = 0; off < file.size; off += CHUNK) {
-        const buf = new Uint8Array(await file.slice(off, off + CHUNK).arrayBuffer());
-        await invoke("att_chunk", binaryBody(buf), { headers: { "x-upload": token } });
-        onProgress?.(Math.min(1, (off + CHUNK) / Math.max(1, file.size)));
-      }
-      const row = await invoke<Row>("att_finish", { token });
-      notifyChange("attachments");
-      return row;
-    } catch (e) {
-      await invoke("att_cancel", { token }).catch(() => {});
-      throw e;
-    }
+  /**
+   * Streams a picked file to Rust in 4MB chunks (same path on PC and Android).
+   * Tracked: the text it is put into is saved only after it, so closing waits.
+   */
+  attUpload: (ownerTable: Table, ownerId: number, file: File, onProgress?: (p: number) => void) => {
+    const row = { ownerTable, ownerId, name: file.name, size: file.size };
+    return written(uploadFile(ownerTable, ownerId, file, onProgress), (at) => stored("file", row, at), (why, at) => [notStored("file", row, why, at)]);
   },
   attOpen: (id: number) => invoke("att_open", { id }),
   /**

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { MeetingRecorder } from "./recorder";
-import { notifyChange } from "../../lib/api";
+import { api, notifyChange, waitedFor } from "../../lib/api";
+import { addUnsaved } from "../../lib/unsaved";
 
 // Recordings in progress, by AI note. They live here rather than in a
 // component, so folding a note, scrolling it out of an editor, or opening
@@ -11,6 +12,13 @@ import { notifyChange } from "../../lib/api";
 
 /** meeting (AI note) id -> its running recorder. */
 const active = new Map<number, MeetingRecorder>();
+// Recordings not in their note yet: running, being stored, or failed to be. Only
+// stopRecording makes the audio the note's; closing before that loses all of it.
+const unstored = new Set<number>();
+addUnsaved(() => unstored.size > 0, "저장하지 않은 녹음이 있습니다. 녹음 중이면 먼저 '종료'를 눌러야 저장됩니다.");
+// Audio files being read into a note.
+let importing = 0;
+addUnsaved(() => importing > 0, "오디오 파일을 가져오는 중입니다.");
 const listeners = new Set<() => void>();
 /** Tell every subscribed screen to re-render (also called by the recorder each second). */
 const tick = () => listeners.forEach((f) => f());
@@ -21,6 +29,7 @@ export async function startRecording(meetingId: number) {
   const r = new MeetingRecorder(meetingId, tick);
   await r.start();
   active.set(meetingId, r);
+  unstored.add(meetingId);
   notifyChange("meetings");
   tick();
 }
@@ -36,12 +45,30 @@ export async function stopRecording(meetingId: number) {
   active.delete(meetingId);
   tick();
   try {
-    await r.stop();
+    // Waited for: a close right after 종료 lets it finish.
+    await waitedFor(r.stop());
+    unstored.delete(meetingId);
   } finally {
     notifyChange("meetings");
     notifyChange("attachments");
     tick();
   }
+}
+
+/** Reads the audio file at `path` into the AI note. */
+export async function importAudio(meetingId: number, path: string) {
+  importing++;
+  try {
+    return await api.meetingImport(meetingId, path);
+  } finally {
+    importing--;
+  }
+}
+
+/** Deletes the AI note with its audio (so nothing of it is left to store). */
+export async function deleteNote(meetingId: number) {
+  await api.meetingDelete(meetingId);
+  unstored.delete(meetingId);
 }
 
 /** Pause (true) or resume (false); audio taken while paused is dropped. */

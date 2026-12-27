@@ -1,11 +1,12 @@
-import { ReactNode, useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Link } from "react-router-dom";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, ChatMessage, ChatSession, ChatStream, ChatTool } from "../../lib/api";
 import { getPref, onPref, setPref } from "../../lib/uiPrefs";
 import { useTauriEvent } from "../../lib/events";
-import { confirmDialog, PageHeader, toast } from "../../components/ui";
+import { useUnsaved } from "../../lib/unsaved";
+import { confirmDialog, PageHeader, SteadyText, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 // The same icon as the sidebar's 챗봇 menu (app/nav).
 import chatIcon from "@material-symbols/svg-400/rounded/forum.svg?raw";
@@ -84,6 +85,9 @@ async function send(session: number | null, text: string, web: boolean): Promise
     setLive(null);
   }
 }
+
+/** A mouse or trackpad (desktop), not a finger: Enter sends, and picking a conversation focuses the input. */
+const finePointer = () => window.matchMedia("(pointer: fine)").matches;
 
 /** Icon (Material Symbol SVG) per tool name the model can call (names as in the Rust chat module). */
 const TOOL_ICON: Record<string, string> = { search_records: searchIcon, web_search: webIcon, fetch_page: pageIcon };
@@ -208,7 +212,8 @@ function SessionItem({ s, on, onPick, onChanged }: { s: ChatSession; on: boolean
 }
 
 /**
- * The chat page. `cur` is the answer in progress (from `live`), `sid` the
+ * The chat page. `cur` is the answer in progress (from `live`), `shown` that
+ * one or the one that just ended, until its saved messages are loaded, `sid` the
  * conversation on screen (null = a new, not yet created one), `msgs` its saved
  * messages. Only one answer runs at a time, in whichever conversation it was
  * sent from; the page shows it live only when that conversation is on screen.
@@ -216,9 +221,12 @@ function SessionItem({ s, on, onPick, onChanged }: { s: ChatSession; on: boolean
 export default function Chat() {
   const cur = useSyncExternalStore(subscribe, () => live);
   const [sessions, setSessions] = useState<ChatSession[]>([]);
+  // The list was read once: only then can it be called empty.
+  const [listed, setListed] = useState(false);
   const [sid, setSid] = useState<number | null>(null);
   const [msgs, setMsgs] = useState<ChatMessage[]>([]);
   const [draft, setDraft] = useState("");
+  useUnsaved(!!draft.trim());
   // Phone layout: whether the conversation list is slid open.
   const [listOpen, setListOpen] = useState(false);
   // Whether the chosen text model is installed ("none" shows a notice; null = unknown).
@@ -256,6 +264,16 @@ export default function Chat() {
   // Changes each time an answer ends; the effects below list it as a
   // dependency, so the sessions and messages are reloaded then.
   const done = useSyncExternalStore(subscribe, () => finished);
+  // The `done` the messages on screen were loaded for. Until they catch up, the
+  // answer that just ended stays drawn: without it the log would collapse and
+  // jump for a moment between the live answer and the saved one.
+  const [loadedFor, setLoadedFor] = useState(done);
+  const last = useRef<Live | null>(null);
+  if (cur) last.current = cur;
+  const shown = cur ?? (loadedFor !== done ? last.current : null);
+  // Whether the log is scrolled to its end: only then does it follow new text,
+  // so it never pulls the reader away from what they scrolled up to.
+  const atEnd = useRef(true);
   // Bumps whenever the user picks a conversation (or a new one): an answer
   // that ends later moves the view only if the user is still where it was sent.
   const view = useRef(0);
@@ -274,10 +292,17 @@ export default function Chat() {
       api
         .chatSessions()
         .then((list) => {
-          setSessions(list);
+          // The database puts the conversation written to last on top. While the
+          // page is open the rows keep their places (only new ones join, on top),
+          // so sending a message never moves the list; the next visit re-sorts it.
+          setSessions((old) => {
+            const place = new Map(old.map((s, i) => [s.id, i]));
+            return [...list].sort((a, b) => (place.get(a.id) ?? -1) - (place.get(b.id) ?? -1));
+          });
           setSid((s) => (s !== null && !list.some((x) => x.id === s) && live?.session !== s ? null : s));
         })
-        .catch(() => {}),
+        .catch(() => {})
+        .finally(() => setListed(true)),
     [],
   );
   useEffect(() => {
@@ -296,15 +321,20 @@ export default function Chat() {
   // A reply that arrives after another load started is dropped, so a slow
   // load of the conversation left behind never replaces the one now open.
   useEffect(() => {
-    if (sid === null) return setMsgs([]);
+    // The messages and "up to date with `done`" change in one draw.
+    const put = (m: ChatMessage[]) => {
+      setMsgs(m);
+      setLoadedFor(done);
+    };
+    if (sid === null) return put([]);
     let stale = false;
     api
       .chatMessages(sid)
       .then((m) => {
-        if (!stale) setMsgs(m);
+        if (!stale) put(m);
       })
       .catch(() => {
-        if (!stale) setMsgs([]);
+        if (!stale) put([]);
       });
     return () => {
       stale = true;
@@ -316,22 +346,23 @@ export default function Chat() {
       .then(([d, ms]) => setModel(ms.some((m) => m.kind === "llm" && m.installed && m.file === d.llm.model) ? "ok" : "none"))
       .catch(() => setModel(null));
   }, []);
-  // Keep the newest text in view.
-  useEffect(() => {
+  // Keep the newest text in view, unless the reader has scrolled up. A layout
+  // effect: with a gap between new text and this scroll, the scroll event of the
+  // one before would find the log away from its end and stop following.
+  useLayoutEffect(() => {
     const el = logRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (el && atEnd.current) el.scrollTop = el.scrollHeight;
   }, [msgs, cur?.text, cur?.tools.length, cur?.status]);
   // The log shrinks while the input grows with a long draft (up to half the
   // screen); if the log was scrolled to the end, keep its end in view.
   useEffect(() => {
     const el = logRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
-    let atEnd = true;
     const onScroll = () => {
-      atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+      atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
     };
     const ro = new ResizeObserver(() => {
-      if (atEnd) el.scrollTop = el.scrollHeight;
+      if (atEnd.current) el.scrollTop = el.scrollHeight;
     });
     el.addEventListener("scroll", onScroll, { passive: true });
     ro.observe(el);
@@ -342,27 +373,30 @@ export default function Chat() {
   }, []);
 
   const running = !!cur;
-  // Whether the running answer belongs to the conversation on screen (for a
+  // Whether that answer belongs to the conversation on screen (for a
   // new conversation: not created yet, and sent from this same view).
-  const mine = cur && (sid !== null ? cur.session === sid : cur.fresh && cur.session === null && newFrom.current === view.current);
+  const mine = shown && (sid !== null ? shown.session === sid : shown.fresh && shown.session === null && newFrom.current === view.current);
   // Send the input (or an example question). When it ends, switch to the
   // conversation it went to, unless the user has opened another one meanwhile.
   const submit = async (text = draft) => {
     const t = text.trim();
     if (!t || running) return;
     setDraft("");
+    atEnd.current = true; // show the question just sent, wherever the log was
     const v = view.current;
     newFrom.current = sid === null ? v : null;
     const s = await send(sid, t, web);
     if (s !== null && view.current === v) setSid(s);
   };
-  // Open a conversation (null = "새 대화"), close the phone list, focus the
-  // input (after this render, hence setTimeout 0).
+  // Open a conversation (null = "새 대화") at its end, close the phone list, and
+  // with a mouse focus the input (after this render, hence setTimeout 0). Not on
+  // a touch screen: there the keyboard would slide up and push the page.
   const pick = (id: number | null) => {
     view.current++;
+    atEnd.current = true;
     setSid(id);
     setListOpen(false);
-    setTimeout(() => inputRef.current?.focus(), 0);
+    if (finePointer()) setTimeout(() => inputRef.current?.focus({ preventScroll: true }), 0);
   };
 
   return (
@@ -370,8 +404,9 @@ export default function Chat() {
       <PageHeader
         title="챗봇"
         icon={<Icon svg={chatIcon} />}
-        // Only an open conversation's title: with none open the "새 대화" button already says it.
-        sub={sessions.find((s) => s.id === sid)?.title || undefined}
+        // Only an open conversation's title: with none open the "새 대화" button already
+        // says it. "" keeps the line's room, so the page title stays where it is.
+        sub={sessions.find((s) => s.id === sid)?.title ?? ""}
         actions={
           <>
             {/* .chat-list-btn shows only on phones, where the list is a slide-over. */}
@@ -385,17 +420,12 @@ export default function Chat() {
           {sessions.map((s) => (
             <SessionItem key={s.id} s={s} on={s.id === sid} onPick={() => pick(s.id)} onChanged={loadSessions} />
           ))}
-          {!sessions.length && <div className="faint small" style={{ padding: 8 }}>아직 대화가 없습니다</div>}
+          {listed && !sessions.length && <div className="faint small" style={{ padding: 8 }}>아직 대화가 없습니다</div>}
         </div>
         <div className="faint small chat-privacy">대화는 이 프로필의 구글 드라이브(SelfManager 폴더)를 통해 다른 기기와 동기화되고, 답변은 이 기기의 AI 모델이 만듭니다. 인터넷 검색을 할 때만 검색어가 검색 서비스(DuckDuckGo 또는 Brave)로 보내지며, 입력창의 <Icon svg={webIcon} /> 버튼으로 끌 수 있습니다.</div>
       </aside>
       <section className="chat-main">
         <div className="chat-log" ref={logRef}>
-          {model === "none" && (
-            <div className="card chat-notice">
-              챗봇은 이 기기의 텍스트 AI 모델로 답합니다. <Link to="/settings#ai" className="nowrap">설정 › AI 모델</Link>에서 텍스트 모델(예: Qwen3.5 2B)을 내려받고 선택해 주세요.
-            </div>
-          )}
           {!msgs.length && !mine && (
             <div className="chat-empty">
               <div className="chat-empty-title">무엇이든 물어보세요</div>
@@ -418,18 +448,25 @@ export default function Chat() {
               </div>
             ),
           )}
-          {mine && cur && (
+          {mine && (
             <>
               {/* The question shows at once; it is in msgs only after the answer. */}
-              {!(msgs[msgs.length - 1]?.role === "user" && msgs[msgs.length - 1]?.content === cur.question) && (
-                <div className="chat-msg user"><div className="chat-bubble">{cur.question}</div></div>
+              {!(msgs[msgs.length - 1]?.role === "user" && msgs[msgs.length - 1]?.content === shown.question) && (
+                <div className="chat-msg user"><div className="chat-bubble">{shown.question}</div></div>
               )}
               <div className="chat-msg bot live">
-                <Tools tools={cur.tools} />
-                {cur.text ? <Answer text={cur.text} /> : null}
-                {cur.status && <div className="faint small chat-status"><span className="chat-dots" /> {cur.status}</div>}
+                <Tools tools={shown.tools} />
+                {shown.text ? <Answer text={shown.text} /> : null}
+                {shown.status && <div className="faint small chat-status"><span className="chat-dots" /> {shown.status}</div>}
               </div>
             </>
+          )}
+          {/* Last in the log: it is known a moment after the page opens, and above
+              the examples it would push them down under the pointer. */}
+          {model === "none" && (
+            <div className="card chat-notice">
+              챗봇은 이 기기의 텍스트 AI 모델로 답합니다. <Link to="/settings#ai" className="nowrap">설정 › AI 모델</Link>에서 텍스트 모델(예: Qwen3.5 2B)을 내려받고 선택해 주세요.
+            </div>
           )}
         </div>
         {/* The input on the left; on the right the web search toggle stacked
@@ -442,10 +479,10 @@ export default function Chat() {
             ref={inputRef}
             rows={1}
             value={draft}
-            placeholder={running ? "답변을 만드는 중…" : window.matchMedia("(pointer: fine)").matches ? "메시지 입력 (Enter 보내기, Shift+Enter 줄바꿈)" : "메시지 입력"}
+            placeholder={running ? "답변을 만드는 중…" : finePointer() ? "메시지 입력 (Enter 보내기, Shift+Enter 줄바꿈)" : "메시지 입력"}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && window.matchMedia("(pointer: fine)").matches) {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && finePointer()) {
                 e.preventDefault();
                 submit();
               }
@@ -460,7 +497,7 @@ export default function Chat() {
               title={web ? "인터넷 검색 켜짐: 필요하면 검색·페이지 읽기를 합니다" : "인터넷 검색 꺼짐: 이 기기 안의 기록만 봅니다"}
               onClick={() => setWeb(!web)}
             >
-              <Icon svg={webIcon} /><span className="chat-web-label">{web ? "검색 켬" : "검색 끔"}</span>
+              <Icon svg={webIcon} /><span className="chat-web-label"><SteadyText sizes={["검색 켬", "검색 끔"]}>{web ? "검색 켬" : "검색 끔"}</SteadyText></span>
             </button>
             {running ? (
               <button className="btn" onClick={() => api.chatCancel()}><Icon svg={stopIcon} /> 멈추기</button>

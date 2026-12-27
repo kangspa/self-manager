@@ -6,7 +6,8 @@ import { flushSync } from "react-dom";
 import { useTemplateRepair } from "./repair";
 import { Link } from "react-router-dom";
 import { db, Row } from "../../lib/api";
-import { flushAllSaves, useAutosave, useKeyedLoad, useRows } from "../../lib/hooks";
+import { userWrite } from "../../lib/failedWrites";
+import { flushAllSaves, useAutosave, useKeyedLoad, useMediaQuery, useRows } from "../../lib/hooks";
 import { daysBetween, fmtDate, monthSpan } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
@@ -211,7 +212,8 @@ function Entry({ date, entry, templates, pick, onPick, onDeleted }: { date: stri
   // The templates to pick from: not the archived ones (deleted, kept only so
   // the days written with them show as they did; see template.ts isArchived).
   const offered = templates.filter((t) => !isArchived(t));
-  const choose = async (id: number | null) => {
+  const choose = (id: number | null) => userWrite("diary-template" + date, () => switchTo(id));
+  const switchTo = async (id: number | null) => {
     const t = templates.find((x) => x.id === id);
     // Restart only a day whose text never came from an entry (one deleted
     // elsewhere keeps its text on screen; the parent would not remount it).
@@ -238,7 +240,7 @@ function Entry({ date, entry, templates, pick, onPick, onDeleted }: { date: stri
     // pending and later write this text over a newer synced one).
     if (failed.current) {
       await Promise.resolve(flushDraft()).catch(() => undefined);
-      if (failed.current) return toast("일기를 저장하지 못해 템플릿을 바꾸지 않았습니다", "error");
+      if (failed.current) throw new Error("일기를 저장하지 못해 템플릿을 바꾸지 않았습니다");
     }
     const stored = await entryOf(date);
     // A value in the way of the new template's stars copy (see
@@ -274,8 +276,9 @@ function Entry({ date, entry, templates, pick, onPick, onDeleted }: { date: stri
 
   return (
     <div>
-      {/* .diary-tpl: on touch the select matches the 36.5px controls above it. */}
-      <div className="row diary-tpl" style={{ marginBottom: 10 }}>
+      {/* .diary-tpl: on touch the select matches the 36.5px controls above it. One line always:
+          a long template name shortens the select. */}
+      <div className="row nowrap diary-tpl" style={{ marginBottom: 10 }}>
         <span className="muted small">템플릿</span>
         <select value={offered.some((t) => t.id === tid) ? String(tid) : ""} onChange={(e) => choose(e.target.value ? Number(e.target.value) : null)} aria-label="템플릿">
           <option value="">빈 페이지</option>
@@ -283,33 +286,24 @@ function Entry({ date, entry, templates, pick, onPick, onDeleted }: { date: stri
         </select>
         <Link to="/settings#diary" className="btn sm">템플릿 편집</Link>
         <span className="spacer" />
-        {entryId && (
-          <button
-            className="btn sm danger"
-            onClick={async () => {
-              if (!(await confirmDialog(`${date} 일기를 삭제할까요?`, true))) return;
-              await db.remove("diary_entries", entryId);
-              onDeleted();
-            }}
-          >
-            삭제
-          </button>
-        )}
+        {/* Its place is kept before the entry exists: the first save happens while typing. */}
+        <button
+          className="btn sm danger"
+          style={{ visibility: entryId ? undefined : "hidden" }}
+          disabled={!entryId}
+          onClick={async () => {
+            if (!entryId || !(await confirmDialog(`${date} 일기를 삭제할까요?`, true))) return;
+            await db.remove("diary_entries", entryId);
+            onDeleted();
+          }}
+        >
+          삭제
+        </button>
       </div>
       <div className="row" style={{ marginBottom: 10 }}>
         <span className="muted small">별점</span>
         <Stars value={d.mood} onChange={(mood) => edit({ mood })} />
       </div>
-      {split?.pending && (
-        <div className="card" style={{ marginBottom: 10, padding: 10 }}>
-          <div className="row" style={{ marginBottom: 6 }}>
-            <span className="muted small">다른 기기(이전 버전 앱)에서 이 날에 추가한 내용</span>
-            <span className="spacer" />
-            <button className="btn sm" onClick={absorb} disabled={!editor}>본문에 붙이기</button>
-          </div>
-          <div className="small" style={{ whiteSpace: "pre-wrap" }}>{richPlain(split.pending)}</div>
-        </div>
-      )}
       <RichText
         handle={setEditor}
         value={d.body}
@@ -319,6 +313,17 @@ function Entry({ date, entry, templates, pick, onPick, onDeleted }: { date: stri
         ensureOwner={async () => ({ table: "diary_entries", id: await ensureEntry() })}
         toolbar
       />
+      {/* Under the text: it comes with a sync and goes with 본문에 붙이기, and must not move the text being written. */}
+      {split?.pending && (
+        <div className="card" style={{ marginTop: 10, padding: 10 }}>
+          <div className="row" style={{ marginBottom: 6 }}>
+            <span className="muted small">다른 기기(이전 버전 앱)에서 이 날에 추가한 내용</span>
+            <span className="spacer" />
+            <button className="btn sm" onClick={absorb} disabled={!editor}>본문에 붙이기</button>
+          </div>
+          <div className="small" style={{ whiteSpace: "pre-wrap" }}>{richPlain(split.pending)}</div>
+        </div>
+      )}
       <LooseFiles ownerTable="diary_entries" ownerId={entryId} texts={[d.body]} />
     </div>
   );
@@ -329,7 +334,8 @@ function Entry({ date, entry, templates, pick, onPick, onDeleted }: { date: stri
  * its date so a just-switched day never shows the previous day's entry; `key`
  * gives each date (and each template a blank day restarts from) a fresh
  * editor and autosave draft. Waits for the templates, as a blank day starts
- * from the default one.
+ * from the default one. While it waits nothing is shown (never the previous
+ * day), but the editor's place keeps its height, so what is below stays put.
  */
 function DayEditor({ date, templates, ready }: { date: string; templates: Row[]; ready: boolean }) {
   // Bumped after 삭제, to load the day again.
@@ -353,17 +359,26 @@ function DayEditor({ date, templates, ready }: { date: string; templates: Row[];
   const first = useRef<{ at: string; written: boolean } | null>(null);
   const at = `${date}#${gen}`;
   if (loaded && first.current?.at !== at) first.current = { at, written: !!loaded.entry };
-  if (!loaded || !ready) return null;
+  const waiting = !loaded || !ready;
+  // Measured in the render that takes the previous day away: it is still on the page then.
+  const box = useRef<HTMLDivElement>(null);
+  const height = useRef<number | null>(null);
+  if (!waiting) height.current = null;
+  else if (height.current === null && box.current) height.current = box.current.offsetHeight;
   return (
-    <Entry
-      key={`${at}#${first.current?.written ? "entry" : pick}`}
-      date={date}
-      entry={loaded.entry}
-      templates={templates}
-      pick={pick}
-      onPick={(id) => setPicked({ date, id })}
-      onDeleted={() => setGen((g) => g + 1)}
-    />
+    <div ref={box} style={{ minHeight: waiting ? height.current ?? "60vh" : undefined }}>
+      {!waiting && (
+        <Entry
+          key={`${at}#${first.current?.written ? "entry" : pick}`}
+          date={date}
+          entry={loaded.entry}
+          templates={templates}
+          pick={pick}
+          onPick={(id) => setPicked({ date, id })}
+          onDeleted={() => setGen((g) => g + 1)}
+        />
+      )}
+    </div>
   );
 }
 
@@ -371,6 +386,8 @@ function DayEditor({ date, templates, ready }: { date: string; templates: Row[];
 export default function Diary() {
   // The view mode and shown day (`anchor`), with openDay() to jump to a day.
   const p = usePeriod("diary", "day");
+  // Phone layout (styles.css switches at 760px): the recent entries are below the editor.
+  const narrow = useMediaQuery("(max-width: 760px)");
   const [q, setQ] = useState("");
   const search = useDebounced(q);
   const templates = useRows("diary_templates", { order: [["sort", "asc"], ["id", "asc"]] });
@@ -380,7 +397,16 @@ export default function Diary() {
   const inRange = useRows("diary_entries", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"]], limit: 100 });
   // The side list in day view, and the search results while searching.
   const recent = useRows("diary_entries", { search, order: [["date", "desc"]], limit: 60 });
-  const byDate = new Map(inRange.rows.map((r) => [r.date, r]));
+  // What is drawn. The previous week or month stays (not usable) until the entries of a new
+  // one are read, instead of boxes that empty and refill. The day view reads its own entry
+  // (DayEditor), so it follows at once.
+  const drawn = useRef<{ mode: typeof p.mode; anchor: string; from: string; to: string; rows: Row[] } | null>(null);
+  if (p.mode === "day" || inRange.fresh || (!inRange.loading && !drawn.current)) drawn.current = { mode: p.mode, anchor: p.anchor, from, to, rows: inRange.rows };
+  const v = drawn.current;
+  // The search whose results `recent` holds: the results come and go with their rows.
+  const found = useRef("");
+  if (recent.fresh) found.current = search;
+  const byDate = new Map(v?.rows.map((r) => [r.date, r]));
   // link.diaryDay(d) ("#/diary?date=<day>", a home widget) opens that day to read or write.
   useLinkQuery("/diary", (q) => {
     const d = q.get("date");
@@ -393,43 +419,47 @@ export default function Diary() {
     <div>
       <PageHeader title="일기" icon={<Icon svg={diaryIcon} />} actions={<SearchBox value={q} onChange={setQ} placeholder="일기 검색" />} />
       <PeriodNav p={p} />
-      {search ? (
+      {found.current ? (
         <div className="list">
           {recent.rows.map((r) => <DiaryRow key={r.id} r={r} onClick={() => { setQ(""); p.openDay(r.date); }} />)}
           {recent.rows.length === 0 && <Empty>찾는 일기가 없습니다</Empty>}
         </div>
-      ) : p.mode === "day" ? (
-        <div className="split">
-          <DayEditor date={p.anchor} templates={templates.rows} ready={!templates.loading} />
+      ) : !v ? null : v.mode === "day" ? (
+        // inert: kept only until the week or month chosen now is read.
+        <div className="split" inert={p.mode !== "day"}>
+          <DayEditor date={v.anchor} templates={templates.rows} ready={!templates.loading} />
           <div>
             <div className="section-title">최근 일기</div>
+            {/* On a phone openDay also goes to the top, where the pressed day opens. */}
             <div className="list">
-              {recent.rows.map((r) => <DiaryRow key={r.id} r={r} active={r.date === p.anchor} onClick={() => p.setAnchor(r.date)} />)}
-              {recent.rows.length === 0 && <Empty>아직 일기가 없습니다</Empty>}
+              {recent.rows.map((r) => <DiaryRow key={r.id} r={r} active={r.date === p.anchor} onClick={() => (narrow ? p.openDay : p.setAnchor)(r.date)} />)}
+              {!recent.loading && recent.rows.length === 0 && <Empty>아직 일기가 없습니다</Empty>}
             </div>
           </div>
         </div>
-      ) : p.mode === "week" ? (
-        <WeekColumns
-          days={daysBetween(from, to)}
-          onPick={p.openDay}
-          render={(d) => {
-            const r = byDate.get(d);
-            return r ? (
-              <div className="click" {...pressable(() => p.openDay(d))}>
-                {stars(r) && <div className="diary-stars">{stars(r)}</div>}
-                <div className="small diary-preview">{previewOf(r) || <span className="faint">내용 없음</span>}</div>
-              </div>
-            ) : (
-              <button className="btn sm ghost faint" onClick={() => p.openDay(d)}><Icon svg={editIcon} /> 쓰기</button>
-            );
-          }}
-        />
+      ) : v.mode === "week" ? (
+        <div inert={!inRange.fresh}>
+          <WeekColumns
+            days={daysBetween(v.from, v.to)}
+            onPick={p.openDay}
+            render={(d) => {
+              const r = byDate.get(d);
+              return r ? (
+                <div className="click" {...pressable(() => p.openDay(d))}>
+                  {stars(r) && <div className="diary-stars">{stars(r)}</div>}
+                  <div className="small diary-preview">{previewOf(r) || <span className="faint">내용 없음</span>}</div>
+                </div>
+              ) : (
+                <button className="btn sm ghost faint" onClick={() => p.openDay(d)}><Icon svg={editIcon} /> 쓰기</button>
+              );
+            }}
+          />
+        </div>
       ) : (
         // .diary-month scopes the phone cell rules (two-line preview, short stars) to the diary; the calendar shares MonthGrid.
-        <div className="diary-month">
+        <div className="diary-month" inert={!inRange.fresh}>
           <MonthGrid
-            anchor={p.anchor}
+            anchor={v.anchor}
             onPick={p.openDay}
             render={(d) => {
               const r = byDate.get(d);

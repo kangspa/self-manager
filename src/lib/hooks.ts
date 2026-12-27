@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { db, onChange, Query, Row, Table } from "./api";
+import { notStored, stored, WriteError, writeOwner, writeStarted } from "./failedWrites";
 import { toast } from "../components/ui";
 
 /*
@@ -10,42 +11,83 @@ import { toast } from "../components/ui";
  *                                 change to a table they depend on
  *   useOptionSet / useOptions     the user-editable choice lists (option_items)
  *   useAutosave                   edit buffer + debounced save + flush on leave
+ *   useLateValue                  the same for one input that waits before handing its value on
  *   useMediaQuery                 a CSS media query as a live boolean
  *
  * Read errors show as a toast instead of throwing, so a page still renders.
  */
 
+// The last result of each list query, so a page or tab opened again draws its
+// rows at once instead of an empty list that fills a moment later. An entry
+// goes as soon as one of its tables is written, and every use still re-reads.
+const rowCache = new Map<string, { rows: Row[]; watch: Set<string> }>();
+const ROW_CACHE_MAX = 60;
+// Counts writes: a result read before the latest one is not kept.
+let writes = 0;
+onChange((t) => {
+  writes++;
+  for (const [k, c] of rowCache) if (t === "*" || c.watch.has(t)) rowCache.delete(k);
+});
+
 /**
  * Rows of one table, reloaded whenever that table is written anywhere in the app.
  * `extraTables`: also reload when these change (e.g. rows that show data joined
  * from another table). Returns:
- *   rows     the latest result ([] until the first load)
+ *   rows     the latest result ([] until the first load; at once when this query
+ *            was read before and nothing was written since)
  *   setRows  replace them locally (optimistic update before a save lands)
  *   loading  true until the first load finished
  *   reload   re-read now
- *   fresh    false while a changed `query` is still loading (rows are the old query's)
+ *   fresh    false while a changed `query` is still loading (rows are the old query's);
+ *            if that read fails, rows are [] and fresh is true
+ *   failed   the last read failed: a missing row does not mean it was deleted
  * The query is compared by its JSON text, so passing a new but equal object
  * each render does not trigger a reload.
  */
 export function useRows<T extends Row = Row>(table: Table, query?: Query, extraTables: Table[] = []) {
-  const [rows, setRows] = useState<T[]>([]);
-  const [loading, setLoading] = useState(true);
   const key = JSON.stringify(query ?? {});
+  const cacheKey = `${table}|${extraTables.join()}|${key}`;
+  const cached = rowCache.get(cacheKey)?.rows as T[] | undefined;
+  const [rows, setRows] = useState<T[]>(cached ?? []);
+  const [loading, setLoading] = useState(!cached);
+  const [failed, setFailed] = useState(false);
   // Which query the rows came from: `fresh` is false while another one loads.
-  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const [loadedKey, setLoadedKey] = useState<string | null>(cached ? key : null);
+  // Another query whose rows are known: shown in this same draw.
+  if (cached && loadedKey !== key) {
+    setRows(cached);
+    setLoadedKey(key);
+    setLoading(false);
+  }
+  // The same for `reload`, which outlives the draw it was made in.
+  const shown = useRef(loadedKey);
+  shown.current = loadedKey;
   // Numbers each request: only the newest one may store its result, so a slow
   // older answer can never overwrite a newer one.
   const seq = useRef(0);
   const reload = useCallback(async () => {
     const my = ++seq.current;
+    const at = writes;
     try {
       const r = await db.list<T>(table, query);
+      if (at === writes) {
+        rowCache.delete(cacheKey); // set again below, as the newest entry
+        rowCache.set(cacheKey, { rows: r, watch: new Set<string>([table, ...extraTables]) });
+        if (rowCache.size > ROW_CACHE_MAX) rowCache.delete(rowCache.keys().next().value!);
+      }
       if (my === seq.current) {
+        setFailed(false);
         setRows(r);
         setLoadedKey(key);
       }
     } catch (e) {
       toast(String(e), "error");
+      if (my === seq.current) setFailed(true);
+      // Another query's rows must not stand for this one, nor wait for it forever.
+      if (my === seq.current && shown.current !== key) {
+        setRows([]);
+        setLoadedKey(key);
+      }
     } finally {
       if (my === seq.current) setLoading(false);
     }
@@ -59,7 +101,7 @@ export function useRows<T extends Row = Row>(table: Table, query?: Query, extraT
     return onChange((t) => watch.has(t) && reload());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reload]);
-  return { rows, setRows, loading, reload, fresh: loadedKey === key };
+  return { rows, setRows, loading, reload, fresh: loadedKey === key, failed };
 }
 
 /**
@@ -90,11 +132,6 @@ export function useLoad<T>(fn: () => Promise<T>, deps: unknown[], tables: Table[
   return { data, reload };
 }
 
-/**
- * Count, sum and first/last day over every row the query matches. null while
- * the figures for this exact query and the current data are computed (never
- * the previous ones); `ok: false` when they could not be.
- */
 // The settings saves still running, per key (see useSettingRow).
 const settingSaves = new Map<string, Promise<unknown>>();
 
@@ -114,17 +151,32 @@ export function useSettingRow(key: string) {
   // `value` may be a function of the stored value, run right before writing:
   // quick edits then each build on the one before, not on what was on screen.
   const save = (value: string | ((stored: string | null) => string)) => {
+    // What this save wants stored (null: its read failed, so not known).
+    let wanted: string | null = null;
     const write = async () => {
       const cur = (await db.list("app_settings", { filters: [{ col: "key", op: "=", value: key }], limit: 1 }))[0];
       const text = typeof value === "function" ? value(typeof cur?.value === "string" ? cur.value : null) : value;
+      wanted = text;
       return db.upsert("app_settings", cur ? { id: cur.id, value: text } : { key, value: text });
     };
     // Wait for this key's previous save (even a failed one), then write.
     const next = (settingSaves.get(key) ?? Promise.resolve()).catch(() => undefined).then(write);
     settingSaves.set(key, next);
     const forget = () => settingSaves.get(key) === next && settingSaves.delete(key);
-    next.then(forget, forget);
-    return next;
+    const at = writeStarted();
+    const noted = next.then(
+      (r) => {
+        forget();
+        // A change worked out from the stored value says nothing about an earlier one that failed.
+        stored("setting:" + key, { id: 0, text: "=" + wanted }, at, typeof value === "string");
+        return r;
+      },
+      (e) => {
+        forget();
+        throw new WriteError(String(e), [notStored("setting:" + key, { id: 0, text: wanted === null ? "?" + at : "=" + wanted }, String(e), at)]);
+      },
+    );
+    return noted;
   };
   return { value: typeof row?.value === "string" ? (row.value as string) : null, loading, save };
 }
@@ -133,20 +185,28 @@ export function useSettingRow(key: string) {
  * Like useLoad, but the result is null until the one for the current `key`
  * arrives: when `key` changes (another period, filter, day), the previous
  * result is never shown in the meantime. Reloads when `tables` change.
- * Used by: useStats, features/diary/Diary (DayEditor), features/home/widgets/ledger (dashboard, subscriptions).
+ * Used by: features/diary/Diary (DayEditor), features/home/widgets/ledger (dashboard, subscriptions).
  */
 export function useKeyedLoad<T>(key: string, fn: () => Promise<T>, tables: Table[]): T | null {
   const { data } = useLoad(() => fn().then((d) => ({ key, d })), [key], tables);
   return data && data.key === key ? data.d : null;
 }
 
+/**
+ * Count, sum and first/last day over every row the query matches; null until
+ * the first result. While the figures for a changed query or newer data are
+ * computed, the previous ones stay with `stale: true` (draw them dimmed, never
+ * act on them): clearing the line would make it and what follows jump.
+ * `ok: false` when they could not be computed.
+ */
 export function useStats(table: Table, query: Query, sum: string, span: string) {
   // `tick` counts writes to the table; it is part of `key`, so a result is only
   // shown if it was computed after the latest write.
   const [tick, setTick] = useState(0);
   useEffect(() => onChange((t) => (t === table || t === "*") && setTick((n) => n + 1)), [table]);
   const key = JSON.stringify([table, query, sum, span, tick]);
-  return useKeyedLoad(key, () => db.stats(table, query, sum, span).then((v) => ({ ok: true as const, ...v }), () => ({ ok: false as const })), []);
+  const { data } = useLoad(() => db.stats(table, query, sum, span).then((v) => ({ ok: true as const, ...v }), () => ({ ok: false as const })).then((d) => ({ key, d })), [key], []);
+  return data && { ...data.d, stale: data.key !== key };
 }
 
 /** One choice in a user-editable list; `set_key` names the list it belongs to. */
@@ -181,7 +241,7 @@ const autosaveWrites = new Set<Promise<unknown>>();
  * queued (useSettingRow). After a profile switch these would be refused, and
  * the last edits lost. Something saved while it waits (typing on, a setting
  * changed again) is waited for too.
- * Used by: lib/profiles (before switching or adding a profile).
+ * Used by: lib/profiles (before switching or adding a profile, and before the window closes).
  */
 /** Something is still unsaved or being saved (see flushAllSaves). Used by: lib/profiles. */
 export const savesPending = () => autosaveWrites.size > 0 || settingSaves.size > 0 || [...autosaves].some((a) => a.dirty());
@@ -196,6 +256,67 @@ export async function flushAllSaves() {
     else if (settingSaves.size) await Promise.allSettled([...settingSaves.values()]);
     else if (![...autosaves].some((a) => a.dirty())) return;
   }
+}
+
+/**
+ * For an input that hands its value on late (components/DayBox). `hold(v, send, pause)` keeps `v`
+ * to be passed to `send` after `pause` ms (without one: only on `flush`); `flush()` passes it on
+ * now; `drop()` forgets it. What waits is also passed on when the component closes and by
+ * flushAllSaves. When `send` returns a write and it fails, the error shows as a toast, `onFail(v)`
+ * is called and `v` waits again: the next flush tries once more, and a profile switch or closing
+ * the window knows of it (savesFailed; lib/failedWrites once the input is gone) instead of
+ * losing it silently.
+ */
+export function useLateValue<T>(onFail: (v: T) => void) {
+  const failedCb = useRef(onFail);
+  failedCb.current = onFail;
+  const [late] = useState(() => {
+    type Held = { v: T; send: (v: T) => unknown; timer?: number; failed?: boolean };
+    let held: Held | null = null;
+    let sent = 0;
+    const owner = writeOwner();
+    const drop = () => {
+      window.clearTimeout(held?.timer);
+      held = null;
+    };
+    const flush = () => {
+      const w = held;
+      drop();
+      if (!w) return;
+      const mine = ++sent;
+      const t = owner.start();
+      const r = w.send(w.v);
+      if (!(r instanceof Promise)) return;
+      const write = r.then(
+        () => t.ok(),
+        (e) => {
+          toast(String(e), "error");
+          t.fail(e);
+          if (held || mine !== sent) return; // a newer value is on its way
+          held = { v: w.v, send: w.send, failed: true };
+          failedCb.current(w.v);
+        },
+      );
+      autosaveWrites.add(write);
+      void write.finally(() => autosaveWrites.delete(write));
+      return write;
+    };
+    const hold = (v: T, send: (v: T) => unknown, pause?: number) => {
+      drop();
+      held = { v, send, timer: pause === undefined ? undefined : window.setTimeout(flush, pause) };
+    };
+    return { hold, flush, drop, dirty: () => !!held && !held.failed, failed: () => !!held?.failed };
+  });
+  // A layout effect: its clean-up runs before the one of a useAutosave around the input, which
+  // then still saves the value handed on here.
+  useLayoutEffect(() => {
+    autosaves.add(late);
+    return () => {
+      autosaves.delete(late);
+      void late.flush();
+    };
+  }, [late]);
+  return late;
 }
 
 // A plain object of fields (a row being edited), as opposed to text or a list.
@@ -238,6 +359,8 @@ export function useAutosave<T>(value: T, save: (v: T) => Promise<unknown> | void
   const unsaved = useRef<Set<string> | true | null>(null);
   // Which flush is the newest (only its success clears `unsaved`).
   const flushes = useRef(0);
+  // This buffer's failed saves (see writeOwner): still known once it is closed.
+  const [owner] = useState(() => writeOwner());
   // An outside change came while edits were not stored yet and could not be
   // merged (not a set of fields): taken when they are.
   const heldBack = useRef(false);
@@ -310,8 +433,10 @@ export function useAutosave<T>(value: T, save: (v: T) => Promise<unknown> | void
     failed.current = false;
     unsaved.current = keys ?? true;
     const mine = ++flushes.current;
+    const t = owner.start();
     const write = Promise.resolve(saveRef.current(after)).then(
       () => {
+        t.ok();
         // Stored (a newer save, under way, carries these edits too and decides).
         if (mine !== flushes.current) return;
         unsaved.current = null;
@@ -327,6 +452,7 @@ export function useAutosave<T>(value: T, save: (v: T) => Promise<unknown> | void
       },
       (e) => {
         toast(String(e), "error");
+        t.fail(e);
         // A newer save carries these edits (it includes `unsaved`): it decides.
         if (mine !== flushes.current) return;
         // Not stored: they stay in `unsaved` (kept through a sync, carried by
@@ -341,15 +467,15 @@ export function useAutosave<T>(value: T, save: (v: T) => Promise<unknown> | void
     autosaveWrites.add(write);
     write.finally(() => autosaveWrites.delete(write));
     return write;
-  }, []);
+  }, [owner]);
 
   const update = useCallback(
     (v: T | ((p: T) => T)) => {
-      setDraft((prev) => {
-        const next = typeof v === "function" ? (v as (p: T) => T)(prev) : v;
-        latest.current = next;
-        return next;
-      });
+      // Worked out here, not inside setDraft: for a component being closed React never runs that,
+      // and an edit handed on at that moment (components/DayBox) would not be saved.
+      const next = typeof v === "function" ? (v as (p: T) => T)(latest.current) : v;
+      latest.current = next;
+      setDraft(next);
       dirty.current = true;
       failed.current = false;
       window.clearTimeout(timer.current);

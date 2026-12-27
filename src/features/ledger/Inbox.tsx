@@ -3,8 +3,11 @@ import { useEffect, useRef, useState } from "react";
 import { useChoice } from "../../lib/uiPrefs";
 import { Link } from "react-router-dom";
 import { api, db, Parsed, Row } from "../../lib/api";
+import { userWrite } from "../../lib/failedWrites";
 import { useRows } from "../../lib/hooks";
-import { confirmDialog, Empty, Field, Modal, run, Seg, toast } from "../../components/ui";
+import { readStore, writeStore } from "../../lib/storage";
+import { useHeldRows } from "../../lib/heldRows";
+import { confirmDialog, Empty, Field, Modal, run, Seg, SteadyText, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import syncIcon from "@material-symbols/svg-400/rounded/sync.svg?raw";
 import editNoteIcon from "@material-symbols/svg-400/rounded/edit_note.svg?raw";
@@ -12,7 +15,7 @@ import deleteSweepIcon from "@material-symbols/svg-400/rounded/delete_sweep.svg?
 import warningIcon from "@material-symbols/svg-400/rounded/warning.svg?raw";
 import { mmdd, won, ymd } from "../../lib/date";
 import { ExpenseEditor } from "./ExpenseEditor";
-import { useLedgerOptions } from "./ledgerShared";
+import { Block, useLedgerOptions } from "./ledgerShared";
 import { BANK_PRESETS } from "./bankPresets";
 import { startValues } from "./notifRule";
 
@@ -27,6 +30,9 @@ import { startValues } from "./notifRule";
  * rule -> "지출로 등록" opens ExpenseEditor pre-filled; pressing 추가 there
  * calls api.notifRegister, which creates the expense and marks the
  * notification parsed in one step. "무시"/"되돌리기" just flip the status.
+ * A row handled that way keeps its place, dimmed and marked with its new status,
+ * until another status is shown or the tab is left (useHeldRows): otherwise the
+ * next notification would slide under the finger.
  * Android-only extras: permission check, "지금 가져오기", and TestModal.
  */
 
@@ -58,6 +64,7 @@ function TestModal({ apps, onClose }: { apps: Row[]; onClose: () => void }) {
   return (
     <Modal
       open
+      form
       onClose={onClose}
       title="알림 문구로 직접 추가"
       footer={
@@ -73,17 +80,23 @@ function TestModal({ apps, onClose }: { apps: Row[]; onClose: () => void }) {
           {choices.map(([p, label]) => <option key={p} value={p}>{label}</option>)}
         </select>
       </Field>
-      {samples.length > 0 && (
-        <div className="row" style={{ marginBottom: 10 }}>
-          <span className="faint small">예시 문구:</span>
+      {/* A line for every app, with or without examples, so the select just used stays in place. */}
+      <Block label="예시 문구">
+        <div className="row" style={{ minHeight: 34 }}>
           {samples.map(([name, t, x]) => <button key={name} className="btn sm" onClick={() => { setTitle(t); setText(x); }}>{name}</button>)}
+          {samples.length === 0 && <span className="faint small">이 앱은 예시 문구가 없습니다</span>}
         </div>
-      )}
+      </Block>
       <Field label="알림 제목"><input value={title} onChange={(e) => setTitle(e.target.value)} /></Field>
       <Field label="알림 내용"><textarea rows={4} value={text} onChange={(e) => setText(e.target.value)} /></Field>
     </Modal>
   );
 }
+
+const STATUSES = [["pending", "확인 필요"], ["parsed", "등록함"], ["ignored", "무시함"]] as const;
+type Status = (typeof STATUSES)[number][0];
+/** The last answer about notification access on this phone ("1" / "0"), so a warning is there from the first draw. */
+const ACCESS_KEY = "ledger.notifAccess";
 
 /** The notification inbox screen. No props. */
 export default function Inbox() {
@@ -92,28 +105,55 @@ export default function Inbox() {
   const [edit, setEdit] = useState<{ row: Partial<Row>; inbox: Row } | null>(null);
   const [test, setTest] = useState(false);
   // Android notification-access permission: null = unknown / not Android.
-  const [access, setAccess] = useState<boolean | null>(null);
+  const [access, setAccess] = useState<boolean | null>(() => (isAndroid && readStore("local", ACCESS_KEY) === "0" ? false : null));
   const o = useLedgerOptions();
   const apps = useRows("notif_apps", { order: [["label", "asc"]] });
-  const { rows } = useRows("notif_inbox", { filters: [{ col: "status", op: "=", value: tab }], order: [["posted_at", "desc"]], limit: 300 });
+  const inbox = useRows("notif_inbox", { filters: [{ col: "status", op: "=", value: tab }], order: [["posted_at", "desc"]], limit: 300 });
   const appLabel = (p: string) => apps.rows.find((a) => a.package === p)?.label || BANK_PRESETS[p]?.label || p;
-  // What each waiting notification reads as, under its app's rule.
-  const [guess, setGuess] = useState<Record<number, Parsed | null>>({});
+  // The list as drawn: the rows of status `tab` and, for the waiting ones, what
+  // each reads as under its app's rule (`guess`). A list is shown once both are
+  // there; until then the one before stays, so no line is added to its rows later.
+  // Readings are only added: a row ignored just now keeps its line.
+  const [view, setView] = useState<{ tab: Status; rows: Row[]; guess: Record<number, Parsed | null> } | null>(null);
   useEffect(() => {
-    if (tab !== "pending" || !rows.length) return;
+    if (inbox.loading || !inbox.fresh) return;
+    const rows = inbox.rows;
     // `live` drops a late answer after the list changed (the cleanup below sets it false).
     let live = true;
-    api
-      .notifSuggest(rows.map((n) => ({ package: n.package, title: n.title ?? "", text: n.text ?? "", posted_at: n.posted_at })))
-      .then((g) => live && setGuess(Object.fromEntries(rows.map((n, i) => [n.id, g[i] ?? null]))))
-      .catch(() => {});
+    const show = (guess: Record<number, Parsed | null>) => live && setView((v) => ({ tab, rows, guess: { ...v?.guess, ...guess } }));
+    if (tab !== "pending" || !rows.length) show({});
+    else {
+      api
+        .notifSuggest(rows.map((n) => ({ package: n.package, title: n.title ?? "", text: n.text ?? "", posted_at: n.posted_at })))
+        .then((g) => show(Object.fromEntries(rows.map((n, i) => [n.id, g[i] ?? null]))), () => show({}));
+    }
     return () => {
       live = false;
     };
-  }, [tab, rows]);
+  }, [tab, inbox.loading, inbox.fresh, inbox.rows]);
+  const guess = view?.guess ?? {};
+  const held = useHeldRows("notif_inbox", view?.rows ?? [], tab, view?.tab === tab);
+  const rows = held.rows;
+  /** 무시 / 되돌리기: written at once; the row stays in its place. */
+  const mark = async (n: Row, status: Status) => {
+    held.keep({ ...n, status });
+    // Not saved (run says why): show the row as it is stored again.
+    if (!(await run(() => db.upsert("notif_inbox", { id: n.id, status })))) held.keep(n);
+  };
+  const openExpense = async (n: Row) => {
+    const e = await db.get("expenses", n.expense_id);
+    if (e) setEdit({ row: e, inbox: n });
+  };
 
   useEffect(() => {
-    if (isAndroid) api.native<{ granted: boolean }>("notificationAccess").then((r) => setAccess(r.granted)).catch(() => setAccess(null));
+    if (!isAndroid) return;
+    api.native<{ granted: boolean }>("notificationAccess").then(
+      (r) => {
+        setAccess(r.granted);
+        writeStore("local", ACCESS_KEY, r.granted ? "1" : "0");
+      },
+      () => setAccess(null),
+    );
   }, [isAndroid]);
   // Notifications stored under earlier, wider rules: the ones that are not
   // withdrawal alerts (card approvals, deposits, ads) move to 무시함, once per database.
@@ -133,7 +173,7 @@ export default function Inbox() {
     const total = (await db.stats("notif_inbox", ignored, "id", "posted_at")).count;
     if (!total) return;
     if (!(await confirmDialog(`무시함의 알림 ${total.toLocaleString("ko-KR")}건을 모두 삭제할까요? 되돌릴 수 없습니다.`, true))) return;
-    await run(async () => {
+    await run(() => userWrite("clear-ignored", async () => {
       let deleted = 0;
       for (;;) {
         const batch = await db.list("notif_inbox", { ...ignored, limit: 5000 });
@@ -142,7 +182,7 @@ export default function Inbox() {
         deleted += batch.length;
       }
       toast(`알림 ${deleted.toLocaleString("ko-KR")}건을 삭제했습니다`, "ok");
-    });
+    }));
   };
 
   // Opens the same editor as "지출 추가", filled with what was read; nothing
@@ -194,7 +234,7 @@ export default function Inbox() {
       </div>
       {/* A Seg, not a second underlined tab bar under the ledger's own tabs. */}
       <div className="row" style={{ marginBottom: 8 }}>
-        <Seg title="알림 상태" value={tab} onChange={setTab} items={[["pending", "확인 필요"], ["parsed", "등록함"], ["ignored", "무시함"]]} />
+        <Seg title="알림 상태" value={tab} onChange={setTab} items={STATUSES} />
         <span className="spacer" />
         {/* The phone's fetch / type-in buttons stay on this tab's own row (the app header
             keeps the ledger-wide buttons, the same on every tab); icons only on a phone. */}
@@ -208,28 +248,38 @@ export default function Inbox() {
             </button>
           </>
         )}
-        {/* Belongs to the 무시함 list only, so it stays beside these tabs. */}
-        {tab === "ignored" && rows.length > 0 && (
-          <button className="btn danger ledger-icon-m" aria-label="무시함 전체 삭제" title="무시함 전체 삭제" onClick={clearIgnored}>
-            <Icon svg={deleteSweepIcon} /> <span className="btn-label">전체 삭제</span>
-          </button>
-        )}
       </div>
-      {rows.length === 0 ? (
+      {/* The 무시함 list's own first line, not beside the statuses: there it would push the buttons
+          (and on a phone the whole list) aside each time that status is opened. */}
+      {view?.tab === "ignored" && rows.length > 0 && (
+        <div className="row" style={{ justifyContent: "flex-end" }}>
+          <button className="btn sm danger" title="무시함 전체 삭제" onClick={clearIgnored} disabled={!view.rows.length}>
+            <Icon svg={deleteSweepIcon} /> 전체 삭제
+          </button>
+        </div>
+      )}
+      {/* The app names too: a row would first show its app's package name. */}
+      {!view || apps.loading ? null : rows.length === 0 ? (
         // On Android with no app chosen yet, a real button goes to the setting (not just text naming it).
         <Empty action={!apps.rows.length && isAndroid ? <Link className="btn" to="/settings#notif">알림 가계부 설정 열기</Link> : undefined}>
           {apps.rows.length ? "알림이 없습니다" : isAndroid ? "알림을 읽을 앱을 먼저 고르세요" : "휴대폰에서 알림을 읽을 앱을 고르면 여기에 보입니다"}
         </Empty>
       ) : (
         <div className="list">
-          {rows.map((n) => (
+          {rows.map((n) => {
+            // Handled on this visit: it has another status than the list it still stands in.
+            const moved = n.status !== view.tab;
+            return (
             // .edit-row: on a phone the buttons drop under the text instead of squeezing it.
             <div key={n.id} className="list-row edit-row">
-              <div className="grow">
-                <div className="row nowrap"><span className="badge">{appLabel(n.package)}</span><b className="ellipsis">{n.title}</b></div>
+              <div className="grow" style={moved ? { opacity: 0.55 } : undefined}>
+                <div className="row nowrap">
+                  <span className="badge">{appLabel(n.package)}</span><b className="ellipsis">{n.title}</b>
+                  {moved && <span className="badge" style={{ flexShrink: 0 }}>{STATUSES.find(([s]) => s === n.status)?.[1]}</span>}
+                </div>
                 <div className="small muted" style={{ whiteSpace: "pre-wrap" }}>{n.text}</div>
                 <div className="faint small">{new Date(n.posted_at).toLocaleString("ko-KR")}</div>
-                {tab === "pending" && n.id in guess && (
+                {view.tab === "pending" && n.id in guess && (
                   <div className="inbox-guess">
                     {guess[n.id] ? (
                       <>
@@ -245,17 +295,22 @@ export default function Inbox() {
                 )}
               </div>
               <div className="edit-tools">
-                {tab === "pending" && (
+                {/* A handled row keeps the same buttons in the same places: the first one undoes
+                    (or opens the expense), the pressed one is off, so a double press does nothing more. */}
+                {view.tab === "pending" && (
                   <>
-                    <button className="btn sm primary" onClick={() => convert(n)}>지출로 등록</button>
-                    <button className="btn sm" onClick={() => db.upsert("notif_inbox", { id: n.id, status: "ignored" })}>무시</button>
+                    <button className={`btn sm ${moved ? "" : "primary"}`} disabled={n.status === "parsed" && !n.expense_id} onClick={() => (n.status === "pending" ? convert(n) : n.status === "ignored" ? mark(n, "pending") : openExpense(n))}>
+                      <SteadyText sizes={["지출로 등록", "되돌리기", "지출 보기"]}>{n.status === "pending" ? "지출로 등록" : n.status === "ignored" ? "되돌리기" : "지출 보기"}</SteadyText>
+                    </button>
+                    <button className="btn sm" onClick={() => mark(n, "ignored")} disabled={moved}>무시</button>
                   </>
                 )}
-                {tab === "parsed" && n.expense_id && <button className="btn sm" onClick={async () => { const e = await db.get("expenses", n.expense_id); if (e) setEdit({ row: e, inbox: n }); }}>지출 보기</button>}
-                {tab === "ignored" && <button className="btn sm" onClick={() => db.upsert("notif_inbox", { id: n.id, status: "pending" })}>되돌리기</button>}
+                {view.tab === "parsed" && n.expense_id && <button className="btn sm" onClick={() => openExpense(n)}>지출 보기</button>}
+                {view.tab === "ignored" && <button className="btn sm" onClick={() => mark(n, "pending")} disabled={moved}>되돌리기</button>}
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
       {edit && (
@@ -265,7 +320,12 @@ export default function Inbox() {
           row={edit.row}
           // Only an expense the user actually added moves the notification to
           // 등록함; the backend refuses one that is already registered.
-          create={edit.row.id ? undefined : (r) => api.notifRegister(edit.inbox.id, r)}
+          create={edit.row.id ? undefined : async (r) => {
+            const e = await api.notifRegister(edit.inbox.id, r);
+            // Already written, so the stored row may replace this copy at once (the old stamp).
+            held.keep({ ...edit.inbox, status: "parsed", expense_id: e.id }, edit.inbox.updated_at);
+            return e;
+          }}
           onClose={() => setEdit(null)}
         />
       )}
