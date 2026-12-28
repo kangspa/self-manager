@@ -28,6 +28,14 @@ const screenProfile: Promise<string> = coreInvoke<{ active: string }>("profile_l
 /** The profile this screen shows (see above). */
 export const currentProfile = () => screenProfile;
 const SCREEN_STALE = "다른 계정으로 바뀌어 이 화면의 요청은 처리하지 않았습니다.";
+let staying = false;
+/**
+ * While `on`, a stale answer does not reload the screen: a reset goes through the
+ * profiles one by one under its cover (lib/profiles resetApp) and comes back.
+ */
+export const stayOnScreen = (on: boolean) => void (staying = on);
+/** Another profile may be the active one right now: nothing to read again or to tell. Used by: app/backendEvents. */
+export const isStaying = () => staying;
 
 /**
  * Calls Rust command `cmd` with `args` and resolves to its return value
@@ -62,7 +70,7 @@ async function send<T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions):
   const withScreen = plain ? { ...(args as Record<string, unknown> | undefined), profileToken: await screenProfile } : args;
   return coreInvoke<T>(cmd, withScreen, options).catch((e) => {
     // This screen belongs to the previous account: start over on the current one.
-    if (String(e).includes(SCREEN_STALE)) {
+    if (!staying && String(e).includes(SCREEN_STALE)) {
       // Which profile comes next is unknown here: the reloaded screen starts on
       // default screen preferences, never on this profile's (see uiPrefs).
       writeStore("local", "ui.profile", "?");
@@ -262,6 +270,8 @@ async function uploadFile(ownerTable: Table, ownerId: number, file: File, onProg
 
 /** One per Google account; each has its own data (see src-tauri/src/profiles.rs). */
 export type ProfileInfo = { id: string; email: string | null; picture: string | null; logged_in: boolean; active: boolean; default: boolean };
+/** One account in the reset dialog (reset.rs). `local_only` = files that are not on Drive. */
+export type ResetAccount = { id: string; email: string | null; logged_in: boolean; local_only: number; empty: boolean };
 export type ProfileList = { active: string; profiles: ProfileInfo[] };
 
 export type SyncStatus = {
@@ -281,6 +291,8 @@ export type SyncStatus = {
   email: string | null;
   unsynced: boolean;
 };
+
+export interface ResetPreview { accounts: ResetAccount[]; links: string[] }
 
 export type LlmConfig = { model: string };
 export type SttConfig = { model: string; language: string; threads: number };
@@ -376,6 +388,10 @@ export const api = {
   closeReady: (saved: boolean) => invoke("close_ready", { saved }),
   profileAdd: () => invoke<string>("profile_add"),
   profileRemove: (id: string) => invoke("profile_remove", { id }),
+  /** Every account on this device and what a reset means for it; `links` = folders and files that are links to another place, which a reset does not empty. */
+  resetPreview: () => invoke<ResetPreview>("reset_preview"),
+  /** Backs up `backedUp` (profile ids), logs out, then deletes this device's data by restarting the app. Throws = nothing deleted. */
+  appReset: (backedUp: string[]) => invoke("app_reset", { backedUp }),
   gcalSync: async () => {
     const r = await invoke<{ pushed: number; pulled: number; deleted: number }>("gcal_sync");
     notifyChange("events");

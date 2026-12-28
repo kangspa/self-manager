@@ -612,6 +612,86 @@ async fn backup_if_on(app: &AppHandle) -> Result<Option<Outcome>> {
     ))
 }
 
+/// Puts everything of the active profile on Drive - the DB, the files meant to
+/// sync, the conversations - whether auto backup is on or not, and checks that
+/// it is there. An error means something is not: nothing here may be deleted
+/// then. Returns the DB stamp that is safe on Drive.
+/// Used by: reset.rs.
+pub async fn backup_everything(app: &AppHandle) -> Result<i64> {
+    let state = app.state::<AppState>();
+    // A remembered backup or folder may sit in Drive's trash by now, where an
+    // upload still "works": everything is looked up again by name.
+    google::forget_places(app)?;
+    let mut saved = None;
+    for _ in 0..3 {
+        let before = state.db.last_modified()?;
+        let o = {
+            // The same locks as `reconcile`. A full sync, not a backup: a newer
+            // copy on Drive may lack what an older app can't hold, and only
+            // taking it in shows (and mends) that.
+            let _profile = crate::hold(&state, None)?;
+            let _one_at_a_time = state.sync_lock.lock().await;
+            reconcile_once(app, Mode::Full, false, None).await?
+        };
+        let now = state.db.last_modified()?;
+        match backed_up(o.as_ref(), before, now, state.device.get().synced_local_modified) {
+            Backed::Yes => {
+                saved = Some(now);
+                break;
+            }
+            Backed::Conflict => return Err(Error::msg(
+                "이 기기와 드라이브에서 같은 내용이 서로 다르게 바뀌어 있습니다. 설정 › 백업·동기화에서 동기화해 한쪽을 고른 뒤 다시 시도해 주세요.",
+            )),
+            Backed::Again => {}
+        }
+    }
+    let saved = saved.ok_or_else(|| Error::msg("백업하는 동안 내용이 계속 바뀌었습니다"))?;
+    let files = crate::attachments::upload_files_before_exit(app).await?;
+    if let Some(f) = files["failed"].as_array().and_then(|l| l.first()) {
+        return Err(Error::msg(format!(
+            "첨부 파일을 올리지 못했습니다: {}",
+            f.as_str().unwrap_or_default()
+        )));
+    }
+    {
+        // The same locks as `reconcile`, which `chat_sync::run` expects.
+        let _profile = crate::hold(&state, None)?;
+        let _one_at_a_time = state.sync_lock.lock().await;
+        crate::chat_sync::run(app, Mode::Backup).await?;
+    }
+    crate::chat_sync::check_sent(&state.profile_dir())?;
+    // Asked of Drive itself, last: the backup is there and is this content.
+    let there = google::find_backup(app).await?;
+    if there.and_then(|f| f.local_modified) != Some(saved) {
+        return Err(Error::msg(
+            "드라이브의 백업이 이 기기의 내용과 같은지 확인하지 못했습니다",
+        ));
+    }
+    Ok(saved)
+}
+
+/// What a non-interactive backup left behind (see `backed_up`).
+#[derive(Debug, PartialEq, Eq)]
+enum Backed {
+    Yes,
+    /// Both sides changed the same data: only the user can settle it.
+    Conflict,
+    /// Edited meanwhile: the edit still has to go up.
+    Again,
+}
+
+/// Whether the DB is on Drive after a sync that ended in `o` (None: edited
+/// during it). `before` / `now`: the live stamp around it, `synced`: the stamp
+/// both sides agreed on.
+fn backed_up(o: Option<&Outcome>, before: i64, now: i64, synced: Option<i64>) -> Backed {
+    match o {
+        _ if synced == Some(now) => Backed::Yes,
+        // A conflict that may not ask reports `Nothing`.
+        Some(Outcome::Nothing | Outcome::NeedsChoice { .. }) if before == now => Backed::Conflict,
+        _ => Backed::Again,
+    }
+}
+
 /// Whether attachments may be uploaded after this outcome: not while a
 /// conflict waits or Drive holds newer data (the file list might be stale).
 fn files_may_follow(o: &Outcome) -> bool {
@@ -627,4 +707,27 @@ pub async fn auto_load(app: &AppHandle) -> Result<()> {
         return Ok(());
     }
     reconcile(app, Mode::Load, true, None).await.map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_drive_really_holds_counts_as_backed_up() {
+        let done = |o: Outcome, before, now, synced| backed_up(Some(&o), before, now, synced);
+        assert_eq!(done(Outcome::Uploaded, 5, 5, Some(5)), Backed::Yes);
+        assert_eq!(done(Outcome::Nothing, 5, 5, Some(5)), Backed::Yes);
+        assert_eq!(done(Outcome::Downloaded, 5, 9, Some(9)), Backed::Yes);
+        // An unsolved conflict says "nothing" as well, but the edits are only here.
+        assert_eq!(done(Outcome::Nothing, 7, 7, Some(5)), Backed::Conflict);
+        assert_eq!(done(Outcome::Nothing, 7, 7, None), Backed::Conflict);
+        // Drive being newer is not enough: its copy may lack what is here.
+        assert_eq!(done(Outcome::RemoteNewer, 5, 5, Some(4)), Backed::Again);
+        // Edited, or mended on opening, while it went up or came down.
+        assert_eq!(done(Outcome::Uploaded, 5, 8, Some(5)), Backed::Again);
+        assert_eq!(done(Outcome::Downloaded, 5, 10, Some(9)), Backed::Again);
+        assert_eq!(done(Outcome::Nothing, 5, 8, Some(5)), Backed::Again);
+        assert_eq!(backed_up(None, 5, 8, Some(5)), Backed::Again);
+    }
 }

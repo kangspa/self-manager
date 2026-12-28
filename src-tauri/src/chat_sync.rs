@@ -646,6 +646,54 @@ pub fn unsynced(dir: &Path) -> bool {
     }
 }
 
+/// Fails, saying why, unless Drive holds every conversation of the profile in
+/// `dir`. Unlike `unsynced`, whatever keeps them from going up (a blocked copy,
+/// a file that can't be read) is an error: while Drive's copy is damaged, this
+/// device's may be the only good one.
+/// Used by: sync.rs (`backup_everything`), reset.rs, before this copy is deleted.
+pub fn check_sent(dir: &Path) -> Result<()> {
+    let path = dir.join(LOCAL_NAME);
+    let c = if path.exists() {
+        Some(Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?)
+    } else {
+        None
+    };
+    let sent = match &c {
+        Some(c) => {
+            if db::meta_value(c, "blocked_remote")?.is_some() {
+                let why = db::meta_value(c, "blocked_msg")?;
+                return Err(Error::msg(why.unwrap_or_else(|| TOO_NEW.to_string())));
+            }
+            meta_num(c, "synced_local")? == Some(db::read_stamp(c)?)
+        }
+        // Conversations of an older app version, not taken over yet.
+        None => !dir.join(LEGACY_NAME).exists(),
+    };
+    if !sent {
+        return Err(Error::msg("챗봇 대화를 모두 올리지 못했습니다"));
+    }
+    Ok(())
+}
+
+/// Whether the profile in `dir` has any conversation (also when that can't be
+/// told). Used by: reset.rs.
+pub fn has_chats(dir: &Path) -> bool {
+    let path = dir.join(LOCAL_NAME);
+    if !path.exists() {
+        return dir.join(LEGACY_NAME).exists();
+    }
+    Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|c| {
+            c.query_row("SELECT EXISTS(SELECT 1 FROM chat_sessions)", [], |r| {
+                r.get(0)
+            })
+        })
+        .unwrap_or(true)
+}
+
 /// What identifies one state of a Drive copy for `blocked_remote` and
 /// `SKIPPED`: its id and stamp, and this app's format (an updated app tries
 /// again).

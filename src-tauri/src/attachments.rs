@@ -67,14 +67,18 @@ fn valid_sha(s: &str) -> bool {
 /// The sync size limit in bytes, from `app_settings.sync_max_mb`. That table
 /// is part of the synced DB, so all devices share the limit.
 pub fn limit_bytes(app: &AppHandle) -> Result<u64> {
-    let v: Option<String> = app.state::<AppState>().db.with(|c| {
-        Ok(c.query_row(
+    app.state::<AppState>().db.with(|c| limit_in(c))
+}
+
+/// `limit_bytes` of an open DB (any profile's).
+fn limit_in(c: &rusqlite::Connection) -> Result<u64> {
+    let v: Option<String> = c
+        .query_row(
             "SELECT value FROM app_settings WHERE key='sync_max_mb'",
             [],
             |r| r.get(0),
         )
-        .optional()?)
-    })?;
+        .optional()?;
     let mb = v
         .and_then(|s| s.parse::<f64>().ok())
         .unwrap_or(DEFAULT_LIMIT_MB)
@@ -498,6 +502,34 @@ pub fn summary(app: &AppHandle) -> Result<Value> {
     Ok(
         json!({ "files": n, "synced": synced, "synced_bytes": synced_bytes, "local_only": local_only, "not_here": missing, "limit_mb": limit as f64 / 1024.0 / 1024.0 }),
     )
+}
+
+/// How many files in profile folder `dir` never go to Drive: contents no
+/// attachment wants synced, and recordings from before recordings became
+/// attachments. Read from the files, so it works for a profile not in use.
+/// Used by: reset.rs (what a reset would lose).
+pub fn local_only_in(dir: &Path) -> Result<usize> {
+    let live = dir.join("live.db");
+    if !live.exists() {
+        return Ok(0);
+    }
+    let c =
+        rusqlite::Connection::open_with_flags(&live, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let limit = limit_in(&c)?;
+    let mut syncs: HashMap<String, bool> = HashMap::new();
+    for r in query_json(&c, "SELECT sha256, size, sync_mode FROM attachments", &[])? {
+        let sha = r["sha256"].as_str().unwrap_or("").to_string();
+        *syncs.entry(sha).or_default() |= row_syncs(&r, limit);
+    }
+    let files = dir.join("files");
+    let stay = syncs
+        .iter()
+        .filter(|(sha, sync)| !**sync && valid_sha(sha) && files.join(sha).exists())
+        .count();
+    let recordings = std::fs::read_dir(dir.join("audio"))
+        .map(|d| d.flatten().filter(|e| e.path().is_file()).count())
+        .unwrap_or(0);
+    Ok(stay + recordings)
 }
 
 /// Saves the shared sync size limit (0 to 100000 MB) in `app_settings`.

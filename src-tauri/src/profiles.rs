@@ -131,7 +131,8 @@ pub fn active_id(app: &AppHandle) -> String {
 /// expiry: the data is still that account's).
 /// The active profile's comes from memory; another's is read from its
 /// device.json (defaults when unreadable).
-fn account_of(app: &AppHandle, id: &str) -> crate::device::GoogleConfig {
+/// Used by: this module, reset.rs.
+pub fn account_of(app: &AppHandle, id: &str) -> crate::device::GoogleConfig {
     let state = app.state::<AppState>();
     if id == active_id(app) {
         return state.device.get().google;
@@ -173,20 +174,19 @@ pub fn list(app: &AppHandle) -> Result<Value> {
 }
 
 /// Nothing of the current profile is in flight, so the switch can't race it.
-fn idle(app: &AppHandle) -> bool {
+/// Used by: `alone`, reset.rs.
+pub fn idle(app: &AppHandle) -> bool {
     let state = app.state::<AppState>();
     !state.recorder.busy() && !state.uploads.busy() && !crate::ai_jobs_running(app)
 }
 
-/// Makes profile `id` the active one: swaps the live DB and device.json to
-/// its folder, saves the registry and points `profile_root` there. Refused
-/// with `BUSY` while work of the current profile is in flight. lib.rs wraps it
-/// (`profile_switch`): notifications are taken in and edits backed up before,
-/// auto-load runs after.
-pub async fn switch(app: &AppHandle, id: &str) -> Result<()> {
-    let state = app.state::<AppState>();
-    // A chatbot answer only reads this profile: stopped rather than waited for.
-    crate::chat::cancel();
+/// The profile lock for writing: no profile work runs, and none starts while the
+/// guard is held. Refused with `BUSY` while work is in flight.
+/// Used by: `switch`, reset.rs.
+pub async fn alone<'a>(
+    app: &AppHandle,
+    state: &'a AppState,
+) -> Result<tokio::sync::RwLockWriteGuard<'a, ()>> {
     // Refused before waiting: a waiting switch makes new calls fail, which
     // would drop the chunks of a running recording or upload.
     if !idle(app) {
@@ -197,9 +197,8 @@ pub async fn switch(app: &AppHandle, id: &str) -> Result<()> {
     // this give up. It only tries (never waits in line), so calls keep running
     // normally until the moment the lock is actually free.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    // `loop { ... break g; }` yields `g` as the loop's value: the write guard,
-    // held until the end of the function so no profile work starts meanwhile.
-    let _no_profile_work = loop {
+    // `loop { ... break g; }` yields `g` as the loop's value.
+    let guard = loop {
         if let Ok(g) = state.profile_lock.try_write() {
             break g;
         }
@@ -213,6 +212,32 @@ pub async fn switch(app: &AppHandle, id: &str) -> Result<()> {
     if !idle(app) {
         return Err(Error::msg(BUSY));
     }
+    Ok(guard)
+}
+
+/// Makes profile `id` the active one: swaps the live DB and device.json to
+/// its folder, saves the registry and points `profile_root` there. Refused
+/// with `BUSY` while work of the current profile is in flight. lib.rs wraps it
+/// (`profile_switch`): notifications are taken in and edits backed up before,
+/// auto-load runs after.
+pub async fn switch(app: &AppHandle, id: &str) -> Result<()> {
+    switch_with(app, id, true).await
+}
+
+/// `switch` for a moment: the registry file keeps the profile in use, so the
+/// next start opens that one even if the app ends before it is switched back.
+/// Used by: reset.rs (backing up one account after the other).
+pub async fn visit(app: &AppHandle, id: &str) -> Result<()> {
+    switch_with(app, id, false).await
+}
+
+/// `remember`: save `id` as the one to open at the next start.
+async fn switch_with(app: &AppHandle, id: &str, remember: bool) -> Result<()> {
+    let state = app.state::<AppState>();
+    // A chatbot answer only reads this profile: stopped rather than waited for.
+    crate::chat::cancel();
+    // Held until the end of the function so no profile work starts meanwhile.
+    let _no_profile_work = alone(app, &state).await?;
     let mut reg = registry(&state)?;
     if !reg.profiles.iter().any(|p| p.id == id) {
         return Err(Error::msg("없는 프로필입니다"));
@@ -232,7 +257,12 @@ pub async fn switch(app: &AppHandle, id: &str) -> Result<()> {
     }
     let previous = reg.active.clone();
     reg.active = id.to_string();
-    if let Err(e) = save(&state.data_dir, &reg) {
+    let saved = if remember {
+        save(&state.data_dir, &reg)
+    } else {
+        Ok(())
+    };
+    if let Err(e) = saved {
         reg.active = previous;
         let _ = state.device.switch_to(old_dir.join("device.json"));
         let _ = state.db.switch_to(old_dir.join("live.db"));
@@ -297,16 +327,8 @@ pub fn remove(app: &AppHandle, id: &str) -> Result<()> {
         reg.profiles.retain(|p| p.id != id);
         save(&state.data_dir, &reg)?;
     }
-    if let Some(t) = g.refresh_token.or(g.access_token) {
-        let http = state.http.clone();
-        tauri::async_runtime::spawn(async move {
-            let _ = http
-                .post("https://oauth2.googleapis.com/revoke")
-                .form(&[("token", t)])
-                .send()
-                .await;
-        });
-    }
+    let http = state.http.clone();
+    tauri::async_runtime::spawn(async move { crate::google::revoke(&http, g).await });
     let dir = dir_of(&state.data_dir, id);
     std::fs::remove_dir_all(&dir).or_else(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {

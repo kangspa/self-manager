@@ -30,9 +30,10 @@ import { startValues } from "./notifRule";
  * rule -> "지출로 등록" opens ExpenseEditor pre-filled; pressing 추가 there
  * calls api.notifRegister, which creates the expense and marks the
  * notification parsed in one step. "무시"/"되돌리기" just flip the status.
- * A row handled that way keeps its place, dimmed and marked with its new status,
- * until another status is shown or the tab is left (useHeldRows): otherwise the
- * next notification would slide under the finger.
+ * A registered one leaves 확인 필요 at once. One ignored or put back keeps its
+ * place, dimmed and marked with its new status, until another status is shown or
+ * the tab is left (useHeldRows): those take one press, and otherwise the next
+ * notification would slide under the finger.
  * Android-only extras: permission check, "지금 가져오기", and TestModal.
  */
 
@@ -133,7 +134,8 @@ export default function Inbox() {
   }, [tab, inbox.loading, inbox.fresh, inbox.rows]);
   const guess = view?.guess ?? {};
   const held = useHeldRows("notif_inbox", view?.rows ?? [], tab, view?.tab === tab);
-  const rows = held.rows;
+  // Registered: done with, also one that was put back on this visit (so held) before.
+  const rows = view?.tab === "pending" ? held.rows.filter((n) => n.status !== "parsed") : held.rows;
   /** 무시 / 되돌리기: written at once; the row stays in its place. */
   const mark = async (n: Row, status: Status) => {
     held.keep({ ...n, status });
@@ -295,12 +297,12 @@ export default function Inbox() {
                 )}
               </div>
               <div className="edit-tools">
-                {/* A handled row keeps the same buttons in the same places: the first one undoes
-                    (or opens the expense), the pressed one is off, so a double press does nothing more. */}
+                {/* An ignored row keeps the same buttons in the same places: the first one undoes,
+                    the pressed one is off, so a double press does nothing more. */}
                 {view.tab === "pending" && (
                   <>
-                    <button className={`btn sm ${moved ? "" : "primary"}`} disabled={n.status === "parsed" && !n.expense_id} onClick={() => (n.status === "pending" ? convert(n) : n.status === "ignored" ? mark(n, "pending") : openExpense(n))}>
-                      <SteadyText sizes={["지출로 등록", "되돌리기", "지출 보기"]}>{n.status === "pending" ? "지출로 등록" : n.status === "ignored" ? "되돌리기" : "지출 보기"}</SteadyText>
+                    <button className={`btn sm ${moved ? "" : "primary"}`} onClick={() => (moved ? mark(n, "pending") : convert(n))}>
+                      <SteadyText sizes={["지출로 등록", "되돌리기"]}>{moved ? "되돌리기" : "지출로 등록"}</SteadyText>
                     </button>
                     <button className="btn sm" onClick={() => mark(n, "ignored")} disabled={moved}>무시</button>
                   </>
@@ -320,12 +322,7 @@ export default function Inbox() {
           row={edit.row}
           // Only an expense the user actually added moves the notification to
           // 등록함; the backend refuses one that is already registered.
-          create={edit.row.id ? undefined : async (r) => {
-            const e = await api.notifRegister(edit.inbox.id, r);
-            // Already written, so the stored row may replace this copy at once (the old stamp).
-            held.keep({ ...edit.inbox, status: "parsed", expense_id: e.id }, edit.inbox.updated_at);
-            return e;
-          }}
+          create={edit.row.id ? undefined : (r) => api.notifRegister(edit.inbox.id, r)}
           onClose={() => setEdit(null)}
         />
       )}

@@ -38,6 +38,7 @@ mod models;
 mod notif;
 mod profiles;
 mod queries;
+mod reset;
 mod schema;
 mod stt;
 mod sync;
@@ -251,6 +252,20 @@ async fn profile_add(app: AppHandle) -> Result<String> {
 #[tauri::command]
 async fn profile_remove(app: AppHandle, id: String) -> Result<()> {
     profiles::remove(&app, &id)
+}
+
+/// What "초기화" would do to each account here (see reset.rs).
+#[tauri::command]
+async fn reset_preview(app: AppHandle) -> Result<reset::Preview> {
+    reset::preview(&app)
+}
+
+/// "초기화": backs up and logs out every account, deletes this device's data
+/// and starts the app anew. `backed_up`: the profiles the screen promised to
+/// back up first. An error means nothing was deleted.
+#[tauri::command]
+async fn app_reset(app: AppHandle, backed_up: Vec<String>) -> Result<()> {
+    reset::run(&app, backed_up).await
 }
 
 /// The screen's answer to "save-before-close": `saved` = everything typed is
@@ -1634,7 +1649,7 @@ pub fn run() {
             let _ = w.set_focus();
         }
     }));
-    builder
+    let app = builder
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -1770,6 +1785,8 @@ pub fn run() {
             close_ready,
             profile_add,
             profile_remove,
+            reset_preview,
+            app_reset,
             google_login,
             google_logout,
             gcal_sync,
@@ -1810,9 +1827,16 @@ pub fn run() {
             att_set_limit,
             files_sync,
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .unwrap_or_else(|e| {
-            eprintln!("error while running tauri application: {e}");
+            eprintln!("error while building tauri application: {e}");
             std::process::exit(1);
         });
+    // A reset the user confirmed: before the window, whose WebView keeps files
+    // open, and before `setup` opens the data.
+    #[cfg(desktop)]
+    if !reset::finish(app.handle()) {
+        return;
+    }
+    app.run(|_, _| {});
 }

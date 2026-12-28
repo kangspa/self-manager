@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { getVersion } from "@tauri-apps/api/app";
 import { getWeekStart, WeekStart } from "../../lib/date";
 import { useWeekStartSetting } from "../../lib/weekStart";
@@ -8,12 +9,15 @@ import { setTheme, Theme, useThemeSetting } from "../../lib/theme";
 import { swapped } from "./listEdit";
 import { ColorDialog } from "../../components/ColorField";
 import { DEFAULT_PALETTE, PALETTE_MAX, usePalette } from "../../lib/colors";
-import { MoveButtons } from "../../components/ui";
+import { MoveButtons, run } from "../../components/ui";
+import { api, ResetPreview } from "../../lib/api";
+import { isAndroid } from "../../lib/platform";
+import ResetDialog from "./ResetDialog";
 import { RadiusSlider } from "../../components/RadiusSlider";
 
 // The 일반 (general) settings tab: theme, first day of the week, the colour
 // palette, how round text blocks are, the sidebar menu (hide items, change their order), and the
-// app's version at the bottom. Each setting is a synced
+// app's version and the reset button at the bottom. Each setting is a synced
 // preference handled by its lib/app module; this file only draws the controls.
 // Shown by: Settings.
 
@@ -98,16 +102,36 @@ export default function GeneralSection() {
   );
 }
 
-/** Which version of the app is running (tauri.conf.json's number, from the running program itself). */
+/**
+ * Which version of the app is running (tauri.conf.json's number, from the running
+ * program itself), and "초기화" on a PC. A phone deletes the data with the app;
+ * a portable exe leaves it behind.
+ */
 function VersionCard() {
   const [version, setVersion] = useState("");
+  // Read before the dialog opens, so it does not grow under the pointer.
+  const [reset, setReset] = useState<ResetPreview | null>(null);
+  const nav = useNavigate();
+  const openReset = async () => {
+    const preview = await run(api.resetPreview);
+    if (!preview) return;
+    // The last open tab is a synced choice, and the backup syncs. Named in the
+    // address this tab stays, and with it the dialog that says why a reset stopped.
+    nav("/settings#general", { replace: true });
+    setReset(preview);
+  };
   useEffect(() => {
     getVersion().then(setVersion, () => setVersion("확인할 수 없음"));
   }, []);
   return (
     <div className="card section">
       <div className="section-title">프로그램 정보</div>
-      <div className="row"><span className="muted">현재 버전</span><b className="tabnum">{version || "…"}</b></div>
+      <div className="row">
+        <span className="muted">현재 버전</span><b className="tabnum">{version || "…"}</b>
+        <span className="spacer" />
+        {!isAndroid && <button className="btn sm danger" onClick={openReset}>초기화</button>}
+      </div>
+      {reset && <ResetDialog {...reset} onClose={() => setReset(null)} />}
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import { writeStore } from "./storage";
-import { api, dbFailures, dbPending, ProfileInfo, settleDb } from "./api";
+import { api, currentProfile, dbFailures, dbPending, notifyChange, ProfileInfo, settleDb, stayOnScreen } from "./api";
 import { flushAllSaves, savesFailed, savesPending } from "./hooks";
 import { flushPrefs, nextProfile, prefsPending } from "./uiPrefs";
 import { missingWrite } from "./failedWrites";
@@ -7,12 +7,12 @@ import { unsavedLines } from "./unsaved";
 import { confirmDialog } from "../components/ui";
 
 /*
- * Switching and adding profiles (one profile = one Google account's data).
- * Both follow the same steps: save what is pending, ask Rust to change the
- * active profile, then reload the whole page so no state from the old profile
- * survives in memory.
+ * Switching and adding profiles (one profile = one Google account's data), and
+ * resetting the app. All follow the same steps: save what is pending, ask Rust to
+ * change the active profile, then reload the whole page so no state from the old
+ * profile survives in memory (a reset restarts the app instead).
  * Used by: app/ProfileSwitcher, features/settings/ProfilesCard (and SyncSection
- * for addProfile / LOGIN_NEW_PROFILE).
+ * for addProfile / LOGIN_NEW_PROFILE), features/settings/ResetDialog.
  */
 
 /** Set before the reload that follows adding a profile: the new profile then starts its Google login. */
@@ -104,18 +104,24 @@ export function blockInput(text: string) {
   };
 }
 
+/** Changes what the cover of blockInput says; nothing when none is up. Used by: app/backendEvents. */
+export function coverText(text: string) {
+  const el = document.querySelector(".switch-block");
+  if (el) el.textContent = text;
+}
+
 /**
  * Before the profile changes: stores everything and covers the screen; returns
  * the function that removes the cover. What is not stored would be gone (it
  * would be refused in the other profile): asks first, and throws to stay.
+ * `text` = what the cover says, `ask` = the question, `stayed` = the error.
  */
-async function readyToLeave() {
-  const text = "계정을 바꾸는 중…";
+async function readyToLeave(text = "계정을 바꾸는 중…", ask = "저장하지 않고 계정을 바꿀까요?", stayed = "계정을 바꾸지 않았습니다") {
   const unblock = blockInput(text);
   const loss = lossText(await saveAll().catch(() => false));
   if (!loss) return unblock;
   unblock();
-  if (!(await confirmDialog(`${loss}저장하지 않고 계정을 바꿀까요?`, true))) throw new Error("계정을 바꾸지 않았습니다");
+  if (!(await confirmDialog(`${loss}${ask}`, true))) throw new Error(stayed);
   return blockInput(text);
 }
 
@@ -149,4 +155,33 @@ export async function addProfile() {
   writeStore("session", LOGIN_NEW_PROFILE, "1"); // SyncSection starts the login
   location.hash = "#/settings#sync";
   location.reload();
+}
+
+/**
+ * "초기화": Rust backs up the profiles `backedUp`, logs every account out and
+ * restarts the app, which deletes this device's data as it starts (reset.rs).
+ * Resolves with the cover still up: the app is about to close. Throws when
+ * something stopped it; nothing was deleted then.
+ */
+export async function resetApp(backedUp: string[]) {
+  const unblock = await readyToLeave("초기화를 준비하는 중…", "저장하지 않고 초기화할까요?", "초기화하지 않았습니다");
+  stayOnScreen(true);
+  try {
+    await api.appReset(backedUp);
+  } catch (e) {
+    stayOnScreen(false);
+    // Going back to this screen's profile failed too: show the one in use.
+    const active = await api.profileList().then((l) => l.active, () => null);
+    unblock();
+    if (active && active !== (await currentProfile())) {
+      await confirmDialog(`초기화하지 않았습니다. 지워진 것은 없습니다.\n${String(e)}`);
+      nextProfile(active);
+      location.reload();
+    }
+    notifyChange("*"); // reads refused meanwhile
+    throw e;
+  }
+  coverText("데이터를 지우고 다시 여는 중…");
+  localStorage.clear();
+  sessionStorage.clear();
 }

@@ -558,6 +558,18 @@ fn forget_drive_ids(d: &mut crate::device::DeviceConfig) {
     d.drive_files_folder_id = None;
 }
 
+/// Forgets where the backup and the folders are on Drive, for the same account
+/// (so without a new `drive_epoch`): the next use looks them up by name, which
+/// leaves out what is in the trash. Used by: sync.rs (`backup_everything`).
+pub fn forget_places(app: &AppHandle) -> Result<()> {
+    app.state::<AppState>().device.update(|d| {
+        d.drive_file_id = None;
+        d.drive_folder_id = None;
+        d.drive_files_folder_id = None;
+    })?;
+    Ok(())
+}
+
 /// Ends the stored session: no token, not signed in, and a new `session`
 /// number so refreshes of the old one still running cannot put a token back.
 /// Keeps the email (and Drive state), so signing in again as the same
@@ -1068,6 +1080,19 @@ pub async fn login_mobile(app: &AppHandle) -> Result<String> {
     Ok(email)
 }
 
+/// Asks Google to end the access of a session (best effort, errors ignored; it
+/// can also be ended in the Google account settings). Deletes nothing on Drive.
+/// Used by: `logout`, profiles.rs (`remove`), reset.rs.
+pub async fn revoke(http: &reqwest::Client, g: crate::device::GoogleConfig) {
+    if let Some(t) = g.refresh_token.or(g.access_token) {
+        let _ = http
+            .post("https://oauth2.googleapis.com/revoke")
+            .form(&[("token", t)])
+            .send()
+            .await;
+    }
+}
+
 /// Revokes the token at Google (best effort, errors ignored) and clears the
 /// session (email included), the Drive file ids and auto backup/load.
 /// Because the email is cleared, the next login counts as a new account in
@@ -1075,15 +1100,7 @@ pub async fn login_mobile(app: &AppHandle) -> Result<String> {
 /// `base.db` too.
 pub async fn logout(app: &AppHandle) -> Result<()> {
     let state = app.state::<AppState>();
-    let g = state.device.get().google;
-    if let Some(t) = g.refresh_token.or(g.access_token) {
-        let _ = state
-            .http
-            .post("https://oauth2.googleapis.com/revoke")
-            .form(&[("token", t)])
-            .send()
-            .await;
-    }
+    revoke(&state.http, state.device.get().google).await;
     state.device.update(|d| {
         // Work still running for the old session must not bring it back
         // (new `session`), nor record Drive ids found with the old account
