@@ -824,7 +824,13 @@ a.btn { text-decoration: none; color: inherit; }
 .goals-filters .steady-now { text-align: left; }
 /* 상태별 is drawn as wide as 카테고리별. */
 .goals-bar > .seg { display: inline-grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
+/* Status and category names are the user's own: a long one takes several lines, instead of
+   leaving its card, row or section title. */
+.goals-page .chip { white-space: normal; overflow-wrap: anywhere; min-width: 0; max-width: 100%; }
+.goals-page .section-title > .row { flex-wrap: nowrap; min-width: 0; }
+.goals-page .section-title > .btn, .goals-page .section-title .faint { flex-shrink: 0; }
 .goal-card { display: flex; flex-direction: column; gap: 6px; }
+.goal-card-head > .chip { flex-shrink: 0; max-width: 50%; }
 .goal-card-summary { white-space: pre-wrap; overflow-wrap: anywhere; }
 .goal-date { white-space: nowrap; }
 .goal-row-summary { margin-top: 2px; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
@@ -906,6 +912,7 @@ a.btn { text-decoration: none; color: inherit; }
   .goal-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .goal-card { padding: 12px; min-width: 0; }
   .goal-card > .goal-card-head { flex-wrap: wrap; gap: 4px 8px; }
+  .goal-card-head > .chip { max-width: 100%; }
   .goal-card-summary { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
   .goal-card-head > b { flex: 1 1 auto; max-width: 100%; white-space: normal; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 }

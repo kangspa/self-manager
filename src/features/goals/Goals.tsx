@@ -139,7 +139,7 @@ export default function Goals() {
   const empty = drawn && rows.length === 0 && <Empty>{filters.length || search ? "조건에 맞는 목표가 없습니다" : "이루고 싶은 목표를 기록하고, 분기·월·주 단위로 진행 상황을 남겨 보세요"}</Empty>;
 
   return (
-    <div>
+    <div className="goals-page">
       <PageHeader
         title="목표"
         icon={<Icon svg={flagIcon} />}
