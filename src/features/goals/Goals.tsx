@@ -26,10 +26,10 @@ import cardsIcon from "@material-symbols/svg-400/rounded/grid_view.svg?raw";
  * Grouping, layout, sort and filters are synced preferences (lib/uiPrefs).
  */
 
-/** "start ~ end" for a card; "?" for a missing start, "" when neither is set. */
-function period(g: Row) {
-  if (!g.start_date && !g.end_date) return "";
-  return `${g.start_date ?? "?"} ~ ${g.end_date ?? ""}`;
+/** "start ~ end"; "?" for a missing start, nothing when neither is set. A line breaks only between the dates, not inside one. */
+function Period({ g }: { g: Row }) {
+  if (!g.start_date && !g.end_date) return null;
+  return <><span className="goal-date">{g.start_date ?? "?"} ~</span> <span className="goal-date">{g.end_date}</span></>;
 }
 
 /** How far through its date range a goal is (for the portfolio bar): 0..1, or null without a valid range. */
@@ -49,15 +49,15 @@ function timeProgress(g: Row) {
 function GoalCard({ g, status, cat, hideStatus, onClick }: { g: Row; status: OptionItem[]; cat: OptionItem[]; hideStatus?: boolean; onClick: () => void }) {
   const p = timeProgress(g);
   return (
-    <div className="card click" {...pressable(onClick)} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-      <div className="row nowrap">
+    <div className="card click goal-card" {...pressable(onClick)}>
+      <div className="row nowrap goal-card-head">
         <b className="ellipsis grow">{g.title || "제목 없음"}</b>
         {!hideStatus && <OptionChip options={status} id={g.status_id} />}
       </div>
-      {g.summary && <div className="muted small" style={{ whiteSpace: "pre-wrap" }}>{g.summary}</div>}
+      {g.summary && <div className="muted small goal-card-summary">{g.summary}</div>}
       <div className="row" style={{ marginTop: "auto" }}>
         <OptionChip options={cat} id={g.category_id} />
-        <span className="faint small">{period(g)}</span>
+        <span className="faint small"><Period g={g} /></span>
       </div>
       {/* The bar's meaning is written out: a title tooltip never shows on touch. */}
       {p !== null && (
@@ -72,16 +72,17 @@ function GoalCard({ g, status, cat, hideStatus, onClick }: { g: Row; status: Opt
   );
 }
 
-/** One goal as a list row. Two lines (title, then chips and period), so a phone row never squeezes the title to nothing. */
+/** One goal as a list row: title, summary, then chips and period on lines of their own, so a phone row never squeezes the title to nothing. */
 function GoalRow({ g, status, cat, hideStatus, onClick }: { g: Row; status: OptionItem[]; cat: OptionItem[]; hideStatus?: boolean; onClick: () => void }) {
   return (
     <div className="list-row click" {...pressable(onClick)}>
       <div className="grow">
         <b className="ellipsis" style={{ display: "block" }}>{g.title || "제목 없음"}</b>
+        {g.summary && <div className="muted small goal-row-summary">{g.summary}</div>}
         <div className="row small" style={{ gap: 6, marginTop: 2 }}>
           <OptionChip options={cat} id={g.category_id} />
           {!hideStatus && <OptionChip options={status} id={g.status_id} />}
-          <span className="faint">{period(g)}</span>
+          <span className="faint"><Period g={g} /></span>
         </div>
       </div>
     </div>
@@ -176,7 +177,7 @@ export default function Goals() {
               {view === "board" && gr.id && <button className="btn sm ghost" onClick={() => add(gr.id)}><Icon svg={addIcon} /> 추가</button>}
             </div>
             {gr.items.length > 0 && (
-              <div className={layout === "cards" ? "grid3" : "list"}>
+              <div className={layout === "cards" ? "grid3 goal-cards" : "list"}>
                 {gr.items.map((g) => {
                   const Goal = layout === "cards" ? GoalCard : GoalRow;
                   return <Goal key={g.id} g={g} status={status} cat={cat} hideStatus={view === "board"} onClick={() => nav(`/goals/${g.id}`)} />;
