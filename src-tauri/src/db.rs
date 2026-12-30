@@ -1379,6 +1379,18 @@ pub fn delete(conn: &Connection, table: &str, id: i64) -> Result<()> {
 /// chat_sync.rs, chat.rs.
 #[cfg(test)]
 pub(crate) fn test_dir(area: &str, name: &str) -> PathBuf {
+    // Two tests with one folder delete each other's files, now and then: told at once
+    // instead. (Each test runs on a thread with its name.)
+    static OWNER: Mutex<std::collections::BTreeMap<String, String>> =
+        Mutex::new(std::collections::BTreeMap::new());
+    let me = std::thread::current().name().unwrap_or("").to_string();
+    let owner = OWNER
+        .lock()
+        .unwrap()
+        .entry(format!("{area}-{name}"))
+        .or_insert_with(|| me.clone())
+        .clone();
+    assert_eq!(owner, me, "two tests use the folder {area}-{name}");
     let d = std::env::temp_dir().join(format!("sm-{area}-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
@@ -1503,7 +1515,7 @@ mod tests {
     /// Only a write that changed a row counts as an edit (sync uploads after one).
     #[test]
     fn a_write_that_changes_nothing_is_no_edit() {
-        let db = Db::open(test_dir("test", "stamp").join("live.db")).unwrap();
+        let db = Db::open(test_dir("test", "no-edit").join("live.db")).unwrap();
         let at = || db.last_modified().unwrap();
         let first = at();
         db.write(|tx| Ok(tx.execute("UPDATE memos SET title='x' WHERE id=1", [])?))
