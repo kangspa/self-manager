@@ -514,6 +514,23 @@ export function useToday() {
   return t;
 }
 
+/**
+ * `fn` as a button's handler that runs once at a time: a double tap or a held
+ * Enter while it is still running does nothing. Released when it ends, failed or not.
+ */
+export function useOnce(fn: () => Promise<unknown>) {
+  const running = useRef(false);
+  return async () => {
+    if (running.current) return;
+    running.current = true;
+    try {
+      await fn();
+    } finally {
+      running.current = false;
+    }
+  };
+}
+
 /** Whether CSS media query `q` matches now (e.g. "(max-width: 720px)"); re-renders when it flips. */
 export function useMediaQuery(q: string) {
   const [m, setM] = useState(() => window.matchMedia(q).matches);

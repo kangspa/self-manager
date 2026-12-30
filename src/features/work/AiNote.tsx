@@ -3,7 +3,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { useTauriEvent } from "../../lib/events";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { api, db, Row } from "../../lib/api";
-import { useAutosave, useLoad } from "../../lib/hooks";
+import { useAutosave, useLoad, useOnce } from "../../lib/hooks";
 import { appendRich, richToMarkdown } from "../../lib/rich";
 import { fmtDate, today } from "../../lib/date";
 import { deleteNote, fmtClock, importAudio, pauseRecording, startRecording, stopRecording, useRecording } from "./recordings";
@@ -228,13 +228,13 @@ function AiNoteBody({ m }: { m: Row }) {
     }
   };
   // Each "할 일" line of the minutes becomes a checklist task, in one write.
-  const toTasks = async () => {
+  const toTasks = useOnce(async () => {
     await db.bulk(items.map((t) => ({ table: "tasks" as const, row: { title: t, note: `회의: ${m.title}` } })));
     toast(`체크리스트에 ${items.length}개를 추가했습니다`, "ok");
-  };
+  });
   // The note belongs to an item: put the summary into that item. Otherwise
   // (a project-level note) it becomes a new work record of the project.
-  const toWorkLog = async () => {
+  const toWorkLog = useOnce(async () => {
     if (item) {
       await db.upsert("work_logs", { id: item.id, body: appendRich(item.body, summary) });
       toast(`'${item.title || "업무"}' 내용에 요약을 붙였습니다`, "ok");
@@ -242,7 +242,7 @@ function AiNoteBody({ m }: { m: Row }) {
       await db.upsert("work_logs", { date: m.date ?? today(), project_id: m.project_id, kind: "log", title: `회의: ${m.title}`, body: summary });
       toast("업무 기록으로 추가했습니다", "ok");
     }
-  };
+  });
   // Save a copy of the audio file (PC asks where; Android puts it in Download).
   const download = async () => {
     if (!audio) return;

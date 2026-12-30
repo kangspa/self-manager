@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { db, Table } from "../../lib/api";
+import { useOnce } from "../../lib/hooks";
 import { useUnsaved } from "../../lib/unsaved";
 import { onEnter } from "../../components/ui";
 import { Icon } from "../../components/Icon";
@@ -91,12 +92,12 @@ export function DeleteButton({ label, onDelete }: { label: string; onDelete: () 
 export function AddRow({ label, placeholder, onAdd, autoFocus }: { label: string; placeholder?: string; onAdd: (name: string) => Promise<unknown> | void; autoFocus?: boolean }) {
   const [name, setName] = useState("");
   useUnsaved(!!name.trim());
-  const add = async () => {
+  const add = useOnce(async () => {
     const v = name.trim();
     if (!v) return;
     await onAdd(v);
-    setName("");
-  };
+    setName((x) => (x.trim() === v ? "" : x)); // typed on meanwhile: kept
+  });
   return (
     <div className="row nowrap add-row">
       <input className="grow" value={name} aria-label={label} placeholder={placeholder ?? label} autoFocus={autoFocus} onChange={(e) => setName(e.target.value)} onKeyDown={onEnter(add)} />
