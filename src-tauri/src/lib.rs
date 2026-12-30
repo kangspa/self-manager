@@ -708,15 +708,7 @@ async fn gcal_sync(app: AppHandle, profile_token: String) -> Result<calendar::Sy
 async fn event_delete(app: AppHandle, id: i64, profile_token: String) -> Result<()> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     let state = app.state::<AppState>();
-    let gid: Option<String> = state.db.with(|c| {
-        Ok(db::get(c, "events", id)?.and_then(|e| e["gcal_id"].as_str().map(String::from)))
-    })?;
-    state.db.write(|tx| db::delete(tx, "events", id))?;
-    if let Some(g) = gid {
-        // Deleted remotely on the next calendar sync.
-        calendar::add_tombstone(&app, &g)?;
-    }
-    Ok(())
+    state.db.write(|tx| calendar::delete_event(tx, id))
 }
 
 // ---------------- Device settings (AI / STT) ----------------

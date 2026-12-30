@@ -9,7 +9,7 @@
 //!
 //! Main flow (`sync`, run by the `gcal_sync` command in lib.rs):
 //! 1. Delete on Google the events deleted locally (ids queued as "tombstones"
-//!    in `meta` by `add_tombstone`, called from the `event_delete` command).
+//!    in `meta` by `delete_event`, called from the `event_delete` command).
 //! 2. Push rows that are new or edited locally.
 //! 3. Pull Google's events in a window (90 days back, 365 ahead) and apply
 //!    the ones changed there, unless the local row has unsynced edits (the
@@ -199,12 +199,16 @@ fn drop_tombstones(conn: &Connection, done: &[String]) -> Result<()> {
     write_tombstones(conn, &list)
 }
 
-/// Queues a Google event id for deletion on the next `sync`. Called by the
-/// `event_delete` command (lib.rs) after the local row is gone.
-pub fn add_tombstone(app: &AppHandle, gcal_id: &str) -> Result<()> {
-    app.state::<AppState>()
-        .db
-        .write(|tx| push_tombstone(tx, gcal_id))
+/// Deletes an event and, if it is linked to Google, queues it for deletion
+/// there on the next `sync`. In the caller's transaction, so neither happens
+/// without the other. Used by: the `event_delete` command (lib.rs).
+pub fn delete_event(conn: &Connection, id: i64) -> Result<()> {
+    let ev = crate::db::get(conn, "events", id)?;
+    crate::db::delete(conn, "events", id)?;
+    if let Some(gid) = ev.as_ref().and_then(|e| e["gcal_id"].as_str()) {
+        push_tombstone(conn, gid)?;
+    }
+    Ok(())
 }
 
 /// The rows Google does not have as they are: new or edited here.
@@ -221,11 +225,17 @@ fn google_ms(g: &Value) -> i64 {
 /// Records that Google has the event as `sent` (the row as read before the
 /// request) and answered `res`. A row edited while the request ran keeps its
 /// own `updated_at`, so it still counts as edited and goes up next time.
+/// A new event deleted here meanwhile is queued for deletion there. One that
+/// was linked already is not: `delete_event` queued it, unless the row is gone
+/// because an older copy of the DB was loaded, and then it must stay on Google.
 fn mark_pushed(conn: &Connection, sent: &Value, res: &Value) -> Result<()> {
-    conn.execute(
+    let n = conn.execute(
         "UPDATE events SET gcal_id=?1, gcal_etag=?2, gcal_updated=CAST(?3 AS TEXT), updated_at=CASE WHEN updated_at IS ?4 THEN ?3 ELSE updated_at END WHERE id=?5",
         params![res["id"].as_str(), res["etag"].as_str(), google_ms(res), sent["updated_at"].as_i64(), sent["id"].as_i64()],
     )?;
+    if let (0, None, Some(gid)) = (n, sent["gcal_id"].as_str(), res["id"].as_str()) {
+        push_tombstone(conn, gid)?;
+    }
     Ok(())
 }
 
@@ -362,11 +372,16 @@ async fn push(app: &AppHandle, ev: &Value) -> Result<Option<Value>> {
 
 /// Step 3 of `sync`: stores what changed on Google. Returns how many rows changed.
 fn apply_remote(tx: &Connection, items: &[Value]) -> Result<usize> {
+    // Deleted here since step 1: the list from Google still has them.
+    let gone = read_tombstones(tx)?;
     let mut changed = 0;
     for g in items {
         let Some(gid) = g["id"].as_str() else {
             continue;
         };
+        if gone.iter().any(|t| t == gid) {
+            continue;
+        }
         let local: Option<(i64, Option<String>, Option<i64>, Option<String>)> = tx
             .query_row(
                 "SELECT id, gcal_etag, updated_at, gcal_updated FROM events WHERE gcal_id=?1",
@@ -776,6 +791,38 @@ mod tests {
             assert_eq!(ev["updated_at"].as_i64().unwrap() % 1000, 250);
         }
         assert_eq!(dirty(&db), 0);
+    }
+
+    /// An event deleted while a sync runs does not come back with the list
+    /// Google had already sent, and a new one is deleted there as well.
+    #[test]
+    fn an_event_deleted_during_a_sync_stays_deleted() {
+        let db = db("gone");
+        let queued = || db.with(|c| read_tombstones(c)).unwrap();
+        let g = on_google("g1", "가", 1);
+        db.write(|tx| apply_remote(tx, &[g.clone()])).unwrap();
+        let id = events(&db)[0]["id"].as_i64().unwrap();
+        db.write(|tx| delete_event(tx, id)).unwrap();
+        assert_eq!(queued(), vec!["g1"]);
+        db.write(|tx| apply_remote(tx, &[g])).unwrap();
+        assert!(events(&db).is_empty());
+
+        // Deleted while it was being created on Google.
+        let sent = up(&db, json!({"title": "나", "start_at": "2026-12-05T10:00"}));
+        db.write(|tx| delete_event(tx, sent["id"].as_i64().unwrap()))
+            .unwrap();
+        assert_eq!(queued(), vec!["g1"], "not on Google yet");
+        let g = on_google("g2", "나", 2);
+        db.write(|tx| mark_pushed(tx, &sent, &g)).unwrap();
+        assert_eq!(queued(), vec!["g1", "g2"]);
+        db.write(|tx| apply_remote(tx, &[g])).unwrap();
+        assert!(events(&db).is_empty());
+
+        // A linked row that is missing says nothing about the user's wish.
+        let sent = json!({"id": 5, "gcal_id": "g3", "updated_at": 1});
+        db.write(|tx| mark_pushed(tx, &sent, &on_google("g3", "다", 3)))
+            .unwrap();
+        assert_eq!(queued(), vec!["g1", "g2"]);
     }
 
     /// Deletions queued at the same moment are all kept (each reads and writes
