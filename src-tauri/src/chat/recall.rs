@@ -765,7 +765,12 @@ fn resolved_text(r: &Resolved, text: &str, n: usize) -> String {
 
 /// The rows of `src` within the question's days, newest first (at most
 /// `cap`). Each span on its own ("3일하고 10일"), not the days in between.
-fn rows_in(c: &Connection, src: &Source, ask: &RecordAsk, cap: usize) -> Result<Vec<Value>> {
+pub(super) fn rows_in(
+    c: &Connection,
+    src: &Source,
+    ask: &RecordAsk,
+    cap: usize,
+) -> Result<Vec<Value>> {
     let mut sql = format!("{} WHERE 1=1", src.select);
     let mut ps: Vec<rusqlite::types::Value> = Vec::new();
     let mut spans = Vec::new();
@@ -863,7 +868,7 @@ const DIGEST_ROWS_ALL: usize = 4;
 const DIGEST_LINE: usize = 140;
 /// Rows a digest counts and sums per table: far past `ROW_CAP`, so a year's
 /// ledger totals in full; past it the head says the total is partial.
-const DIGEST_CAP: usize = 50_000;
+pub(super) const DIGEST_CAP: usize = 50_000;
 
 /// The tables a digest of `ask` covers: the one named, else the first tier
 /// of its kind; a day's doings (or no kind): every table.
@@ -1024,7 +1029,7 @@ fn digest(c: &Connection, ask: &RecordAsk, only: &[&str]) -> Result<(String, usi
 /// To-dos finished within `ask`'s first to last day (by `done_on`, the
 /// local day of done_at), whatever day they were due or made: "오늘 한
 /// 일" holds a to-do due next week but done today.
-fn tasks_done_in(c: &Connection, ask: &RecordAsk) -> Result<Vec<Value>> {
+pub(super) fn tasks_done_in(c: &Connection, ask: &RecordAsk) -> Result<Vec<Value>> {
     let Some(src) = SOURCES.iter().find(|s| s.key == "tasks") else {
         return Ok(Vec::new());
     };
@@ -1342,7 +1347,11 @@ impl Glance {
 /// Rows of a plan question in the order to read them: open to-dos by due
 /// date (none: last), then done ones; events and the rest from `today` on,
 /// soonest first, then the past, latest first. `rows` comes newest first.
-fn soonest_first(key: &str, mut rows: Vec<Value>, today: Option<chrono::NaiveDate>) -> Vec<Value> {
+pub(super) fn soonest_first(
+    key: &str,
+    mut rows: Vec<Value>,
+    today: Option<chrono::NaiveDate>,
+) -> Vec<Value> {
     let day = |r: &Value| s(r, "d");
     let now = today.map(|t| t.format("%Y-%m-%d").to_string());
     if key == "tasks" {

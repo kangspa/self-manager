@@ -163,6 +163,8 @@ pub(super) fn record_spans(text: &str, today: chrono::NaiveDate) -> Vec<Days> {
 /// "지금까지" said many times takes exponential time).
 pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Vec<Days> {
     use chrono::{Datelike, Duration, Months, NaiveDate};
+    // "이번 한 주 일정": this week.
+    let text = &crate::literal_regex(r"이번\s*한\s*(주|달)").replace_all(text, "이번 $1");
     let (compact, ends) = date_text(text);
     // A date word ending at `e` ends there or goes on as a date. 가 and 이 only
     // at a word's end: "이번 주가 어땠지", not "작년 초가을".
