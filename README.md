@@ -18,23 +18,29 @@ src/                React UI (자세한 지도: src/README.md)
   lib/              그 밖의 공용 코드 (화면 설정 동기화, 바로가기 링크, 날짜, 저장소)
   components/       여러 화면이 함께 쓰는 조각 (모달, 버튼 묶음, 기간 보기, 편집기)
 src-tauri/src/
+  lib.rs            앱 시작, 창 닫기, Rust 명령 등록
   schema.rs         테이블 정의, 마이그레이션, 컬럼 화이트리스트
   db.rs             SQLite 연결, 범용 CRUD, 스냅샷/교체
   queries.rs        대시보드·일일 관리·정기 결제 집계
   sync.rs           수동 저장/로드, 드라이브 백업/로드, 자동 백업·로드
   google.rs         OAuth(PC 루프백 PKCE), Drive, Calendar REST
+  profiles.rs       계정별 프로필 추가·전환·삭제
+  device.rs         이 기기에만 두는 설정과 로그인 정보 (device.json)
+  attachments.rs    첨부 파일 보관·복사·드라이브 동기화
   calendar.rs       구글 캘린더 양방향 동기화, PC 알림
   notif.rs          알림 문구 → 지출 파싱
   meetings.rs       AI 노트(회의) 명령: 녹음 저장·되살리기, 가져오기, 받아쓰기, 요약, 삭제
   stt.rs            녹음 수신, 오디오 가져오기, whisper.cpp 받아쓰기
   llm.rs            회의 요약·챗봇 모델과 임베딩 실행 (llama.cpp, 기기 안에서 실행)
   chat.rs, chat/    챗봇 (chat/ 안에 날짜·단어·웹 검색·기록 검색 규칙, recall.rs: 기록 질문을 어느 기록에서 어떤 말로 찾을지)
+  chat_sync.rs      챗봇 대화 파일과 그 동기화
   embed.rs          임베딩 벡터와 캐시 (embed-cache.db, 동기화 안 함)
   models.rs         AI 모델 목록·이어받기·해시 확인·삭제·가져오기
   opened.rs         다른 프로그램으로 연 첨부 파일의 사본 (cache/open, 읽기 전용)
   merge.rs          두 DB의 3-way 병합 (git 방식)
-src-tauri/crates/whisper-lite/  whisper.cpp v1.9.5를 llama.cpp의 ggml 위에 빌드하는 작은 크레이트
+  reset.rs          이 기기를 처음 상태로 초기화 (PC, 드라이브는 그대로)
   mobile.rs         Android 네이티브 플러그인 연결
+src-tauri/crates/whisper-lite/  whisper.cpp v1.9.5를 llama.cpp의 ggml 위에 빌드하는 작은 크레이트
 src-tauri/gen/android/app/src/main/java/com/selfmanager/app/  Kotlin: 알림 리스너, 구글 인증, 앱 목록, 파일 저장
 ```
 

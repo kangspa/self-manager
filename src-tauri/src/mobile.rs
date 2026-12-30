@@ -9,7 +9,7 @@
 //! returns an error, so callers only reach it on Android (they check
 //! `cfg!(target_os = "android")` or the UI only offers the feature there).
 //!
-//! Used by: google.rs (`google_authorize`, `google_clear_token`, `NEEDS_CONSENT`), lib.rs
+//! Used by: google.rs (`google_authorize_bg`, `google_clear_token_bg`, `NEEDS_CONSENT`), lib.rs
 //! (`init`, notification sync, `native_call` passthrough, save to Downloads).
 //!
 //! Rust notes: `#[cfg(target_os = "android")]` removes the item from desktop

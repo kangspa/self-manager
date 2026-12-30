@@ -9,7 +9,7 @@
 //! tables they do not know), and safe to delete - it is rebuilt as needed.
 //! A row's vector is reused while its text is unchanged (`digest`).
 //!
-//! Used by: chat.rs (`semantic_search`, `resolve_terms`). The model itself is
+//! Used by: chat.rs (loads it), chat/recall.rs (`semantic`, `resolve`). The model itself is
 //! `llm::Embedder`; tests use a stand-in through the `Embed` trait.
 
 use std::path::Path;

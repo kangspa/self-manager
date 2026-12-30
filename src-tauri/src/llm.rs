@@ -6,7 +6,7 @@
 //! context are noted first, then the notes are merged (repeatedly if needed).
 //!
 //! Two users:
-//! - `summarize` (called by the `meeting_summarize` command in lib.rs on a
+//! - `summarize` (called by the `meeting_summarize` command in meetings.rs on a
 //!   worker thread) turns transcript `Segment`s from stt.rs into a Markdown
 //!   meeting record.
 //! - chat.rs drives `Engine` / `Run` directly for the chatbot (streaming,
