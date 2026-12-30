@@ -1345,14 +1345,20 @@ impl Glance {
 }
 
 /// Rows of a plan question in the order to read them: open to-dos by due
-/// date (none: last), then done ones; events and the rest from `today` on,
-/// soonest first, then the past, latest first. `rows` comes newest first.
+/// date (none: last), then done ones; events and the rest not over before
+/// `today`, soonest first, then the past, latest first. `rows` comes newest
+/// first.
 pub(super) fn soonest_first(
     key: &str,
     mut rows: Vec<Value>,
     today: Option<chrono::NaiveDate>,
 ) -> Vec<Value> {
-    let day = |r: &Value| s(r, "d");
+    // An event's or a work item's last day: one under way is not past.
+    let day = |r: &Value| {
+        let end = Some(s(r, "end_at")).filter(|e| !e.is_empty());
+        let end = end.unwrap_or_else(|| s(r, "end_date"));
+        s(r, "d").max(end.get(..10).unwrap_or("").to_string())
+    };
     let now = today.map(|t| t.format("%Y-%m-%d").to_string());
     if key == "tasks" {
         // Stable sort: within a group the order stays newest first.
@@ -1913,6 +1919,14 @@ pub(super) struct Prior {
 }
 
 impl Prior {
+    /// About a meeting's or a memo's text, which may have things to do in it.
+    fn of_notes(&self) -> bool {
+        self.domain != Some(Domain::Plan)
+            && ["회의", "미팅", "메모", "노트"]
+                .iter()
+                .any(|k| self.said.contains(k))
+    }
+
     /// The search itself again ("다시 알려줘"): every field as it was, so
     /// the plan takes the same steps (and the model's own search, `exact`,
     /// is made with its arguments only).
@@ -2459,6 +2473,12 @@ fn ask_routed(
     if about_chat(text, today) {
         return None;
     }
+    // "할 일은?" after "오늘 회의 내용 정리해줘": those in the notes just shown.
+    if let Some(p) = prior.filter(|p| p.age == 0 && p.of_notes()) {
+        if plans::asks_of_notes(text) {
+            return Some(p.repeat(today));
+        }
+    }
     // A word the records name counts only with some sign of the user's own
     // life already (a day, a deed, the past): "파이썬 리스트 정렬 알려줘" with
     // a to-do "파이썬 공부", or "너는 커피 좋아해?", stays a question of its
@@ -2486,9 +2506,10 @@ fn ask_routed(
         }
         if let Some(p) = prior {
             carry(&mut a, p);
-            // "다음 주 일정" then "주말엔 뭐 있어?", "금요일엔 뭐 있어?": those of
+            // "다음 주 일정" then "주말엔 뭐 있어?", "금요일에 약속 있어?": those of
             // that week.
-            if whats_on(text) && a.asked.is_empty() && a.topic.is_none() {
+            let listing = (whats_on(text) && a.asked.is_empty()) || plans::asks_list(text);
+            if listing && a.topic.is_none() {
                 let there = weekend_of(text, &p.days, today)
                     .map(|w| vec![w])
                     .or_else(|| weekdays_of(text, &a.days, &p.days));

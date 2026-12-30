@@ -457,7 +457,11 @@ pub(super) fn seen_before(prior: &Before, text: &str) -> Vec<String> {
 ///
 /// Used by: `answer_with`.
 pub(super) fn plan_web(text: &str, before: &Before) -> WebPlan {
-    let own = !text.contains("http") && !about_records(text) && !about_own_past(text);
+    // "내일 뭐 있어?" after the weather: the user's plans, not tomorrow's.
+    let own = !text.contains("http")
+        && !about_records(text)
+        && !about_own_past(text)
+        && !plans::asks_list(text);
     let pending = before.held.is_some() || before.asked;
     if pending {
         let (reply, said_yes) = read_reply(text);
@@ -550,6 +554,13 @@ mod tests {
         for t in ["점심 짜장면 어때?", "늦으면?", "취소되면?", "비빔면은?"] {
             assert_eq!(plan_web(t, &after), WebPlan::Model, "{t}");
         }
+        for t in ["내일 뭐 있어?", "주말에 뭐 있어?", "내일 할 일은?"] {
+            assert_eq!(plan_web(t, &after), WebPlan::Model, "{t}");
+        }
+        assert_eq!(
+            plan_web("내일은?", &after),
+            WebPlan::Search("서울 내일 날씨".into())
+        );
         assert_eq!(
             plan_web("강남구는?", &after),
             offer("서울 강남구 오늘 날씨")

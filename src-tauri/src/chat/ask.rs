@@ -314,7 +314,7 @@ pub(super) fn record_score(text: &str) -> i32 {
         score += 2;
     }
     // "내일 뭐 있어?", but not "코엑스 전시 이번 주말에 뭐 있어?".
-    if whats_on(text) && record_words(text).0.is_empty() {
+    if (whats_on(text) && record_words(text).0.is_empty()) || plans::asks_list(text) {
         score += 2;
     }
     // "요즘 옷 너무 사는듯", "택시 습관적으로 타는거 같음": a habit of the
@@ -531,6 +531,7 @@ pub(super) fn routing_text(text: &str) -> String {
         "까지", "부터", "꺼", "거", "자", "보다", "처럼", "께서", "내내", "동안", "중", "밤",
         "아침", "점심", "저녁", "오전", "오후",
     ];
+    let text = &text.replace("스케쥴", "스케줄");
     // Whole words, and word starts.
     const WORDS: &[(&str, &str)] = &[
         ("젤", "제일"),

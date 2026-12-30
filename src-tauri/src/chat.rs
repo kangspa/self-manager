@@ -1510,9 +1510,9 @@ fn answer_with(
             emit(app, sid, "", tools, Some("기록 찾는 중"));
             // A plain list of plans is asked for: the app's list is the answer.
             // A failed read goes on to the search, which says so.
-            let talk = history
-                .last()
-                .is_some_and(|(_, before)| past.no_records.contains(before));
+            let talk = history.last().is_some_and(|(_, before)| {
+                past.no_records.contains(before) && plans::may_hold_tasks(last_of("user"), before)
+            });
             let listed = records
                 .as_ref()
                 .filter(|_| lead.is_none() && !disputed)
@@ -1523,6 +1523,13 @@ fn answer_with(
                 args["digest"] = json!(true);
                 let what = Some(list.ask.described(false)).filter(|w| !w.is_empty());
                 let what = what.unwrap_or_else(|| "할 일".to_string());
+                // The whole checklist: no days for the next question to go on
+                // from (`default_days` made some up).
+                if list.ask.days.is_empty() {
+                    ask.days.clear();
+                    ask.from = None;
+                    ask.to = None;
+                }
                 tools.push(json!({ "name": "search_records", "label": format!("기록 검색: {what}"), "note": format!("{}건", list.rows), "args": args, "links": [], "ask": recall::ask_json(&ask) }));
                 return Ok(untrusted(&list.answer));
             }
