@@ -27,6 +27,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
+use crate::chat::rich_plain;
 use crate::db::{now_ms, query_json};
 use crate::error::{Error, Result};
 use crate::google;
@@ -61,7 +62,8 @@ fn at_switch<Tz: TimeZone>(
 /// Converts a local `events` row (as JSON) to a Google Calendar event body.
 /// A missing end falls back to the start; a timed event whose end is before
 /// its start gets a one-hour duration. `remind_minutes` becomes a single popup
-/// reminder; none means "use the calendar's default reminders".
+/// reminder; none means "use the calendar's default reminders". The description
+/// goes as readable text, not as the editor's blocks.
 ///
 /// `now` is the event as Google has it, for changing one that is there already
 /// (a PATCH, which merges `start`, `end` and `reminders` key by key): the keys
@@ -116,8 +118,8 @@ fn to_google(ev: &Value, now: Option<&Value>) -> Option<Value> {
         }
     }
     let mut body = json!({
-        "summary": ev["title"], "description": ev["description"], "location": ev["location"],
-        "start": s, "end": e,
+        "summary": ev["title"], "description": ev["description"].as_str().map(rich_plain),
+        "location": ev["location"], "start": s, "end": e,
     });
     if now.is_none_or(|g| remind_of(g) != remind) {
         body["reminders"] = reminders;
@@ -382,11 +384,19 @@ fn apply_remote(tx: &Connection, items: &[Value]) -> Result<usize> {
         if gone.iter().any(|t| t == gid) {
             continue;
         }
-        let local: Option<(i64, Option<String>, Option<i64>, Option<String>)> = tx
+        let local = tx
             .query_row(
-                "SELECT id, gcal_etag, updated_at, gcal_updated FROM events WHERE gcal_id=?1",
+                "SELECT id, gcal_etag, updated_at, gcal_updated, description FROM events WHERE gcal_id=?1",
                 [gid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                },
             )
             .optional()?;
         if g["status"].as_str() == Some("cancelled") {
@@ -403,15 +413,21 @@ fn apply_remote(tx: &Connection, items: &[Value]) -> Result<usize> {
         let etag = g["etag"].as_str();
         let ts = google_ms(g);
         match local {
-            Some((id, letag, updated, synced)) => {
+            Some((id, letag, updated, synced, text)) => {
                 // Overwrite only if the row has no unsynced local edits
                 // and Google's version actually changed.
                 let synced = synced.and_then(|s| s.parse::<i64>().ok());
                 let locally_clean = synced.is_some() && synced == updated;
                 if locally_clean && letag.as_deref() != etag {
+                    // Google has only the plain text: unless that changed there,
+                    // the formatting and images here stay.
+                    let theirs = g["description"].as_str();
+                    let text = text
+                        .filter(|t| rich_plain(t).trim() == theirs.unwrap_or("").trim())
+                        .or_else(|| theirs.map(String::from));
                     tx.execute(
                         "UPDATE events SET title=?1, description=?2, location=?3, start_at=?4, end_at=?5, all_day=?6, remind_minutes=?7, gcal_etag=?8, updated_at=?9, gcal_updated=CAST(?9 AS TEXT) WHERE id=?10",
-                        params![g["summary"].as_str().unwrap_or(""), g["description"].as_str(), g["location"].as_str(), start, end, all_day, remind, etag, ts, id],
+                        params![g["summary"].as_str().unwrap_or(""), text, g["location"].as_str(), start, end, all_day, remind, etag, ts, id],
                     )?;
                     changed += 1;
                 }
@@ -823,6 +839,46 @@ mod tests {
         db.write(|tx| mark_pushed(tx, &sent, &on_google("g3", "다", 3)))
             .unwrap();
         assert_eq!(queued(), vec!["g1", "g2"]);
+    }
+
+    /// Google gets the description as text. A change made there to something
+    /// else keeps the formatted one here; a new text there replaces it.
+    #[test]
+    fn a_formatted_description_survives_the_round_trip() {
+        let db = db("text");
+        let blocks = r#"[{"id":"a","type":"heading","props":{"level":2},"content":[{"type":"text","text":"회의실 3층","styles":{"bold":true}}],"children":[]},{"id":"b","type":"paragraph","content":[]}]"#;
+        let sent = up(
+            &db,
+            json!({"title": "가", "start_at": "2026-12-05T10:00", "description": blocks}),
+        );
+        let text = to_google(&sent, None).unwrap()["description"].clone();
+        assert_eq!(text, "회의실 3층");
+        let mut g = on_google("g1", "가", 1);
+        g["description"] = text.clone();
+        db.write(|tx| mark_pushed(tx, &sent, &g)).unwrap();
+
+        let mut g = on_google("g1", "다른 시간", 2);
+        g["description"] = text;
+        db.write(|tx| apply_remote(tx, &[g])).unwrap();
+        assert_eq!(events(&db)[0]["title"], "다른 시간");
+        assert_eq!(events(&db)[0]["description"], blocks);
+
+        let mut g = on_google("g1", "가", 3);
+        g["description"] = json!("4층으로 변경");
+        db.write(|tx| apply_remote(tx, &[g])).unwrap();
+        assert_eq!(events(&db)[0]["description"], "4층으로 변경");
+        db.write(|tx| apply_remote(tx, &[on_google("g1", "가", 4)]))
+            .unwrap();
+        assert_eq!(events(&db)[0]["description"], Value::Null, "cleared there");
+
+        // Text written without the editor goes as it is, none stays none.
+        let plain = json!({"start_at": "2026-12-01", "all_day": 1, "description": "[메모] 1, 2"});
+        assert_eq!(
+            to_google(&plain, None).unwrap()["description"],
+            "[메모] 1, 2"
+        );
+        let none = json!({"start_at": "2026-12-01", "all_day": 1});
+        assert_eq!(to_google(&none, None).unwrap()["description"], Value::Null);
     }
 
     /// Deletions queued at the same moment are all kept (each reads and writes
