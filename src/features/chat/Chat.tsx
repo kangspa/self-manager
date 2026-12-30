@@ -50,8 +50,8 @@ const urlsIn = (tools: ChatTool[], said = "") =>
 // again) when the user leaves the page and comes back.
 // Module-level state + a subscriber set; the page reads it through
 // useSyncExternalStore (React's hook for state kept outside components).
-/** fresh: started as a new conversation (its id comes with the first event). */
-type Live = { session: number | null; fresh: boolean; question: string; text: string; tools: ChatTool[]; status: string | null };
+/** fresh: started as a new conversation (its id comes with the first event). stored: the question is saved (Rust reports nothing before that). */
+type Live = { session: number | null; fresh: boolean; stored: boolean; question: string; text: string; tools: ChatTool[]; status: string | null };
 let live: Live | null = null;
 let finished = 0; // bumps when an answer ends: the page reloads its lists
 const subs = new Set<() => void>();
@@ -66,7 +66,7 @@ const subscribe = (f: () => void) => {
 // Registered once when this module first loads (it is never removed). Events
 // arriving when no answer is running are ignored.
 listen<ChatStream>("chat-stream", (e) => {
-  if (live) setLive({ ...live, session: e.payload.session, text: e.payload.text, tools: e.payload.tools, status: e.payload.status });
+  if (live) setLive({ ...live, session: e.payload.session, stored: true, text: e.payload.text, tools: e.payload.tools, status: e.payload.status });
 });
 
 // The internet switch (on by default), shared by the profile's devices.
@@ -77,16 +77,17 @@ const loadWeb = () => getPref(WEB_KEY) !== "off";
  * Ask `text` in conversation `session` (null = start a new one), with or
  * without web tools. Sets `live` for the duration and clears it at the end.
  * Returns the conversation id (on an error, the one the stream reported, if
- * any) so the caller can switch to it; errors are shown as a toast.
+ * any) so the caller can switch to it, and whether the question was stored;
+ * errors are shown as a toast.
  */
-async function send(session: number | null, text: string, web: boolean): Promise<number | null> {
-  setLive({ session, fresh: session === null, question: text, text: "", tools: [], status: "보내는 중" });
+async function send(session: number | null, text: string, web: boolean): Promise<{ session: number | null; stored: boolean }> {
+  setLive({ session, fresh: session === null, stored: false, question: text, text: "", tools: [], status: "보내는 중" });
   try {
     const r = await api.chatSend(session, text, web);
-    return r.session;
+    return { session: r.session, stored: true };
   } catch (e) {
     toast(String(e), "error");
-    return live?.session ?? session;
+    return { session: live?.session ?? session, stored: !!live?.stored };
   } finally {
     finished++;
     setLive(null);
@@ -239,6 +240,8 @@ export default function Chat() {
   const [listed, setListed] = useState(false);
   const [sid, setSid] = useState<number | null>(null);
   const [msgs, setMsgs] = useState<ChatMessage[]>([]);
+  // The conversation whose messages could not be read: it must not look empty.
+  const [unread, setUnread] = useState<number | null>(null);
   const [draft, setDraft] = useState("");
   useUnsaved(!!draft.trim());
   // Phone layout: whether the conversation list is slid open.
@@ -317,9 +320,9 @@ export default function Chat() {
             return [...list].sort((a, b) => (place.get(a.id) ?? -1) - (place.get(b.id) ?? -1));
           });
           setSid((s) => (s !== null && !list.some((x) => x.id === s) && live?.session !== s ? null : s));
+          setListed(true);
         })
-        .catch(() => {})
-        .finally(() => setListed(true)),
+        .catch((e) => toast(String(e), "error")),
     [],
   );
   useEffect(() => {
@@ -348,10 +351,14 @@ export default function Chat() {
     api
       .chatMessages(sid)
       .then((m) => {
-        if (!stale) put(m);
+        if (stale) return;
+        put(m);
+        setUnread(null);
       })
       .catch(() => {
-        if (!stale) put([]);
+        if (stale) return;
+        put([]);
+        setUnread(sid);
       });
     return () => {
       stale = true;
@@ -399,15 +406,19 @@ export default function Chat() {
   const mine = shown && (sid !== null ? shown.session === sid : shown.fresh && shown.session === null && newFrom.current === view.current);
   // Send the input (or an example question). When it ends, switch to the
   // conversation it went to, unless the user has opened another one meanwhile.
+  // A question that was not stored (no model) comes back into the input; an
+  // example leaves what is typed there alone.
   const submit = async (text = draft) => {
     const t = text.trim();
     if (!t || running) return;
-    setDraft("");
+    const typed = text === draft;
+    if (typed) setDraft("");
     atEnd.current = true; // show the question just sent, wherever the log was
     const v = view.current;
     newFrom.current = sid === null ? v : null;
-    const s = await send(sid, t, web);
-    if (s !== null && view.current === v) setSid(s);
+    const r = await send(sid, t, web);
+    if (typed && !r.stored) setDraft((d) => d || text);
+    if (r.session !== null && view.current === v) setSid(r.session);
   };
   // Open a conversation (null = "새 대화") at its end, close the phone list, and
   // with a mouse focus the input (after this render, hence setTimeout 0). Not on
@@ -447,7 +458,9 @@ export default function Chat() {
       </aside>
       <section className="chat-main">
         <div className="chat-log" ref={logRef}>
-          {!msgs.length && !mine && (
+          {!msgs.length && !mine && (sid !== null && unread === sid ? (
+            <div className="chat-empty">대화를 읽지 못했습니다</div>
+          ) : (
             <div className="chat-empty">
               <div className="chat-empty-title">무엇이든 물어보세요</div>
               <div className="faint small">가계부·일정·업무·메모 같은 내 기록을 찾아보고, 필요하면 인터넷도 검색합니다.</div>
@@ -457,7 +470,7 @@ export default function Chat() {
                 ))}
               </div>
             </div>
-          )}
+          ))}
           {msgs.map((m) =>
             m.role === "user" ? (
               <div key={m.id} className="chat-msg user"><div className="chat-bubble">{m.content}</div></div>
