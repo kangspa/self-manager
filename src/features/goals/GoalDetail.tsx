@@ -101,9 +101,20 @@ function currentKey(type: PT) {
  * goal_notes row, if any; it starts open for the current period or when it has
  * text. The row is created lazily: by the first autosave, or by ensureNote when
  * a file is attached before anything was typed.
+ * The editor is only made once the card comes near the screen (a goal kept for a year has some
+ * fifty written weeks); until then the plain text stands in its place, as while RichText loads.
  */
 function PeriodNote({ goalId, type, pkey, label, note, isCurrent }: { goalId: number; type: PT; pkey: string; label: string; note?: Row; isCurrent: boolean }) {
   const [open, setOpen] = useState(isCurrent || !!note?.body);
+  const card = useRef<HTMLDivElement>(null);
+  const [near, setNear] = useState(isCurrent || typeof IntersectionObserver === "undefined");
+  useEffect(() => {
+    if (near || !card.current) return;
+    // The page scrolls inside .content: with the window as root the margin would do nothing.
+    const io = new IntersectionObserver((es) => es.some((e) => e.isIntersecting) && setNear(true), { root: card.current.closest(".content"), rootMargin: "600px 0px" });
+    io.observe(card.current);
+    return () => io.disconnect();
+  }, [near]);
   // goal_notes has UNIQUE(goal_id, period_type, period_key): at most one row per period.
   const findNote = async () => (await db.list("goal_notes", { filters: [{ col: "goal_id", op: "=", value: goalId }, { col: "period_type", op: "=", value: type }, { col: "period_key", op: "=", value: pkey }], limit: 1 }))[0];
   const [body, setBody] = useAutosave(note?.body ?? "", async (v) => {
@@ -117,10 +128,11 @@ function PeriodNote({ goalId, type, pkey, label, note, isCurrent }: { goalId: nu
     return { table: "goal_notes" as const, id: row.id as number };
   };
   return (
-    <div className="card" style={{ marginBottom: 8, borderColor: isCurrent ? "var(--accent)" : undefined }}>
+    // onFocus: the keyboard can reach a card before it is near.
+    <div ref={card} className="card" onFocus={() => setNear(true)} style={{ marginBottom: 8, borderColor: isCurrent ? "var(--accent)" : undefined }}>
       {/* The fold head is a real button (keyboard, aria-expanded); "템플릿 넣기" sits beside it, since a button cannot hold a button. */}
       <div className="row nowrap">
-        <button type="button" className="row-btn grow" aria-expanded={open} onClick={() => setOpen(!open)} style={{ display: "flex", alignItems: "center", gap: 8, minHeight: 30 }}>
+        <button type="button" className="row-btn grow" aria-expanded={open} onClick={() => { setNear(true); setOpen(!open); }} style={{ display: "flex", alignItems: "center", gap: 8, minHeight: 30 }}>
           <Icon svg={open ? openIcon : foldedIcon} size={20} />
           <b style={{ flexShrink: 0 }}>{label}</b>
           {isCurrent && <span className="badge ok">현재</span>}
@@ -128,9 +140,10 @@ function PeriodNote({ goalId, type, pkey, label, note, isCurrent }: { goalId: nu
           {!open && body && <span className="faint small ellipsis grow">{richPlain(body).replace(/[#\-\n]+/g, " ").trim()}</span>}
         </button>
         {/* Always there, only not shown: the row keeps its height and the head its width when it comes and goes. */}
-        <button className="btn sm" style={{ visibility: open && !body ? undefined : "hidden" }} onClick={() => setBody(TEMPLATES[type])}>템플릿 넣기</button>
+        <button className="btn sm" style={{ visibility: open && !body ? undefined : "hidden" }} onClick={() => { setNear(true); setBody(TEMPLATES[type]); }}>템플릿 넣기</button>
       </div>
-      {open && <RichText value={body} onChange={setBody} placeholder="이 기간의 계획, 진행, 회고를 적어 보세요" owner={note?.id ? { table: "goal_notes", id: note.id } : undefined} ensureOwner={ensureNote} />}
+      {open && !near && <div className="rich rich-loading">{richPlain(body)}</div>}
+      {open && near && <RichText value={body} onChange={setBody} placeholder="이 기간의 계획, 진행, 회고를 적어 보세요" owner={note?.id ? { table: "goal_notes", id: note.id } : undefined} ensureOwner={ensureNote} />}
     </div>
   );
 }
