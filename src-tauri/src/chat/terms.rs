@@ -481,7 +481,8 @@ pub(super) fn terms_in(text: &str, keep_all: bool, keep_typed: bool) -> Terms {
                         // life; left out, like other personal words.
                         t.personal = true;
                     } else {
-                        // A name the whitelist does not know: shown before it goes out.
+                        // A name the whitelist does not know: makes the query an
+                        // Offer (`settle` sends it once record words are out).
                         push(
                             &mut t.others,
                             toks.iter().map(|(_, v)| v.as_str()).collect::<String>(),

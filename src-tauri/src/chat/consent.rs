@@ -482,10 +482,6 @@ pub(super) fn reply_to_offer(text: &str) -> Reply {
     read_reply(text).0
 }
 
-/// `reply_to_offer`, and whether a yes was said in words (a yes or request
-/// word) rather than read from a reply of only places, times and topics
-/// ("부산은?"). After a no word only a search verb is a yes ("아니 그냥
-/// 검색해줘"); "아니 그냥 알려줘" asks the model, not the web.
 /// A reply that questions or doubts the offer instead of agreeing: the
 /// first word itself is a question ("응?", "네? 무슨 검색이요?"), or it
 /// asks why / whether it is needed, or hesitates ("글쎄", "꺼려지는데").
@@ -532,6 +528,10 @@ pub(super) fn questions_back(text: &str) -> bool {
     first_q || doubt
 }
 
+/// `reply_to_offer`, and whether a yes was said in words (a yes or request
+/// word) rather than read from a reply of only places, times and topics
+/// ("부산은?"). After a no word only a search verb is a yes ("아니 그냥
+/// 검색해줘"); "아니 그냥 알려줘" asks the model, not the web.
 pub(super) fn read_reply(text: &str) -> (Reply, bool) {
     let tidy_text = tidy(text);
     let mut words = words_of(&tidy_text);
@@ -794,9 +794,9 @@ pub(super) fn affirms(text: &str) -> bool {
 /// except a new subject for a topic that needs one: "응 애플로" after
 /// "삼성전자 오늘 주가"). A yes that changes nothing sends the shown query
 /// exactly as it was shown. It goes out at once only when every word is one
-/// the user saw in a query or on the whitelist; otherwise the query is
-/// shown first (the model's own "검색할까요?" never showed it: "우리 딸
-/// 김지민 ..." is not sent unseen) - or, when the earlier question has no
+/// the user saw in a query or on the whitelist; otherwise it is an Offer,
+/// which `settle` sends once record and people words are out (the model's
+/// own "검색할까요?" never showed it: "우리 딸 김지민 ...") - or, when the earlier question has no
 /// topic to search ("오늘 비트코인 얼마야", "지금 서울 몇도야"), left to
 /// the model, whose own search is vetted (`vet_model_search`).
 pub(super) fn agreed(text: &str, before: &Before) -> Option<WebPlan> {
@@ -942,7 +942,7 @@ pub(super) fn subjectless(m: &Terms) -> bool {
 /// (the user said no to the rest) - unless the reply takes one word out of
 /// a query the user saw ("아니 오늘 말고 내일": the rest stays), or the
 /// topic needs the subject the user saw ("아니 내일" after "삼성전자 오늘
-/// 주가"). A new subject in place of one taken out is shown first ("아니
+/// 주가"). A new subject in place of one taken out is an Offer ("아니
 /// 삼성전자 말고 sk하이닉스"). "싫어 내일 엄마 병원 가야 돼", "검색하지 말고
 /// 알려줘", "아니 서울 말고", "오늘은 됐어" and "내일 다시 물어볼게" are a no.
 pub(super) fn redirect(text: &str, before: &Before) -> Option<WebPlan> {
@@ -1018,7 +1018,8 @@ pub(super) fn redirect(text: &str, before: &Before) -> Option<WebPlan> {
             return None;
         }
         // The user said no to the offer, so its subject is no longer agreed
-        // to: a changed query that keeps non-whitelisted words is shown first.
+        // to: a changed query that keeps non-whitelisted words is an Offer
+        // (`settle` sends it once record and people words are out).
         return Some(if whole.unknown() {
             WebPlan::Offer(q)
         } else {
@@ -1029,7 +1030,7 @@ pub(super) fn redirect(text: &str, before: &Before) -> Option<WebPlan> {
     if alone && subjectless(&m) {
         return None;
     }
-    // A subject's topic whose subject the user never saw as a query: shown first.
+    // A subject's topic whose subject the user never saw as a query: an Offer.
     if shown.is_none()
         && !alone
         && m.needs_subject()

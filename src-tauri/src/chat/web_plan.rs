@@ -4,8 +4,8 @@ use super::*;
 
 /// A follow-up to a web answer. Searched again (the earlier query changed):
 /// "다시 검색해 줘", or a reply of only places, times and topics ("부산은?",
-/// "내일도?", "미세먼지는 어때?", "엔화 환율은?", "비 와?"). Shown first: a
-/// new subject for a topic that needs one ("SK하이닉스는?" after a stock
+/// "내일도?", "미세먼지는 어때?", "엔화 환율은?", "비 와?"). An Offer
+/// (`settle` sends it once record and people words are out): a new subject for a topic that needs one ("SK하이닉스는?" after a stock
 /// price), or "다시 검색해" with words the whitelist does not know. Else the
 /// model answers from the earlier answer ("일본어로 번역해줘", "근처 맛집은?",
 /// "엄마 내일 다시 병원 가").
@@ -63,7 +63,7 @@ pub(super) fn follow_up(text: &str, prev: &str) -> Option<WebPlan> {
     let letters = text.chars().filter(|c| c.is_alphanumeric()).count();
     let short_ask =
         text.contains(['?', '？']) && reply.others.len() + reply.spots.len() == 1 && letters <= 12;
-    // "강남구는?" after the weather: a district-like name, shown first.
+    // "강남구는?" after the weather: a district-like name, an Offer.
     ((short_ask && (base.needs_subject() || reply.fresh() || !reply.spots.is_empty())) || again)
         .then(|| WebPlan::Offer(combine(&base, &reply).query()))
 }
@@ -74,7 +74,8 @@ pub(super) fn follow_up(text: &str, prev: &str) -> Option<WebPlan> {
 /// keeps only those words ("엄마 오늘 병원 가는데 서울 날씨 어때" -> "서울
 /// 오늘 날씨"), and is left to the model when the topic is about a subject
 /// ("내가 산 주식 주가"). A subject the whitelist does not know ("오늘
-/// 삼성전자 주가") is shown first. "인터넷에서 ... 찾아줘" asks for those words.
+/// 삼성전자 주가") is an Offer (`settle` sends it once record and people
+/// words are out). "인터넷에서 ... 찾아줘" asks for those words.
 pub(super) fn fresh_question(text: &str) -> Option<WebPlan> {
     let mut t = terms_in(text, false, asks_web(text));
     // "오늘 달러 얼마야?": the exchange rate.
@@ -91,8 +92,8 @@ pub(super) fn fresh_question(text: &str) -> Option<WebPlan> {
         if q.is_empty() || thin {
             return None;
         }
-        // Even asked for in so many words, a word the whitelist does not know
-        // is shown before it goes out.
+        // Even asked for in so many words, a query with a word the whitelist
+        // does not know is an Offer, so `settle` takes record words out.
         return Some(if !t.unknown() && (t.fresh() || !t.personal) {
             WebPlan::Search(q)
         } else {
@@ -363,15 +364,6 @@ pub(super) enum WebPlan {
     Model,
 }
 
-/// Queries a search the model starts may reuse the words of, before this
-/// answer searches anything: the one searched before (it went out, and the
-/// user saw it) - unless the message (`text`) turns it down ("아니 그거
-/// 말고 오늘 날씨", "됐어", "나중에"); words it takes out ("김민준은 빼고")
-/// are left out. A held query counts only through what the reply agreed to:
-/// the plan's own search, added once it is sent. So after "아니 그거 말고
-/// 오늘 날씨" or "오늘 날씨 어때?" the held "김민준 학교폭력 뉴스" is not one
-/// of them, while after "응" or "응 내일로" the search sent carries its words.
-/// Used by: `answer_with`.
 /// The reply removes or narrows something ("이름 빼고", "그 사람 말고",
 /// "실명 지우고", "이름은 넣지 말고", "학교폭력만"). What it removes is often
 /// named only indirectly, so no earlier query is safe to reuse unasked.
@@ -402,6 +394,15 @@ pub(super) fn takes_out(text: &str) -> bool {
     removes || narrows
 }
 
+/// Queries a search the model starts may reuse the words of, before this
+/// answer searches anything: the one searched before (it went out, and the
+/// user saw it) - unless the message (`text`) turns it down ("아니 그거
+/// 말고 오늘 날씨", "됐어", "나중에"); words it takes out ("김민준은 빼고")
+/// are left out. A held query counts only through what the reply agreed to:
+/// the plan's own search, added once it is sent. So after "아니 그거 말고
+/// 오늘 날씨" or "오늘 날씨 어때?" the held "김민준 학교폭력 뉴스" is not one
+/// of them, while after "응" or "응 내일로" the search sent carries its words.
+/// Used by: `answer_with`.
 pub(super) fn seen_before(prior: &Before, text: &str) -> Vec<String> {
     // "X 말고 Y" alone only takes X out; "그거 말고", "아니", "됐어" turn the
     // whole query down.
@@ -464,7 +465,8 @@ pub(super) fn plan_web(text: &str, before: &Before) -> WebPlan {
             Reply::Yes => {
                 if let Some(p) = agreed(text, before) {
                     // "부산은?", "뉴스는?" with no yes word, to an offer with
-                    // words beyond the whitelist: shown again rather than sent.
+                    // words beyond the whitelist: kept an Offer, so `settle`
+                    // vets it; only answers from 0.4.5 or older hold a query.
                     if let WebPlan::Search(q) = &p {
                         if !said_yes && before.held.is_some() && terms_of(q, true).unknown() {
                             return WebPlan::Offer(q.clone());
