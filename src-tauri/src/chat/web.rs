@@ -485,9 +485,12 @@ pub(super) fn urls_in(text: &str) -> Vec<String> {
     out
 }
 
-/// URL for comparison: no "#fragment", no trailing slash.
+/// URL for comparison: Hangul as "%EB…" whichever way it was written, no
+/// "#fragment", no trailing slash.
 pub(super) fn norm_url(u: &str) -> String {
-    u.trim()
+    let u = u.trim();
+    reqwest::Url::parse(u)
+        .map_or_else(|_| u.to_string(), String::from)
         .split('#')
         .next()
         .unwrap_or("")
@@ -514,7 +517,12 @@ pub(super) fn allowed_url(url: &str, seen: &HashSet<String>) -> Option<String> {
     let common = |a: &str, b: &str| a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
     seen.iter()
         .filter(|s| host(s).as_deref() == Some(h.as_str()))
-        .max_by_key(|s| (common(s, url), std::cmp::Reverse(s.len())))
+        .max_by_key(|s| {
+            (
+                common(&norm_url(s), &norm_url(url)),
+                std::cmp::Reverse(s.len()),
+            )
+        })
         .cloned()
 }
 
@@ -530,10 +538,12 @@ fn page_text(html: &str) -> (String, String) {
         .unwrap_or_default();
     // Each kind with its own closing tag, or a menu ends at the first icon
     // in it. First what may hold any text, whichever comes first: a script
-    // with "</nav>" in it, a comment with "<script>".
+    // with "</nav>" in it, a comment with "<script>". One never closed goes to
+    // the end, as in a browser; tried again and again, a page made of them would
+    // keep this busy for minutes, and the stop button can't reach in here.
     let mut body = html.to_string();
     for block in [
-        r"(?is)<!--.*?-->|<script\b.*?</script\s*>|<style\b.*?</style\s*>",
+        r"(?is)<!--(?:-?>|.*?(?:--!?>|\z))|<script\b.*?(?:</script\s*>|\z)|<style\b.*?(?:</style\s*>|\z)",
         r"(?is)<svg\b.*?</svg\s*>",
         r"(?is)<noscript\b.*?</noscript\s*>",
         r"(?is)<iframe\b.*?</iframe\s*>",
@@ -679,6 +689,31 @@ mod tests {
             None
         );
         assert!(urls_in("주소 없이 그냥 하는 말").is_empty());
+        // Models write the address encoded, or get a letter wrong.
+        for asked in [
+            "https://ko.wikipedia.org/wiki/%EB%8C%80%ED%95%9C%EB%AF%BC%EA%B5%AD",
+            "https://ko.wikipedia.org/wiki/데한민국",
+        ] {
+            assert_eq!(
+                pick("https://ko.wikipedia.org/wiki/대한민국 요약", asked).as_deref(),
+                Some("https://ko.wikipedia.org/wiki/대한민국"),
+                "{asked}"
+            );
+        }
+    }
+
+    /// Would run for many minutes if each opening were tried up to the end.
+    #[test]
+    fn a_page_of_openings_never_closed_is_read_at_once() {
+        let started = std::time::Instant::now();
+        let (_, text) = page_text(&format!(
+            "<p>앞</p>{}",
+            "<!--<script></script>".repeat(200_000)
+        ));
+        assert_eq!(text, "앞");
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        let (_, text) = page_text("<p>가</p><!--><p>나</p><!-- 끝 --!><p>다</p>");
+        assert_eq!(text, "가\n나\n다");
     }
 
     #[test]

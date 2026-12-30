@@ -411,6 +411,9 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
                 .map(|n| monday - Duration::days(7 * n)),
             None => None,
         };
+        // "월요일이랑 금요일 약속": each its own coming one. Only a week named by
+        // the user goes on to the next day.
+        let own = coming && named.is_none() && prev_week.is_none() && part.is_none();
         let (week, shift) = match (named, prev_week) {
             (Some(w), _) => (w, Shift::None),
             (None, Some(w)) => (w, Shift::Week),
@@ -438,7 +441,9 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
                 Shift::Week,
             ),
         };
-        prev_week = Some(week);
+        if !own {
+            prev_week = Some(week);
+        }
         let (f, t) = (week + Duration::days(lo), week + Duration::days(hi));
         // Days still to come ("이번 주말 일정", on its Saturday too) stay
         // whole; the past ends today.
@@ -470,12 +475,17 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
             .get(2)
             .or_else(|| c.get(4))
             .is_some_and(|n| ends.contains(&n.end()));
+        let rest = rest_of_word(m.end());
         if !lasting
             && split
             && !ends_ok(m.end())
             && !["치", "정도", "째", "꺼", "거", "것", "인"]
                 .iter()
-                .any(|k| rest_of_word(m.end()).starts_with(k))
+                .any(|k| rest.starts_with(k))
+            // "지난 한 주를", "지난 한 달새", "지난 두 달여간": all that is left of
+            // the word.
+            && !["을", "를", "가", "새", "새에", "여", "여간", "여동안"]
+                .contains(&rest.trim_end_matches(|c: char| !c.is_alphanumeric()))
         {
             continue;
         }
@@ -708,8 +718,9 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
                 _ => part_of(y, mo, lo, hi),
             }
         } else if let Some(d) = num(4) {
-            // "120일 선물": the end of a longer number.
-            if prefix.ends_with(|c: char| c.is_ascii_digit()) {
+            // "120일 선물": the end of a longer number ("GS25 20일": of the word
+            // before).
+            if prefix.ends_with(|c: char| c.is_ascii_digit()) && !ends.contains(&m.start()) {
                 continue;
             }
             // "5일장", "1일 1커피", "3일 연속", "7일 무료체험": a count.
@@ -954,6 +965,10 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
                         m(d.0).zip(m(d.1))
                     };
                     match next_shift {
+                        // "월요일부터 금요일까지 일정" on a Wednesday: this week.
+                        Shift::Week if coming && shift == Shift::Week && b.1 > today => {
+                            a = (a.0 - Duration::days(7), a.1 - Duration::days(7))
+                        }
                         Shift::Month => {
                             b = b.0.checked_add_months(Months::new(1)).map_or(b, |d| (d, d))
                         }
@@ -1193,6 +1208,11 @@ mod tests {
                 ("금요일에 약속 있어?", "2026-12-18"),
                 ("수요일에 약속 있어?", "2026-12-16"),
                 ("월요일에 약속 있어?", "2026-12-21"),
+                ("월요일이랑 금요일 약속 있어?", "2026-12-18 2026-12-21"),
+                ("금요일이랑 월요일 약속 있어?", "2026-12-18 2026-12-21"),
+                ("월요일부터 금요일까지 일정 알려줘", "2026-12-14~2026-12-18"),
+                ("금요일부터 월요일까지 일정 알려줘", "2026-12-18~2026-12-21"),
+                ("다음 주 월요일이랑 금요일 약속", "2026-12-21 2026-12-25"),
                 ("금요일까지 할 일 뭐야?", "1900-01-01~2026-12-18"),
                 ("25일에 약속 있어?", "2026-12-25"),
                 ("12월 28일부터 1월 3일까지 일정", "2026-12-28~2027-01-03"),
@@ -1291,6 +1311,11 @@ mod tests {
                 ("필요한 주문 뭐 있었지", ""),
                 ("중요한 해외 출장 언제였지", ""),
                 ("최근 한 주문 뭐 있어?", "2026-11-16~2026-12-16"),
+                ("지난 한 주를 정리해줘", "2026-12-10~2026-12-16"),
+                ("지난 한 주가 어땠지", "2026-12-10~2026-12-16"),
+                ("지난 한 달을 통틀어 얼마 썼어?", "2026-11-17~2026-12-16"),
+                ("지난 한 달새 얼마 썼어?", "2026-11-17~2026-12-16"),
+                ("지난 한 달새우 먹은 날", ""),
                 // Typed apart, together or with an ending: as before.
                 ("3일 전에 뭐 샀지", "2026-12-13"),
                 ("3일 전인가 뭐 샀지", "2026-12-13"),
@@ -1316,6 +1341,8 @@ mod tests {
                 ("내 일 언제 끝났지", ""),
                 ("오늘 내 일 뭐 있어", "2026-12-16"),
                 ("사귄 지 120일 선물 뭐 샀지", ""),
+                ("GS25 20일에 얼마 썼어?", "2026-11-20"),
+                ("이마트24 15일에 얼마 썼지?", "2026-12-15"),
                 // Typed apart as often as not.
                 ("내일 모레 일정", "2026-12-18"),
                 ("어제오늘 뭐 샀지?", "2026-12-15~2026-12-16"),

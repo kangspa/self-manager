@@ -588,7 +588,17 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(plan_web("KTX 취소 수수료 알려줘", &asked), WebPlan::Model);
-        for t in ["취소해줘", "취소", "아 취소", "검색 취소", "검색 취소해줘"] {
+        for t in [
+            "취소해줘",
+            "취소",
+            "아 취소",
+            "검색 취소",
+            "검색 취소해줘",
+            "취소합니다",
+            "취소하세요",
+            "취소 그냥 알려줘",
+            "취소ㅋㅋ",
+        ] {
             assert_eq!(plan_web(t, &asked), WebPlan::Declined, "{t}");
         }
     }

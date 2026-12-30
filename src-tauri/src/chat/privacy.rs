@@ -320,13 +320,28 @@ impl Privacy {
     /// after `w` must be one of those endings exactly: a record's "서연" is
     /// not typed by "서연이화".
     pub(super) fn said_word(&self, w: &str) -> bool {
-        stems(w).iter().any(|s| self.said.contains(s))
+        self.said_stem(w)
             || self.said_person(w)
             || (w.chars().count() >= 2
                 && self.said.iter().any(|s| {
                     s.strip_prefix(w)
                         .is_some_and(|rest| SAID_ENDINGS.contains(&rest))
                 }))
+    }
+
+    /// The user typed `w` or a shorter form of it. A record word that may end
+    /// here as a name does stops the search: "전주네" of the records is not the
+    /// "전주" the user typed. 의 and 에 are always particles.
+    fn said_stem(&self, w: &str) -> bool {
+        for s in stems(w) {
+            if self.said.contains(&s) {
+                return true;
+            }
+            if self.private.contains(&s) && unhonored(&s) == s && !s.ends_with(['의', '에']) {
+                return false;
+            }
+        }
+        false
     }
 
     /// The user typed `w`, a word for one of their people, perhaps with a
@@ -378,6 +393,24 @@ mod tests {
             p.read(record);
             assert!(p.leaks(query).is_empty(), "{typed}: {:?}", p.leaks(query));
         }
+    }
+
+    #[test]
+    fn a_name_with_a_typed_word_in_it_stays_in() {
+        for (typed, record, query) in [
+            ("전주 맛집 추천해줘", "전주네 다녀옴", "전주네 맛집"),
+            ("전주 맛집 추천해줘", "전주네 다녀옴", "전주네는 어때"),
+            ("김해 날씨 어때", "김해이 생일", "김해이 선물"),
+        ] {
+            let mut p = Privacy::default();
+            p.typed(typed);
+            p.read(record);
+            assert!(!p.leaks(query).is_empty(), "{typed}: {query}");
+        }
+        let mut p = Privacy::default();
+        p.typed("전주네 맛집 알려줘");
+        p.read("전주네 다녀옴");
+        assert!(p.leaks("전주네 맛집").is_empty());
     }
 
     #[test]
