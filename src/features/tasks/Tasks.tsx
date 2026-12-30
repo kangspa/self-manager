@@ -175,7 +175,14 @@ export default function Tasks() {
   const narrow = useMediaQuery("(max-width: 760px)");
   // A task is done when it has a done_at time (null = still open).
   const filters = tab === "open" ? [{ col: "done_at", op: "null" as const }] : tab === "done" ? [{ col: "done_at", op: "notnull" as const }] : [];
-  const { rows, fresh } = useRows("tasks", { filters, search, order: [["done_at", "asc"], ["due_at", "asc"], ["id", "desc"]], limit: 2000 });
+  // What a full list leaves out are the oldest finished ones in 완료. (In 전체 it is the newest finished
+  // ones, never an open one: that tab reads as many as the database gives.)
+  const { rows, fresh } = useRows("tasks", {
+    filters,
+    search,
+    order: tab === "done" ? [["done_at", "desc"], ["id", "desc"]] : [["done_at", "asc"], ["due_at", "asc"], ["id", "desc"]],
+    limit: tab === "all" ? 5000 : 2000,
+  });
   // Dated tasks first (soonest due on top), then undated ones, newest first.
   // (Open before done; the 완료 tab lists the most recently done first.)
   // Sorted here because SQL would put the undated (null) ones first.

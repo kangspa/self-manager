@@ -398,6 +398,9 @@ function DayEditor({ date, templates, ready }: { date: string; templates: Row[];
   );
 }
 
+/** The most search results shown (the newest ones; a line says so when there are that many). */
+const FOUND_MAX = 1000;
+
 /** The diary page: period navigation, search, and the day / week / month view. */
 export default function Diary() {
   // The view mode and shown day (`anchor`), with openDay() to jump to a day.
@@ -412,7 +415,7 @@ export default function Diary() {
   const [from, to] = p.mode === "month" ? monthSpan(p.anchor) : p.range;
   const inRange = useRows("diary_entries", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"]], limit: 100 });
   // The side list in day view, and the search results while searching.
-  const recent = useRows("diary_entries", { search, order: [["date", "desc"]], limit: 60 });
+  const recent = useRows("diary_entries", { search, order: [["date", "desc"]], limit: search ? FOUND_MAX : 60 });
   // What is drawn. The previous week or month stays (not usable) until the entries of a new
   // one are read, instead of boxes that empty and refill. The day view reads its own entry
   // (DayEditor), so it follows at once.
@@ -436,10 +439,13 @@ export default function Diary() {
       <PageHeader title="일기" icon={<Icon svg={diaryIcon} />} actions={<SearchBox value={q} onChange={setQ} placeholder="일기 검색" />} />
       <PeriodNav p={p} />
       {found.current ? (
-        <div className="list">
-          {recent.rows.map((r) => <DiaryRow key={r.id} r={r} onClick={() => { setQ(""); p.openDay(r.date); }} />)}
-          {recent.rows.length === 0 && <Empty>찾는 일기가 없습니다</Empty>}
-        </div>
+        <>
+          <div className="list">
+            {recent.rows.map((r) => <DiaryRow key={r.id} r={r} onClick={() => { setQ(""); p.openDay(r.date); }} />)}
+            {recent.rows.length === 0 && <Empty>찾는 일기가 없습니다</Empty>}
+          </div>
+          {recent.rows.length >= FOUND_MAX && <div className="faint small" style={{ marginTop: 10 }}>최근 {FOUND_MAX}개만 보여 줍니다</div>}
+        </>
       ) : !v ? null : v.mode === "day" ? (
         // inert: kept only until the week or month chosen now is read.
         <div className="split" inert={p.mode !== "day"}>
