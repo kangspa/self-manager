@@ -25,6 +25,7 @@ src-tauri/src/
   google.rs         OAuth(PC 루프백 PKCE), Drive, Calendar REST
   calendar.rs       구글 캘린더 양방향 동기화, PC 알림
   notif.rs          알림 문구 → 지출 파싱
+  meetings.rs       AI 노트(회의) 명령: 녹음 저장·되살리기, 가져오기, 받아쓰기, 요약, 삭제
   stt.rs            녹음 수신, 오디오 가져오기, whisper.cpp 받아쓰기
   llm.rs            회의 요약·챗봇 모델과 임베딩 실행 (llama.cpp, 기기 안에서 실행)
   chat.rs, chat/    챗봇 (chat/ 안에 날짜·단어·웹 검색·기록 검색 규칙, recall.rs: 기록 질문을 어느 기록에서 어떤 말로 찾을지)

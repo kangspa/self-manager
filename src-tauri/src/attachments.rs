@@ -12,7 +12,7 @@
 //! - Adding from the UI: `att_begin` -> `begin` (temp file in the cache's
 //!   `uploads/`), `att_chunk` -> `chunk` (append + hash as bytes arrive),
 //!   `att_finish` -> `finish` (move into `files/<sha256>` and insert the row).
-//! - Adding from Rust: the meeting commands in lib.rs hand a finished WAV to
+//! - Adding from Rust: the commands in meetings.rs hand a finished WAV to
 //!   `adopt_file`.
 //! - Drive sync: `sync_files` (after a DB sync in sync.rs, or `files_sync`)
 //!   compares the wanted hashes with Drive's list and moves only the
@@ -382,7 +382,7 @@ fn insert_row(
 /// can't be written it goes back to `src`, or gc_local would delete the only
 /// copy of a recording. Then runs `gc_local`, which deletes the replaced
 /// recording's file if nothing else uses it.
-/// Used by: lib.rs (`store_recording`, `meeting_import`).
+/// Used by: meetings.rs (`store_recording`, `meeting_import`).
 pub fn adopt_file(
     app: &AppHandle,
     src: &Path,
@@ -428,7 +428,7 @@ fn keep_unless<T>(src: &Path, dest: &Path, write_row: impl FnOnce() -> Result<T>
 
 /// Local file of the attachment with `role` on a record, if this device has it.
 /// None also when the row exists but the file was not synced here.
-/// Used by: lib.rs (meeting status, `meeting_transcribe`).
+/// Used by: meetings.rs (meeting status, `meeting_transcribe`).
 pub fn role_file(
     app: &AppHandle,
     owner_table: &str,

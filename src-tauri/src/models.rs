@@ -9,7 +9,7 @@
 //! `models_list` -> `list`, `model_download` -> `download`, `model_cancel` ->
 //! `cancel_download`, `model_delete` -> `delete`, `model_import` -> `import`;
 //! `device_settings` shows `total_size` and `total_ram`.
-//! `path_of` is how stt/llm callers (lib.rs meeting commands, chat.rs) find
+//! `path_of` is how stt/llm callers (meetings.rs, chat.rs) find
 //! the chosen model file.
 //!
 //! Downloads write to `<file>.part` and rename to the final name only when
@@ -108,7 +108,7 @@ pub fn dir(app: &AppHandle, kind: Kind) -> PathBuf {
 /// Path of an installed model file, or None. Also finds files from the
 /// pre-0.2 layout (models/ggml-*.bin).
 /// Names with path separators are refused so a stored setting cannot point
-/// outside the model folder. Used by: lib.rs (meeting_transcribe,
+/// outside the model folder. Used by: meetings.rs (meeting_transcribe,
 /// meeting_summarize), chat.rs.
 pub fn path_of(app: &AppHandle, kind: Kind, file: &str) -> Option<PathBuf> {
     if file.is_empty() || file.contains(['/', '\\']) {

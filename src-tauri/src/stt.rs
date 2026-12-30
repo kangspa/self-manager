@@ -2,7 +2,7 @@
 //! Meeting audio: recording sink, file import (decode + resample to 16 kHz mono),
 //! whisper.cpp model management and transcription.
 //!
-//! Flow, driven by the meeting commands in lib.rs:
+//! Flow, driven by the commands in meetings.rs:
 //! - Live recording: `meeting_rec_start` -> `Recorder::start` opens a WAV
 //!   file; the webview streams raw PCM chunks through `meeting_rec_append` ->
 //!   `Recorder::append`; `meeting_rec_stop` -> `Recorder::stop` finalizes it.
