@@ -89,23 +89,21 @@ fn configure(conn: &Connection) -> Result<()> {
     )?;
     conn.set_prepared_statement_cache_capacity(64);
     // For the free-text search (`search_sql`).
-    let readable: [(&str, fn(&str) -> String); 2] =
-        [("rich_text", rich_text), ("diary_text", diary_text)];
-    for (name, f) in readable {
-        conn.create_scalar_function(
-            name,
-            1,
-            FunctionFlags::SQLITE_UTF8
-                | FunctionFlags::SQLITE_DETERMINISTIC
-                | FunctionFlags::SQLITE_DIRECTONLY,
-            move |ctx| {
-                Ok(match ctx.get_raw(0) {
-                    ValueRef::Text(t) => Some(f(&String::from_utf8_lossy(t))),
-                    _ => None,
-                })
-            },
-        )?;
-    }
+    add_text_function(conn, "rich_text", rich_text)?;
+    add_text_function(conn, "diary_text", diary_text)
+}
+
+/// Lets SQL on this connection call `f` as `name(text)`; NULL stays NULL.
+fn add_text_function(conn: &Connection, name: &str, f: fn(&str) -> String) -> Result<()> {
+    let flags = FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DETERMINISTIC
+        | FunctionFlags::SQLITE_DIRECTONLY;
+    conn.create_scalar_function(name, 1, flags, move |ctx| {
+        Ok(match ctx.get_raw(0) {
+            ValueRef::Text(t) => Some(f(&String::from_utf8_lossy(t))),
+            _ => None,
+        })
+    })?;
     Ok(())
 }
 

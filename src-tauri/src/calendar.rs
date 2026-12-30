@@ -800,7 +800,11 @@ mod tests {
         let db = db("pull");
         for at in [1, 2] {
             let g = on_google("g1", "가", at);
-            assert_eq!(db.write(|tx| apply_remote(tx, &[g.clone()])).unwrap(), 1);
+            assert_eq!(
+                db.write(|tx| apply_remote(tx, std::slice::from_ref(&g)))
+                    .unwrap(),
+                1
+            );
             let ev = events(&db).remove(0);
             assert_eq!(ev["updated_at"], json!(google_ms(&g)));
             assert_eq!(ev["gcal_updated"], json!(google_ms(&g).to_string()));
@@ -816,7 +820,8 @@ mod tests {
         let db = db("gone");
         let queued = || db.with(|c| read_tombstones(c)).unwrap();
         let g = on_google("g1", "가", 1);
-        db.write(|tx| apply_remote(tx, &[g.clone()])).unwrap();
+        db.write(|tx| apply_remote(tx, std::slice::from_ref(&g)))
+            .unwrap();
         let id = events(&db)[0]["id"].as_i64().unwrap();
         db.write(|tx| delete_event(tx, id)).unwrap();
         assert_eq!(queued(), vec!["g1"]);
