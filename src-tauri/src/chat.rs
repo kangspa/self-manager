@@ -822,7 +822,9 @@ fn search_label(what: &str, args: &Value) -> String {
 /// note). Pages it found or read go to `links` (shown as the answer's sources).
 /// Never fails: a tool error becomes "오류: ..." text so the model can react
 /// to it. Runs on the blocking answer thread, so the async web calls are
-/// driven with `block_on` (wait here until the future completes).
+/// driven with `block_on` (wait here until the future completes, or the
+/// answer is stopped: `cancel`). The text is made safe to put in the prompt
+/// (`untrusted`).
 fn call_tool(
     app: &AppHandle,
     name: &str,
@@ -830,7 +832,9 @@ fn call_tool(
     seen: &mut HashSet<String>,
     links: &mut Vec<Value>,
     searches: &mut usize,
+    cancel: &AtomicBool,
 ) -> (String, String, String) {
+    use tauri::async_runtime::block_on;
     let http = web_client();
     let arg = |k: &str| args[k].as_str().unwrap_or("").trim().to_string();
     let (label, res) = match name {
@@ -851,14 +855,14 @@ fn call_tool(
             let q = query_arg(args);
             (
                 format!("인터넷 검색: {q}"),
-                tauri::async_runtime::block_on(web_search(&http, &q, seen, links)),
+                block_on(until_cancelled(web_search(&http, &q, seen, links), cancel)),
             )
         }
         "fetch_page" => {
             let u = arg("url");
             (
                 format!("페이지 읽기: {}", u.split('/').nth(2).unwrap_or(&u)),
-                tauri::async_runtime::block_on(fetch_page(&http, &u, seen, links)),
+                block_on(until_cancelled(fetch_page(&http, &u, seen, links), cancel)),
             )
         }
         // Small models sometimes call a table by name as if it were a tool.
@@ -980,7 +984,9 @@ fn answer(
 /// Makes the answer: the model reads the conversation, calls tools as it
 /// needs (their results fed back into the same context), then answers.
 /// Returns (answer text, tool entries). Gets the cached engine and
-/// schedules its unloading afterwards.
+/// schedules its unloading afterwards. Stopped (`cancel`): an answer that
+/// says so, with the tools used so far. Loading the model cannot be
+/// interrupted; a stop meanwhile takes effect right after it.
 #[cfg(feature = "ai")]
 #[allow(clippy::too_many_arguments)] // one call site; a struct would only rename them
 fn answer(
@@ -994,9 +1000,28 @@ fn answer(
     cancel: &AtomicBool,
 ) -> Result<(String, Vec<Value>)> {
     let eng = engine(model, threads)?;
-    let res = answer_with(app, sid, &eng, history, text, clock, cancel);
+    let mut tools = Vec::new();
+    let res = answer_with(app, sid, &eng, history, text, clock, cancel, &mut tools);
     unload_later();
-    res
+    match res {
+        Ok(text) => Ok((text, tools)),
+        Err(_) if cancel.load(Ordering::SeqCst) => Ok((STOPPED.into(), tools)),
+        Err(e) => Err(e),
+    }
+}
+
+/// The answer, or its last line, when the user stopped it.
+#[cfg(feature = "ai")]
+const STOPPED: &str = "(답변을 멈췄습니다)";
+
+/// Err once the answer was stopped, between steps that do not look at
+/// `cancel` themselves.
+#[cfg(feature = "ai")]
+fn go_on(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::SeqCst) {
+        return Err(Error::msg(llm::CANCELLED));
+    }
+    Ok(())
 }
 
 /// What the answer right before the question being answered left open (a
@@ -1244,6 +1269,7 @@ fn search_records_for(
     sid: i64,
     tools: &[Value],
     ask: &RecordAsk,
+    cancel: &AtomicBool,
 ) -> Result<(String, String, Value)> {
     let state = app.state::<AppState>();
     let dir = state.profile_dir();
@@ -1261,7 +1287,7 @@ fn search_records_for(
         }
     };
     let cache = crate::embed::Cache::open(&dir).or_else(|_| crate::embed::Cache::in_memory())?;
-    let meaning = recall::Meaning::new(&load, &cache);
+    let meaning = recall::Meaning::new(&load, &cache, cancel);
     let meaning = path.as_ref().map(|_| &meaning);
     match records_read(app) {
         Some(c) => recall::search_plan(&c, ask, meaning),
@@ -1296,8 +1322,10 @@ fn records_read(app: &AppHandle) -> Option<Connection> {
 ///    refusal, make a search ready (`ready_query`: private words out, or no
 ///    search), run the tool, feed the result back, sample again.
 ///
-/// Cancelling keeps what was written so far.
+/// `tools` gets an entry for each tool used. Cancelling keeps what was
+/// written so far; stopped before that, it ends in an error (`answer`).
 #[cfg(feature = "ai")]
+#[allow(clippy::too_many_arguments)] // one call site; a struct would only rename them
 fn answer_with(
     app: &AppHandle,
     sid: i64,
@@ -1306,7 +1334,9 @@ fn answer_with(
     text: &str,
     clock: &Clock,
     cancel: &AtomicBool,
-) -> Result<(String, Vec<Value>)> {
+    tools: &mut Vec<Value>,
+) -> Result<String> {
+    go_on(cancel)?;
     let today = clock.today();
     let n_ctx = eng.n_ctx();
     let count = |t: &str| eng.count(t);
@@ -1365,7 +1395,6 @@ fn answer_with(
         recheck(plan_web(text, &prior), &prior, disputed, text, today)
     };
     let declined = plan == WebPlan::Declined || sounds_no;
-    let mut tools: Vec<Value> = Vec::new();
     // Queries the user saw and did not turn down: a search may reuse their
     // words (`seen_before`, then each query searched in this answer).
     let mut shown_queries = seen_before(&prior, text);
@@ -1397,24 +1426,24 @@ fn answer_with(
     };
     if let WebPlan::Search(q) = &plan {
         if web_on() && !declined {
-            emit(app, sid, "", &tools, Some("인터넷 검색 중"));
+            go_on(cancel)?;
+            emit(app, sid, "", tools, Some("인터넷 검색 중"));
             let args = json!({ "query": q });
             let mut links = Vec::new();
-            let (label, mut result, note) = call_tool(
+            let (label, result, note) = call_tool(
                 app,
                 "web_search",
                 &args,
                 &mut seen,
                 &mut links,
                 &mut searches,
+                cancel,
             );
             links.truncate(3);
             let found = !links.is_empty();
             tools.push(json!({ "name": "web_search", "label": label, "note": note, "args": args, "links": links }));
             shown_queries.push(q.clone());
-            if cancel.load(Ordering::SeqCst) {
-                return Ok(("(답변을 멈췄습니다)".into(), tools));
-            }
+            go_on(cancel)?;
             // A new search: earlier web answers are out of date, leave them
             // out - all but the one pushed back on, kept for its words and
             // marked (`mark_disputed`).
@@ -1428,10 +1457,7 @@ fn answer_with(
                 }
             }
             // At most a fifth of the context, so history and answer still fit.
-            while eng.count(&result) > n_ctx / 5 && result.chars().count() > 200 {
-                let keep = result.chars().count() * 3 / 4;
-                result = clip(&result, keep);
-            }
+            let (result, _) = fit(&count, result, n_ctx / 5);
             // Fenced as reference data: a page's text must not act as the user.
             let block = fresh_block(q, &result, found);
             if let Some(last) = turns.last_mut() {
@@ -1477,12 +1503,7 @@ fn answer_with(
                 // Record-search results are private from now on.
                 privacy.read(&result);
                 tools.push(json!({ "name": "search_records", "label": format!("기록 검색: {}", ask.described(wide)), "note": note, "args": args, "links": [], "ask": recall::ask_json(&ask) }));
-                let mut cut = false;
-                while eng.count(&result) > n_ctx / 4 && result.chars().count() > 200 {
-                    let keep = result.chars().count() * 3 / 4;
-                    result = clip(&result, keep);
-                    cut = true;
-                }
+                let (result, cut) = fit(&count, result, n_ctx / 4);
                 if note != "0건" {
                     record_text = Some((result.clone(), cut));
                 }
@@ -1539,18 +1560,19 @@ fn answer_with(
         // the visible part changed - scrubbed like the final answer, with a
         // tail that may be the start of internal wording held back
         // (`stream_view`).
+        let (last_shown, last_sent) = (&mut talk.last_shown, &mut talk.last_sent);
         let mut on_text = |t: &str| {
             let v = shown(t);
-            if v != last_shown {
+            if v != *last_shown {
                 let s = with_lead(lead, &stream_view(&v));
-                if s != last_sent {
-                    emit(app, sid, &s, &tools, None);
-                    last_sent = s;
+                if s != *last_sent {
+                    emit(app, sid, &s, tools, None);
+                    *last_sent = s;
                 }
-                last_shown = v;
+                *last_shown = v;
             }
         };
-        let out = match run.sample(
+        let out = match talk.run.sample(
             1200,
             &["</tool_call>", "<tool_call|>"],
             true,
@@ -1560,15 +1582,12 @@ fn answer_with(
             Ok(o) => o,
             // Stopped: what was written so far is kept.
             Err(_) if cancel.load(Ordering::SeqCst) => {
-                let partial = with_lead(lead, &scrub(last_shown.trim()));
-                return Ok((
-                    if partial.is_empty() {
-                        "(답변을 멈췄습니다)".into()
-                    } else {
-                        format!("{partial}\n\n(답변을 멈췄습니다)")
-                    },
-                    tools,
-                ));
+                let partial = with_lead(lead, &scrub(talk.last_shown.trim()));
+                return Ok(if partial.is_empty() {
+                    STOPPED.into()
+                } else {
+                    format!("{partial}\n\n{STOPPED}")
+                });
             }
             Err(e) => return Err(e),
         };
@@ -1588,12 +1607,7 @@ fn answer_with(
             && (out.contains("<tool_call>") || out.contains("<|tool_call>"))
         {
             let reply = "<tool_response>\n오류: 도구 호출을 읽을 수 없습니다. <tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call> 형식의 올바른 JSON으로 다시 부르세요.\n</tool_response>".to_string();
-            feed_tool_reply(eng, &mut run, &system, &mut turns, &out, reply, cancel)?;
-            if let Some(l) = lead {
-                run.feed(&format!("{l}\n"), cancel)?;
-            }
-            last_shown.clear();
-            last_sent.clear();
+            talk.tell(&out, reply)?;
             continue;
         }
         // "search_records로 오늘 한 일을 검색했습니다" with no call: a small
@@ -1613,13 +1627,7 @@ fn answer_with(
                 NoCall::Answer => {}
                 NoCall::Point(note) => {
                     forced = true;
-                    let reply = format!("<tool_response>\n{note}\n</tool_response>");
-                    feed_tool_reply(eng, &mut run, &system, &mut turns, &out, reply, cancel)?;
-                    if let Some(l) = lead {
-                        run.feed(&format!("{l}\n"), cancel)?;
-                    }
-                    last_shown.clear();
-                    last_sent.clear();
+                    talk.tell(&out, format!("<tool_response>\n{note}\n</tool_response>"))?;
                     continue;
                 }
                 NoCall::Search(a) => {
@@ -1640,7 +1648,7 @@ fn answer_with(
                 }
                 _ => answer,
             };
-            return Ok((answer, tools));
+            return Ok(answer);
         };
         // The records are already under the question: the model's own
         // search runs only for a word the user typed that the app did not
@@ -1648,12 +1656,7 @@ fn answer_with(
         if name == "search_records" && records_in && !typed_new(&query_arg(&args), text, &app_query)
         {
             let reply = format!("<tool_response>\n{POINT_RECORDS}\n</tool_response>");
-            feed_tool_reply(eng, &mut run, &system, &mut turns, &out, reply, cancel)?;
-            if let Some(l) = lead {
-                run.feed(&format!("{l}\n"), cancel)?;
-            }
-            last_shown.clear();
-            last_sent.clear();
+            talk.tell(&out, reply)?;
             continue;
         }
         let mut label_args = args.clone();
@@ -1661,7 +1664,7 @@ fn answer_with(
             app,
             sid,
             "",
-            &tools,
+            tools,
             Some(&format!(
                 "{} 중",
                 match name.as_str() {
@@ -1730,6 +1733,7 @@ fn answer_with(
                 &mut seen,
                 &mut links,
                 &mut searches,
+                cancel,
             )
         };
         // Record-search results are private from now on.
@@ -1745,51 +1749,69 @@ fn answer_with(
             entry["ask"]["by"] = json!("model");
         }
         tools.push(entry);
-        emit(app, sid, "", &tools, Some("결과 읽는 중"));
+        go_on(cancel)?;
+        emit(app, sid, "", tools, Some("결과 읽는 중"));
         if round + 1 == MAX_TOOL_ROUNDS {
             result += "\n\n(도구는 더 쓸 수 없습니다. 지금까지 찾은 내용으로 답하세요.)";
         }
-        // The result must leave room for the answer (about 1400 tokens):
-        // shorten it by a quarter at a time until it fits.
-        let room = n_ctx.saturating_sub(run.used() + 1400);
-        while eng.count(&result) > room && result.chars().count() > 200 {
-            let keep = result.chars().count() * 3 / 4;
-            result = clip(&result, keep);
-        }
-        let reply = format!("<tool_response>\n{result}\n</tool_response>");
-        feed_tool_reply(eng, &mut run, &system, &mut turns, &out, reply, cancel)?;
-        if let Some(l) = lead {
-            run.feed(&format!("{l}\n"), cancel)?;
-        }
-        last_shown.clear();
-        last_sent.clear();
+        // The result must leave room for the answer.
+        let room = n_ctx.saturating_sub(talk.run.used() + ANSWER_ROOM);
+        let (result, _) = fit(&count, result, room);
+        talk.tell(&out, format!("<tool_response>\n{result}\n</tool_response>"))?;
     }
-    Ok(("답을 만들지 못했습니다.".into(), tools))
+    Ok("답을 만들지 못했습니다.".into())
 }
 
-/// Gives the model a tool's reply after its call (`out`, the round's raw
-/// output). Continues the same context when the prompt style allows it;
-/// otherwise rebuilds the whole prompt with the call and the reply as two
-/// more turns.
-/// Used by: `answer_with` (a tool result, and the "unreadable call" error).
+/// The conversation with the model while one answer is made.
 #[cfg(feature = "ai")]
-fn feed_tool_reply(
-    eng: &llm::Engine,
-    run: &mut llm::Run<'_>,
-    system: &str,
-    turns: &mut Vec<(String, String)>,
-    out: &str,
-    reply: String,
-    cancel: &AtomicBool,
-) -> Result<()> {
-    match eng.tool_reply(&reply) {
-        Some(cont) => run.feed(&cont, cancel),
-        None => {
-            turns.push(("assistant".into(), out.to_string()));
-            turns.push(("user".into(), reply));
-            run.reset();
-            run.feed(&eng.chat_prompt(system, &as_refs(turns))?, cancel)
+struct Talk<'a> {
+    eng: &'a llm::Engine,
+    run: llm::Run<'a>,
+    system: String,
+    turns: Vec<(String, String)>,
+    /// The app's own start of each model turn (`clock_lead`).
+    lead: Option<&'a str>,
+    /// What the user sees of this round's text so far, as sampled and as
+    /// last sent to the screen.
+    last_shown: String,
+    last_sent: String,
+    cancel: &'a AtomicBool,
+}
+
+#[cfg(feature = "ai")]
+impl Talk<'_> {
+    /// Feeds the prompt, up to where the model's text starts.
+    fn open(&mut self) -> Result<()> {
+        let prompt = self.eng.chat_prompt(&self.system, &as_refs(&self.turns))?;
+        self.run.feed(&prompt, self.cancel)?;
+        if let Some(l) = self.lead {
+            self.run.feed(&format!("{l}\n"), self.cancel)?;
         }
+        Ok(())
+    }
+
+    /// Gives the model a tool's `reply` after its call (`out`, the round's
+    /// raw output) and starts the round again. Continues the same context
+    /// when the prompt style allows it; otherwise rebuilds the whole prompt
+    /// with the call and the reply as two more turns.
+    fn tell(&mut self, out: &str, reply: String) -> Result<()> {
+        match self.eng.tool_reply(&reply) {
+            Some(cont) => {
+                self.run.feed(&cont, self.cancel)?;
+                if let Some(l) = self.lead {
+                    self.run.feed(&format!("{l}\n"), self.cancel)?;
+                }
+            }
+            None => {
+                self.turns.push(("assistant".into(), out.to_string()));
+                self.turns.push(("user".into(), reply));
+                self.run.reset();
+                self.open()?;
+            }
+        }
+        self.last_shown.clear();
+        self.last_sent.clear();
+        Ok(())
     }
 }
 
@@ -6664,5 +6686,84 @@ mod tests {
             let sql = format!("SELECT * FROM ({} WHERE ({} LIKE '%a%') AND {} >= '2020-01-01' AND {} <= '2030-01-01') ORDER BY d DESC, id DESC LIMIT 1", s.select, s.search[0], s.end, s.date);
             c.prepare(&sql).unwrap_or_else(|e| panic!("{}: {e}", s.key));
         }
+    }
+
+    fn turns(sizes: &[usize]) -> Vec<(String, String)> {
+        let role = |i: usize| {
+            if i.is_multiple_of(2) {
+                "user"
+            } else {
+                "assistant"
+            }
+        };
+        sizes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (role(i).to_string(), "x".repeat(*n)))
+            .collect()
+    }
+
+    #[test]
+    fn old_turns_give_way_to_a_long_question() {
+        // One letter, one token; 1000 for the system prompt.
+        let prompt = |t: &[(String, String)]| Ok(1000 + t.iter().map(|x| x.1.len()).sum::<usize>());
+        let kept = |sizes: &[usize], n_ctx: usize| {
+            let mut t = turns(sizes);
+            make_room(&mut t, n_ctx, &prompt)
+                .map(|_| t.iter().map(|x| x.1.len()).collect::<Vec<_>>())
+        };
+        // It fits: nothing changes.
+        assert_eq!(kept(&[1000, 1700, 500], 8192).unwrap(), [1000, 1700, 500]);
+        // A pasted text: the oldest go first, only as many as needed.
+        assert_eq!(kept(&[1000, 1700, 4000], 8192).unwrap(), [1700, 4000]);
+        assert_eq!(kept(&[1000, 1700, 5700], 8192).unwrap(), [5700]);
+        // Less room than wished for, still enough for a short answer.
+        assert_eq!(kept(&[1000, 6900], 8192).unwrap(), [6900]);
+        // The question alone is too long: said so, not "start a new chat".
+        let e = kept(&[1000, 7100], 8192).unwrap_err().to_string();
+        assert!(e.contains("나누어"), "{e}");
+        // A small context keeps a quarter of itself, not 1400.
+        assert_eq!(kept(&[200, 300], 2048).unwrap(), [200, 300]);
+    }
+
+    #[test]
+    fn the_history_and_a_result_are_cut_to_their_share() {
+        let count = |t: &str| t.chars().count();
+        // A third of 900, 8 more for each turn: the two newest.
+        let h = history_turns(&count, &turns(&[10, 200, 80]), 900);
+        assert_eq!(h, turns(&[10, 200, 80])[1..]);
+        assert!(history_turns(&count, &turns(&[400]), 900).is_empty());
+        assert_eq!(
+            fit(&count, "가".repeat(300), 300),
+            ("가".repeat(300), false)
+        );
+        let (t, cut) = fit(&count, "가".repeat(1000), 600);
+        assert!(cut && t.chars().count() <= 600 && t.ends_with('…'), "{t}");
+        // Never below 200 letters or so.
+        assert!(fit(&count, "가".repeat(1000), 0).0.chars().count() > 100);
+    }
+
+    /// The patterns are compiled once, so a long chat does not make the
+    /// next question wait.
+    #[test]
+    fn a_long_chat_is_read_quickly() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let history: Vec<(String, String)> = (0..300)
+            .map(|i| {
+                (
+                    "user".to_string(),
+                    format!("{i}번 가게 오늘 서울 날씨 어때? 우산 챙길까"),
+                )
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        assert_eq!(typed_text(&history, "내일은?").lines().count(), 301);
+        guard(&history, "내일은?", &HashSet::new(), today);
+        let took = started.elapsed();
+        assert!(took.as_secs() < 5, "{took:?}");
+        assert!(std::ptr::eq(
+            crate::literal_regex("오늘|내일"),
+            crate::literal_regex("오늘|내일")
+        ));
     }
 }

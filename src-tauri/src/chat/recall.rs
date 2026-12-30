@@ -402,17 +402,21 @@ pub(super) struct Meaning<'a> {
     load: &'a dyn Fn() -> Option<Box<dyn Embed>>,
     model: std::cell::OnceCell<Option<Box<dyn Embed>>>,
     cache: &'a embed::Cache,
+    /// The answer was stopped (checked between batches of rows).
+    cancel: &'a AtomicBool,
 }
 
 impl<'a> Meaning<'a> {
     pub(super) fn new(
         load: &'a dyn Fn() -> Option<Box<dyn Embed>>,
         cache: &'a embed::Cache,
+        cancel: &'a AtomicBool,
     ) -> Self {
         Meaning {
             load,
             model: std::cell::OnceCell::new(),
             cache,
+            cancel,
         }
     }
 
@@ -541,7 +545,7 @@ fn labels_for(
                 )
             })
             .collect();
-        let vs = embed::vectors(m.cache, model, &items)?;
+        let vs = embed::vectors(m.cache, model, &items, m.cancel)?;
         let q = model.embed(&[embed::task_text(set.task, w)], false)?;
         let Some(q) = q.first() else {
             continue;
@@ -1361,7 +1365,7 @@ fn semantic(
             (format!("{}:{id}", src.key), content(line))
         })
         .collect();
-    let vs = embed::vectors(meaning.cache, model, &items)?;
+    let vs = embed::vectors(meaning.cache, model, &items, meaning.cancel)?;
     let q = model.embed(std::slice::from_ref(&ask.said), true)?;
     let Some(q) = q.first() else {
         return Ok(None);
@@ -3146,12 +3150,18 @@ mod tests {
         let today = day("2026-12-16");
         let cache = embed::Cache::in_memory().unwrap();
         let load = || Some(Box::new(Fake) as Box<dyn Embed>);
-        let meaning = Meaning::new(&load, &cache);
+        let go = AtomicBool::new(false);
+        let meaning = Meaning::new(&load, &cache, &go);
         let ask = ask_with("실적 정리 언제 했지?", today, None).unwrap();
         let (text, note, args) = search_plan(&c, &ask, Some(&meaning)).unwrap();
         assert_eq!(note, "1건", "{text}");
         assert!(text.contains("분기 보고서"), "{text}");
         assert_eq!(args["by_meaning"], true);
+        // Stopped: an error, never "no such record".
+        let stop = AtomicBool::new(true);
+        let empty = embed::Cache::in_memory().unwrap();
+        let stopped = search_plan(&c, &ask, Some(&Meaning::new(&load, &empty, &stop)));
+        assert!(stopped.is_err_and(|e| e.to_string() == llm::CANCELLED));
         // No value the user set up stands for "실적": all are as far.
         assert!(!text.contains("대신 설정된"), "{text}");
         // Without the model: nothing to go by.
