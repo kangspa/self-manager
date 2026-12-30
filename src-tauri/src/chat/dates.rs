@@ -349,6 +349,8 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
         r"(지지난주|저저번주|지난주|저번주|이번주|요번주|다음주|담주|(\d{1,2})주전|지지난|저저번|지난|저번|이번|요번|다음|담)?(?:([월화수목금토일])요일|(주말|평일|주중|주초|중반|후반))",
     );
     let mut prev_week = None;
+    // The last day that took its own coming week, and that week's Monday.
+    let mut last_own: Option<(i64, NaiveDate)> = None;
     for c in day_re.captures_iter(&compact) {
         let Some(m) = c.get(0) else { continue };
         // "주말마다": every weekend, not one.
@@ -414,7 +416,16 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
         // "월요일이랑 금요일 약속": each its own coming one. Only a week named by
         // the user goes on to the next day.
         let own = coming && named.is_none() && prev_week.is_none() && part.is_none();
+        // "금요일이랑 주말 약속", "토요일 일요일 일정" at a weekend: the weekend
+        // of the day before it, not the one under way.
+        let with_last = last_own.filter(|&(day, week)| {
+            named.is_none()
+                && week > monday
+                && monday + Duration::days(5) <= today
+                && (part == Some("주말") || (own && lo == 6 && day == 5))
+        });
         let (week, shift) = match (named, prev_week) {
+            (None, None) if with_last.is_some() => (with_last.map_or(monday, |l| l.1), Shift::Week),
             (Some(w), _) => (w, Shift::None),
             (None, Some(w)) => (w, Shift::Week),
             (None, None) if part.is_some_and(|w| w != "주말") => continue,
@@ -441,7 +452,9 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
                 Shift::Week,
             ),
         };
-        if !own {
+        if own {
+            last_own = Some((lo, week));
+        } else {
             prev_week = Some(week);
         }
         let (f, t) = (week + Duration::days(lo), week + Duration::days(hi));
@@ -717,10 +730,18 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
                 (Some(_), None) => part_of(y, mo, 1, 31),
                 _ => part_of(y, mo, lo, hi),
             }
-        } else if let Some(d) = num(4) {
+        } else if let Some(mut d) = num(4) {
+            // "GS25 5일": the match took the end of the word before with it.
+            let digits = c.get(4).map_or(start, |g| g.end());
+            if let Some(&e) = ends.iter().find(|&&e| start < e && e < digits) {
+                if let Ok(n) = compact[e..digits].parse() {
+                    (d, start) = (n, e);
+                }
+            }
+            let prefix = &compact[..start];
             // "120일 선물": the end of a longer number ("GS25 20일": of the word
             // before).
-            if prefix.ends_with(|c: char| c.is_ascii_digit()) && !ends.contains(&m.start()) {
+            if prefix.ends_with(|c: char| c.is_ascii_digit()) && !ends.contains(&start) {
                 continue;
             }
             // "5일장", "1일 1커피", "3일 연속", "7일 무료체험": a count.
@@ -966,7 +987,13 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
                     };
                     match next_shift {
                         // "월요일부터 금요일까지 일정" on a Wednesday: this week.
-                        Shift::Week if coming && shift == Shift::Week && b.1 > today => {
+                        // "토요일부터 수요일까지" on a Tuesday goes on to the next.
+                        Shift::Week
+                            if coming
+                                && shift == Shift::Week
+                                && b.1 > today
+                                && a.0 - Duration::days(7) >= monday =>
+                        {
                             a = (a.0 - Duration::days(7), a.1 - Duration::days(7))
                         }
                         Shift::Month => {
@@ -1300,6 +1327,29 @@ mod tests {
     }
 
     #[test]
+    fn weekdays_named_together_stay_together() {
+        check(
+            "2026-12-15",
+            &[
+                ("토요일부터 수요일까지 일정 알려줘", "2026-12-19~2026-12-23"),
+                ("주말부터 수요일까지 일정", "2026-12-19~2026-12-23"),
+            ],
+        );
+        check(
+            "2026-12-14",
+            &[("금요일부터 화요일까지 일정", "2026-12-18~2026-12-22")],
+        );
+        // On a Sunday: the weekend after the Friday, not the one ending.
+        check(
+            "2026-12-20",
+            &[
+                ("금요일이랑 주말 약속 있어?", "2026-12-25~2026-12-27"),
+                ("토요일 일요일 일정", "2026-12-26~2026-12-27"),
+            ],
+        );
+    }
+
+    #[test]
     fn a_length_ends_where_its_word_ends() {
         check(
             WED,
@@ -1343,6 +1393,8 @@ mod tests {
                 ("사귄 지 120일 선물 뭐 샀지", ""),
                 ("GS25 20일에 얼마 썼어?", "2026-11-20"),
                 ("이마트24 15일에 얼마 썼지?", "2026-12-15"),
+                ("GS25 5일에 얼마 썼어?", "2026-12-05"),
+                ("이마트24 5일에 얼마 썼지?", "2026-12-05"),
                 // Typed apart as often as not.
                 ("내일 모레 일정", "2026-12-18"),
                 ("어제오늘 뭐 샀지?", "2026-12-15~2026-12-16"),

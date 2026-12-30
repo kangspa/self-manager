@@ -34,13 +34,14 @@ pub(super) fn query_arg(args: &Value) -> String {
 pub(super) fn search_records(app: &AppHandle, args: &Value) -> Result<(String, String)> {
     // On a connection of its own, as the app's own search: the screens do
     // not wait while every table is read.
-    match records_read(app) {
+    let (found, note) = match records_read(app) {
         Some(c) => search_records_in(&c, args, true),
         None => app
             .state::<AppState>()
             .db
             .with(|c| search_records_in(c, args, true)),
-    }
+    }?;
+    Ok((tidy_rows(&found), note))
 }
 
 /// `search_records` on a given connection (tests pass a copy). `narrow`

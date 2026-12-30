@@ -1304,10 +1304,11 @@ fn search_records_for(
     let cache = crate::embed::Cache::open(&dir).or_else(|_| crate::embed::Cache::in_memory())?;
     let meaning = recall::Meaning::new(&load, &cache, cancel);
     let meaning = path.as_ref().map(|_| &meaning);
-    match records_read(app) {
+    let (found, note, args) = match records_read(app) {
         Some(c) => recall::search_plan(&c, ask, meaning),
         None => state.db.with(|c| recall::search_plan(c, ask, meaning)),
-    }
+    }?;
+    Ok((tidy_rows(&found), note, args))
 }
 
 /// The profile's records, opened read-only beside the app's own connection.

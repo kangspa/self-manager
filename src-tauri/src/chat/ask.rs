@@ -74,6 +74,11 @@ impl RecordAsk {
         a
     }
 
+    /// Made by `overdue_ask`: the open to-dos past their due date.
+    pub(super) fn wants_overdue(&self) -> bool {
+        self.table == Some("tasks") && asks_overdue(&self.said)
+    }
+
     /// What was looked for, as the user would say it ("'이창혁 선물',
     /// 2026-12-01 ~ 2026-12-16", "음식, 2026-12-15").
     /// `wide`: the days had nothing, so every date was searched.
@@ -83,10 +88,16 @@ impl RecordAsk {
             d.push(format!("'{}'", self.asked));
         }
         d.extend(self.topic.map(str::to_string));
+        let overdue = self.wants_overdue();
+        if overdue {
+            d.push("기한 지난 할 일".into());
+        }
         if wide {
             d.push("날짜 무관".into());
         } else {
-            d.extend(self.days.iter().map(|&s| span_text(s)));
+            // "Up to yesterday" is what overdue means.
+            let days = self.days.iter().filter(|s| !(overdue && open_start(s.0)));
+            d.extend(days.map(|&s| span_text(s)));
             if self.carried && !self.days.is_empty() {
                 d.push("앞 질문의 기간".into());
             }
@@ -302,6 +313,15 @@ pub(super) fn record_score(text: &str) -> i32 {
     ]) {
         score += 2;
     }
+    // "내일 뭐 있어?", "주말에 뭐 있지": what the days hold ("오늘 뭐 있는
+    // 날이야" asks what day it is).
+    if crate::literal_regex(
+        "(오늘|내일|모레|글피|주말|요일|이번주|다음주|담주|이번달|다음달|담달|[0-9]일)(은|는|엔|에|에는|에도|도)?(뭐|뭔가|무슨일|뭔일)(가|이|라도)?(있(어|나|냐|니|지|었|을까|는지|습|음)|없(어|나|냐|니|지|었|을까|는지))",
+    )
+    .is_match(&compact)
+    {
+        score += 2;
+    }
     // "요즘 옷 너무 사는듯", "택시 습관적으로 타는거 같음": a habit of the
     // user's, which the records show.
     if crate::literal_regex("는듯|는거같|는것같|는거갈|는편").is_match(&compact) {
@@ -318,8 +338,20 @@ pub(super) fn record_score(text: &str) -> i32 {
     if asking {
         score += 1;
     }
-    // "주가" but not "자주가나".
-    let stock = crate::literal_regex("(^|[^자])주가").is_match(&compact);
+    // "테슬라 주가", "애플주가"; not "자주가나", "맥주가", "지난 주가", "한 주가".
+    let stock = words.iter().enumerate().any(|(i, w)| {
+        let week = |p: &str| {
+            let leads = [
+                "한", "두", "세", "네", "몇", "지난", "이번", "다음", "저번", "요번", "담", "매",
+            ];
+            leads.iter().any(|k| p.ends_with(k))
+        };
+        match w.find("주가") {
+            Some(0) => !words[..i].last().is_some_and(|p| week(p)),
+            Some(at) => w[..at].chars().count() > 1 && !week(&w[..at]),
+            None => false,
+        }
+    });
     // "오늘비와?", "내일기온": weather written together with a day. Word by
     // word: "회비와 선물값" and "전기온수매트" only hold the same letters.
     let glued_weather = words.iter().any(|w| {
@@ -825,7 +857,8 @@ pub(super) fn record_ask_scored(
     bonus: i32,
 ) -> Option<RecordAsk> {
     // Before the score: "마감 지난 거 있어?" has no other sign of the records.
-    if asks_overdue(text) {
+    // "기한 지난 거 먹어도 돼?" asks for advice.
+    if asks_overdue(text) && !general_ask(text, true) {
         let (own, topic) = record_words(text);
         if topic.is_none() && own.iter().all(|w| late_word(w)) {
             return overdue_ask(text, today, &record_spans(text, today));
@@ -910,9 +943,19 @@ pub(super) fn about_plans(text: &str) -> bool {
 /// "밀린 할 일 뭐야"), not for what else runs out ("유통기한 지난 우유").
 pub(super) fn asks_overdue(text: &str) -> bool {
     let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    !["유통기한", "소비기한", "유효기", "사용기한"]
-        .iter()
-        .any(|k| t.contains(k))
+    // "마감이 지난주 금요일이었던 할 일": 지난 there begins a date. "기한
+    // 지났으면 어떻게 돼?": what if, no list.
+    let t = crate::literal_regex("지난(주|달|해|번|[월화수목금토일]요일)").replace_all(&t, " ");
+    ![
+        "유통기한",
+        "소비기한",
+        "유효기",
+        "사용기한",
+        "지났으면",
+        "넘겼으면",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
         && crate::literal_regex(concat!(
             "(기한|마감일?|기일)(이|을|은|도)?(벌써|이미)?(지난|지났|지나버|넘긴|넘겼|넘은|놓친)",
             "|밀린(할일|할거|할것|거|것|게|일(이|은|들|도|뭐|있|좀|알려|보여|$))",
@@ -951,20 +994,27 @@ fn late_word(w: &str) -> bool {
         || GENERIC.contains(&w)
 }
 
-/// The to-dos due before today, or in `days` as far as they are past.
+/// The to-dos due before today, or in `days` as far as they are past. Days
+/// that begin today or later ("오늘 밀린 할 일", "이번 주" on a Monday) say when
+/// it is asked, not when they were due.
 fn overdue_ask(text: &str, today: chrono::NaiveDate, days: &[Days]) -> Option<RecordAsk> {
     let yesterday = today.pred_opt()?;
-    let long_ago = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)?;
-    let from = days.first().map_or(long_ago, |d| d.0).min(yesterday);
-    let to = days.last().map_or(yesterday, |d| d.1.min(yesterday));
+    let mut days: Vec<Days> = days
+        .iter()
+        .filter(|d| d.0 <= yesterday)
+        .map(|d| (d.0, d.1.min(yesterday)))
+        .collect();
+    if days.is_empty() {
+        days.push((chrono::NaiveDate::from_ymd_opt(1900, 1, 1)?, yesterday));
+    }
     Some(RecordAsk {
         query: String::new(),
         asked: String::new(),
         topic: None,
         table: Some("tasks"),
-        from: Some(from),
-        to: Some(to),
-        days: vec![(from, to.max(from))],
+        from: days.first().map(|d| d.0),
+        to: days.last().map(|d| d.1),
+        days,
         domain: Some(recall::Domain::Plan),
         carried: false,
         follow_up: false,
@@ -1036,5 +1086,75 @@ mod tests {
         ] {
             assert!(record_score(q) < RECORD_SCORE, "{q}: {}", record_score(q));
         }
+    }
+
+    #[test]
+    fn what_a_day_holds_is_a_record_question() {
+        for q in [
+            "내일 뭐 있어?",
+            "주말에 뭐 있지",
+            "금요일에 뭐 있어",
+            "25일에 뭐 있나",
+            "다음 주는 뭐 있어?",
+            "지난 주가 어땠지",
+            "지난 한 주가 어땠지",
+        ] {
+            assert!(asks_records(q), "{q}: {}", record_score(q));
+        }
+        for q in [
+            "오늘 뭐 있는 날이야?",
+            "내일 뉴스 뭐 있어?",
+            "넷플릭스에 뭐 있어?",
+            "오늘 삼성전자 주가 알려줘",
+            "오늘 애플주가 어때?",
+        ] {
+            assert!(!asks_records(q), "{q}: {}", record_score(q));
+        }
+    }
+
+    #[test]
+    fn past_a_deadline_is_a_list_only_when_one_is_asked_for() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        for q in [
+            "기한 지난 거 먹어도 돼?",
+            "기한 지났으면 어떻게 돼?",
+            "마감 지났는데 어떡하지?",
+        ] {
+            assert!(record_ask_scored(q, today, 0).is_none(), "{q}");
+        }
+        for q in [
+            "마감이 지난주 금요일이었던 할 일 뭐였지?",
+            "기한이 지난달이었던 할 일",
+        ] {
+            assert!(!asks_overdue(q), "{q}");
+        }
+        assert!(asks_overdue("지난주에 기한 지난 할 일 알려줘"));
+        // Asked for "now": every one of them, not only yesterday's.
+        for (q, from) in [
+            ("오늘 밀린 할 일 뭐야?", "1900-01-01"),
+            ("오늘 기준 기한 지난 할 일 알려줘", "1900-01-01"),
+            ("이번 주 밀린 할 일 뭐야?", "2026-12-14"),
+            ("지난주 밀린 할 일 뭐야?", "2026-12-07"),
+        ] {
+            let ask = record_ask_scored(q, today, 0).unwrap();
+            assert_eq!(ask.from.unwrap().to_string(), from, "{q}");
+            assert!(ask.to.unwrap() < today, "{q}");
+        }
+        let monday = chrono::NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let ask = record_ask_scored("이번 주 밀린 할 일 뭐야?", monday, 0).unwrap();
+        assert_eq!(ask.from.unwrap().to_string(), "1900-01-01");
+    }
+
+    #[test]
+    fn a_length_is_no_word_to_look_for() {
+        for q in [
+            "지난 한 주를 정리해줘",
+            "지난 한 달을 통틀어 얼마 썼어?",
+            "지난 두 달새 얼마 썼어?",
+            "이번 달 제일 조금 쓴 날이 언제야?",
+        ] {
+            assert!(record_words(q).0.is_empty(), "{q}: {:?}", record_words(q));
+        }
+        assert_eq!(record_words("맥주를 언제 마셨지?").0, ["맥주"]);
     }
 }

@@ -337,7 +337,14 @@ impl Privacy {
             if self.said.contains(&s) {
                 return true;
             }
-            if self.private.contains(&s) && unhonored(&s) == s && !s.ends_with(['의', '에']) {
+            // "제주도" of the records is the "제주" the user typed.
+            let place = |w: &str| PLACES.contains(&w);
+            let same_place = place(&s) && s.strip_suffix('도').is_some_and(place);
+            if self.private.contains(&s)
+                && unhonored(&s) == s
+                && !s.ends_with(['의', '에'])
+                && !same_place
+            {
                 return false;
             }
         }
@@ -387,6 +394,7 @@ mod tests {
             ("수진도 나와?", "수진이", "수진"),
             ("민지 콘서트 언제야", "민지의 생일", "민지의 콘서트"),
             ("모모 카페의 메뉴", "모모카페", "모모카페 메뉴"),
+            ("제주 맛집 추천해줘", "제주도 여행", "제주도 맛집"),
         ] {
             let mut p = Privacy::default();
             p.typed(typed);

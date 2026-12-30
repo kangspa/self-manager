@@ -162,7 +162,9 @@ pub(super) fn rows_answer(result: &str, cut: bool) -> String {
     let mut body = result;
     let mut said: Vec<String> = Vec::new();
     while let Some((first, rest)) = body.split_once("\n\n") {
-        let lead = !first.lines().any(|l| l.trim_start().starts_with('#'))
+        let lead = !first
+            .lines()
+            .any(|l| l.trim_start().starts_with('#') || l.starts_with("- "))
             && LEAD.iter().any(|n| first.contains(n));
         if !lead {
             break;
@@ -224,9 +226,41 @@ pub(super) fn no_call(
     }
 }
 
+/// Found rows as a person would list them: "#1798643660376015 2026-12-31 (목) |
+/// 치과 검진 | 시간: 2026-12-31T13:00 ~ 2026-12-31T14:00" becomes "- 2026-12-31
+/// (목) | 치과 검진 | 시간: 13:00 ~ 14:00". A small model copies the row's number
+/// into its answer, and each takes as long to read as the row itself. A time on
+/// another day than the row's keeps its date.
+/// Used by: `search_records_for`, `search_records`.
+pub(super) fn tidy_rows(result: &str) -> String {
+    let id = crate::literal_regex(r"^#\d+\s+");
+    let at = crate::literal_regex(r"(\d{4}-\d\d-\d\d)T(\d\d:\d\d)(:\d\d)?");
+    let lines: Vec<String> = result
+        .lines()
+        .map(|l| {
+            let row = id.replace(l, "");
+            if row.len() == l.len() {
+                return l.to_string();
+            }
+            let day = row.get(..10).unwrap_or("").to_string();
+            let row = at.replace_all(&row, |c: &regex::Captures| {
+                if c[1] == day {
+                    c[2].to_string()
+                } else {
+                    format!("{} {}", &c[1], &c[2])
+                }
+            });
+            format!("- {row}")
+        })
+        .collect();
+    lines.join("\n")
+}
+
 /// The app's record search as it goes under the question: fenced like the
 /// web's results (`fresh_block`), with what was looked for. When nothing
 /// was found the model is told so, and to say so if the records were asked.
+/// The closing note speaks of sums only where there is one: a small model
+/// otherwise adds "금액 합계: 0원" to a list of to-dos.
 pub(super) fn record_block(ask: &RecordAsk, result: &str, found: bool, wide: bool) -> String {
     let clean = untrusted(result);
     let mut what = ask.described(wide);
@@ -239,7 +273,12 @@ pub(super) fn record_block(ask: &RecordAsk, result: &str, found: bool, wide: boo
         };
     }
     if found {
-        format!("[기록에서 찾은 결과 ({what})]\n[참고 자료 시작]\n{clean}\n[참고 자료 끝]\n[이 기록에 적힌 날짜·이름·금액 그대로 답하세요. 금액을 물으면 목록을 더하지 말고 '금액 합계'로 답하세요(목록은 일부만 보입니다). 기록에 없는 시각이나 내용은 지어내지 마세요.]")
+        let how = if clean.contains("금액 합계") {
+            "날짜·이름·금액 그대로 답하세요. 얼마인지 물으면 '금액 합계'에 적힌 값으로 답하고 목록을 더하지 마세요(목록은 일부만 보입니다). 무엇이 있는지 물으면 이름을 빠뜨리지 말고 모두 적으세요."
+        } else {
+            "날짜와 이름 그대로 답하세요. 물은 것에 맞는 기록이 여러 건이면 이름을 하나도 빼지 말고 모두 적으세요."
+        };
+        format!("[기록에서 찾은 결과 ({what})]\n[참고 자료 시작]\n{clean}\n[참고 자료 끝]\n[이 기록에 적힌 {how} 기록에 없는 시각이나 내용은 지어내지 마세요.]")
     } else {
         format!("[기록에서 {what}을(를) 찾아봤지만 맞는 기록이 없습니다. 사용자의 기록을 물은 것이면 기록이 없다고 답하세요.]")
     }
@@ -477,6 +516,44 @@ pub(super) fn stream_view(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn found_rows_are_listed_without_numbers_and_long_times() {
+        let found = "캘린더: 2건\n#1798643660376015 2026-12-31 (목) | 치과 검진 | 시간: 2026-12-31T13:00 ~ 2026-12-31T14:00\n#5 2026-12-31 (목) | 여행 | 시간: 2026-12-31T22:00 ~ 2027-01-02T09:30 | 설명: #3 게이트";
+        assert_eq!(
+            tidy_rows(found),
+            "캘린더: 2건\n- 2026-12-31 (목) | 치과 검진 | 시간: 13:00 ~ 14:00\n- 2026-12-31 (목) | 여행 | 시간: 22:00 ~ 2027-01-02 09:30 | 설명: #3 게이트"
+        );
+        // A heading, a note and a row's own second line stay as they are.
+        let other = "한눈에 보기:\n- 한 일: 없음\n2026-12-31T13:00 메모";
+        assert_eq!(tidy_rows(other), other);
+        // Shown as the answer itself when the model only says it searched.
+        let rows = format!(
+            "아래는 2026-12-31의 기록을 종류별로 모은 것입니다. 골라 답하세요.\n\n{}",
+            tidy_rows(found)
+        );
+        let shown = rows_answer(&rows, false);
+        assert!(
+            shown.contains("- 2026-12-31 (목) | 치과 검진") && !shown.contains("골라 답하세요"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn the_note_under_the_records_asks_for_every_match() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
+        let ask = record_ask("이번 주 일정 알려줘", today).unwrap();
+        let plans = record_block(&ask, "캘린더: 2건", true, false);
+        assert!(
+            plans.contains("모두 적으세요") && !plans.contains("금액"),
+            "{plans}"
+        );
+        let money = record_block(&ask, "가계부: 2건, 금액 합계 9,000원", true, false);
+        assert!(
+            money.contains("모두 적으세요") && money.contains("'금액 합계'에"),
+            "{money}"
+        );
+    }
 
     #[test]
     fn text_from_elsewhere_cannot_speak_as_the_user() {

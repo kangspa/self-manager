@@ -131,6 +131,7 @@ pub(super) fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
         "비싸게",
         "많이",
         "적게",
+        "조금",
         "자주",
         "자주가나",
         "자주가냐",
@@ -661,6 +662,12 @@ pub(super) fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
     let said = crate::literal_regex(r"기억이?\s*안\s*(나|남|난다|나네|나요)")
         .replace_all(text, " ")
         .into_owned();
+    // "지난 한 주를 정리해줘", "두 달새": a length, not a word in a row.
+    let said = crate::literal_regex(
+        r"(^|\s|지난|최근)(한|두|세|네|몇)\s*(주|달|해)(를|을|가|이|새|새에|여|여간)($|[\s?？.!,])",
+    )
+    .replace_all(&said, "$1 $5")
+    .into_owned();
     // "search_records 이런거 말고": a complaint about the answer, and the
     // tool's name is in no row.
     let said = crate::literal_regex(r"`?(search_records|web_search|fetch_page)`?")
