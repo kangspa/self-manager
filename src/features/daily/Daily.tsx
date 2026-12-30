@@ -59,6 +59,9 @@ function Today({ t, presets, onOpen }: { t: string; presets: Row[]; onOpen: () =
   );
 }
 
+/** Stands for a deleted item: its records show as "메모" (its delete question says so). */
+const GONE = { label: "메모", color: null, emoji: null } as unknown as Row;
+
 /** The page. `anchor` is any day of the shown week/month; `open` = the day whose dialog is open. */
 export default function Daily() {
   // Re-render when the first-day-of-week setting changes.
@@ -68,7 +71,9 @@ export default function Daily() {
   const [open, setOpen] = useState<string | null>(null);
   // Phone layout (styles.css switches at 760px).
   const narrow = useMediaQuery("(max-width: 760px)");
-  const presets = useRows("daily_presets", { filters: [{ col: "archived", op: "=", value: 0 }], order: [["sort", "asc"], ["id", "asc"]] });
+  // Hidden items too: what was recorded for them still shows. Only the active ones can be picked.
+  const presets = useRows("daily_presets", { order: [["sort", "asc"], ["id", "asc"]] });
+  const active = presets.rows.filter((p) => !p.archived);
   // The days drawn: the week, or the month padded out to whole weeks.
   const [from, to] = mode === "week" ? weekRange(anchor) : (() => { const [a, b] = monthRange(parseYmd(anchor)); return [weekRange(a)[0], weekRange(b)[1]] as const; })();
   // The result carries its own period, and the grid draws that one: the previous week or
@@ -126,7 +131,7 @@ export default function Daily() {
         {/* No empty row: it would add a second gap under the header on a day without chips. */}
         {checks.length + pending.length > 0 && (
           <div className="row" style={{ gap: 4 }}>
-            {checks.map((l) => { const p = pmap.get(l.preset_id); return p ? item(p, l.id) : null; })}
+            {checks.map((l) => { const p = pmap.get(l.preset_id); return item(p ?? GONE, l.id); })}
             {pending.map((id) => { const p = pmap.get(id); return p ? item(p, `p${id}`, true) : null; })}
           </div>
         )}
@@ -143,9 +148,9 @@ export default function Daily() {
   return (
     <div>
       <PageHeader title="일일 관리" icon={<DailyIcon size="1.25em" />} sub="매일 할 일과 한 일을 한눈에" actions={<Link to="/settings#daily" className="btn" aria-label="항목·반복 설정" title="항목·반복 설정"><Icon svg={tuneIcon} /> <span className="btn-label">항목·반복 설정</span></Link>} />
-      {presets.rows.length > 0 && <Today key={t} t={t} presets={presets.rows} onOpen={() => { setAnchor(t); setOpen(t); }} />}
+      {active.length > 0 && <Today key={t} t={t} presets={active} onOpen={() => { setAnchor(t); setOpen(t); }} />}
       <PeriodNav p={period} modes={["week", "month"]} />
-      {!presets.loading && presets.rows.length === 0 && (
+      {!presets.loading && active.length === 0 && (
         <Empty action={<Link to="/settings#daily" className="btn primary"><Icon svg={tuneIcon} /> 항목 만들기</Link>}>매일 체크할 항목(운동, 독서 등)을 먼저 만들어 주세요</Empty>
       )}
       {v && (
@@ -161,7 +166,7 @@ export default function Daily() {
           )}
         </div>
       )}
-      {open && <DayModal date={open} day={v?.days[open] ?? EMPTY_DAY} presets={presets.rows} onClose={() => setOpen(null)} />}
+      {open && <DayModal date={open} day={v?.days[open] ?? EMPTY_DAY} presets={active} all={presets.rows} onClose={() => setOpen(null)} />}
     </div>
   );
 }

@@ -83,9 +83,9 @@ const ticking = new Set<string>();
 /**
  * One day's record: check items, memo items and free memos. Also opened from the home widget.
  * `day` comes from the opener (it reloads after each write), `presets` are the
- * active items.
+ * active items (the buttons), `all` the hidden ones too (what the logs are called).
  */
-export function DayModal({ date, day, presets, onClose }: { date: string; day: Day; presets: Row[]; onClose: () => void }) {
+export function DayModal({ date, day, presets, all, onClose }: { date: string; day: Day; presets: Row[]; all: Row[]; onClose: () => void }) {
   // The note being written: undefined = no note box, null = a free memo,
   // a number = a memo for that preset.
   const [memoFor, setMemoFor] = useState<number | null | undefined>(undefined);
@@ -168,7 +168,7 @@ export function DayModal({ date, day, presets, onClose }: { date: string; day: D
         <div className="section-title">이 날의 기록</div>
         {day.logs.length === 0 && <Empty>아직 기록이 없습니다</Empty>}
         {day.logs.map((l) => {
-          const p = presets.find((x) => x.id === l.preset_id);
+          const p = all.find((x) => x.id === l.preset_id);
           return (
             <div key={l.id} className="list-row">
               <PresetIcon emoji={p?.emoji} color={p?.color || "#9b9b9b"} />
