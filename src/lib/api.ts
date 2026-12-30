@@ -99,6 +99,8 @@ export type Query = {
   order?: [string, "asc" | "desc"][];
   limit?: number;
   offset?: number;
+  /** Columns left out of the rows (big ones the caller does not use); such a row must never be written back whole. */
+  omit?: string[];
 };
 
 /** The tables the generic `db.*` calls may touch (Rust checks the same list). */

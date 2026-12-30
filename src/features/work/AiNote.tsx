@@ -116,7 +116,8 @@ function RecordControls({ m }: { m: Row }) {
 /**
  * One AI note: a folded line (title, date, state, recording controls) that
  * opens in place into the minutes and the full transcript.
- * `m` is the `meetings` row; the title autosaves as you type.
+ * `m` is the `meetings` row, from a list without its transcript (workData
+ * NOTE_OMIT); the title autosaves as you type.
  */
 export function AiNote({ m, defaultOpen }: { m: Row; defaultOpen?: boolean }) {
   const [open, setOpen] = useState(!!defaultOpen);
@@ -150,9 +151,15 @@ export function AiNote({ m, defaultOpen }: { m: Row; defaultOpen?: boolean }) {
         <span className={`badge ${m.status === "done" ? "ok" : m.status === "error" ? "warn" : ""}`}>{MEETING_STATUS[m.status] ?? m.status}</span>
       </div>
       {!open && preview && <div className="faint small ellipsis ai-note-preview">{preview}</div>}
-      {open && <AiNoteBody m={m} />}
+      {open && ("transcript_json" in m ? <AiNoteBody m={m} /> : <AiNoteFull id={m.id} />)}
     </div>
   );
+}
+
+/** The unfolded note of a list row: reads the whole row first (the body needs the transcript from the start). */
+function AiNoteFull({ id }: { id: number }) {
+  const { data: m } = useLoad(() => db.get("meetings", id), [id], ["meetings"]);
+  return m && <AiNoteBody m={m} />;
 }
 
 /**

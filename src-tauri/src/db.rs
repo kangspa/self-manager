@@ -863,8 +863,8 @@ pub struct Filter {
 }
 
 /// The `query` argument of `db_list` / `db_stats`: filters (all must match),
-/// a free-text search over the table's `search` columns, the order, and paging
-/// (limit defaults to 500, at most 5000).
+/// a free-text search over the table's `search` columns, the order, paging
+/// (limit defaults to 500, at most 5000) and the columns to leave out.
 #[derive(Deserialize, Default)]
 pub struct ListQuery {
     #[serde(default)]
@@ -876,6 +876,9 @@ pub struct ListQuery {
     pub order: Vec<(String, String)>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+    /// Big columns the caller does not use (a meeting's transcript); `db_list` only.
+    #[serde(default)]
+    pub omit: Vec<String>,
 }
 
 /// The whitelisted table `name`, or an "unknown table" error.
@@ -951,12 +954,25 @@ fn where_sql(t: &TableDef, q: &ListQuery) -> Result<(String, Vec<SqlValue>)> {
     ))
 }
 
-/// Rows of `table` matching `q`, as JSON objects (all columns).
+/// Rows of `table` matching `q`, as JSON objects (all columns but `q.omit`).
 /// Used by: the `db_list` command (lib.rs).
 pub fn list(conn: &Connection, table: &str, q: &ListQuery) -> Result<Vec<Value>> {
     let t = table_def(table)?;
     let (wh, params) = where_sql(t, q)?;
-    let mut sql = format!("SELECT * FROM {}{wh}", t.name);
+    let cols = if q.omit.is_empty() {
+        "*".to_string()
+    } else {
+        for c in &q.omit {
+            check_col(t, c)?;
+        }
+        let mut cols = vec!["id", "updated_at"];
+        if t.has_created {
+            cols.push("created_at");
+        }
+        cols.extend(t.cols.iter().filter(|c| !q.omit.iter().any(|o| o == *c)));
+        cols.join(", ")
+    };
+    let mut sql = format!("SELECT {cols} FROM {}{wh}", t.name);
     if !q.order.is_empty() {
         let mut parts = Vec::new();
         for (c, d) in &q.order {
@@ -1217,6 +1233,30 @@ pub(crate) fn test_dir(area: &str, name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A list may leave out a big column: every other one still comes, and only known names are taken.
+    #[test]
+    fn list_leaves_out_the_omitted_columns() {
+        let dir = test_dir("test", "omit");
+        let db = Db::open(dir.join("live.db")).unwrap();
+        let note = serde_json::json!({"title": "t", "summary_md": "s", "transcript_json": "[]"});
+        db.write(|tx| upsert(tx, "meetings", note.as_object().unwrap()))
+            .unwrap();
+        let read = |omit: &[&str]| {
+            let q = ListQuery {
+                omit: omit.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            };
+            db.with(|c| list(c, "meetings", &q))
+        };
+        let full = read(&[]).unwrap().remove(0);
+        let mut light = read(&["transcript_json"]).unwrap().remove(0);
+        assert!(light.get("transcript_json").is_none());
+        light["transcript_json"] = full["transcript_json"].clone();
+        assert_eq!(light, full);
+        assert!(read(&["nope"]).is_err());
+        assert!(read(&["title FROM tasks;--"]).is_err());
+    }
 
     /// A profile switch moves every later read and write to the other file, and back.
     #[test]

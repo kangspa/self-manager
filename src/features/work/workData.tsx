@@ -10,6 +10,9 @@ import { useRows } from "../../lib/hooks";
 export const NONE = [{ col: "id", op: "=" as const, value: -1 }];
 /** Display order: by date, then manual sort, then id. */
 export const ORDER: [string, "asc" | "desc"][] = [["date", "asc"], ["sort", "asc"], ["id", "asc"]];
+// A transcript is up to a few hundred KB per note and no list draws it: only an
+// unfolded note reads it (AiNote).
+export const NOTE_OMIT = ["transcript_json"];
 /** Merge row lists, dropping duplicates by id (a later copy of the same id wins, at the first one's position). */
 export const uniq = (...lists: Row[][]) => [...new Map(lists.flat().map((r) => [r.id, r])).values()];
 // The database returns at most LIMIT rows per query; one row fewer is shown,
@@ -76,7 +79,7 @@ export function useKept(table: "work_logs" | "meetings", key: string, rows: Row[
   // Rows the query dropped are read by id: gone from there too = deleted. Until
   // that answer comes (or when it fails) they stay as last seen, so an open card is never unmounted.
   const lost = fresh ? [...map.keys()].filter((id) => !matched.has(id)) : [];
-  const back = useRows(table, { filters: lost.length ? [{ col: "id", op: "in", value: lost }] : NONE, limit: LIMIT });
+  const back = useRows(table, { filters: lost.length ? [{ col: "id", op: "in", value: lost }] : NONE, limit: LIMIT, omit: table === "meetings" ? NOTE_OMIT : undefined });
   const found = new Map(back.rows.map((r) => [r.id, r]));
   const out: Row[] = [];
   for (const [id, s] of map) {
@@ -110,7 +113,7 @@ export function usePhases() {
   return useRows("work_logs", { filters: [{ col: "kind", op: "=", value: "phase" }], order: ORDER, limit: 5000 }).rows;
 }
 
-/** AI notes (meetings) matching `filters`, oldest first (date, then id). Used by: useNotes, ByDate, ByProject. */
+/** AI notes (meetings) matching `filters`, oldest first (date, then id), without their transcripts. Used by: useNotes, ByDate, ByProject. */
 export function useMeetings(filters: Filter[]) {
-  return useRows("meetings", { filters, order: [["date", "asc"], ["id", "asc"]], limit: 5000 });
+  return useRows("meetings", { filters, order: [["date", "asc"], ["id", "asc"]], limit: 5000, omit: NOTE_OMIT });
 }
