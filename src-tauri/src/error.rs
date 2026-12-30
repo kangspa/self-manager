@@ -24,8 +24,9 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
+    /// Built only by the `From` below, which leaves the address out.
     #[error("http: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
     #[error("tauri: {0}")]
     Tauri(#[from] tauri::Error),
     /// A plain message written for the user (most app-level errors, in Korean).
@@ -48,6 +49,14 @@ impl Error {
     }
 }
 
+/// reqwest adds the request's address to its text, and some addresses are
+/// secrets themselves (a token in the query, a Drive upload session).
+impl From<reqwest::Error> for Error {
+    fn from(e: reqwest::Error) -> Self {
+        Error::Http(e.without_url())
+    }
+}
+
 // Commands return errors to the frontend as plain strings.
 impl Serialize for Error {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
@@ -58,3 +67,31 @@ impl Serialize for Error {
 /// `Result<T>` with this module's `Error` filled in, so signatures can say
 /// `Result<Value>` instead of `std::result::Result<Value, Error>`.
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Errors are shown in toasts and written to the log.
+    #[test]
+    fn a_failed_request_never_shows_its_address() {
+        // Port 9 of this computer: nothing answers there.
+        let url = "http://127.0.0.1:9/tokeninfo?access_token=secret";
+        let sent =
+            tauri::async_runtime::block_on(async { reqwest::Client::new().get(url).send().await });
+        let raw = sent.unwrap_err();
+        assert!(
+            raw.to_string().contains("secret"),
+            "reqwest itself shows it"
+        );
+        let e = Error::from(raw);
+        assert!(
+            !e.to_string().contains("secret") && !format!("{e:?}").contains("secret"),
+            "{e}"
+        );
+        assert!(
+            matches!(e, Error::Http(h) if h.is_connect()),
+            "reset.rs asks for the reason"
+        );
+    }
+}
