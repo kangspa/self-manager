@@ -218,6 +218,32 @@ pub(crate) async fn meeting_rec_recover(
     store_recording(&app, id, &file, seconds, at.into())
 }
 
+/// Deletes the cut-off recording `meeting_here` tells of. Only that one: the
+/// next, if there are more, is told of afterwards. The meeting keeps what it has.
+#[tauri::command]
+pub(crate) async fn meeting_rec_discard(
+    app: AppHandle,
+    id: i64,
+    profile_token: String,
+) -> Result<()> {
+    let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
+    // Refused while this meeting records: that file is not a leftover.
+    let _flag = job_start(&app, id)?;
+    let _job = JobGuard(&app, id);
+    let m = meeting_row(&app, id)?;
+    if let Some(file) = stt::leftovers(&app, id).into_iter().next() {
+        std::fs::remove_file(file)?;
+    }
+    // Left so by the app that was killed.
+    if m["status"].as_str() == Some("recording") {
+        let back = status_without_recording(&app, id, &m, None)?;
+        if back.as_deref() != Some("recording") {
+            set_meeting(&app, id, json!({ "status": back }))?;
+        }
+    }
+    Ok(())
+}
+
 /// Decodes the audio the user picked into `dest`; returns its length and the
 /// file's name. Android hands out a content:// address instead of a path: the
 /// plugin copies that file into the cache first. Blocking.

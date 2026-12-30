@@ -1613,6 +1613,7 @@ pub fn run() {
             meetings::meeting_rec_append,
             meetings::meeting_rec_stop,
             meetings::meeting_rec_recover,
+            meetings::meeting_rec_discard,
             meetings::meeting_here,
             meetings::meeting_import,
             meetings::meeting_transcribe,

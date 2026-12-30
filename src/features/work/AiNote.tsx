@@ -6,7 +6,7 @@ import { api, db, Row } from "../../lib/api";
 import { useAutosave, useLoad, useOnce } from "../../lib/hooks";
 import { appendRich, richToMarkdown } from "../../lib/rich";
 import { fmtDate, today } from "../../lib/date";
-import { deleteNote, fmtClock, importAudio, pauseRecording, recoverRecording, startRecording, stopRecording, useRecording } from "./recordings";
+import { deleteNote, discardRecording, fmtClock, importAudio, pauseRecording, recoverRecording, startRecording, stopRecording, useRecording } from "./recordings";
 import { fmtSize, LooseFiles, useAttachmentList } from "../../components/Attachments";
 import { RichText } from "../../components/RichText";
 import { confirmDialog, Empty, run, SteadyText, Tabs, toast } from "../../components/ui";
@@ -256,6 +256,12 @@ function AiNoteBody({ m }: { m: Row }) {
     await run(() => recoverRecording(mid), "녹음을 되살렸습니다");
     setBusy(false);
   };
+  const discard = async () => {
+    if (!(await confirmDialog(`끊긴 녹음(${fmtClock(leftover)})을 지울까요? 되살릴 수 없습니다.`, true))) return;
+    setBusy(true);
+    await run(() => discardRecording(mid), "끊긴 녹음을 지웠습니다");
+    setBusy(false);
+  };
   // Each "할 일" line of the minutes becomes a checklist task, in one write.
   const toTasks = useOnce(async () => {
     await db.bulk(items.map((t) => ({ table: "tasks" as const, row: { title: t, note: `회의: ${m.title}` } })));
@@ -311,8 +317,9 @@ function AiNoteBody({ m }: { m: Row }) {
           </>
         ) : lost ? (
           <>
-            <span className="small muted grow ellipsis">저장되지 않고 끊긴 녹음이 있습니다 ({fmtClock(leftover)})</span>
-            <button className="btn sm" disabled={busy} onClick={recover}>끊긴 녹음 되살리기</button>
+            <span className="small muted grow ellipsis" title="앱이 꺼져 저장되지 않은 녹음입니다">끊긴 녹음이 있습니다 ({fmtClock(leftover)})</span>
+            <button className="btn sm" disabled={busy} onClick={recover}>되살리기</button>
+            <button className="btn sm" disabled={busy} onClick={discard}>버리기</button>
           </>
         ) : m.error ? (
           <>

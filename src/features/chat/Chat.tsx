@@ -87,6 +87,9 @@ async function send(session: number | null, text: string, web: boolean): Promise
     return { session: r.session, stored: true };
   } catch (e) {
     toast(String(e), "error");
+    // Refused before it was saved, while an answer from before a reload of the
+    // page goes on: the events so far were that one's (chat.rs `begin`).
+    if (String(e).includes("다른 답변을 만드는 중입니다")) return { session, stored: false };
     return { session: live?.session ?? session, stored: !!live?.stored };
   } finally {
     finished++;

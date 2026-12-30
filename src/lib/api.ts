@@ -180,7 +180,7 @@ export const waitedFor = <T>(p: Promise<T>) => tracked(p, () => undefined);
 // Quick writes that do not go through `db` below. The long jobs (sync, models,
 // AI) are not here: nothing waits for those.
 const SHORT_WRITES = new Set([
-  "work_move", "notif_register", "notif_add_typed", "event_delete", "meeting_delete", "meeting_rec_stop", "meeting_rec_recover", "att_delete", "att_set_limit",
+  "work_move", "notif_register", "notif_add_typed", "event_delete", "meeting_delete", "meeting_rec_stop", "meeting_rec_recover", "meeting_rec_discard", "att_delete", "att_set_limit",
   "chat_rename", "chat_delete", "chat_set_web", "device_set_llm", "device_set_stt", "sync_set_auto",
 ]);
 /** A database call started from this screen is still running. Used by: lib/profiles. */
@@ -402,6 +402,11 @@ export const api = {
     await invoke<Row>("meeting_rec_recover", { id });
     notifyChange("meetings");
     notifyChange("attachments");
+  },
+  /** Deletes that recording instead; the note keeps what it has. */
+  recDiscard: async (id: number) => {
+    await invoke("meeting_rec_discard", { id });
+    notifyChange("meetings");
   },
   /** Only this device knows: is work on the note going on here, and how long is a recording that was cut off (null: none). */
   meetingHere: (id: number) => invoke<{ running: boolean; leftover_sec: number | null }>("meeting_here", { id }),

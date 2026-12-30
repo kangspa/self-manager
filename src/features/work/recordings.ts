@@ -61,6 +61,12 @@ export async function recoverRecording(meetingId: number) {
   unstored.delete(meetingId);
 }
 
+/** Deletes that recording instead of bringing it back. */
+export async function discardRecording(meetingId: number) {
+  await api.recDiscard(meetingId);
+  unstored.delete(meetingId);
+}
+
 /** Reads the audio file at `path` into the AI note. */
 export async function importAudio(meetingId: number, path: string) {
   importing++;

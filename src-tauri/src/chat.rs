@@ -199,8 +199,19 @@ impl Drop for RunGuard {
     }
 }
 
-/// Claims the single answer slot for `session`; refused if another answer is
-/// running. Keep the returned guard alive for the whole answer.
+impl RunGuard {
+    /// Says which conversation the claimed slot is for.
+    fn is_for(&self, session: i64) {
+        if let Some((s, _)) = RUNNING.lock().ok().as_mut().and_then(|r| r.as_mut()) {
+            *s = session;
+        }
+    }
+}
+
+/// Claims the single answer slot for `session` (0: a conversation still to be
+/// made, see `RunGuard::is_for`); refused if another answer is running. Keep
+/// the returned guard alive for the whole answer.
+/// Chat.tsx (`send`) knows this refusal by its first words.
 fn begin(session: i64) -> Result<(RunGuard, Arc<AtomicBool>)> {
     let mut r = RUNNING
         .lock()
@@ -930,10 +941,13 @@ pub async fn send(
     let dir = app.state::<AppState>().profile_dir();
     let now = db::now_ms();
 
+    // Claimed before anything is saved: a refused question goes back into the
+    // input, and would be stored twice when sent again.
+    let (guard, cancel) = begin(session.unwrap_or(0))?;
     // The session and the question are saved first: they stay even if answering fails.
     let (sid, history) =
         chat_sync::store_question(&mut chat_sync::open(&dir)?, session, &text, now)?;
-    let (_guard, cancel) = begin(sid)?;
+    guard.is_for(sid);
     RUN_WEB.store(web, Ordering::SeqCst);
     emit(app, sid, "", &[], Some("모델 준비 중"));
 
