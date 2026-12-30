@@ -500,8 +500,16 @@ pub(super) const LIFE_WORDS: &[&str] = &[
 /// or a family word glued to the next word split off ("오늘머햇지나" ->
 /// "오늘 뭐했지나", "엄마생신" -> "엄마 생신"). The model still reads the
 /// message as typed.
+/// A plain list question comes out the one way it is read (`plans`).
 /// Used by: `recall::ask_with`.
 pub(super) fn routing_text(text: &str) -> String {
+    let t = spelled(text);
+    plans::plain_form(&t).unwrap_or(t)
+}
+
+/// `routing_text` before a plain list question is made one sentence.
+/// Used by: plans.rs.
+pub(super) fn spelled(text: &str) -> String {
     // Word starts glued to what follows ("오늘머햇지나"), unless a particle
     // follows ("오늘은", "엄마한테").
     const HEADS: &[&str] = &[
@@ -920,7 +928,7 @@ pub(super) fn record_ask_scored(
 pub(super) fn about_plans(text: &str) -> bool {
     let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     let on = whats_on(text) && !says_past(text);
-    !NOT_RECORD.iter().any(|x| t.contains(x))
+    !not_record(&t)
         && (on
             || [
                 "일정",
@@ -942,6 +950,7 @@ pub(super) fn about_plans(text: &str) -> bool {
                 "스케줄",
                 "내일",
                 "모레",
+                "글피",
                 "다음주",
                 "담주",
                 "다음달",

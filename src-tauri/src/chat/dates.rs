@@ -882,13 +882,17 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
         },
     ));
     let next_month = month_of(next_month_start);
-    let keys: [(&str, Option<Days>); 44] = [
+    let month_after = next_month.and_then(|m| m.1.succ_opt()).and_then(month_of);
+    let keys: [(&str, Option<Days>); 47] = [
         // Days ahead: plans, bookings, deadlines ("내일 일정 있나").
         ("내일모레", day(-2)),
         ("모레", day(-2)),
+        ("글피", day(-3)),
         ("내일", day(-1)),
+        ("다다음주", week(-2)),
         ("다음주", week(-1)),
         ("담주", week(-1)),
+        ("다다음달", month_after),
         ("다음달", next_month),
         ("담달", next_month),
         ("내년", year(today.year() + 1)),

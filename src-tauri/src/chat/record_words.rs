@@ -629,7 +629,9 @@ pub(super) fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
         "내일",
         "모레",
         "내일모레",
+        "글피",
         "다음",
+        "다다음",
         "담주",
         "담달",
         "내년",
@@ -663,7 +665,7 @@ pub(super) fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
         .replace_all(text, " ")
         .into_owned();
     // "안 끝낸 할 일", "아직 못끝낸 거": still to be done ("끝낸 할 일" is done).
-    let said = crate::literal_regex(r"(^|\s)(안|못)\s*끝[낸내]\S*")
+    let said = crate::literal_regex(r"(^|\s)(안|못)\s*끝[낸내난나]\S*")
         .replace_all(&said, " ")
         .into_owned();
     // "지난 한 주를 정리해줘", "두 달새", "다음 주는 뭐 있어?": a length or a

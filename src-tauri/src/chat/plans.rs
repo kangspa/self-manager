@@ -39,66 +39,190 @@ enum Kind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Asked {
     kind: Kind,
+    /// To-dos and events, both by name ("할 일이랑 일정 알려줘").
+    both: bool,
     /// It names its days.
     day: bool,
-    /// Only the kind is said ("할 일은?"): a follow-up, after a question on
-    /// some days.
+    /// Only the kind is said ("할 일은?"), or it goes on in so many words
+    /// ("일정도 알려줘", "그럼 할 일 뭐 있어?"): a follow-up, after a question
+    /// on some days.
     brief: bool,
     /// Only the to-dos done ("끝낸 할 일"), or only those not done ("남은 할
     /// 일"). None: both, on a named day.
     done: Option<bool>,
 }
 
-/// None when `text` says anything more ("몇 시에", "제일 급한", "오후", "어제"):
-/// the whole message must match, because such a word asks for less than the
-/// list and the model reads it.
-fn asked(text: &str) -> Option<Asked> {
-    let t: String = routing_text(text)
-        .chars()
-        .filter(|c| !c.is_whitespace() && !"?？.!~…,^;ㅋㅎㅠㅜ".contains(*c))
-        .collect();
+/// A plain list question, and the one way the rest of the chat reads it.
+struct Plain {
+    asked: Asked,
+    /// "이번 주 금요일"; empty when none is named.
+    day: String,
+    /// "할 일 뭐야?", "남은 할 일은?", "뭐 있어?".
+    rest: String,
+}
+
+/// The days a list may be asked for, in a message without spaces.
+macro_rules! day_words {
+    () => {
+        concat!(
+            "(?P<day>(?P<word>오늘|금일|내일모레|낼모레|내일|낼|명일|모레|글피|금주|차주)",
+            "|(?P<date>([0-9]{1,2}월)?[0-9]{1,2}일|[0-9]{1,2}월|[0-9]{1,2}/[0-9]{1,2})",
+            "|((?P<rel>이번|다다음|다음|담)한?(?P<unit>주|달)?)?(?P<wd>주말|[월화수목금토일]요일)?)",
+        )
+    };
+}
+
+/// Ways to say "있어?", "알려줘" and "뭐야?", without spaces.
+macro_rules! there_is {
+    () => {
+        "(있|없)(어|나|냐|니|지|죠|어요|나요|음|더라|던가|을까|을까요|습니까|는지)"
+    };
+}
+macro_rules! tell_me {
+    () => {
+        concat!(
+            "(다|모두|전부|좀|한번|쭉)*(알려|보여|말해|불러|읽어|정리(좀)?해?|확인해?|찾아|나열해)",
+            "(줘|줘요|줘봐|주세요|줄래|줄래요|주라|봐|봐줘|주실래요|주시겠어요",
+            "|(줄|주실)수있(어|나|니|냐|나요|어요|을까|을까요|습니까))?",
+        )
+    };
+}
+
+/// The message without spaces and the marks around it. A mark between digits
+/// stays ("1/5", "1.5"), and so does anything else, which then matches nothing.
+fn squeezed_text(text: &str) -> String {
+    let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let digit = |i: Option<usize>| {
+        i.and_then(|i| chars.get(i))
+            .is_some_and(char::is_ascii_digit)
+    };
+    chars
+        .iter()
+        .enumerate()
+        .filter(|&(i, &c)| {
+            let mark = "?？.!~…,^;".contains(c) && !(digit(i.checked_sub(1)) && digit(Some(i + 1)));
+            let jamo = ('\u{3131}'..='\u{318E}').contains(&c);
+            let sign = !c.is_ascii() && !c.is_alphanumeric();
+            !(mark || jamo || sign)
+        })
+        .map(|(_, &c)| c)
+        .collect()
+}
+
+/// The days named in `found` as `record_spans` reads them: "이번주말" ->
+/// "이번 주말", "낼모레" -> "모레". None for "이번 일정", which names no days.
+fn day_named(found: &regex::Captures) -> Option<String> {
+    let said = |name: &str| found.name(name).map_or("", |m| m.as_str());
+    let (rel, unit, wd) = (said("rel"), said("unit"), said("wd"));
+    let word = match said("word") {
+        "금일" => "오늘",
+        "낼" | "명일" => "내일",
+        "내일모레" | "낼모레" => "모레",
+        "금주" => "이번 주",
+        "차주" => "다음 주",
+        w => w,
+    };
+    if !word.is_empty() {
+        return Some(word.to_string());
+    }
+    if !said("date").is_empty() {
+        return Some(said("date").replace('월', "월 ").trim_end().to_string());
+    }
+    if rel.is_empty() {
+        return Some(wd.to_string());
+    }
+    let rel = if rel == "담" { "다음" } else { rel };
+    match (unit, wd) {
+        ("", "") => None,
+        ("달", w) if !w.is_empty() => None,
+        ("", w) | ("주", w @ "주말") => Some(format!("{rel} {w}")),
+        (unit, w) => Some(format!("{rel} {unit} {w}").trim_end().to_string()),
+    }
+}
+
+/// None when `text` (`spelled`) says anything more ("몇 시에", "제일 급한",
+/// "오후", "어제"): the whole message must match, because such a word asks for
+/// less than the list and the model reads it.
+fn read(text: &str) -> Option<Plain> {
+    let t = squeezed_text(text);
     let plain = crate::literal_regex(concat!(
-        "^(그럼|그러면|혹시)?(?P<me>나|난|내가|제가)?",
-        "(?P<day>오늘|내일|모레|글피|이번한?(주|달)|다음(주|달)|((이번|다음)주?)?(주말|[월화수목금토일]요일)|([0-9]{1,2}월)?[0-9]{1,2}일)?",
+        "^(?P<on>그럼|그러면|그리고|근데|그런데)?(혹시|아)?(?P<me>나|난|내가|제가|저)?",
+        day_words!(),
         "(하루)?(은|는|엔|에|에는|의)?(내가|제가|내|나의|제)?",
         "(",
         // "뭐 있어?", "뭐 해야 돼?": of a named day only.
-        "(?P<whats>(뭐|뭔가|무슨일|뭔일)(가|이|라도)?(있|없)(어|나|냐|니|지|죠|어요|나요))",
-        "|(?P<must>(뭐|뭘|뭐를|무엇을)해야(돼|되|해|하)(지|나|냐|니|죠|요|나요)?)",
-        "|(?P<open>아직|(아직)?(안|못)(끝낸|한)|미완료된?|남은|(끝내|끝나)지않은)?(?P<done>끝낸|끝난|완료한|완료된)?",
-        "(?P<noun>해야(할|될|하는|되는)(일|거|것)|할일|할거|할것|일정|스케줄|약속)",
-        "((이랑|랑|하고|과|와)(?P<more>할일|일정|스케줄|약속))?(들)?(은|는|이|가|을|를|도|좀)?",
-        "(?P<verb>(뭐|뭐가|뭔가|뭐뭐|무엇|어떤게|어떻게)(야|여|예요|에요|이야|임|지|이지|니|이니|냐|돼|되|되지|되나|되나요|돼요|더라|(있|없)(어|나|냐|니|지|죠|어요|나요))",
-        "|(있|없)(어|나|냐|니|지|죠|어요|나요)",
-        "|(다|모두|전부|좀)*(알려|보여|말해|불러|정리해?)(줘|줘요|주세요|줄래|봐)?)?",
+        "(?P<whats>(뭐|머|모|뭐뭐|뭔가|무슨일|뭔일)(가|이|라도)?",
+        there_is!(),
+        "(좀)?(",
+        tell_me!(),
+        ")?)",
+        "|(?P<must>(뭐|머|모|뭘|뭐뭐|뭐를|무엇을)해야(돼|되|해|하|될|할|합|됩)",
+        "(지|나|냐|니|죠|요|나요|까|까요|니까|는지)?(좀)?(",
+        tell_me!(),
+        ")?)",
+        "|(?P<open>아직|(아직)?(안|못)(끝낸|끝난|한)|미완료된?|남은|(끝내|끝나|완료하)지않은)?",
+        "(?P<done>끝낸|끝난|완료한|완료된)?(?P<which>무슨|어떤)?",
+        "(?P<noun>해야(할|될|하는|되는)(일|거|것|게|건)|할일|할거|할것|할게|할건",
+        "|일정|스케줄|약속|체크리스트|투두리스트|투두)(목록|리스트)?",
+        "((이랑|랑|하고|과|와|및)?(?P<more>할일|일정|스케줄|약속)(목록|리스트)?)?",
+        "(들)?((?P<also>도)|은|는|이|가|을|를)?(좀)?",
+        "((중에|중)?(?P<left>남은|(아직)?(안|못)(한|끝낸|끝난))(거|것|게|건)(은|는|이)?)?",
+        "(?P<verb>(?P<what>뭐|머|모|뭐가|머가|뭔|뭔가|뭐뭐|무엇|무엇이|어떤게|어떤거|어떻게|어케)",
+        "(야|여|예요|에요|이에요|이야|임|지|이지|죠|이죠|니|이니|냐|이냐|요|인가|인가요|가요|데|더라",
+        "|였지|였죠|였더라|되|돼|되지|되죠|되나|되나요|되니|되냐|돼요|되요|될까|될까요|됩니까",
+        "|입니까|일까|일까요|(?P<whats_there>",
+        there_is!(),
+        "|남았(어|나|지|니|냐|죠|어요|나요|음|더라|는지)))?",
+        "|(?P<there>",
+        there_is!(),
+        "|남았(어|나|지|니|냐|죠|어요|나요|음|더라|는지))",
+        ")?(?P<tell>(좀)?",
+        tell_me!(),
+        ")?",
         ")$",
     ));
     let found = plain.captures(&t)?;
     let said = |name: &str| found.name(name).map_or("", |m| m.as_str());
     let has = |name: &str| !said(name).is_empty();
     let day = has("day");
-    let (noun, more, verb) = (said("noun"), said("more"), said("verb"));
+    let (noun, more, there) = (said("noun"), said("more"), said("there"));
     // "뭐 있어?" of no day may be about the talk. "할 거" is also what one says
     // of oneself ("내일 할 거", "할 거 있어").
     let bare = has("whats") || has("must");
-    let loose = noun.starts_with("할거") || noun.starts_with("할것");
-    if (bare && !day) || (loose && !(day && has("verb"))) {
+    let loose = ["할거", "할것", "할게", "할건"].contains(&noun);
+    let verb = has("verb") || has("tell");
+    if (bare && !day) || (loose && !(day && verb)) {
         return None;
     }
-    // "나 내일 약속 있어", "할 일 없어": told, not asked.
-    let told = verb.starts_with(['있', '없']) && !text.contains(['?', '？']);
-    if told && (has("me") || !day) {
+    // "나 내일 약속 있어", "할 일 없어", "내일 할 거 있어": told, not asked.
+    // "있나", "있니" ask with no mark.
+    let told = has("there")
+        && !has("tell")
+        && !has("which")
+        && !text.contains(['?', '？'])
+        && !["나", "냐", "니", "까", "나요", "까요"]
+            .iter()
+            .any(|e| there.ends_with(e));
+    if told && (has("me") || !day || loose) {
         return None;
     }
-    let todo = |w: &str| w.starts_with('할') || w.starts_with("해야");
-    let kind = if has("whats") || (!more.is_empty() && todo(noun) != todo(more)) {
+    // "일정 어떻게": to do what with it? "체크리스트가 뭐야?": what the word means.
+    let cut_off = ["어떻게", "어케"].contains(&said("verb"));
+    let word_asked = has("what") && !has("whats_there") && !has("tell");
+    if cut_off || (word_asked && ["체크리스트", "투두리스트", "투두"].contains(&noun)) {
+        return None;
+    }
+    let event = |w: &str| ["일정", "스케줄", "약속"].contains(&w);
+    let both = !more.is_empty() && event(noun) != event(more);
+    let kind = if has("whats") || both {
         Kind::Any
-    } else if has("must") || todo(noun) {
+    } else if has("must") || !event(noun) {
         Kind::Todos
     } else {
         Kind::Events
     };
-    let done = match (has("open"), has("done")) {
+    let left = has("left") || there.starts_with('남') || said("whats_there").starts_with('남');
+    let done = match (has("open") || left, has("done")) {
         (true, true) => return None,
         (true, _) => Some(false),
         (_, true) => Some(true),
@@ -108,18 +232,96 @@ fn asked(text: &str) -> Option<Asked> {
     if (done.is_some() && kind != Kind::Todos) || (!day && kind == Kind::Any) {
         return None;
     }
-    Some(Asked {
-        kind,
-        day,
-        brief: !bare && !has("verb"),
-        done,
+    let brief = !bare && (!verb || has("also") || has("on"));
+    let name = |w: &str| {
+        if event(w) {
+            w.to_string()
+        } else {
+            "할 일".to_string()
+        }
+    };
+    let rest = if has("whats") {
+        "뭐 있어?".to_string()
+    } else if has("must") {
+        "뭐 해야 돼?".to_string()
+    } else {
+        let state = match done {
+            Some(true) => "끝낸 ",
+            Some(false) => "남은 ",
+            None => "",
+        };
+        let more = if both {
+            format!("이랑 {}", name(more))
+        } else {
+            String::new()
+        };
+        let end = if brief { "은?" } else { " 뭐야?" };
+        format!("{state}{}{more}{end}", name(noun))
+    };
+    Some(Plain {
+        asked: Asked {
+            kind,
+            both,
+            day,
+            brief,
+            done,
+        },
+        day: day_named(&found)?,
+        rest,
     })
+}
+
+/// What `text` asks to have listed, if that is all it asks.
+fn asked(text: &str) -> Option<Asked> {
+    Some(read(&spelled(text))?.asked)
+}
+
+/// A plain list question said the one way the rest of the chat reads ("오늘의
+/// 할일이 뭐였지" -> "오늘 할 일 뭐야?"). None for any other message.
+/// Used by: ask.rs (`routing_text`), which hands in `spelled` text.
+pub(super) fn plain_form(text: &str) -> Option<String> {
+    let p = read(text)?;
+    Some(format!("{} {}", p.day, p.rest).trim_start().to_string())
+}
+
+/// The day of a message that names nothing else: "내일은?", "그럼 다음 주는
+/// 어때?".
+fn only_day(text: &str) -> Option<String> {
+    let t = squeezed_text(&spelled(text));
+    let re = crate::literal_regex(concat!(
+        "^(그럼|그러면|그리고|근데|그런데)?(아)?",
+        day_words!(),
+        "(은|는|엔|에는|도|요)?(어때|어때요|어떤데|어떻게돼)?$",
+    ));
+    day_named(&re.captures(&t)?).filter(|d| !d.is_empty())
+}
+
+/// "내일은?" right after "오늘 할 일 뭐야?": the same question for that day
+/// ("내일 할 일 뭐야?").
+/// Used by: recall.rs (`ask_routed`).
+pub(super) fn same_for_day(before: &str, text: &str) -> Option<String> {
+    let day = only_day(text)?;
+    let p = read(&spelled(before)).filter(|p| p.asked.done != Some(true))?;
+    Some(format!("{day} {}", p.rest))
 }
 
 /// Whether `text` asks for a list of plans and nothing else.
 /// Used by: ask.rs (`record_score`), recall.rs (`ask_routed`), web_plan.rs.
 pub(super) fn asks_list(text: &str) -> bool {
     asked(text).is_some()
+}
+
+/// Whether `text`, a plain list question, goes on from the one before ("할
+/// 일은?", "일정도 알려줘"): of its days, when it names none.
+/// Used by: recall.rs (`ask_routed`).
+pub(super) fn goes_on(text: &str) -> bool {
+    asked(text).is_some_and(|q| q.brief)
+}
+
+/// "주말에는 뭐 있어?": after a web search it may be about what was searched.
+/// Used by: web_plan.rs.
+pub(super) fn asks_whats_on(text: &str) -> bool {
+    asked(text).is_some_and(|q| q.kind == Kind::Any && !q.both)
 }
 
 /// Whether `text` may ask for the things to do in the notes just shown:
@@ -147,6 +349,8 @@ pub(super) struct Listed {
     pub(super) rows: usize,
     /// What was read: the days listed, none for the whole checklist.
     pub(super) ask: RecordAsk,
+    /// What the next question goes on from: no days when none were named.
+    pub(super) next: RecordAsk,
 }
 
 /// The answer to `text` when all it asks for is a list of plans. None for any
@@ -159,7 +363,9 @@ pub(super) fn list(
     ask: &RecordAsk,
     talk: bool,
 ) -> Result<Option<Listed>> {
-    let (Some(mut q), Some(today)) = (asked(text), ask.today) else {
+    // "내일은?" was read together with the list question before.
+    let asked = asked(text).or_else(|| only_day(text).and_then(|_| asked(&ask.said)));
+    let (Some(mut q), Some(today)) = (asked, ask.today) else {
         return Ok(None);
     };
     if ask.domain != Some(Domain::Plan) || ask.exact.is_some() || ask.table.is_some() {
@@ -189,6 +395,10 @@ pub(super) fn list(
     if q.kind == Kind::Todos && (q.done.is_some() || !q.day) {
         return todos(c, ask, q, today);
     }
+    let mut next = ask.clone();
+    if !q.day {
+        no_days(&mut next);
+    }
     let order: &[&str] = match q.kind {
         Kind::Todos => &["tasks", "events", "work", "bookings"],
         _ if q.day => &["events", "work", "bookings", "tasks"],
@@ -203,7 +413,7 @@ pub(super) fn list(
     let one_day = one_day(&ask);
     let mut counts: Vec<String> = Vec::new();
     let mut parts: Vec<String> = Vec::new();
-    let mut named = false;
+    let (mut tasks, mut plans) = (false, false);
     let mut all = 0;
     for src in order.iter().filter_map(|k| source(k)) {
         let mut rows = rows_in(c, src, &ask, recall::DIGEST_CAP)?;
@@ -218,7 +428,8 @@ pub(super) fn list(
         if rows.is_empty() {
             continue;
         }
-        named |= (src.key == "tasks") == (q.kind == Kind::Todos);
+        tasks |= src.key == "tasks";
+        plans |= src.key != "tasks";
         all += rows.len();
         let count = format!("{} {}건", names(src.key).0, rows.len());
         parts.push(format!(
@@ -228,19 +439,23 @@ pub(super) fn list(
         counts.push(count);
     }
     let (also, more) = match q.kind {
-        Kind::Todos => also_open(c, &ask, today)?,
-        _ => (String::new(), 0),
+        Kind::Todos | Kind::Any => also_open(c, &ask, today)?,
+        Kind::Events => (String::new(), 0),
     };
     if parts.is_empty() && more == 0 {
         return Ok(None);
     }
     let mut answer = format!("{}에는", when(&ask, today));
-    if !named && q.kind != Kind::Any {
-        let missing = if q.kind == Kind::Todos {
-            "할 일"
-        } else {
-            "일정"
-        };
+    // What was asked for by name and is not there.
+    let missing = match q.kind {
+        Kind::Todos => (!tasks).then_some("할 일"),
+        Kind::Events => (!plans).then_some("일정"),
+        Kind::Any if !tasks && !plans => Some("일정과 할 일"),
+        Kind::Any if q.both && !tasks => Some("할 일"),
+        Kind::Any if q.both && !plans => Some("일정"),
+        Kind::Any => None,
+    };
+    if let Some(missing) = missing {
         answer += &format!(" 등록된 {missing}이 없습니다.");
     }
     if !parts.is_empty() {
@@ -254,7 +469,15 @@ pub(super) fn list(
         answer: answer + &also,
         rows: all + more,
         ask,
+        next,
     }))
+}
+
+fn no_days(ask: &mut RecordAsk) {
+    ask.days.clear();
+    ask.from = None;
+    ask.to = None;
+    ask.carried = false;
 }
 
 /// To-dos alone: those not done (all of them when no day is named), or those
@@ -270,9 +493,7 @@ fn todos(
     };
     let done = q.done == Some(true);
     if !q.day {
-        ask.days.clear();
-        ask.from = None;
-        ask.to = None;
+        no_days(&mut ask);
     }
     let mut rows = if q.day && done {
         tasks_done_in(c, &ask)?
@@ -305,6 +526,7 @@ fn todos(
     Ok(Some(Listed {
         answer: format!("{}{also}", answer.trim_end()),
         rows: n + more,
+        next: ask.clone(),
         ask,
     }))
 }
@@ -399,8 +621,24 @@ fn lies_in(r: &Value, days: &[Days]) -> bool {
 
 /// The first `SHOWN` of `rows` as a list, and how many more there are. When
 /// they are too many, those still to come are the ones shown.
-fn lines(key: &str, rows: Vec<Value>, today: chrono::NaiveDate, one_day: bool) -> String {
+fn lines(key: &str, mut rows: Vec<Value>, today: chrono::NaiveDate, one_day: bool) -> String {
     let more = rows.len().saturating_sub(SHOWN);
+    if key == "tasks" && more > 0 {
+        // To be done from today on, soonest first; then the latest overdue.
+        let now = today.format("%Y-%m-%d").to_string();
+        let (open, done): (Vec<Value>, Vec<Value>) =
+            rows.into_iter().partition(|r| s(r, "done_at").is_empty());
+        let (dated, undated): (Vec<Value>, Vec<Value>) = soonest_first(key, open, Some(today))
+            .into_iter()
+            .partition(|r| !s(r, "due_at").is_empty());
+        let (late, mut kept): (Vec<Value>, Vec<Value>) =
+            dated.into_iter().partition(|r| s(r, "due_at") < now);
+        kept.extend(late.into_iter().rev());
+        kept.extend(undated);
+        kept.extend(done);
+        kept.truncate(SHOWN);
+        rows = kept;
+    }
     // Done ones alone come sorted already (`todos`).
     let mut rows = if key == "tasks" && rows.iter().all(|r| !s(r, "done_at").is_empty()) {
         rows
@@ -418,13 +656,14 @@ fn lines(key: &str, rows: Vec<Value>, today: chrono::NaiveDate, one_day: bool) -
     out.join("\n")
 }
 
-/// A field of a row on one line, not too long.
+/// A field of a row on one line, not too long. The chat screen reads "*" as a
+/// mark of its own, so "우유*2, 계란*3" gets a sign that only looks like it.
 fn words(r: &Value, k: &str) -> String {
     let text = s(r, k).split_whitespace().collect::<Vec<_>>().join(" ");
     if text.is_empty() && k == "title" {
         return "(제목 없음)".to_string();
     }
-    clip(&text, 200)
+    clip(&text.replace('*', "＊"), 200)
 }
 
 /// "2026-12-31..." as "12/31 (목)", the way the screens write a day; with its
@@ -809,6 +1048,146 @@ mod tests {
     }
 
     #[test]
+    fn a_question_goes_on_from_the_days_a_person_named() {
+        let c = db();
+        let week = "2026-12-28 (월) ~ 2027-01-03 (일)에는";
+        let coming = "2026-12-31 (목) ~ 2027-01-30 (토)에는 일정 4건";
+        let open = "끝내지 않은 할 일은 5건입니다.";
+        let tomorrow = "내일 2027-01-01 (금)에는";
+        for (before, q, start) in [
+            // A period read up to today for spending is whole for plans.
+            ("이번 주 지출 알려줘", "일정은?", week),
+            ("이번 주 지출 알려줘", "그럼 할 일은?", week),
+            // A time gone by, or days nobody named, are no days for plans.
+            ("최근 지출 알려줘", "일정은?", coming),
+            ("돈 어디에 제일 많이 썼어?", "할 일은?", open),
+            ("제일 급한 할 일 뭐야?", "일정은?", coming),
+            ("올해 얼마 썼어?", "할 일은?", open),
+            // "~까지" has no first day.
+            (
+                "오늘까지 할 일 뭐야?",
+                "일정은?",
+                "오늘 2026-12-31 (목)에는 일정 3건",
+            ),
+            (
+                "금요일까지 해야 할 일 알려줘",
+                "일정은?",
+                "2026-12-31 (목) ~ 2027-01-01 (금)에는 일정 4건",
+            ),
+            // "도" and "그럼" go on from the day before.
+            ("내일 할 일 알려줘", "일정도 알려줘", tomorrow),
+            ("내일 일정 알려줘", "할 일도 알려줘", tomorrow),
+            ("내일 일정 알려줘", "그럼 할 일은 뭐 있어?", tomorrow),
+            ("내일 일정 알려줘", "할 일 뭐 있어?", open),
+            // The coming Friday, not the one of last week.
+            ("지난주 지출 알려줘", "금요일에 약속 있어?", tomorrow),
+            (
+                "지난주 지출 알려줘",
+                "주말에 약속 있어?",
+                "2027-01-02 (토) ~ 2027-01-03 (일)에는",
+            ),
+            // Only another day is said: the same list for it.
+            (
+                "오늘 할 일 뭐야?",
+                "내일은?",
+                "내일 2027-01-01 (금)에는 할 일 1건",
+            ),
+            (
+                "오늘 할 일 뭐야?",
+                "그럼 이번 주는 어때?",
+                "2026-12-28 (월) ~ 2027-01-03 (일)에는 할 일 4건",
+            ),
+            (
+                "할 일 뭐 있어?",
+                "내일은?",
+                "내일 2027-01-01 (금)에는 할 일 1건",
+            ),
+            (
+                "이번 주 일정 알려줘",
+                "금요일은?",
+                "내일 2027-01-01 (금)에는 일정 2건",
+            ),
+            // Not about a note.
+            ("노트북 얼마 주고 샀지?", "할 일은?", open),
+            (
+                "오늘 회의 있어?",
+                "할 일은?",
+                "오늘 2026-12-31 (목)에는 할 일 3건",
+            ),
+        ] {
+            let a = after(&c, before, q, false).unwrap_or_else(|| panic!("{before} >> {q}"));
+            assert!(a.starts_with(start), "{before} >> {q}: {a}");
+        }
+        assert_eq!(after(&c, "어제 회의 메모 보여줘", "할 일은?", false), None);
+        // The days kept for the next question are those a person named.
+        let ask = recall::ask_with("일정 알려줘", day("2026-12-31"), None).unwrap();
+        let l = list(&c, "일정 알려줘", &ask, false).unwrap().unwrap();
+        assert!(!l.ask.days.is_empty() && l.next.days.is_empty());
+        let ask = recall::ask_with("내일 일정 알려줘", day("2026-12-31"), None).unwrap();
+        let l = list(&c, "내일 일정 알려줘", &ask, false).unwrap().unwrap();
+        assert_eq!(l.next.days, l.ask.days);
+    }
+
+    #[test]
+    fn both_kinds_asked_for_are_both_answered() {
+        let c = db();
+        c.execute_batch("DELETE FROM tasks WHERE due_at LIKE '2026-12-31%'")
+            .unwrap();
+        let also = "그 전에 기한이 지난 할 일도 1건 있습니다: 여권 갱신";
+        let a = answer(&c, "오늘 할 일이랑 일정 알려줘").unwrap();
+        assert!(
+            a.starts_with("오늘 2026-12-31 (목)에는 등록된 할 일이 없습니다. 일정 3건, 타임테이블 2건이 있습니다."),
+            "{a}"
+        );
+        assert!(a.contains(also), "{a}");
+        let a = answer(&c, "오늘 뭐 있어?").unwrap();
+        assert!(a.starts_with("오늘 2026-12-31 (목)에는 일정 3건"), "{a}");
+        assert!(a.contains(also), "{a}");
+        c.execute_batch("DELETE FROM events; DELETE FROM bookings;")
+            .unwrap();
+        let a = answer(&c, "오늘 뭐 있어?").unwrap();
+        assert!(
+            a.starts_with("오늘 2026-12-31 (목)에는 등록된 일정과 할 일이 없습니다.\n\n그 전에"),
+            "{a}"
+        );
+    }
+
+    #[test]
+    fn overdue_to_dos_do_not_push_out_todays() {
+        let c = db();
+        for i in 0..35 {
+            c.execute(
+                "INSERT INTO tasks(title,due_at) VALUES (?1,?2)",
+                rusqlite::params![format!("밀린 일 {i}"), format!("2026-11-{:02}", i % 28 + 1)],
+            )
+            .unwrap();
+        }
+        let a = answer(&c, "할 일 뭐 있어?").unwrap();
+        assert!(a.starts_with("끝내지 않은 할 일은 40건입니다."), "{a}");
+        for w in [
+            "택배 반품하기",
+            "세금 신고서 내기",
+            "형광등 갈기",
+            "여권 갱신",
+        ] {
+            assert!(a.contains(w), "{w}\n{a}");
+        }
+        assert!(a.contains("- 외 10건은 체크리스트 화면에 있습니다."), "{a}");
+        assert!(a.find("밀린 일 27") < a.find("형광등 갈기"), "by day: {a}");
+    }
+
+    #[test]
+    fn a_star_in_a_title_stays() {
+        let c = db();
+        c.execute_batch(
+            "DELETE FROM tasks; INSERT INTO tasks(title) VALUES ('우유*2'),('계란*3');",
+        )
+        .unwrap();
+        let a = answer(&c, "오늘 할 일 뭐야?").unwrap();
+        assert!(a.contains("우유＊2") && a.contains("계란＊3"), "{a}");
+    }
+
+    #[test]
     fn a_greeting_or_the_weather_holds_nothing_to_do() {
         let long = "이사 준비는 이렇게 하세요. ".repeat(20);
         assert!(may_hold_tasks("이사 준비 뭐부터 해?", &long));
@@ -861,6 +1240,121 @@ mod tests {
             let a = asked(q).unwrap_or_else(|| panic!("{q}"));
             assert_eq!((a.kind, a.day, a.done), (kind, day, None), "{q}");
         }
+        // However it is typed, one sentence is read.
+        for (plain, typed) in [
+            (
+                "오늘 할 일 뭐야?",
+                &[
+                    "오늘의 할 일 알려줘",
+                    "오늘할일 뭐야?",
+                    "오늘해야할일 알려줘",
+                    "오늘 할 게 뭐야?",
+                    "오늘 할 게 뭐 있어?",
+                    "오늘 할 건 뭐야?",
+                    "오늘 해야 할 게 뭐야?",
+                    "오늘 할 일 알려줄 수 있어?",
+                    "오늘 할 일이 뭔가요?",
+                    "오늘 할 일이 뭐죠?",
+                    "오늘 할 일은 무엇인가요?",
+                    "오늘 할 일이 뭐였지?",
+                    "오늘 할 일 머야?",
+                    "오늘 할 일 모야",
+                    "오늘 할 일 목록 보여줘",
+                    "오늘 내 할 일 좀 알려주세요",
+                ][..],
+            ),
+            (
+                "오늘 할 일은?",
+                &["오늘의 할일은?", "오늘 할 일도 알려줘"][..],
+            ),
+            (
+                "내일 일정 뭐야?",
+                &[
+                    "내일 일정 알려줄 수 있어?",
+                    "내일 무슨 일정 있어",
+                    "내일 일정 확인해줘",
+                    "내일 일정 있는지 알려줘",
+                    "내일일정 어떻게 되죠?",
+                    "내일 일정 있음?",
+                    "내일 일정 있더라?",
+                    "내일 일정 보여줄래요?",
+                ],
+            ),
+            (
+                "내일 약속 뭐야?",
+                &["나 내일 약속 있나요", "나 내일 약속 있나"],
+            ),
+            (
+                "모레 일정 뭐야?",
+                &["내일모레 일정 알려줘", "낼모레 일정 뭐임"],
+            ),
+            ("글피 일정 뭐야?", &["글피 일정 알려줘"]),
+            ("1월 일정 뭐야?", &["1월 일정 알려줘"]),
+            ("1월 5일 일정 뭐야?", &["1월5일 일정 알려줘"]),
+            ("1/5 일정 뭐야?", &["1/5 일정 알려줘"]),
+            ("금요일 일정 뭐야?", &["금요일일정 알려줘"]),
+            ("토요일 약속 뭐야?", &["토요일약속 있어?"]),
+            (
+                "이번 주 할 일 뭐야?",
+                &["이번주할일 뭐야?", "금주 할 일 알려줘"],
+            ),
+            (
+                "다음 주 할 일 뭐야?",
+                &["다음주할일 알려줘", "담주 할일 보여줘"],
+            ),
+            ("다다음 주 일정 뭐야?", &["다다음주 일정 알려줘"]),
+            ("이번 달 할 일 뭐야?", &["이번달할일 알려줘"]),
+            (
+                "이번 주말 일정 뭐야?",
+                &["이번주말일정 알려줘", "이번 주 주말 일정 알려줘"],
+            ),
+            ("주말 일정 뭐야?", &["주말일정 알려줘"]),
+            ("다음 주 월요일 일정 뭐야?", &["담주 월욜 일정 알려줘"]),
+            (
+                "할 일 뭐야?",
+                &["할 일 목록 보여줘", "체크리스트 보여줘", "할 일 있나"],
+            ),
+            ("일정 뭐야?", &["일정이 뭐죠?", "일정 있나요", "일정 있니"]),
+            (
+                "남은 할 일 뭐야?",
+                &[
+                    "할 일 뭐 남았어?",
+                    "안 끝난 할 일 알려줘",
+                    "할 일 중에 안 한 거 뭐야?",
+                    "할 일 남은 거 있어?",
+                ],
+            ),
+            ("오늘 남은 할 일 뭐야?", &["오늘 할 일 남은 거 있어?"]),
+            (
+                "할 일은?",
+                &["그럼 할 일은 뭐 있어?", "할 일도 알려줘", "할 일"],
+            ),
+            ("일정은?", &["일정도 알려줘", "그리고 일정도"]),
+            (
+                "오늘 일정이랑 할 일 뭐야?",
+                &["오늘 일정하고 할 일 알려줘", "오늘 일정, 할 일 알려줘"],
+            ),
+            (
+                "오늘 뭐 해야 돼?",
+                &[
+                    "오늘 뭐 해야 할까?",
+                    "오늘 뭘 해야 하는지 알려줘",
+                    "오늘 뭐해야돼",
+                ],
+            ),
+            (
+                "내일 뭐 있어?",
+                &["내일 뭐 있더라?", "내일 모있어", "내일 뭐 있는지 알려줘"],
+            ),
+        ] {
+            assert_eq!(routing_text(plain), plain);
+            for q in typed {
+                assert_eq!(routing_text(q), plain, "{q}");
+                let same = |t: &str| asked(t).map(|a| (a.kind, a.both, a.day, a.brief, a.done));
+                assert_eq!(same(q), same(plain), "{q}");
+                assert!(record_score(&routing_text(q)) >= 4, "{q}");
+            }
+        }
         for q in [
             "내일 할 거야",
             "내일 할 거",
@@ -890,6 +1384,22 @@ mod tests {
             "밀린 할 일 뭐야?",
             "뭐 있어?",
             "뭐 해야 돼?",
+            "내일 할 거 있어",
+            "내일 할게 있어",
+            "할 일 남았어",
+            "이번 일정 뭐야?",
+            "다음 일정 뭐야?",
+            "체크리스트가 뭐야?",
+            "체크리스트 만들어줘",
+            "일정 어떻게",
+            "할 일 다 끝냈어?",
+            "할 일 체크해줘",
+            "PT 일정 알려줘",
+            "1.5 일정 알려줘",
+            "내일 일정 몇 개 남았어?",
+            "오늘까지 할 일 뭐야?",
+            "이번 달 금요일 일정 알려줘",
+            "오늘의집 일정 알려줘",
         ] {
             assert_eq!(asked(q), None, "{q}");
         }

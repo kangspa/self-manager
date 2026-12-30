@@ -1523,14 +1523,7 @@ fn answer_with(
                 args["digest"] = json!(true);
                 let what = Some(list.ask.described(false)).filter(|w| !w.is_empty());
                 let what = what.unwrap_or_else(|| "할 일".to_string());
-                // The whole checklist: no days for the next question to go on
-                // from (`default_days` made some up).
-                if list.ask.days.is_empty() {
-                    ask.days.clear();
-                    ask.from = None;
-                    ask.to = None;
-                }
-                tools.push(json!({ "name": "search_records", "label": format!("기록 검색: {what}"), "note": format!("{}건", list.rows), "args": args, "links": [], "ask": recall::ask_json(&ask) }));
+                tools.push(json!({ "name": "search_records", "label": format!("기록 검색: {what}"), "note": format!("{}건", list.rows), "args": args, "links": [], "ask": recall::ask_json(&list.next) }));
                 return Ok(untrusted(&list.answer));
             }
             let found = search_records_for(app, sid, tools, &ask, cancel);

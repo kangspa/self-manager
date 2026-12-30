@@ -275,12 +275,18 @@ pub(super) const RECORD_WORDS: &[&str] = &[
 pub(super) const NOT_RECORD: &[&str] =
     &["일기예보", "일기도", "일정한", "일정하", "일정량", "기록적"];
 
+/// `t` holds such a word; "일정하고 할 일" is 일정 with 하고.
+pub(super) fn not_record(t: &str) -> bool {
+    let t = t.replace("일정하고", "일정이랑");
+    NOT_RECORD.iter().any(|x| t.contains(x))
+}
+
 /// The message is about the user's own records (search_records, not the web).
 /// Matched by word, not inside other words: "내일기온" is not "일기".
 pub(super) fn about_records(text: &str) -> bool {
     let t = squeezed(text);
     let record = |w: &str| {
-        !NOT_RECORD.iter().any(|x| w.contains(x))
+        !not_record(w)
             && RECORD_WORDS
                 .iter()
                 .any(|k| w.starts_with(k) || key_in(w, k, true))
@@ -457,12 +463,17 @@ pub(super) fn seen_before(prior: &Before, text: &str) -> Vec<String> {
 ///
 /// Used by: `answer_with`.
 pub(super) fn plan_web(text: &str, before: &Before) -> WebPlan {
-    // "내일 뭐 있어?" after the weather: the user's plans, not tomorrow's.
-    let own = !text.contains("http")
-        && !about_records(text)
-        && !about_own_past(text)
-        && !plans::asks_list(text);
-    let pending = before.held.is_some() || before.asked;
+    // "내일 뭐 있어?" after the weather: the user's plans, not tomorrow's. But
+    // "주말에는 뭐 있어?" after an exhibition was searched is about that.
+    let subject = before
+        .searched
+        .as_deref()
+        .is_some_and(|q| !about_weather(q) && terms_of(q, true).unknown());
+    let plans_asked = plans::asks_list(text) && !(subject && plans::asks_whats_on(text));
+    let own =
+        !text.contains("http") && !about_records(text) && !about_own_past(text) && !plans_asked;
+    // A question for the plans is no reply to "검색해 드릴까요?".
+    let pending = (before.held.is_some() || before.asked) && !plans_asked;
     if pending {
         let (reply, said_yes) = read_reply(text);
         match reply {
@@ -565,6 +576,26 @@ mod tests {
             plan_web("강남구는?", &after),
             offer("서울 강남구 오늘 날씨")
         );
+    }
+
+    #[test]
+    fn a_question_for_the_plans_is_not_searched_unless_it_goes_on() {
+        // "다른 지역도 검색해 드릴까요?": no reply to it.
+        let offered = Before {
+            searched: Some("서울 오늘 날씨".into()),
+            asked: true,
+            ..Default::default()
+        };
+        for t in ["내일 뭐 있어?", "내일 할 일은?", "내일 일정 알려줘"] {
+            assert_eq!(plan_web(t, &offered), WebPlan::Model, "{t}");
+        }
+        // After a search for exhibitions "뭐 있어?" is about those.
+        let shows = Before {
+            searched: Some("코엑스 전시".into()),
+            ..Default::default()
+        };
+        assert_ne!(plan_web("주말에는 뭐 있어?", &shows), WebPlan::Model);
+        assert_eq!(plan_web("주말 일정 알려줘", &shows), WebPlan::Model);
     }
 
     #[test]

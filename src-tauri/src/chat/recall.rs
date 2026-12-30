@@ -1919,12 +1919,44 @@ pub(super) struct Prior {
 }
 
 impl Prior {
-    /// About a meeting's or a memo's text, which may have things to do in it.
+    /// About a meeting's or a memo's text, which may have things to do in it:
+    /// not "노트북 얼마 주고 샀지?" and not "오늘 회의 있어?".
     fn of_notes(&self) -> bool {
-        self.domain != Some(Domain::Plan)
+        let t: String = self.said.chars().filter(|c| !c.is_whitespace()).collect();
+        let t = crate::literal_regex("노트북|메모리|회의(비|실)").replace_all(&t, "");
+        let whether = crate::literal_regex(
+            "(회의|미팅)(가|이|은|는|도|일정)?(뭐|또|더|몇개)?(있(어|나|냐|니|지)|없|잡혀|잡힌|몇시|언제)",
+        );
+        !matches!(self.domain, Some(Domain::Plan | Domain::Money))
             && ["회의", "미팅", "메모", "노트"]
                 .iter()
-                .any(|k| self.said.contains(k))
+                .any(|k| t.contains(k))
+            && !whether.is_match(&t)
+    }
+
+    /// The days a plain list question goes on with ("할 일은?"). A period of
+    /// "이번 주 지출" was read up to today: for plans it is the whole week. Days
+    /// nobody named, and the time gone by, are no days to list plans for.
+    fn plan_days(&self, today: chrono::NaiveDate) -> Vec<Days> {
+        let read = record_spans(&self.said, today);
+        if read.is_empty() && !self.carried && self.exact.is_none() {
+            return Vec::new();
+        }
+        let mut days = if self.carried || read != self.days {
+            self.days.clone()
+        } else {
+            record_spans(&format!("{} 일정", self.said), today)
+        };
+        let plan = self.domain == Some(Domain::Plan);
+        // "최근 지출": a month gone by, up to today. "올해 지출": no list.
+        let gone = |d: &Days| d.0 < today && d.1 == today && !self.said.contains("이번");
+        days.retain(|d| plan || !(gone(d) || (d.1 - d.0).num_days() > 31));
+        // "금요일까지 할 일": from today on.
+        days.retain(|d| !open_start(d.0) || d.1 >= today);
+        for d in days.iter_mut().filter(|d| open_start(d.0)) {
+            d.0 = today;
+        }
+        days
     }
 
     /// The search itself again ("다시 알려줘"): every field as it was, so
@@ -2444,12 +2476,27 @@ fn ask_routed(
     prior: Option<&Prior>,
     known: &dyn Fn(&str) -> Seen,
 ) -> Option<RecordAsk> {
-    // "오늘머햇지나": read as "오늘 뭐했지나".
-    let routed = routing_text(text);
-    let text = routed.as_str();
     // Only a question of the last few answers is gone on from.
     let prior = prior.filter(|p| p.age < PRIOR_AGE);
+    let typed = text;
+    // "오늘머햇지나": read as "오늘 뭐했지나". "내일은?" right after a list of
+    // plans: the same list for that day.
+    let routed = prior
+        .filter(|p| p.age == 0)
+        .and_then(|p| plans::same_for_day(&p.said, text))
+        .unwrap_or_else(|| routing_text(text));
+    let text = routed.as_str();
     let carry = |a: &mut RecordAsk, p: &Prior| {
+        if plans::asks_list(text) {
+            let days = p.plan_days(today);
+            if a.days.is_empty() && !days.is_empty() && plans::goes_on(text) {
+                a.from = days.first().map(|d| d.0);
+                a.to = days.last().map(|d| d.1);
+                a.days = days;
+                a.carried = true;
+            }
+            return;
+        }
         // "밀린 할 일 뭐야?" then "그럼 일정은?": "up to yesterday" came with
         // the first question, nobody named it.
         let own = asks_overdue(&p.said)
@@ -2475,7 +2522,7 @@ fn ask_routed(
     }
     // "할 일은?" after "오늘 회의 내용 정리해줘": those in the notes just shown.
     if let Some(p) = prior.filter(|p| p.age == 0 && p.of_notes()) {
-        if plans::asks_of_notes(text) {
+        if plans::asks_of_notes(typed) {
             return Some(p.repeat(today));
         }
     }
@@ -2508,8 +2555,12 @@ fn ask_routed(
             carry(&mut a, p);
             // "다음 주 일정" then "주말엔 뭐 있어?", "금요일에 약속 있어?": those of
             // that week.
-            let listing = (whats_on(text) && a.asked.is_empty()) || plans::asks_list(text);
-            if listing && a.topic.is_none() {
+            let list = plans::asks_list(text);
+            let listing = (whats_on(text) && a.asked.is_empty()) || list;
+            // Plans of a week gone by are not asked for: "금요일에 약속 있어?"
+            // after "지난주 지출" is the coming Friday.
+            let over = list && p.days.iter().all(|d| d.1 < today);
+            if listing && a.topic.is_none() && !over {
                 let there = weekend_of(text, &p.days, today)
                     .map(|w| vec![w])
                     .or_else(|| weekdays_of(text, &a.days, &p.days));
