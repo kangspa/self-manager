@@ -1,9 +1,10 @@
 //! Two-way sync between local `events` and the user's primary Google Calendar,
 //! plus desktop reminder notifications.
 //!
-//! Sync bookkeeping per row: `gcal_updated` holds the local `updated_at` value at
-//! the moment the row last matched Google. `updated_at != gcal_updated` means
-//! the user edited it locally since. `gcal_etag` is Google's version tag of the
+//! Sync bookkeeping per row: `gcal_updated` holds the `updated_at` value the row
+//! had when it last matched Google. `updated_at != gcal_updated` means the user
+//! edited it locally since. Both are set to Google's own time of the change, so
+//! two devices that send or fetch the same version store the same row. `gcal_etag` is Google's version tag of the
 //! event; a different etag from Google means it changed there.
 //!
 //! Main flow (`sync`, run by the `gcal_sync` command in lib.rs):
@@ -20,7 +21,7 @@
 //! The REST calls live in google.rs (`calendar_get/put/list/delete`).
 
 use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
@@ -194,6 +195,28 @@ pub fn add_tombstone(app: &AppHandle, gcal_id: &str) -> Result<()> {
         .write(|tx| push_tombstone(tx, gcal_id))
 }
 
+/// The rows Google does not have as they are: new or edited here.
+const DIRTY: &str = "SELECT * FROM events WHERE gcal_id IS NULL OR gcal_updated IS NULL OR CAST(gcal_updated AS INTEGER) != updated_at";
+
+/// When Google last changed the event (its `updated`), in ms; now if not given.
+fn google_ms(g: &Value) -> i64 {
+    g["updated"]
+        .as_str()
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map_or_else(now_ms, |d| d.timestamp_millis())
+}
+
+/// Records that Google has the event as `sent` (the row as read before the
+/// request) and answered `res`. A row edited while the request ran keeps its
+/// own `updated_at`, so it still counts as edited and goes up next time.
+fn mark_pushed(conn: &Connection, sent: &Value, res: &Value) -> Result<()> {
+    conn.execute(
+        "UPDATE events SET gcal_id=?1, gcal_etag=?2, gcal_updated=CAST(?3 AS TEXT), updated_at=CASE WHEN updated_at IS ?4 THEN ?3 ELSE updated_at END WHERE id=?5",
+        params![res["id"].as_str(), res["etag"].as_str(), google_ms(res), sent["updated_at"].as_i64(), sent["id"].as_i64()],
+    )?;
+    Ok(())
+}
+
 /// Counts returned to the UI after a sync.
 #[derive(serde::Serialize, Default)]
 pub struct SyncReport {
@@ -221,9 +244,8 @@ pub async fn sync(app: &AppHandle) -> Result<SyncReport> {
         state.db.write(|tx| drop_tombstones(tx, &tomb))?;
     }
 
-    // 2. Push new / locally edited events. After each push, `gcal_updated` is
-    // set to the row's `updated_at`, marking it as matching Google again.
-    let dirty = state.db.with(|c| query_json(c, "SELECT * FROM events WHERE gcal_id IS NULL OR gcal_updated IS NULL OR CAST(gcal_updated AS INTEGER) != updated_at", &[]))?;
+    // 2. Push new / locally edited events.
+    let dirty = state.db.with(|c| query_json(c, DIRTY, &[]))?;
     for ev in dirty {
         let gid = ev["gcal_id"].as_str();
         let on_google = match gid {
@@ -232,14 +254,7 @@ pub async fn sync(app: &AppHandle) -> Result<SyncReport> {
         };
         let body = to_google(&ev, on_google.as_ref());
         let res = google::calendar_put(app, gid, &body).await?;
-        let id = ev["id"].as_i64().unwrap_or(0);
-        state.db.write(|tx| {
-            tx.execute(
-                "UPDATE events SET gcal_id=?1, gcal_etag=?2, gcal_updated=CAST(updated_at AS TEXT) WHERE id=?3",
-                params![res["id"].as_str(), res["etag"].as_str(), id],
-            )?;
-            Ok(())
-        })?;
+        state.db.write(|tx| mark_pushed(tx, &ev, &res))?;
         rep.pushed += 1;
     }
 
@@ -252,52 +267,62 @@ pub async fn sync(app: &AppHandle) -> Result<SyncReport> {
         &(now + Duration::days(365)).to_rfc3339(),
     )
     .await?;
-    let n = state.db.write(|tx| {
-        let mut changed = 0;
-        for g in &items {
-            let Some(gid) = g["id"].as_str() else { continue };
-            let local: Option<(i64, Option<String>, i64, Option<String>)> = tx
-                .query_row("SELECT id, gcal_etag, updated_at, gcal_updated FROM events WHERE gcal_id=?1", [gid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                .ok();
-            if g["status"].as_str() == Some("cancelled") {
-                if let Some((id, ..)) = local {
-                    tx.execute("DELETE FROM events WHERE id=?1", [id])?;
-                    changed += 1;
-                }
-                continue;
+    rep.pulled = state.db.write(|tx| apply_remote(tx, &items))?;
+    state.device.update(|d| d.gcal_last_sync = Some(now_ms()))?;
+    Ok(rep)
+}
+
+/// Step 3 of `sync`: stores what changed on Google. Returns how many rows changed.
+fn apply_remote(tx: &Connection, items: &[Value]) -> Result<usize> {
+    let mut changed = 0;
+    for g in items {
+        let Some(gid) = g["id"].as_str() else {
+            continue;
+        };
+        let local: Option<(i64, Option<String>, Option<i64>, Option<String>)> = tx
+            .query_row(
+                "SELECT id, gcal_etag, updated_at, gcal_updated FROM events WHERE gcal_id=?1",
+                [gid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        if g["status"].as_str() == Some("cancelled") {
+            if let Some((id, ..)) = local {
+                tx.execute("DELETE FROM events WHERE id=?1", [id])?;
+                changed += 1;
             }
-            let Some((start, end, all_day)) = from_google(g) else { continue };
-            let remind = remind_of(g);
-            let etag = g["etag"].as_str();
-            match local {
-                Some((id, letag, updated, synced)) => {
-                    // Overwrite only if the row has no unsynced local edits
-                    // and Google's version actually changed.
-                    let locally_clean = synced.and_then(|s| s.parse::<i64>().ok()) == Some(updated);
-                    if locally_clean && letag.as_deref() != etag {
-                        let ts = now_ms();
-                        tx.execute(
-                            "UPDATE events SET title=?1, description=?2, location=?3, start_at=?4, end_at=?5, all_day=?6, remind_minutes=?7, gcal_etag=?8, updated_at=?9, gcal_updated=CAST(?9 AS TEXT) WHERE id=?10",
-                            params![g["summary"].as_str().unwrap_or(""), g["description"].as_str(), g["location"].as_str(), start, end, all_day, remind, etag, ts, id],
-                        )?;
-                        changed += 1;
-                    }
-                }
-                None => {
-                    let ts = now_ms();
+            continue;
+        }
+        let Some((start, end, all_day)) = from_google(g) else {
+            continue;
+        };
+        let remind = remind_of(g);
+        let etag = g["etag"].as_str();
+        let ts = google_ms(g);
+        match local {
+            Some((id, letag, updated, synced)) => {
+                // Overwrite only if the row has no unsynced local edits
+                // and Google's version actually changed.
+                let synced = synced.and_then(|s| s.parse::<i64>().ok());
+                let locally_clean = synced.is_some() && synced == updated;
+                if locally_clean && letag.as_deref() != etag {
                     tx.execute(
-                        "INSERT INTO events(id, title, description, location, start_at, end_at, all_day, remind_minutes, gcal_id, gcal_etag, created_at, updated_at, gcal_updated) VALUES(?11,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10,CAST(?10 AS TEXT))",
-                        params![g["summary"].as_str().unwrap_or("(제목 없음)"), g["description"].as_str(), g["location"].as_str(), start, end, all_day, remind, gid, etag, ts, crate::db::new_id()],
+                        "UPDATE events SET title=?1, description=?2, location=?3, start_at=?4, end_at=?5, all_day=?6, remind_minutes=?7, gcal_etag=?8, updated_at=?9, gcal_updated=CAST(?9 AS TEXT) WHERE id=?10",
+                        params![g["summary"].as_str().unwrap_or(""), g["description"].as_str(), g["location"].as_str(), start, end, all_day, remind, etag, ts, id],
                     )?;
                     changed += 1;
                 }
             }
+            None => {
+                tx.execute(
+                    "INSERT INTO events(id, title, description, location, start_at, end_at, all_day, remind_minutes, gcal_id, gcal_etag, created_at, updated_at, gcal_updated) VALUES(?11,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10,CAST(?10 AS TEXT))",
+                    params![g["summary"].as_str().unwrap_or("(제목 없음)"), g["description"].as_str(), g["location"].as_str(), start, end, all_day, remind, gid, etag, ts, crate::db::new_id()],
+                )?;
+                changed += 1;
+            }
         }
-        Ok(changed)
-    })?;
-    rep.pulled = n;
-    state.device.update(|d| d.gcal_last_sync = Some(now_ms()))?;
-    Ok(rep)
+    }
+    Ok(changed)
 }
 
 /// The text under a daily reminder (the title is the item).
@@ -517,6 +542,74 @@ mod tests {
         // Deleted on Google, edited here: the edit wins.
         let change = to_google(&timed, Some(&json!({"id": "g", "status": "cancelled"})));
         assert_eq!(change["status"], "confirmed");
+    }
+
+    fn db(name: &str) -> Db {
+        Db::open(test_dir("cal", name).join("live.db")).unwrap()
+    }
+    fn up(db: &Db, v: Value) -> Value {
+        db.write(|tx| crate::db::upsert(tx, "events", v.as_object().unwrap()))
+            .unwrap()
+    }
+    fn events(db: &Db) -> Vec<Value> {
+        db.with(|c| query_json(c, "SELECT * FROM events ORDER BY id", &[]))
+            .unwrap()
+    }
+    fn dirty(db: &Db) -> usize {
+        db.with(|c| query_json(c, DIRTY, &[])).unwrap().len()
+    }
+    /// The event as Google lists it, changed there at second `at`.
+    fn on_google(id: &str, title: &str, at: u32) -> Value {
+        json!({"id": id, "etag": format!("e{at}"), "status": "confirmed", "summary": title,
+            "updated": format!("2026-12-01T00:00:{at:02}.250Z"),
+            "start": {"dateTime": "2026-12-05T10:00:00+09:00"}, "end": {"dateTime": "2026-12-05T11:00:00+09:00"}})
+    }
+
+    /// Sent and not touched meanwhile: in step with Google, under Google's own
+    /// time. Edited while it was being sent: still to be sent.
+    #[test]
+    fn an_edit_made_during_the_push_is_sent_next_time() {
+        let db = db("push");
+        let sent = up(&db, json!({"title": "가", "start_at": "2026-12-05T10:00"}));
+        let res = on_google("g1", "가", 1);
+        db.write(|tx| mark_pushed(tx, &sent, &res)).unwrap();
+        assert_eq!(dirty(&db), 0);
+        assert_eq!(events(&db)[0]["updated_at"], json!(google_ms(&res)));
+
+        let sent = up(&db, json!({"id": sent["id"], "title": "나"}));
+        // The clock may not have moved since: the edit gets a later time by hand.
+        db.write(|tx| Ok(tx.execute("UPDATE events SET title='다', updated_at=updated_at+5", [])?))
+            .unwrap();
+        db.write(|tx| mark_pushed(tx, &sent, &on_google("g1", "나", 2)))
+            .unwrap();
+        assert_eq!(dirty(&db), 1);
+        // So Google's next version does not replace it either.
+        db.write(|tx| apply_remote(tx, &[on_google("g1", "나", 3)]))
+            .unwrap();
+        assert_eq!(events(&db)[0]["title"], "다");
+
+        // A row without a time (hand-made) is no longer dirty once sent.
+        db.write(|tx| Ok(tx.execute("UPDATE events SET updated_at=NULL", [])?))
+            .unwrap();
+        let sent = events(&db).remove(0);
+        db.write(|tx| mark_pushed(tx, &sent, &on_google("g1", "다", 4)))
+            .unwrap();
+        assert_eq!(dirty(&db), 0);
+    }
+
+    /// A pulled event carries Google's time of the change, new or updated.
+    #[test]
+    fn pulled_events_carry_googles_time() {
+        let db = db("pull");
+        for at in [1, 2] {
+            let g = on_google("g1", "가", at);
+            assert_eq!(db.write(|tx| apply_remote(tx, &[g.clone()])).unwrap(), 1);
+            let ev = events(&db).remove(0);
+            assert_eq!(ev["updated_at"], json!(google_ms(&g)));
+            assert_eq!(ev["gcal_updated"], json!(google_ms(&g).to_string()));
+            assert_eq!(ev["updated_at"].as_i64().unwrap() % 1000, 250);
+        }
+        assert_eq!(dirty(&db), 0);
     }
 
     /// Deletions queued at the same moment are all kept (each reads and writes
