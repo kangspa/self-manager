@@ -9,19 +9,10 @@ import { toast } from "../../components/ui";
 // Rust commands: recStart (open, returns a token), recAppend, recStop.
 // Used by: recordings.ts (which keeps recorders alive across pages).
 
-// AudioWorklet that forwards mono Float32 frames to the main thread.
-// (An AudioWorklet is a small script the browser runs on its audio thread;
-// it is loaded from this string through a temporary blob: URL in `start`.)
-const WORKLET = `
-class Tap extends AudioWorkletProcessor {
-  process(inputs) {
-    const ch = inputs[0] && inputs[0][0];
-    if (ch) this.port.postMessage(ch.slice(0));
-    return true;
-  }
-}
-registerProcessor("sm-tap", Tap);
-`;
+// The AudioWorklet that forwards mono Float32 frames to the main thread (a
+// small script the browser runs on its audio thread). A file of its own, not a
+// blob: URL, which the content security policy (tauri.conf.json) refuses.
+const WORKLET = "/pcm-tap.js";
 
 /**
  * Records the microphone as 16 kHz mono PCM and streams it to Rust once per
@@ -64,9 +55,7 @@ export class MeetingRecorder {
     try {
       // Asking for 16 kHz makes the browser resample for us (what whisper expects).
       this.ctx = new AudioContext({ sampleRate: 16000 });
-      const url = URL.createObjectURL(new Blob([WORKLET], { type: "application/javascript" }));
-      await this.ctx.audioWorklet.addModule(url);
-      URL.revokeObjectURL(url);
+      await this.ctx.audioWorklet.addModule(WORKLET);
       const src = this.ctx.createMediaStreamSource(this.stream);
       this.node = new AudioWorkletNode(this.ctx, "sm-tap");
       this.node.port.onmessage = (e) => this.push(e.data as Float32Array);
