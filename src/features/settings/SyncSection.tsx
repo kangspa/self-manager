@@ -109,7 +109,11 @@ export default function SyncSection() {
   }, [load, show, loadProfiles]);
   // The session can end in the background (expired login during an auto
   // sync): show the logged-out state and the 구글 로그인 button right away.
-  useTauriEvent("google-session-ended", () => load(false));
+  useTauriEvent("google-session-ended", () => {
+    load(false);
+    loadProfiles();
+  });
+  useTauriEvent("profile-updated", () => loadProfiles());
 
   // Run one button's action (`run` toasts `ok` or the error), then reload;
   // Drive and login actions re-query Drive too.

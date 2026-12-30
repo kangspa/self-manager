@@ -734,20 +734,24 @@ async fn sync_set_auto(
 }
 
 /// Google login (desktop: browser + loopback; Android: system account picker).
-/// Returns the account's email. Only one of the two `return`s is compiled in.
+/// Returns the account's email.
 #[tauri::command]
 async fn google_login(app: AppHandle, profile_token: String) -> Result<String> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     #[cfg(desktop)]
-    return google::login_desktop(&app).await;
+    let email = google::login_desktop(&app).await?;
     #[cfg(mobile)]
-    return google::login_mobile(&app).await;
+    let email = google::login_mobile(&app).await?;
+    let _ = app.emit("profile-updated", ());
+    Ok(email)
 }
 
 #[tauri::command]
 async fn google_logout(app: AppHandle, profile_token: String) -> Result<()> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
-    google::logout(&app).await
+    google::logout(&app).await?;
+    let _ = app.emit("profile-updated", ());
+    Ok(())
 }
 
 #[tauri::command]

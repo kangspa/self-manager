@@ -50,7 +50,7 @@ export default function ProfileSwitcher({ onNavigate }: { onNavigate?: () => voi
   useEffect(() => {
     load();
   }, []);
-  // The account picture arrives after start (fetched in the background).
+  // Logged in or out (also from the settings), or the picture arrived after start.
   useTauriEvent("profile-updated", () => load());
   // While the menu is open: refresh the list, and close it on a press anywhere
   // outside the menu (`box`).
