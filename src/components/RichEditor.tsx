@@ -1,31 +1,27 @@
 import "@blocknote/mantine/style.css";
-import { Component, lazy, ReactNode, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Component, ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { ko } from "@blocknote/core/locales";
-import { BlockNoteEditor, BlockNoteSchema, createExtension, defaultBlockSpecs, defaultStyleSpecs, filterSuggestionItems, insertOrUpdateBlockForSlashMenu } from "@blocknote/core";
+import { createExtension, filterSuggestionItems, insertOrUpdateBlockForSlashMenu } from "@blocknote/core";
 import { SuggestionMenu } from "@blocknote/core/extensions";
 import { BlockNoteView } from "@blocknote/mantine";
 import { Plugin, Selection } from "prosemirror-state";
 import type { Node as PmNode } from "prosemirror-model";
-import { createReactBlockSpec, FormattingToolbar, FormattingToolbarController, FormattingToolbarProps, getDefaultReactSlashMenuItems, getFormattingToolbarItems, SuggestionMenuController, useCreateBlockNote } from "@blocknote/react";
+import { FormattingToolbar, FormattingToolbarController, FormattingToolbarProps, getDefaultReactSlashMenuItems, getFormattingToolbarItems, SuggestionMenuController, useCreateBlockNote } from "@blocknote/react";
 import { api, Attachment, onChange as onDbChange, Table } from "../lib/api";
 import { userWrite } from "../lib/failedWrites";
-import { ATT_SCHEME, blockIds, fileBlock, inlineText, newBlockId, parseBlocks, registerInserter, RichBlock, richPlain, uniqueIds } from "../lib/rich";
+import { ATT_SCHEME, blockIds, fileBlock, inlineText, registerInserter, RichBlock, richPlain } from "../lib/rich";
+import { editorBlocks, loads, restoreHeld } from "./richHeld";
 import { pastedSpaces, pasteMarkdown, readMarkdown } from "./richMarkdown";
+import { Doc, isEmptyDoc, mergeDocs, treeOf } from "./richMerge";
+import { schema } from "./richSchema";
+import { Toolbar } from "./RichToolbar";
 import { safeInsets } from "../lib/safeArea";
 import { useDarkTheme } from "../lib/theme";
-import { RadiusSlider } from "./RadiusSlider";
 import { AttachmentEditor, fmtSize, saveAndOpen } from "./Attachments";
-import { toast, useEscLayer } from "./ui";
-import { ColorDialog } from "./ColorField";
-import { isHex, usePalette } from "../lib/colors";
+import { toast } from "./ui";
+import { isHex } from "../lib/colors";
 import { Icon } from "./Icon";
-import boldIcon from "@material-symbols/svg-400/rounded/format_bold.svg?raw";
-import italicIcon from "@material-symbols/svg-400/rounded/format_italic.svg?raw";
-import underlineIcon from "@material-symbols/svg-400/rounded/format_underlined.svg?raw";
-import strikeIcon from "@material-symbols/svg-400/rounded/format_strikethrough.svg?raw";
-import codeIcon from "@material-symbols/svg-400/rounded/code.svg?raw";
-import attachIcon from "@material-symbols/svg-400/rounded/attach_file.svg?raw";
 import micIcon from "@material-symbols/svg-400/rounded/mic.svg?raw";
 
 /*
@@ -44,6 +40,10 @@ import micIcon from "@material-symbols/svg-400/rounded/mic.svg?raw";
  *   outside change  a new `value` from sync replaces the content, unless the
  *          user is typing in this editor right now
  * Extra block type: "aiNote" (an AI meeting note shown inside the text).
+ *
+ * Beside this file: richSchema (block types), richHeld (blocks this version
+ * does not know), richMerge (three versions of a text into one), RichToolbar
+ * (the fixed toolbar), richMarkdown (pasted and old markdown).
  */
 
 /** The record a text belongs to: files placed in it become that record's attachments. */
@@ -72,25 +72,6 @@ export type RichHandle = {
   /** Adds stored text (blocks JSON or markdown) at the end, as an edit that undo does not take back. */
   append: (more: string) => void;
 };
-
-// The AI note block shows the note itself (recording, minutes, transcript).
-const AiNote = lazy(() => import("../features/work/AiNote").then((m) => ({ default: m.AiNoteById })));
-const AiNoteBlock = createReactBlockSpec(
-  { type: "aiNote", propSchema: { meetingId: { default: 0 } }, content: "none" },
-  {
-    render: ({ block }) => (
-      <div className="rich-ai-note" contentEditable={false}>
-        <Suspense fallback={<div className="ai-note ai-note-wait faint small">AI 노트 불러오는 중…</div>}>
-          <AiNote id={Number(block.props.meetingId)} />
-        </Suspense>
-      </div>
-    ),
-  },
-);
-// The block types this editor knows: BlockNote's own plus "aiNote".
-// The background first = outermost: bold inside a highlighted phrase must not cut its background in three.
-const { backgroundColor, ...otherStyles } = defaultStyleSpecs;
-const schema = BlockNoteSchema.create({ blockSpecs: { ...defaultBlockSpecs, aiNote: AiNoteBlock() }, styleSpecs: { backgroundColor, ...otherStyles } });
 
 // Multi-tap keypads (Cheonjiin's ",.-/" key) reach "/" by replacing the
 // character before it, i.e. text input over a range. BlockNote's "/" menu
@@ -160,109 +141,6 @@ const codeKeepsLines = createExtension(({ editor }) => {
   };
 });
 
-// A stored block this editor cannot hold (a type it does not have, children
-// that are not blocks, or one it fails to load): kept as its stored JSON in a
-// code block, so nothing of it is lost and every other block opens as it is.
-// It keeps the block's id: to mergeDocs it is the same block, unchanged, so a
-// merge with a value from outside keeps the original there, not neither.
-const isObj = (b: unknown): b is RichBlock => !!b && typeof b === "object" && !Array.isArray(b);
-// The code block has the stored block's id (one without gets a new one, put
-// in the stored JSON too) and the language HELD: see restoreHeld.
-const HELD = "selfmanager-held";
-const asCode = (b: unknown): RichBlock => {
-  const had = isObj(b) && typeof (b as { id?: unknown }).id === "string";
-  const orig = isObj(b) && !had ? { ...b, id: newBlockId() } : b;
-  const id = isObj(orig) ? (orig as { id: string }).id : null;
-  return { ...(id ? { id } : {}), type: "codeBlock", props: { language: HELD }, content: [{ type: "text", text: JSON.stringify(orig), styles: {} }] } as RichBlock;
-};
-const codeText = (b: RichBlock) =>
-  Array.isArray(b.content) ? b.content.map((c) => (isObj(c) && typeof (c as { text?: unknown }).text === "string" ? (c as { text: string }).text : "")).join("") : "";
-// A block held as a code block (asCode) is written back as the block its
-// text holds - so a newer app that knows its type gets it back intact when
-// an edit elsewhere in the text is saved here. Told only from the block
-// itself (no state shared between editors: a diary day started from a
-// template has the template's block ids too): a code block marked HELD
-// (kept through copy and paste, which gives the block a new id) or with the
-// id of the block its text holds, whose text is one block's JSON. It comes
-// back with the code block's id (a pasted copy must not repeat the
-// original's). Edited into anything else, it stays the code block it now is.
-// The blocks under the code block are its children (see fitBlocks); one held
-// whole (its children in the JSON: none, or not a list) gets any nested
-// under it here (Tab, a drag) after its own, or after it when not a list.
-const heldBlock = (b: RichBlock): RichBlock | null => {
-  const id = (b as { id?: unknown }).id;
-  if (b.type !== "codeBlock" || typeof id !== "string") return null;
-  try {
-    const o = JSON.parse(codeText(b));
-    if (!isObj(o) || typeof o.type !== "string") return null;
-    const marked = (b.props as { language?: unknown } | undefined)?.language === HELD;
-    return marked || (o as { id?: unknown }).id === id ? ({ ...o, id } as RichBlock) : null;
-  } catch {
-    return null; // not JSON: an ordinary code block
-  }
-};
-function restoreHeld(bs: RichBlock[]): unknown[] {
-  return bs.flatMap((b): unknown[] => {
-    const kids = b.children?.length ? restoreHeld(b.children) : [];
-    const o = heldBlock(b);
-    if (!o) return [kids.length ? { ...b, children: kids } : b];
-    if (!kids.length) return [o];
-    const own: unknown = o.children;
-    if (own == null) return [{ ...o, children: kids }];
-    return Array.isArray(own) ? [{ ...o, children: [...own, ...kids] }] : [o, ...kids];
-  });
-}
-// The blocks with every one this editor cannot hold (and, with `opens`, every
-// top-level one that fails to load) turned into a code block, at any depth.
-// A held block's children stay blocks of their own under its code block
-// (editable, and anything nested there later stays a block too); only the
-// block itself goes into the JSON.
-const fitBlocks = (bs: unknown[], opens?: (b: RichBlock) => boolean): RichBlock[] =>
-  bs.map((b) => {
-    if (!isObj(b) || typeof b.type !== "string") return asCode(b);
-    if (b.children != null && !Array.isArray(b.children)) return asCode(b);
-    if (b.type in schema.blockSchema) {
-      const x = b.children?.length ? { ...b, children: fitBlocks(b.children) } : b;
-      if (!opens || opens(x)) return x;
-    }
-    if (!b.children?.length) return asCode(b);
-    const { children, ...self } = b;
-    return { ...asCode(self), children: fitBlocks(children, opens) };
-  });
-// The blocks of a stored value as this editor opens them (see fitBlocks), or
-// null when it is text / markdown - the same test at the top level as
-// parseBlocks, but lenient below it: a broken nested block does not turn the
-// whole value into raw text. An id already in `taken` (the document a value
-// is added to) or repeated in it gets a new one (see uniqueIds).
-const editorBlocks = (v: string, opens?: (b: RichBlock) => boolean, taken?: Set<string>): RichBlock[] | null => {
-  const t = v.trim();
-  if (!t.startsWith("[")) return null;
-  let raw: unknown;
-  try {
-    raw = JSON.parse(t);
-  } catch {
-    return null;
-  }
-  if (!Array.isArray(raw) || !raw.every((b) => isObj(b) && typeof b.type === "string")) return null;
-  return fitBlocks(uniqueIds(raw as unknown[], taken), opens);
-};
-// Whether the editor can load this one block (about 1 ms each: only tried
-// after a value failed to go in - see RichEditor and put - and on an append).
-const loads = (b: RichBlock) => {
-  try {
-    BlockNoteEditor.create({ schema, initialContent: [b] as never });
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-type Blocks = ReturnType<typeof parseBlocks>;
-type Doc = { type: string; content?: unknown; children?: unknown[] }[];
-// A new editor always holds one empty paragraph: that counts as "no text" (stored as "").
-const isEmptyDoc = (blocks: Doc) =>
-  blocks.length === 0 || (blocks.length === 1 && blocks[0].type === "paragraph" && (!Array.isArray(blocks[0].content) || blocks[0].content.length === 0) && !(blocks[0].children?.length));
-
 // Where a block (BlockNote's container node, by its id) starts in the document;
 // its text starts 2 further in (container, then its content node).
 function blockPos(doc: PmNode, id: string): number | null {
@@ -275,187 +153,6 @@ function blockPos(doc: PmNode, id: string): number | null {
   return at;
 }
 
-// A stored text as a tree of blocks by id: each block's own JSON (without its
-// children), its parent (null = top level) and the order of each block's
-// children. null when it is not blocks that all have ids, each once (plain
-// text or markdown from before the editor, blocks put together by code).
-type Block = Record<string, unknown>;
-type Tree = { own: Map<string, Block>; parent: Map<string, string | null>; kids: Map<string | null, string[]> };
-function treeOf(v: string): Tree | null {
-  const blocks = v.trim() ? (parseBlocks(v) as unknown as Block[] | null) : [];
-  if (!blocks) return null;
-  const t: Tree = { own: new Map(), parent: new Map(), kids: new Map([[null, []]]) };
-  const walk = (list: unknown, p: string | null): boolean =>
-    Array.isArray(list) &&
-    list.every((b: Block) => {
-      const id = b?.id;
-      if (typeof id !== "string" || t.own.has(id)) return false;
-      const { children, ...own } = b;
-      t.own.set(id, own);
-      t.parent.set(id, p);
-      t.kids.get(p)!.push(id);
-      t.kids.set(id, []);
-      return walk(children ?? [], id);
-    });
-  return walk(blocks, null) ? t : null;
-}
-
-/**
- * Edits made here on top of a change from outside the editor has not taken in
- * yet (it waits while the user types), block by block at every depth: the
- * blocks changed, added, moved (or indented) or deleted here since `base`,
- * laid on `theirs`; every other block as in `theirs`, where it is there. A
- * block changed on both sides keeps this side's content; one deleted on one
- * side and changed on the other stays (its content as changed). `base` =
- * what the editor last took in or reported (as stored), `baseHere` = the same
- * as this editor writes it out (a block's JSON can differ in form, e.g.
- * default props, without being changed). null when one of them is not
- * blocks with ids (see treeOf).
- */
-function mergeDocs(base: string, baseHere: string, theirs: string, mine: string): string | null {
-  const B = treeOf(base), H = treeOf(baseHere), T = treeOf(theirs), M = treeOf(mine);
-  if (!B || !H || !T || !M) return null;
-  const json = (x: unknown) => JSON.stringify(x);
-  const own = new Map(T.own);
-  const parent = new Map(T.parent);
-  const kids = new Map<string | null, string[]>([...T.kids].map(([k, v]) => [k, [...v]]));
-  const prevIn = (t: Tree, id: string) => {
-    const l = t.kids.get(t.parent.get(id) ?? null) ?? [];
-    const i = l.indexOf(id);
-    return i > 0 ? l[i - 1] : null;
-  };
-  // Whether block `p` (or its nearest block still here, as attach finds it)
-  // is `id` or inside it, in the result so far.
-  const under = (p: string | null, id: string) => {
-    while (p !== null && !own.has(p)) p = M.parent.get(p) ?? null;
-    for (const seen = new Set<string>(); p !== null && !seen.has(p); p = parent.get(p) ?? null) {
-      if (p === id) return true;
-      seen.add(p);
-    }
-    return false;
-  };
-  // Moved here: new, under another parent, or reordered among the blocks
-  // that have this parent on both sides. Reordered = outside the longest run
-  // of them kept in order, so moving one block (or one block leaving) marks
-  // only that block, never its unmoved neighbours.
-  const reordered = new Set<string>();
-  for (const [p, hl] of H.kids) {
-    const ml = M.kids.get(p);
-    if (!ml) continue;
-    const a0 = hl.filter((id) => M.own.has(id) && (M.parent.get(id) ?? null) === p);
-    const b0 = ml.filter((id) => H.own.has(id) && (H.parent.get(id) ?? null) === p);
-    // Only the stretch that differs goes in the table below (n x n cells: a
-    // text of 3,000 lines would freeze typing). Both hold the same ids, so the
-    // equal ends are in every longest run and the result is the same.
-    let s = 0, e = 0;
-    while (s < a0.length && a0[s] === b0[s]) s++;
-    while (e < a0.length - s && a0[a0.length - 1 - e] === b0[b0.length - 1 - e]) e++;
-    const a = a0.slice(s, a0.length - e), b = b0.slice(s, b0.length - e);
-    // Longest common subsequence of a and b (table of suffix lengths).
-    const L = Array.from({ length: a.length + 1 }, () => new Array<number>(b.length + 1).fill(0));
-    for (let i = a.length - 1; i >= 0; i--)
-      for (let j = b.length - 1; j >= 0; j--) L[i][j] = a[i] === b[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
-    const kept = new Set<string>();
-    for (let i = 0, j = 0; i < a.length && j < b.length; ) {
-      if (a[i] === b[j]) {
-        kept.add(a[i]);
-        i++;
-        j++;
-      } else if (L[i + 1][j] >= L[i][j + 1]) i++;
-      else j++;
-    }
-    for (const id of b) if (!kept.has(id)) reordered.add(id);
-  }
-  const detach = (id: string) => {
-    const l = kids.get(parent.get(id) ?? null);
-    const i = l ? l.indexOf(id) : -1;
-    if (i >= 0) l!.splice(i, 1);
-    return i;
-  };
-  // Under `p` (its nearest block still here, as it is here), after the
-  // nearest block before it here that is under `p` too, else first.
-  // When its parent is gone, where that parent was (the block before it
-  // here, climbing out of gone parents too), not first in the list.
-  const attach = (id: string, p0: string | null, prev: string | null) => {
-    let p = p0;
-    while (p !== null && !own.has(p)) p = M.parent.get(p) ?? null;
-    const l = kids.get(p)!;
-    const back = (x: string) => {
-      const q = prevIn(M, x);
-      if (q !== null) return q;
-      const up = M.parent.get(x) ?? null;
-      return up === p ? null : up;
-    };
-    let after = prev ?? (p0 !== p ? p0 : null);
-    while (after !== null && !l.includes(after)) after = back(after);
-    l.splice(after === null ? 0 : l.indexOf(after) + 1, 0, id);
-    parent.set(id, p);
-    if (!kids.has(id)) kids.set(id, []);
-  };
-  // Deleted here, unchanged there: gone; its children still there go where it was.
-  for (const id of B.own.keys()) {
-    if (M.own.has(id) || !own.has(id) || json(own.get(id)) !== json(B.own.get(id))) continue;
-    const p = parent.get(id) ?? null;
-    const at = detach(id);
-    const rest = kids.get(id) ?? [];
-    kids.get(p)!.splice(Math.max(at, 0), 0, ...rest);
-    for (const c of rest) parent.set(c, p);
-    own.delete(id);
-    kids.delete(id);
-  }
-  // Changed, added or moved here, in document order (parents first).
-  const visit = (list: string[]) => {
-    for (const id of list) {
-      const changed = json(H.own.get(id)) !== json(M.own.get(id));
-      // Moved: see `reordered` (a block added just before it does not move it).
-      const moved = !H.own.has(id) || (H.parent.get(id) ?? null) !== (M.parent.get(id) ?? null) || reordered.has(id);
-      if (!own.has(id)) {
-        // New here, or deleted there but changed here: (back) in.
-        if (!H.own.has(id) || changed) {
-          own.set(id, M.own.get(id)!);
-          attach(id, M.parent.get(id) ?? null, prevIn(M, id));
-        }
-      } else {
-        if (changed) own.set(id, M.own.get(id)!);
-        // Not under one of its own blocks (moved there on the other side:
-        // A under B here, B under A there): tried again at the end - a later
-        // move here may take that block out of it first.
-        if (moved && under(M.parent.get(id) ?? null, id)) waiting.push(id);
-        else if (moved) {
-          detach(id);
-          attach(id, M.parent.get(id) ?? null, prevIn(M, id));
-        }
-      }
-      visit(M.kids.get(id) ?? []);
-    }
-  };
-  const waiting: string[] = [];
-  visit(M.kids.get(null) ?? []);
-  // Moves held back above, as long as one more becomes possible; the rest
-  // stay where they are there.
-  for (let more = true; more; ) {
-    more = false;
-    for (const id of [...waiting]) {
-      if (under(M.parent.get(id) ?? null, id)) continue;
-      detach(id);
-      attach(id, M.parent.get(id) ?? null, prevIn(M, id));
-      waiting.splice(waiting.indexOf(id), 1);
-      more = true;
-    }
-  }
-  // Every block once, reachable from the top: one left out of the tree
-  // (any loop the rules above missed) goes at the end, never lost.
-  const placed = new Set<string>();
-  const build = (p: string | null): Block[] =>
-    (kids.get(p) ?? []).filter((id) => own.has(id) && !placed.has(id) && placed.add(id)).map((id) => ({ ...own.get(id), children: build(id) }));
-  const out = build(null);
-  for (const id of own.keys()) {
-    if (placed.has(id)) continue;
-    placed.add(id);
-    out.push({ ...own.get(id), children: build(id) });
-  }
-  return isEmptyDoc(out as unknown as Doc) ? "" : JSON.stringify(out);
-}
 // A place in the document, kept across a replace of it: the innermost block
 // holding it (by id), the way down from it to the node holding the place
 // (child indexes: [0] for a paragraph's text, [0, row, cell, 0] in a table,
@@ -521,33 +218,6 @@ function syncStyles(files: Attachment[]) {
   ].join("\n");
 }
 
-// Toolbar choices. Colours: [BlockNote's colour name (stored), label, CSS colour shown].
-// Block types: [BlockNote type, label, props (heading level)].
-const TEXT_COLORS: [string, string, string][] = [
-  ["default", "기본", "var(--text)"], ["gray", "회색", "#9b9a97"], ["brown", "갈색", "#64473a"], ["red", "빨강", "#e03e3e"], ["orange", "주황", "#d9730d"],
-  ["yellow", "노랑", "#dfab01"], ["green", "초록", "#4d6461"], ["blue", "파랑", "#0b6e99"], ["purple", "보라", "#6940a5"], ["pink", "분홍", "#ad1a72"],
-];
-const BG_COLORS: [string, string, string][] = [
-  ["default", "없음", "transparent"], ["gray", "회색", "#ebeced"], ["brown", "갈색", "#e9e5e3"], ["red", "빨강", "#fbe4e4"], ["orange", "주황", "#f6e9d9"],
-  ["yellow", "노랑", "#fbf3db"], ["green", "초록", "#ddedea"], ["blue", "파랑", "#ddebf1"], ["purple", "보라", "#eae4f2"], ["pink", "분홍", "#f4dfeb"],
-];
-// The CSS colour of the value at the cursor: a named colour from `list`, or a
-// "#rrggbb" picked with "다른 색".
-const shown = (list: [string, string, string][], v: string) => (isHex(v) ? v : list.find(([k]) => k === v)?.[2]);
-/**
- * The .tb-bg ink class for a background swatch (styles.css): none (the
- * theme's text colour) with no background, so the "A" stays readable in dark
- * mode; dark ink on the light named backgrounds; for a custom "#rrggbb" the
- * ink that contrasts with its brightness.
- */
-function bgInk(css: string | undefined) {
-  if (!css || css === "transparent") return "";
-  if (!/^#[0-9a-f]{6}$/i.test(css)) return "ink-dark";
-  const [r, g, b] = [1, 3, 5].map((i) => parseInt(css.slice(i, i + 2), 16));
-  // Perceived brightness (ITU-R BT.601 weights), 0-255.
-  return r * 0.299 + g * 0.587 + b * 0.114 > 140 ? "ink-dark" : "ink-light";
-}
-
 /**
  * BlockNote styles only its named colours; a "#rrggbb" one (from "다른 색")
  * needs a rule of its own. Watches the editor's text and returns the rules
@@ -586,11 +256,6 @@ function useHexColorRules(root: React.RefObject<HTMLDivElement | null>) {
     .map((h) => `.rich [data-style-type=textColor][data-value="${h}"],.rich [data-text-color="${h}"]{color:${h}}.rich [data-style-type=backgroundColor][data-value="${h}"],.rich [data-background-color="${h}"]{background-color:${h}}`)
     .join("\n");
 }
-
-const BLOCK_TYPES: [string, string, Record<string, unknown>?][] = [
-  ["paragraph", "본문"], ["heading", "제목 1", { level: 1 }], ["heading", "제목 2", { level: 2 }], ["heading", "제목 3", { level: 3 }],
-  ["bulletListItem", "글머리 목록"], ["numberedListItem", "번호 목록"], ["checkListItem", "체크박스"], ["toggleListItem", "토글"], ["quote", "인용"], ["codeBlock", "코드"],
-];
 
 // Catches an editor that fails to open or to take a value in (blocks it
 // cannot load), so only this text falls back, not the whole page.
@@ -854,7 +519,7 @@ function EditorBody({ value: given, onChange, owner, ensureOwner, onAiNote, tool
     return sent.current ? sent.current.out : valueRef.current;
   };
   const toBlocks = (v: string) => {
-    const blocks: Blocks = editorBlocks(v);
+    const blocks = editorBlocks(v);
     return blocks ?? (v.trim() ? readMarkdown(editor, v) : []);
   };
   // Puts the value `v` in place of the document. A block in it the editor
@@ -1154,155 +819,3 @@ function EditorBody({ value: given, onChange, owner, ensureOwner, onAiNote, tool
 const FloatingToolbar = (p: FormattingToolbarProps) => (
   <FormattingToolbar {...p}>{getFormattingToolbarItems(p.blockTypeSelectItems).filter((i) => i.key !== "fileDownloadButton")}</FormattingToolbar>
 );
-
-type Ed = BlockNoteEditor<any, any, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
-
-/** The full-screen editor's fixed toolbar. Buttons keep the text's selection (mousedown is not let through). */
-function Toolbar({ editor, upload, place, dialogOpen }: { editor: Ed; upload: (f: File) => Promise<Attachment>; place: (a: Attachment) => void; dialogOpen: React.MutableRefObject<boolean> }) {
-  // The editor is not React state, so re-render by hand (bump a counter) when
-  // its selection or content changes; the buttons then show the current styles.
-  const [, force] = useState(0);
-  // Which colour pop-up is open (text / background), and the file being uploaded.
-  const [pop, setPop] = useState<"text" | "bg" | null>(null);
-  useEscLayer(!!pop, () => setPop(null));
-  // On a phone it lies over the page (styles.css: fixed), since the toolbar cuts off what leaves it:
-  // under the toolbar, but always whole above the menu bar, and it goes along when the page scrolls.
-  const popBox = useRef<HTMLSpanElement>(null);
-  useLayoutEffect(() => {
-    const place = () => {
-      const el = popBox.current;
-      const bar = el?.closest(".rich-toolbar")?.getBoundingClientRect();
-      if (!el || !bar) return;
-      el.style.top = "";
-      if (getComputedStyle(el).position !== "fixed") return;
-      const ins = safeInsets();
-      const menu = document.querySelector(".tab-bar")?.getBoundingClientRect();
-      const floor = menu?.height ? menu.top : window.innerHeight - ins.bottom;
-      const top = Math.max(ins.top + 8, Math.min(bar.bottom + 4, floor - el.offsetHeight - 8));
-      el.style.top = `${top}px`;
-    };
-    place();
-    if (!pop) return;
-    window.addEventListener("scroll", place, true);
-    window.addEventListener("resize", place);
-    return () => {
-      window.removeEventListener("scroll", place, true);
-      window.removeEventListener("resize", place);
-    };
-  }, [pop]);
-  // "다른 색" open for the text or background colour.
-  const [custom, setCustom] = useState<"textColor" | "backgroundColor" | null>(null);
-  // Told to the editor: changes from outside wait while it is open (see inOwnUi).
-  useEffect(() => {
-    dialogOpen.current = !!custom;
-    return () => void (dialogOpen.current = false);
-  }, [custom, dialogOpen]);
-  const [palette] = usePalette();
-  const [busy, setBusy] = useState<string | null>(null);
-  const input = useRef<HTMLInputElement>(null);
-  useEffect(() => {
-    const a = editor.onSelectionChange(() => force((x) => x + 1));
-    const b = editor.onChange(() => force((x) => x + 1));
-    return () => {
-      a();
-      b();
-    };
-  }, [editor]);
-  const styles = editor.getActiveStyles() as Record<string, unknown>;
-  const block = editor.getTextCursorPosition().block as unknown as { type: string; props?: { level?: number } };
-  // The BLOCK_TYPES entry of the block at the cursor (-1 = another kind, shown as "—").
-  const typeIndex = BLOCK_TYPES.findIndex(([t, , p]) => t === block.type && (!p || p.level === block.props?.level));
-  const keep = (e: React.MouseEvent) => e.preventDefault();
-  const toggle = (s: string) => {
-    editor.toggleStyles({ [s]: true } as never);
-    editor.focus();
-  };
-  const color = (kind: "textColor" | "backgroundColor", c: string) => {
-    if (c === "default") editor.removeStyles({ [kind]: "" } as never);
-    else editor.addStyles({ [kind]: c } as never);
-    setPop(null);
-    editor.focus();
-  };
-  const addFiles = async (list: FileList | null) => {
-    if (!list?.length) return;
-    for (const f of Array.from(list)) {
-      setBusy(f.name);
-      try {
-        place(await upload(f));
-      } catch {
-        /* told by upload */
-      }
-    }
-    setBusy(null);
-    if (input.current) input.current.value = "";
-    editor.focus();
-  };
-  // The colour name active at the cursor.
-  const cur = (kind: "textColor" | "backgroundColor") => (styles[kind] as string) || "default";
-  return (
-    <>
-    <div className="rich-toolbar" onMouseDown={keep}>
-      <select
-        value={typeIndex < 0 ? "" : String(typeIndex)}
-        onChange={(e) => {
-          const [type, , props] = BLOCK_TYPES[Number(e.target.value)];
-          editor.updateBlock(block as never, { type, props } as never);
-          editor.focus();
-        }}
-        onMouseDown={(e) => e.stopPropagation()}
-        aria-label="블록 종류"
-      >
-        {typeIndex < 0 && <option value="">—</option>}
-        {BLOCK_TYPES.map(([, label], i) => <option key={i} value={i}>{label}</option>)}
-      </select>
-      <span className="rich-toolbar-sep" />
-      {([["bold", boldIcon, "굵게 (Ctrl+B)"], ["italic", italicIcon, "기울임 (Ctrl+I)"], ["underline", underlineIcon, "밑줄 (Ctrl+U)"], ["strike", strikeIcon, "취소선"], ["code", codeIcon, "코드"]] as const).map(([s, svg, t]) => (
-        <button key={s} className={`tb-btn tb-${s} ${styles[s] ? "on" : ""}`} title={t} aria-label={t} aria-pressed={!!styles[s]} onClick={() => toggle(s)}><Icon svg={svg} size={20} /></button>
-      ))}
-      <span className="rich-toolbar-sep" />
-      <span className="tb-pop-wrap">
-        <button className="tb-btn" title="글자 색" onClick={() => setPop(pop === "text" ? null : "text")}>
-          <span style={{ color: shown(TEXT_COLORS, cur("textColor")), fontWeight: 700 }}>A</span>
-          <span className="tb-under" style={{ background: shown(TEXT_COLORS, cur("textColor")) }} />
-        </button>
-        <button className="tb-btn" title="배경 색" onClick={() => setPop(pop === "bg" ? null : "bg")}>
-          <span className={`tb-bg ${bgInk(shown(BG_COLORS, cur("backgroundColor")))}`} style={{ background: shown(BG_COLORS, cur("backgroundColor")) }}>A</span>
-        </button>
-        {pop && (
-          <span className="tb-pop" ref={popBox}>
-            <span className="faint small">{pop === "text" ? "글자 색" : "배경 색"}</span>
-            <span className="tb-swatches">
-              {(pop === "text" ? TEXT_COLORS : BG_COLORS).map(([k, label, css]) => (
-                <button key={k} className={`tb-swatch ${cur(pop === "text" ? "textColor" : "backgroundColor") === k ? "on" : ""}`} title={label} onClick={() => color(pop === "text" ? "textColor" : "backgroundColor", k)}>
-                  {pop === "text" ? <span style={{ color: css, fontWeight: 700 }}>A</span> : <span className={`tb-bg ${bgInk(css)}`} style={{ background: css }}>A</span>}
-                </button>
-              ))}
-            </span>
-            <button className="btn sm" onClick={() => { setCustom(pop === "text" ? "textColor" : "backgroundColor"); setPop(null); }}>
-              <span className="color-more-dot" />다른 색…
-            </button>
-            {pop === "bg" && <RadiusSlider />}
-          </span>
-        )}
-      </span>
-      <span className="rich-toolbar-sep" />
-      {/* The button keeps its text while a file goes in (its name is in the tooltip and read out): a longer one would push the toolbar. */}
-      <span className="sr-only" role="status">{busy ? `올리는 중: ${busy}` : ""}</span>
-      <button className="tb-btn wide" title={busy ? `올리는 중: ${busy}` : "파일 첨부 (커서 위치에 들어갑니다)"} onClick={() => input.current?.click()} disabled={!!busy}>
-        <Icon svg={attachIcon} size={18} /> 파일
-      </button>
-      <input ref={input} type="file" multiple hidden onChange={(e) => addFiles(e.target.files)} />
-    </div>
-    {/* Outside the toolbar: its mousedown guard would keep the dialog's boxes from taking focus. */}
-    {custom && (
-      <ColorDialog
-        title={custom === "textColor" ? "글자 색" : "배경 색"}
-        value={isHex(cur(custom)) ? cur(custom) : null}
-        palette={palette}
-        onApply={(hex) => color(custom, hex)}
-        onClose={() => setCustom(null)}
-      />
-    )}
-    </>
-  );
-}
