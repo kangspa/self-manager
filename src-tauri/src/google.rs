@@ -65,13 +65,31 @@ const DRIVE_FILES: &str = "https://www.googleapis.com/drive/v3/files";
 const EVENTS_URL: &str = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
 
 /// The token endpoint's JSON reply. `expires_in` is in seconds;
-/// `refresh_token` comes only with the first (authorization-code) exchange.
+/// `refresh_token` comes only with the first (authorization-code) exchange;
+/// `scope` lists what the user allowed.
 #[derive(Deserialize)]
 struct TokenResp {
     access_token: String,
     expires_in: Option<i64>,
     refresh_token: Option<String>,
+    scope: Option<String>,
 }
+
+/// Whether the user left the Drive box on Google's consent screen unticked:
+/// the login would look fine, but no backup could ever work. Google's list
+/// `scope` is separated by spaces; without one nothing is known, and the login
+/// goes on. Used by: `login_desktop`, `login_mobile`.
+fn lacks_drive(scope: Option<&str>) -> bool {
+    let granted = scope.unwrap_or_default();
+    !granted.trim().is_empty() && !granted.split_whitespace().any(|s| s == DRIVE_SCOPE)
+}
+
+const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
+
+/// Shown for `lacks_drive`. The token is not revoked: that would end the access
+/// of the user's other devices as well.
+const TICK_DRIVE: &str =
+    "구글 로그인 화면에서 Google 드라이브 항목에 체크한 뒤 다시 로그인해 주세요.";
 
 /// `g` with the OAuth client baked in from .env at build time (users never enter one).
 fn built_in(g: &crate::device::GoogleConfig) -> crate::device::GoogleConfig {
@@ -163,6 +181,8 @@ struct TokenInfo {
     email: Option<String>,
     /// Seconds it stays valid.
     expires_in: Option<i64>,
+    /// What it may be used for (see `lacks_drive`).
+    scope: Option<String>,
 }
 
 /// tokeninfo JSON -> `TokenInfo` (it sends numbers as strings).
@@ -176,7 +196,11 @@ fn parse_token_info(v: &Value) -> TokenInfo {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
-    TokenInfo { email, expires_in }
+    TokenInfo {
+        email,
+        expires_in,
+        scope: v["scope"].as_str().map(String::from),
+    }
 }
 
 /// Asks Google about `token` (who it belongs to, how long it lasts). A token
@@ -245,6 +269,16 @@ fn is_unauthorized(e: &Error) -> bool {
 fn is_refused(e: &Error) -> bool {
     matches!(status_of(e), Some(400 | 401))
 }
+
+/// The account did not allow this app what the call needs (a box left unticked
+/// at the login): Google's reply says so in English only.
+fn lacks_permission(e: &Error) -> bool {
+    matches!(e, Error::Google { status, body } if status.as_u16() == 403
+        && body.contains("insufficient authentication scopes"))
+}
+
+/// Shown for `lacks_permission`.
+const TICK_ALL: &str = "구글 로그인에서 이 기능의 권한이 빠져 있습니다. 설정 › 백업·동기화에서 로그아웃한 뒤 다시 로그인하면서 권한 항목에 모두 체크해 주세요.";
 
 /// Google refused even a freshly fetched token: shown instead of its raw 401
 /// reply, which says nothing to the user.
@@ -323,7 +357,15 @@ where
         (d.google.session, d.google.email.clone(), d.drive_epoch)
     };
     let started = key(app);
-    retry_unauthorized(get, call, |t| reject_token(app, t), || key(app) == started).await
+    retry_unauthorized(get, call, |t| reject_token(app, t), || key(app) == started)
+        .await
+        .map_err(|e| {
+            if lacks_permission(&e) {
+                Error::msg(TICK_ALL)
+            } else {
+                e
+            }
+        })
 }
 
 /// Forgets an access token Google refused: the stored copy (only while it is
@@ -446,42 +488,25 @@ pub async fn login_desktop(app: &AppHandle) -> Result<String> {
         loop {
             let (mut sock, _) = listener.accept().await?;
             let mut buf = vec![0u8; 8192];
-            let n = sock.read(&mut buf).await?;
+            // Browsers open spare connections they send nothing on: the real
+            // answer waits behind them.
+            let read = tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut buf));
+            let n = match read.await {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => continue,
+            };
             let req = String::from_utf8_lossy(&buf[..n]).to_string();
             let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
-            let query = path.split_once('?').map(|x| x.1).unwrap_or("");
-            let mut code = None;
-            let mut st = None;
-            let mut err = None;
-            for kv in query.split('&') {
-                if let Some((k, v)) = kv.split_once('=') {
-                    let v = urlencoding::decode(v).map(|c| c.into_owned()).unwrap_or_default();
-                    match k {
-                        "code" => code = Some(v),
-                        "state" => st = Some(v),
-                        "error" => err = Some(v),
-                        _ => {}
-                    }
-                }
-            }
-            if code.is_none() && err.is_none() {
-                // favicon or similar; ignore
+            let Some(answer) = redirect_answer(&path, &csrf) else {
+                // favicon or similar, or not from this login; ignore
                 let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
                 continue;
-            }
-            let ok = err.is_none() && st.as_deref() == Some(csrf.as_str());
-            let html = if ok { "로그인 완료. 이 창을 닫고 앱으로 돌아가세요." } else { "로그인 실패. 앱에서 다시 시도하세요." };
+            };
+            let html = if answer.is_ok() { "로그인 완료. 이 창을 닫고 앱으로 돌아가세요." } else { "로그인 실패. 앱에서 다시 시도하세요." };
             let body = format!("<html><meta charset='utf-8'><body style='font-family:sans-serif;padding:40px'>{html}</body></html>");
             let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             let _ = sock.write_all(resp.as_bytes()).await;
-            if let Some(e) = err {
-                return Err(Error::msg(format!("구글 로그인 거부: {e}")));
-            }
-            if !ok {
-                return Err(Error::msg("OAuth state 불일치"));
-            }
-            // Reached only with `code` set: no code and no error was skipped above.
-            return code.ok_or_else(|| Error::msg("구글 로그인 응답에 code가 없습니다"));
+            return answer;
         }
     })
     .await
@@ -507,6 +532,9 @@ pub async fn login_desktop(app: &AppHandle) -> Result<String> {
     .await?
     .json()
     .await?;
+    if lacks_drive(tok.scope.as_deref()) {
+        return Err(Error::msg(TICK_DRIVE));
+    }
     let user = fetch_user(&state.http, &tok.access_token).await.ok();
     let email = known_email(user.as_ref().map(|u| u.0.clone()))?;
     let picture = user.and_then(|u| u.1);
@@ -523,6 +551,30 @@ pub async fn login_desktop(app: &AppHandle) -> Result<String> {
     })
     .await?;
     Ok(email)
+}
+
+/// Google's answer in the address `path` the browser was sent to: the code, or
+/// the user's refusal. None unless it carries this login's `state` (Google sends
+/// it back with a refusal too): any program or web page can call the local port,
+/// and must not be able to end the login. Used by: `login_desktop`.
+#[cfg(desktop)]
+fn redirect_answer(path: &str, state: &str) -> Option<Result<String>> {
+    let query = path.split_once('?')?.1;
+    let get = |key: &str| {
+        query
+            .split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| urlencoding::decode(v).ok())
+            .map(|v| v.into_owned())
+    };
+    if get("state")? != state {
+        return None;
+    }
+    match get("error") {
+        Some(e) => Some(Err(Error::msg(format!("구글 로그인 거부: {e}")))),
+        None => get("code").map(Ok),
+    }
 }
 
 /// A login whose account address could not be read is refused.
@@ -544,7 +596,18 @@ const NO_EMAIL: &str = "구글 계정 주소를 확인하지 못해 로그인을
 /// belongs to. Only a known, identical address counts: if either side is
 /// unknown (never fetched, logged out, lookup failed) it may be another account.
 fn same_account(d: &crate::device::DeviceConfig, email: Option<&str>) -> bool {
-    matches!((d.google.email.as_deref(), email), (Some(a), Some(b)) if a == b)
+    matches!((d.google.email.as_deref(), email), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
+}
+
+/// The account whose data this profile holds, when a login as `email` would mix
+/// it with another one's: the next sync would merge everything here into that
+/// account's Drive. The address is kept when a login expires and cleared by a
+/// logout, which therefore stays the way to change the account on purpose.
+fn belongs_to_other<'a>(d: &'a crate::device::DeviceConfig, email: &str) -> Option<&'a str> {
+    d.google
+        .email
+        .as_deref()
+        .filter(|a| !a.trim().is_empty() && !a.eq_ignore_ascii_case(email))
 }
 
 /// Drops the Drive state of the previous account (in device.json): its file
@@ -635,6 +698,11 @@ async fn start_session(
         if crate::profiles::profile_with_email(app, e, profile).is_some() {
             return Err(Error::msg(format!(
                 "{e} 계정은 이미 다른 프로필에 있습니다. 계정 목록에서 그 프로필을 고르세요."
+            )));
+        }
+        if let Some(a) = belongs_to_other(&state.device.get(), e) {
+            return Err(Error::msg(format!(
+                "여기에는 {a} 계정의 내용이 들어 있어 {e} 계정으로 로그인하지 않았습니다. {a} 계정으로 로그인하거나, 계정 목록의 '다른 계정 추가'로 {e} 계정을 따로 추가해 주세요. 이 내용을 {e} 계정으로 옮기려면 먼저 로그아웃해 주세요."
             )));
         }
     }
@@ -1071,6 +1139,9 @@ pub async fn login_mobile(app: &AppHandle) -> Result<String> {
         info = token_info(&state.http, &r.access_token).await;
     }
     let info = info.ok();
+    if lacks_drive(info.as_ref().and_then(|i| i.scope.as_deref())) {
+        return Err(Error::msg(TICK_DRIVE));
+    }
     let user = fetch_user(&state.http, &r.access_token).await.ok();
     let email = known_email(
         r.email
@@ -1105,14 +1176,15 @@ pub async fn revoke(http: &reqwest::Client, g: crate::device::GoogleConfig) {
     }
 }
 
-/// Revokes the token at Google (best effort, errors ignored) and clears the
-/// session (email included), the Drive file ids and auto backup/load.
+/// Clears the session (email included), the Drive file ids and auto backup/load,
+/// then revokes the token at Google in the background (best effort, errors
+/// ignored): signed out at once, also when Google does not answer.
 /// Because the email is cleared, the next login counts as a new account in
 /// `same_account`, and `start_session` then resets the sync point and
 /// `base.db` too.
 pub async fn logout(app: &AppHandle) -> Result<()> {
     let state = app.state::<AppState>();
-    revoke(&state.http, state.device.get().google).await;
+    let old = state.device.get().google;
     state.device.update(|d| {
         // Work still running for the old session must not bring it back
         // (new `session`), nor record Drive ids found with the old account
@@ -1124,6 +1196,10 @@ pub async fn logout(app: &AppHandle) -> Result<()> {
         d.auto_backup = false;
         d.auto_load = false;
     })?;
+    let http = state.http.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), revoke(&http, old)).await;
+    });
     Ok(())
 }
 
@@ -2082,6 +2158,7 @@ mod tests {
         d.google.email = Some("a@example.com".into());
         // Same account again (e.g. after the login expired): keep it.
         assert!(same_account(&d, Some("a@example.com")));
+        assert!(same_account(&d, Some("A@Example.com")));
         // Another account, or one whose address is unknown on either side: drop it.
         assert!(!same_account(&d, Some("b@example.com")));
         assert!(!same_account(&d, None));
@@ -2106,6 +2183,56 @@ mod tests {
             d.drive_epoch, 1,
             "work started before the reset can no longer record anything"
         );
+    }
+
+    /// After an expired login another account must not get this profile's data.
+    #[test]
+    fn a_profile_takes_another_account_only_after_a_logout() {
+        let mut d = crate::device::DeviceConfig::default();
+        assert_eq!(belongs_to_other(&d, "b@example.com"), None, "new profile");
+        d.google.email = Some("a@example.com".into());
+        clear_session(&mut d.google);
+        assert_eq!(belongs_to_other(&d, "A@example.com"), None);
+        assert_eq!(belongs_to_other(&d, "b@example.com"), Some("a@example.com"));
+        d.google.email = Some("".into());
+        assert_eq!(belongs_to_other(&d, "b@example.com"), None, "never known");
+    }
+
+    #[test]
+    fn a_login_without_drive_is_noticed() {
+        assert!(!lacks_drive(Some(SCOPES)));
+        assert!(!lacks_drive(None) && !lacks_drive(Some(" ")), "unknown");
+        assert!(lacks_drive(Some("openid email")));
+        let similar = format!("email {DRIVE_SCOPE}.readonly");
+        assert!(lacks_drive(Some(&similar)), "a longer name is another one");
+        let i = parse_token_info(&json!({ "scope": SCOPES }));
+        assert!(!lacks_drive(i.scope.as_deref()));
+        let e = r#"{ "error": { "code": 403, "message": "Request had insufficient authentication scopes." } }"#;
+        assert!(lacks_permission(&api(403, e)));
+        assert!(!lacks_permission(&api(403, "rateLimitExceeded")));
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn only_the_answer_to_this_login_counts() {
+        let a = |path: &str| redirect_answer(path, "s1");
+        assert_eq!(
+            a("/?state=s1&code=4%2Fab&scope=x").unwrap().unwrap(),
+            "4/ab"
+        );
+        let refused = a("/?error=access_denied&state=s1").unwrap().unwrap_err();
+        assert_eq!(refused.to_string(), "구글 로그인 거부: access_denied");
+        for other in [
+            "/?error=x",
+            "/?error=x&state=s2",
+            "/?code=c&state=s2",
+            "/?code=c",
+            "/?state=s1",
+            "/favicon.ico",
+            "",
+        ] {
+            assert!(a(other).is_none(), "{other}");
+        }
     }
 
     /// Two devices uploaded over the same state: the later one has to notice.
@@ -2373,12 +2500,12 @@ mod tests {
     #[test]
     fn a_refused_or_nearly_expired_token_is_swapped() {
         assert!(stale_token(&Ok(TokenInfo {
-            email: None,
-            expires_in: Some(MIN_TOKEN_LEFT - 1)
+            expires_in: Some(MIN_TOKEN_LEFT - 1),
+            ..Default::default()
         })));
         assert!(!stale_token(&Ok(TokenInfo {
-            email: None,
-            expires_in: Some(3000)
+            expires_in: Some(3000),
+            ..Default::default()
         })));
         assert!(
             !stale_token(&Ok(TokenInfo::default())),

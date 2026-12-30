@@ -107,7 +107,8 @@ export default function ProfileSwitcher({ onNavigate }: { onNavigate?: () => voi
               <span className="profile-name">{busy ? "브라우저에서 로그인…" : "구글 로그인"}</span>
             </button>
           )}
-          {current?.logged_in && (
+          {/* Also after the login expired: the way to change to another account. */}
+          {current && (current.logged_in || current.email) && (
             <button
               className="profile-item add"
               disabled={busy}
