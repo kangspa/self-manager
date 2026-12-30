@@ -11,6 +11,7 @@ import { Icon } from "../../components/Icon";
 import closeIcon from "@material-symbols/svg-400/rounded/close.svg?raw";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 import { EmojiPicker, PresetIcon } from "../../components/EmojiPicker";
+import { DayBox } from "../../components/DayBox";
 import { ColorField } from "../../components/ColorField";
 import { archivedFields, isArchived, templateFields, templateText } from "../diary/template";
 import { retrying, useTemplateRepair } from "../diary/repair";
@@ -55,7 +56,7 @@ function deleteTemplate(t: Row) {
 }
 import { RichText } from "../../components/RichText";
 import { nthColor, usePalette } from "../../lib/colors";
-import { AddRow, DeleteButton, HideButton, moveRow, saveLabel } from "./listEdit";
+import { AddRow, DeleteButton, HideButton, LabelInput, BlurInput, moveRow } from "./listEdit";
 
 // Two settings tabs that edit "templates" used by other pages:
 //   - DiarySection (일기 템플릿): diary templates (`diary_templates`), each a
@@ -255,6 +256,10 @@ export function DiarySection() {
  * date = "YYYY-MM-DD,..."; daily has none.
  */
 type RuleType = "" | "daily" | "weekday" | "monthday" | "date";
+/** The value a rule starts with when its type is chosen. */
+const RULE_START: Record<RuleType, string> = { "": "", daily: "", weekday: "1,2,3,4,5", monthday: "1", date: "" };
+/** The parts of a rule's value. */
+const parts = (v: string) => v.split(",").filter(Boolean);
 
 /**
  * The reminder times of a daily item with a "must do on" rule (none by
@@ -323,19 +328,40 @@ function IconModal({ p, onClose }: { p: Row; onClose: () => void }) {
  * Changes are written straight to the database.
  */
 function PresetRow({ p, rules, i, list }: { p: Row; rules: Row[]; i: number; list: Row[] }) {
-  const [label, setLabel] = useState(p.label);
   const [iconOpen, setIconOpen] = useState(false);
   const rule = rules[0];
   const type = (rule?.rule_type ?? "") as RuleType;
   const value: string = rule?.value ?? "";
-  const setRule = async (t: RuleType, v: string) => {
-    // One recurrence rule per preset in this UI: delete the old rows and add
-    // the new one (if any) in a single write.
-    const ops: Parameters<typeof db.bulk>[0] = rules.map((r) => ({ table: "daily_rules" as const, delete: r.id }));
-    if (t) ops.push({ table: "daily_rules", row: { preset_id: p.id, rule_type: t, value: v } });
-    await db.bulk(ops);
+  // Changes run one after another, each worked out from the rule as stored then:
+  // two quick presses must not both start from the one on screen.
+  const queue = useRef<Promise<unknown>>(Promise.resolve());
+  const setRule = (change: (type: RuleType, value: string) => [RuleType, string]) => {
+    const write = () => userWrite("rule" + p.id, async () => {
+      const [first, ...extra] = await db.list("daily_rules", { filters: [{ col: "preset_id", op: "=", value: p.id }], order: [["id", "asc"]] });
+      const [t, v] = change((first?.rule_type ?? "") as RuleType, first?.value ?? "");
+      // One rule per preset in this UI: the first row is changed in place, any other one goes.
+      const ops: BulkOps = extra.map((r) => ({ table: "daily_rules" as const, delete: r.id }));
+      if (first && t === first.rule_type) {
+        if (v !== (first.value ?? "")) ops.push({ table: "daily_rules", row: { id: first.id, value: v } });
+      } else {
+        if (first) ops.push({ table: "daily_rules", delete: first.id });
+        if (t) ops.push({ table: "daily_rules", row: { preset_id: p.id, rule_type: t, value: v } });
+      }
+      if (ops.length) await db.bulk(ops);
+    });
+    const next = queue.current.catch(() => undefined).then(write);
+    queue.current = next;
+    return next;
   };
-  const days = new Set(type === "weekday" ? value.split(",").filter(Boolean) : []);
+  /** Adds `x` to the rule's list or takes it out (`on` left out: the other way round). */
+  const setPart = (t: RuleType, x: string, on?: boolean) =>
+    setRule((stored, v) => {
+      const s = new Set(stored === t ? parts(v) : []);
+      if (on ?? !s.has(x)) s.add(x);
+      else s.delete(x);
+      return [t, [...s].sort().join(",")];
+    });
+  const days = new Set(type === "weekday" ? parts(value) : []);
   // Swap with the neighbour and save the whole order (see listEdit).
   const move = (d: number) => moveRow("daily_presets", list, i, d);
   return (
@@ -345,7 +371,7 @@ function PresetRow({ p, rules, i, list }: { p: Row; rules: Row[]; i: number; lis
       <div className="edit-row">
         <button type="button" className="btn icon-pick" onClick={() => setIconOpen(true)} aria-label={`${p.label} 이모지·배경색`} title="이모지·배경색"><PresetIcon emoji={p.emoji} color={p.color} /></button>
         {iconOpen && <IconModal p={p} onClose={() => setIconOpen(false)} />}
-        <input className="grow" value={label} aria-label="항목 이름" onChange={(e) => setLabel(e.target.value)} onBlur={() => saveLabel("daily_presets", p, label)} />
+        <LabelInput table="daily_presets" row={p} label="항목 이름" />
         <div className="edit-tools">
           <select value={p.kind} aria-label="종류" onChange={(e) => db.upsert("daily_presets", { id: p.id, kind: e.target.value })} style={{ width: 110 }}>
             <option value="check">체크형</option>
@@ -359,7 +385,7 @@ function PresetRow({ p, rules, i, list }: { p: Row; rules: Row[]; i: number; lis
       <div className="row" style={{ marginTop: 10 }}>
         <label className="label-pair">
           <span className="muted small">꼭 해야 하는 날</span>
-          <select value={type} onChange={(e) => { const t = e.target.value as RuleType; setRule(t, t === "weekday" ? "1,2,3,4,5" : t === "monthday" ? "1" : t === "date" ? "" : ""); }} style={{ width: 130 }}>
+          <select value={type} onChange={(e) => { const t = e.target.value as RuleType; void setRule((stored, v) => [t, stored === t ? v : RULE_START[t]]); }} style={{ width: 130 }}>
             <option value="">지정 안 함</option>
             <option value="daily">매일</option>
             <option value="weekday">요일마다</option>
@@ -370,15 +396,15 @@ function PresetRow({ p, rules, i, list }: { p: Row; rules: Row[]; i: number; lis
         {type === "weekday" && (
           <div className="row" role="group" aria-label="요일" style={{ gap: 4 }}>
             {WEEKDAYS.map((w, k) => (
-              <button key={k} type="button" aria-pressed={days.has(String(k))} className={`btn sm ${days.has(String(k)) ? "primary" : ""}`} onClick={() => { const n = new Set(days); n.has(String(k)) ? n.delete(String(k)) : n.add(String(k)); setRule("weekday", [...n].sort().join(",")); }}>{w}</button>
+              <button key={k} type="button" aria-pressed={days.has(String(k))} className={`btn sm ${days.has(String(k)) ? "primary" : ""}`} onClick={() => void setPart("weekday", String(k))}>{w}</button>
             ))}
           </div>
         )}
-        {type === "monthday" && <input defaultValue={value} aria-label="매월 며칠 (쉼표로 구분)" placeholder="예: 1,15" onBlur={(e) => setRule("monthday", e.target.value.replace(/\s/g, ""))} style={{ width: 120 }} />}
+        {type === "monthday" && <BlurInput value={value} aria-label="매월 며칠 (쉼표로 구분)" placeholder="예: 1,15" clean={(s) => s.replace(/\s/g, "")} onSave={(v) => setRule(() => ["monthday", v])} style={{ width: 120 }} />}
         {type === "date" && (
           <>
-            <input type="date" aria-label="날짜 추가" onChange={(e) => e.target.value && setRule("date", [...new Set([...value.split(",").filter(Boolean), e.target.value])].sort().join(","))} />
-            {value.split(",").filter(Boolean).map((d) => <button key={d} type="button" className="btn sm" onClick={() => setRule("date", value.split(",").filter((x) => x && x !== d).join(","))} aria-label={`${d} 빼기`} title="빼기">{d} <Icon svg={closeIcon} /></button>)}
+            <DayBox value="" aria-label="날짜 추가" onChange={(v) => v && setPart("date", v, true)} />
+            {parts(value).map((d) => <button key={d} type="button" className="btn sm" onClick={() => void setPart("date", d, false)} aria-label={`${d} 빼기`} title="빼기">{d} <Icon svg={closeIcon} /></button>)}
           </>
         )}
       </div>
@@ -393,7 +419,7 @@ function PresetRow({ p, rules, i, list }: { p: Row; rules: Row[]; i: number; lis
  */
 export function DailySection() {
   const presets = useRows("daily_presets", { order: [["sort", "asc"], ["id", "asc"]] });
-  const rules = useRows("daily_rules");
+  const rules = useRows("daily_rules", { order: [["id", "asc"]] });
   const [palette] = usePalette();
   const add = (label: string) => db.upsert("daily_presets", { label, kind: "check", sort: presets.rows.length, color: nthColor(palette, presets.rows.length) });
   return (

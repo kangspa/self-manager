@@ -5,7 +5,7 @@ import { isAndroid } from "../../lib/platform";
 import { confirmDialog, Empty, Fold, Modal, MoveButtons } from "../../components/ui";
 import { ColorField } from "../../components/ColorField";
 import { nthColor, usePalette } from "../../lib/colors";
-import { AddRow, DeleteButton, HideButton, moveRow, saveLabel } from "./listEdit";
+import { AddRow, DeleteButton, HideButton, LabelInput, moveRow } from "./listEdit";
 import { Icon } from "../../components/Icon";
 import tuneIcon from "@material-symbols/svg-400/rounded/tune.svg?raw";
 
@@ -31,7 +31,6 @@ export const OPTION_SETS: [string, string, string][] = [
  * hide/show, delete. `list`/`i` are the whole set and this value's place in it.
  */
 function OptionRow({ o, list, i }: { o: OptionItem; list: OptionItem[]; i: number }) {
-  const [label, setLabel] = useState(o.label);
   // Swap with the neighbour and save the whole order (see listEdit).
   const move = (dir: -1 | 1) => moveRow("option_items", list, i, dir);
   return (
@@ -39,7 +38,7 @@ function OptionRow({ o, list, i }: { o: OptionItem; list: OptionItem[]; i: numbe
     <div className="list-row edit-row" style={{ opacity: o.archived ? 0.5 : 1 }}>
       {/* One dot per row; a press opens the palette and the full picker. */}
       <ColorField compact label={`${o.label} 색 바꾸기`} value={o.color ?? "#9b9b9b"} onChange={(c) => c && db.upsert("option_items", { id: o.id, color: c })} />
-      <input className="grow" value={label} aria-label="값 이름" onChange={(e) => setLabel(e.target.value)} onBlur={() => saveLabel("option_items", o, label)} />
+      <LabelInput table="option_items" row={o} label="값 이름" />
       <div className="edit-tools">
         <MoveButtons index={i} count={list.length} label={o.label} onMove={move} />
         <HideButton table="option_items" row={o} />
