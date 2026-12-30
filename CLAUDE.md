@@ -17,7 +17,7 @@ General rules (coding principles, tools) come from ~/.claude/CLAUDE.md; this fil
 - Run Rust commands inside `src-tauri/`. No `rust-toolchain.toml` yet; do not add one unless asked.
 - Add dependencies with `cargo add <crate>` / `npm install <pkg>`. Before adding one, check `std`, the crates in `Cargo.toml` and the packages in `package.json`. Never add a dependency for a few lines. No new UI kit, state library or styling system unless asked.
 - Do not enable extra crate features unless the task needs them. The default `ai` feature builds llama.cpp and whisper.cpp (needs CMake and LLVM); `--no-default-features` builds without them.
-- Android: load the build environment with `. .\scripts\android-env.ps1` once per shell. Do not rerun `scripts/android-setup.mjs` on the existing `src-tauri/gen/android`: it copies `src-tauri/android-src/*.kt` over the maintained copies there, and `android-src/NativePlugin.kt` is older than the one in `gen/android`.
+- Android: load the build environment with `. .\scripts\android-env.ps1` once per shell. The Kotlin sources are the ones in `src-tauri/gen/android/app/src/main/java`, tracked in git; there is no second copy.
 
 ## Data safety
 
