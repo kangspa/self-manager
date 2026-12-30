@@ -35,11 +35,16 @@ pub(super) fn digit_runs(w: &str) -> Vec<String> {
         .collect()
 }
 
+/// Things that read like a one-letter `PERSONAL` word and its particle
+/// ("나이" is not 나 + 이, "내의" not 내 + 의).
+pub(super) const NOT_PERSONAL: &[&str] = &["나이", "제도", "제로", "저가", "제과", "내의", "제의"];
+
 /// A word that makes the message about the user's own life.
 pub(super) fn personal(w: &str) -> bool {
     DEEDS.contains(&w)
         || w == "돈"
-        || PERSONAL_TAILS.iter().any(|t| w.strip_suffix(t).is_some_and(|b| PERSONAL.contains(&b)))
+        || (!NOT_PERSONAL.contains(&w)
+            && PERSONAL_TAILS.iter().any(|t| w.strip_suffix(t).is_some_and(|b| PERSONAL.contains(&b))))
         || PRIVATE_STARTS.iter().any(|p| w.starts_with(p))
         || PRIVATE_PARTS.iter().any(|p| w.contains(p))
         || w.strip_prefix("암").is_some_and(|r| CANCER_TAILS.contains(&r))
@@ -60,6 +65,9 @@ pub(super) fn people_word(w: &str) -> bool {
     const SHORT_TAILS: &[&str] = &[
         "", "가", "는", "를", "의", "랑", "한테", "에게", "하고", "이", "은", "을", "이랑",
     ];
+    if NOT_PERSONAL.contains(&w) {
+        return false;
+    }
     PERSONAL_TAILS.iter().any(|t| {
         w.strip_suffix(t).is_some_and(|b| {
             PERSONAL.contains(&b)
@@ -67,8 +75,7 @@ pub(super) fn people_word(w: &str) -> bool {
                 && (b.chars().count() > 1
                     || (SHORT_TAILS.contains(t)
                         // 이/은/을 only after a final consonant ("딸이", "형은").
-                        && (!["이", "은", "을", "이랑"].contains(t) || batchim(b) == Some(true))
-                        && w != "저가"))
+                        && (!["이", "은", "을", "이랑"].contains(t) || batchim(b) == Some(true))))
         })
     })
 }
@@ -102,6 +109,12 @@ pub(super) fn pronoun(w: &str) -> bool {
 /// "010-1234-5678"); `personal` catches one written as one run of digits.
 pub(super) fn phone_number(text: &str) -> bool {
     crate::literal_regex(r"\d{2,4}[\s.\-]+\d{3,4}[\s.\-]+\d{4}").is_match(text)
+}
+
+/// The final consonant of a Hangul syllable as its place among the 28 (0:
+/// none, 4: ㄴ, 8: ㄹ, 17: ㅂ, 19: ㅅ, 20: ㅆ). None: not a syllable.
+pub(super) fn jong(c: char) -> Option<u32> {
+    ('가'..='힣').contains(&c).then(|| (c as u32 - 0xAC00) % 28)
 }
 
 /// The last letter of `w` is a Hangul syllable with a final consonant
@@ -489,6 +502,33 @@ pub(super) fn unit_word(w: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn things_that_look_like_a_pronoun_are_not_personal() {
+        for w in [
+            "나이",
+            "제도",
+            "제로",
+            "저가",
+            "제과",
+            "내의",
+            "제의",
+            "나이는",
+            "제도가",
+        ] {
+            assert!(!personal(w), "{w}");
+            assert!(!people_word(w), "{w}");
+        }
+        for w in [
+            "나", "내가", "나도", "저도", "너도", "나만", "딸도", "형도", "집에", "팀은", "약이",
+            "내과",
+        ] {
+            assert!(personal(w), "{w}");
+        }
+        for w in ["나는", "제가", "내", "딸이"] {
+            assert!(people_word(w), "{w}");
+        }
+    }
 
     #[test]
     fn every_particle_comes_off_a_stem() {
