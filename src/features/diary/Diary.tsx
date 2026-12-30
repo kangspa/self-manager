@@ -7,7 +7,7 @@ import { useTemplateRepair } from "./repair";
 import { useNavigate } from "react-router-dom";
 import { db, Row } from "../../lib/api";
 import { userWrite } from "../../lib/failedWrites";
-import { flushAllSaves, useAutosave, useKeyedLoad, useMediaQuery, useRows } from "../../lib/hooks";
+import { flushAllSaves, useAutosave, useKeyedLoad, useMediaQuery, useRows, useSettled } from "../../lib/hooks";
 import { daysBetween, fmtDate, monthSpan, relTs } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
@@ -419,9 +419,7 @@ export default function Diary() {
   // What is drawn. The previous week or month stays (not usable) until the entries of a new
   // one are read, instead of boxes that empty and refill. The day view reads its own entry
   // (DayEditor), so it follows at once.
-  const drawn = useRef<{ mode: typeof p.mode; anchor: string; from: string; to: string; rows: Row[] } | null>(null);
-  if (p.mode === "day" || inRange.fresh || (!inRange.loading && !drawn.current)) drawn.current = { mode: p.mode, anchor: p.anchor, from, to, rows: inRange.rows };
-  const v = drawn.current;
+  const { view: v, stale } = useSettled(`${p.mode}|${from}|${to}`, { mode: p.mode, anchor: p.anchor, from, to, rows: inRange.rows }, p.mode === "day" || inRange.fresh);
   // The search whose results `recent` holds: the results come and go with their rows.
   const found = useRef("");
   if (recent.fresh) found.current = search;
@@ -448,7 +446,7 @@ export default function Diary() {
         </>
       ) : !v ? null : v.mode === "day" ? (
         // inert: kept only until the week or month chosen now is read.
-        <div className="split" inert={p.mode !== "day"}>
+        <div className="split" inert={stale}>
           <DayEditor date={v.anchor} templates={templates.rows} ready={!templates.loading} />
           <div>
             <div className="section-title">최근 일기</div>
@@ -460,7 +458,7 @@ export default function Diary() {
           </div>
         </div>
       ) : v.mode === "week" ? (
-        <div inert={!inRange.fresh}>
+        <div inert={stale}>
           <WeekColumns
             days={daysBetween(v.from, v.to)}
             onPick={p.openDay}
@@ -479,7 +477,7 @@ export default function Diary() {
         </div>
       ) : (
         // .diary-month scopes the phone cell rules (two-line preview, short stars) to the diary; the calendar shares MonthGrid.
-        <div className="diary-month" inert={!inRange.fresh}>
+        <div className="diary-month" inert={stale}>
           <MonthGrid
             anchor={v.anchor}
             onPick={p.openDay}

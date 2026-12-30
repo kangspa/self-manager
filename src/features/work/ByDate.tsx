@@ -1,12 +1,12 @@
 import { ReactNode, useEffect } from "react";
 import { Row } from "../../lib/api";
-import { useRows } from "../../lib/hooks";
+import { useRows, useSettled } from "../../lib/hooks";
 import { daysBetween, fmtDate, monthSpan, overlaps, ViewMode } from "../../lib/date";
 import { Empty, HeaderActions, pressable } from "../../components/ui";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
 import { Icon } from "../../components/Icon";
 import { addAiNote, addItem, AddMenu, AiNote, KIND, kindOf, WorkItem } from "./WorkItem";
-import { byDateAsc, Capped, LIMIT, newest, NEWEST, uniq, useKept, useMeetings, useNotes, usePhases, useSettled } from "./workData";
+import { byDateAsc, Capped, LIMIT, newest, NEWEST, uniq, useKept, useMeetings, useNotes, usePhases } from "./workData";
 import folderIcon from "@material-symbols/svg-400/rounded/folder.svg?raw";
 import micIcon from "@material-symbols/svg-400/rounded/mic.svg?raw";
 

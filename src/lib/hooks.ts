@@ -13,6 +13,7 @@ import { today } from "./date";
  *   useOptionSet / useOptions     the user-editable choice lists (option_items)
  *   useAutosave                   edit buffer + debounced save + flush on leave
  *   useLateValue                  the same for one input that waits before handing its value on
+ *   useSettled                    keeps the previous view until the next one is read whole
  *   useMediaQuery                 a CSS media query as a live boolean
  *
  * Read errors show as a toast instead of throwing, so a page still renders.
@@ -525,6 +526,21 @@ export function useOnce<T>(fn: () => Promise<T>) {
     (running.current ??= fn().finally(() => {
       running.current = null;
     }));
+}
+
+/**
+ * Draws a view only when all of it is there. Its parts come from several
+ * queries that finish one by one; drawn as they arrive, the page would jump for
+ * each. `ready` = every part belongs to `key`. Until then the previous key's
+ * view is returned with `stale: true` (make it `inert`: it is not the one the
+ * header names), or null before the first one. Once a key was ready, its later
+ * reloads (after an edit) are drawn as they come.
+ * Used by: features (calendar, timetable, diary, work).
+ */
+export function useSettled<T>(key: string, view: T, ready: boolean): { view: T | null; stale: boolean } {
+  const last = useRef<{ key: string; view: T } | null>(null);
+  if (ready || last.current?.key === key) last.current = { key, view };
+  return { view: last.current?.view ?? null, stale: !!last.current && last.current.key !== key };
 }
 
 /** Whether CSS media query `q` matches now (e.g. "(max-width: 720px)"); re-renders when it flips. */

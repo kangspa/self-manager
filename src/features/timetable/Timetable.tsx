@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { db, Row } from "../../lib/api";
 import { useUnsaved } from "../../lib/unsaved";
 import { userWrite } from "../../lib/failedWrites";
-import { useRows } from "../../lib/hooks";
+import { useRows, useSettled } from "../../lib/hooks";
 import { daysBetween, fmtDate, monthSpan, parseYmd, today, WEEKDAYS } from "../../lib/date";
 import { MonthGrid, PeriodNav, usePeriod } from "../../components/Period";
 import { confirmDialog, Empty, Field, Modal, PageHeader, pressable, toast } from "../../components/ui";
@@ -38,13 +38,12 @@ export default function Timetable() {
   const [draft, setDraft] = useState<Draft | null>(null);
   // Month view: every day of its weeks, so the edge days get counts too.
   const [from, to] = p.mode === "month" ? monthSpan(p.anchor) : p.range;
-  const { rows, loading, fresh } = useRows("bookings", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"], ["start_time", "asc"]], limit: 5000 });
+  const { rows, fresh } = useRows("bookings", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"], ["start_time", "asc"]], limit: 5000 });
   // The period drawn: the previous one stays (not usable) until the bookings of a new
   // one are read. Drawn as all free first, its rows would grow a moment later.
-  const drawn = useRef<{ mode: typeof p.mode; anchor: string; from: string; to: string; rows: Row[] } | null>(null);
-  if (fresh || (!loading && !drawn.current)) drawn.current = { mode: p.mode, anchor: p.anchor, from, to, rows };
+  const { view, stale } = useSettled(`${p.mode}|${from}|${to}`, { mode: p.mode, anchor: p.anchor, from, to, rows }, fresh);
   // Nothing until the hours are known too: the default ones have another number of rows.
-  const v = configLoading ? null : drawn.current;
+  const v = configLoading ? null : view;
   const shown = v?.rows;
   // useMemo = recompute only when the listed values change (config is a new object each render).
   const slots = useMemo(() => slotsOf(config), [config.unit, config.start, config.end]);
@@ -65,7 +64,7 @@ export default function Timetable() {
         actions={<button className="btn" aria-label="타임테이블 설정" title="타임테이블 설정" onClick={() => setSetup(true)}><Icon svg={settingsIcon} /> <span className="btn-label">설정</span></button>}
       />
       <PeriodNav p={p} />
-      <div inert={!fresh}>
+      <div inert={stale}>
         {/* key: another day starts with nothing picked. */}
         {v?.mode === "day" && <DayView key={v.anchor} slots={slots} list={byDay[v.anchor] ?? []} onNew={(runs) => setDraft({ kind: "new", date: v.anchor, runs })} onOpen={(row) => setDraft({ kind: "edit", row })} />}
         {v?.mode === "week" && <WeekGrid days={daysBetween(v.from, v.to)} slots={slots} byDay={byDay} onPick={p.openDay} />}

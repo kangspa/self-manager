@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState } from "react";
 import { richFirstLine } from "../../lib/rich";
 import { api, db, Row } from "../../lib/api";
-import { useMediaQuery, useOnce, useRows } from "../../lib/hooks";
+import { useMediaQuery, useOnce, useRows, useSettled } from "../../lib/hooks";
 import { isDay, isHm, useLinkQuery } from "../../lib/links";
 import { addDays, daysBetween, eventLastDay, fmtDate, joinEvents, keepLength, monthSpan, overlaps, today } from "../../lib/date";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
@@ -199,14 +199,11 @@ export default function Calendar() {
   const since = addDays(from, -40);
   const near = useRows("events", { filters: [{ col: "start_at", op: "<=", value: `${to}T99` }, { col: "start_at", op: ">=", value: since }], order: EVENT_ORDER, limit: 5000 });
   const older = useRows("events", { filters: [{ col: "start_at", op: "<", value: since }, { col: "end_at", op: ">=", value: from }], order: EVENT_ORDER, limit: 5000 });
-  const fresh = near.fresh && older.fresh;
   // In EVENT_ORDER as a whole: every day lists its all-day events first.
   const rows = useMemo(() => joinEvents(older.rows, near.rows).sort((a, b) => (b.all_day ?? 0) - (a.all_day ?? 0) || (a.start_at < b.start_at ? -1 : a.start_at > b.start_at ? 1 : 0)), [older.rows, near.rows]);
   // The period drawn: the previous one stays (not usable) until the events of a new
   // one are read. Drawn empty first, the weeks and lists would shrink and grow back.
-  const drawn = useRef<{ mode: typeof p.mode; anchor: string; from: string; to: string; rows: Row[] } | null>(null);
-  if (fresh) drawn.current = { mode: p.mode, anchor: p.anchor, from, to, rows };
-  const v = drawn.current;
+  const { view: v, stale } = useSettled(`${p.mode}|${from}|${to}`, { mode: p.mode, anchor: p.anchor, from, to, rows }, near.fresh && older.fresh);
   const onDay = (d: string) => (v?.rows ?? []).filter((e) => overlaps(e.start_at, eventLastDay(e), d, d));
   const newAt = (d: string) => setEdit({ start_at: `${d}T09:00`, end_at: `${d}T10:00` });
   // The day "일정 추가" (header) uses: the picked day in month view, else the shown day/week.
@@ -258,7 +255,7 @@ export default function Calendar() {
         }
       />
       <PeriodNav p={p} />
-      <div inert={!fresh}>
+      <div inert={stale}>
         {v?.mode === "day" && <EventRows events={onDay(v.anchor)} day={v.anchor} onOpen={setEdit} />}
         {v?.mode === "week" && (
           <WeekColumns
