@@ -565,16 +565,16 @@ fn forget_drive_ids(d: &mut crate::device::DeviceConfig) {
     d.drive_files_folder_id = None;
 }
 
-/// Forgets where the backup and the folders are on Drive, for the same account
-/// (so without a new `drive_epoch`): the next use looks them up by name, which
-/// leaves out what is in the trash. Used by: sync.rs (`backup_everything`).
-pub fn forget_places(app: &AppHandle) -> Result<()> {
-    app.state::<AppState>().device.update(|d| {
-        d.drive_file_id = None;
+/// Remembers `id` as the backup this device is now in step with. Set together
+/// with the sync point and nowhere else (sync.rs): the two say something about
+/// Drive only for one and the same file. The folders remembered with another
+/// backup may be gone with it, so they are looked up again.
+pub fn remember_backup(d: &mut crate::device::DeviceConfig, id: &str) {
+    if d.drive_file_id.as_deref() != Some(id) {
         d.drive_folder_id = None;
         d.drive_files_folder_id = None;
-    })?;
-    Ok(())
+        d.drive_file_id = Some(id.to_string());
+    }
 }
 
 /// Ends the stored session: no token, not signed in, and a new `session`
@@ -1163,21 +1163,63 @@ fn parse_drive_file(v: &Value) -> DriveFile {
     }
 }
 
+/// What the app asks Drive to tell about a file (`parse_drive_file`).
+const FILE_FIELDS: &str = "id,name,modifiedTime,size,appProperties";
+
+/// File or folder `id` as it is on Drive now; None when it is deleted or in
+/// the trash (also with the folder it is in). Drive goes on taking uploads
+/// into the trash as if nothing had happened, and empties it after 30 days.
+/// Used by: `find_backup`, `find_app_folder`, `find_files_folder`.
+async fn file_by_id(app: &AppHandle, token: &str, id: &str) -> Result<Option<DriveFile>> {
+    let fields = format!("trashed,{FILE_FIELDS}");
+    let resp = app
+        .state::<AppState>()
+        .http
+        .get(format!("{DRIVE_FILES}/{id}"))
+        .bearer_auth(token)
+        .query(&[("fields", fields.as_str())])
+        .send()
+        .await?;
+    let v: Value = match check(resp).await {
+        Err(e) if status_of(&e) == Some(404) => return Ok(None),
+        r => r?.json().await?,
+    };
+    Ok(not_trashed(&v))
+}
+
+/// The file in a Drive reply that also asked for `trashed`, unless it is there.
+fn not_trashed(v: &Value) -> Option<DriveFile> {
+    (v["trashed"] != json!(true)).then(|| parse_drive_file(v))
+}
+
 /// drive.file scope only sees files this OAuth project created, so a name
 /// query finds exactly our backup (shared by the desktop and Android clients
 /// as long as both belong to the same Google Cloud project).
-/// Returns the newest match (None if there is no backup yet) and remembers
-/// its id. Used by: sync.rs, attachments.rs.
+/// Returns the newest match, else the remembered backup if it is still there
+/// (Drive's search may not show a new file yet), else None. Remembers nothing:
+/// a remembered id other than the one found tells sync.rs that its sync point
+/// is about another file. Used by: sync.rs, attachments.rs.
 pub async fn find_backup(app: &AppHandle) -> Result<Option<DriveFile>> {
-    let epoch = app.state::<AppState>().device.get().drive_epoch;
-    let file = find_named(app, epoch, BACKUP_NAME, false)
-        .await?
-        .into_iter()
-        .next();
-    if let Some(f) = &file {
-        record_drive(app, epoch, |d| d.drive_file_id = Some(f.id.clone()))?;
+    let d = app.state::<AppState>().device.get();
+    let epoch = d.drive_epoch;
+    let named = find_named(app, epoch, BACKUP_NAME, false).await?;
+    if let Some(f) = named.into_iter().next() {
+        return Ok(Some(f));
     }
-    Ok(file)
+    match d.drive_file_id {
+        Some(id) => backup_by_id(app, epoch, &id).await,
+        None => Ok(None),
+    }
+}
+
+/// `file_by_id` for the backup. Used by: `find_backup`, `upload_backup`.
+async fn backup_by_id(app: &AppHandle, epoch: u64, id: &str) -> Result<Option<DriveFile>> {
+    authed(
+        app,
+        || session_at(app, epoch),
+        |token| async move { file_by_id(app, &token, id).await },
+    )
+    .await
 }
 
 /// Every copy of the conversations file, newest first (normally one; two
@@ -1202,11 +1244,12 @@ async fn find_named(
     trashed: bool,
 ) -> Result<Vec<DriveFile>> {
     let q = format!("name='{name}' and trashed={trashed}");
+    let fields = format!("files({FILE_FIELDS})");
     let v: Value = authed(
         app,
         || session_at(app, epoch),
         |token| {
-            let q = q.clone();
+            let (q, fields) = (q.clone(), fields.clone());
             async move {
                 let req = app
                     .state::<AppState>()
@@ -1216,7 +1259,7 @@ async fn find_named(
                     .query(&[
                         ("q", q.as_str()),
                         ("spaces", "drive"),
-                        ("fields", "files(id,name,modifiedTime,size,appProperties)"),
+                        ("fields", fields.as_str()),
                         ("orderBy", "modifiedTime desc"),
                         ("pageSize", "1000"),
                     ]);
@@ -1231,28 +1274,41 @@ async fn find_named(
         .unwrap_or_default())
 }
 
-/// Id of the `SelfManager` folder on Drive: the remembered id, else found
-/// by name, else created. The id is remembered for next time.
-async fn ensure_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<String> {
+/// Id of the `SelfManager` folder on Drive: the remembered one if it is still
+/// there, else found by name (and remembered). Creates nothing.
+/// Used by: `ensure_folder`, `find_files_folder`.
+async fn find_app_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<Option<String>> {
     if let Some(id) = drive_state(app, epoch)?.drive_folder_id {
+        if file_by_id(app, token, &id).await?.is_some() {
+            return Ok(Some(id));
+        }
+    }
+    let id = find_folder(app, token, FOLDER_NAME, None).await?;
+    record_drive(app, epoch, |d| d.drive_folder_id = id.clone())?;
+    Ok(id)
+}
+
+/// `find_app_folder`, creating the folder when there is none.
+async fn ensure_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<String> {
+    if let Some(id) = find_app_folder(app, token, epoch).await? {
         return Ok(id);
     }
-    let id = find_or_create_folder(app, token, FOLDER_NAME, None).await?;
+    let id = create_folder(app, token, FOLDER_NAME, None).await?;
     record_drive(app, epoch, |d| d.drive_folder_id = Some(id.clone()))?;
     Ok(id)
 }
 
+const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+
 /// Id of the Drive folder `name` (inside `parent` if given, else anywhere
-/// the app can see): the first one found, else a newly created one.
-/// Remembering the id is left to the caller.
-/// Used by: `ensure_folder`, `ensure_files_folder`.
-async fn find_or_create_folder(
+/// the app can see): the first one found. Remembering it is left to the caller.
+/// Used by: `find_app_folder`, `find_files_folder`.
+async fn find_folder(
     app: &AppHandle,
     token: &str,
     name: &str,
     parent: Option<&str>,
-) -> Result<String> {
-    const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+) -> Result<Option<String>> {
     let state = app.state::<AppState>();
     let in_parent = parent
         .map(|p| format!("'{p}' in parents and "))
@@ -1270,19 +1326,27 @@ async fn find_or_create_folder(
     .await?
     .json()
     .await?;
-    if let Some(id) = v["files"]
+    Ok(v["files"]
         .as_array()
         .and_then(|a| a.first())
         .and_then(|f| f["id"].as_str())
-    {
-        return Ok(id.to_string());
-    }
+        .map(String::from))
+}
+
+/// Creates the Drive folder `name` (inside `parent` if given); returns its id.
+/// Used by: `ensure_folder`, `ensure_files_folder`.
+async fn create_folder(
+    app: &AppHandle,
+    token: &str,
+    name: &str,
+    parent: Option<&str>,
+) -> Result<String> {
     let mut meta = json!({"name": name, "mimeType": FOLDER_MIME});
     if let Some(p) = parent {
         meta["parents"] = json!([p]);
     }
     let created: Value = check(
-        state
+        app.state::<AppState>()
             .http
             .post(DRIVE_FILES)
             .bearer_auth(token)
@@ -1297,21 +1361,19 @@ async fn find_or_create_folder(
 }
 
 /// Uploads the DB snapshot at `path` (streamed, resumable: no 5MB multipart limit).
-/// Overwrites the existing backup file if there is one (keeping its Drive
-/// id), else creates it in the `SelfManager` folder. `local_modified` is
-/// stored with it as an appProperty so other devices can compare versions
-/// without downloading.
+/// Overwrites the backup `existing` (keeping its Drive id), which the caller has
+/// just looked at (`find_backup`); None, or gone since: creates it in the
+/// `SelfManager` folder. `local_modified` is stored with it as an appProperty so
+/// other devices can compare versions without downloading.
+/// Remembering the file is left to the caller. Used by: sync.rs.
 pub async fn upload_backup(
     app: &AppHandle,
     path: &std::path::Path,
     local_modified: i64,
+    existing: Option<&str>,
 ) -> Result<DriveFile> {
     let epoch = app.state::<AppState>().device.get().drive_epoch;
     let size = tokio::fs::metadata(path).await?.len();
-    let existing = match drive_state(app, epoch)?.drive_file_id {
-        Some(id) => Some(id),
-        None => find_backup(app).await?.map(|f| f.id),
-    };
     let device = if cfg!(target_os = "android") {
         "android"
     } else {
@@ -1322,14 +1384,14 @@ pub async fn upload_backup(
         app,
         || session_at(app, epoch),
         |token| {
-            let (mut meta, existing) = (meta.clone(), existing.clone());
+            let mut meta = meta.clone();
             async move {
                 if existing.is_none() {
                     let folder = ensure_folder(app, &token, epoch).await?;
                     meta["name"] = json!(BACKUP_NAME);
                     meta["parents"] = json!([folder]);
                 }
-                resumable_upload(app, &token, path, size, meta, existing.as_deref()).await
+                resumable_upload(app, &token, path, size, meta, existing).await
             }
         },
     );
@@ -1337,17 +1399,21 @@ pub async fn upload_backup(
         // Only for a file to overwrite: a new one gets a 404 when its folder
         // is gone, and trying again would end the same way.
         Err(e) if existing.is_some() && status_of(&e) == Some(404) => {
-            // The file was deleted from Drive; forget the id and create a new one.
-            record_drive(app, epoch, |d| d.drive_file_id = None)?;
+            // An upload session that ran out answers 404 as well: a second
+            // backup next to one that is still there would split the devices.
+            if let Some(id) = existing {
+                if backup_by_id(app, epoch, id).await?.is_some() {
+                    return Err(e);
+                }
+            }
+            // The file was deleted from Drive just now: create a new one.
             // An async fn calling itself must box the future (its size would
             // otherwise be infinite); `Box::pin` does that.
-            return Box::pin(upload_backup(app, path, local_modified)).await;
+            return Box::pin(upload_backup(app, path, local_modified, None)).await;
         }
         r => r?,
     };
-    let f = parse_drive_file(&v);
-    record_drive(app, epoch, |d| d.drive_file_id = Some(f.id.clone()))?;
-    Ok(f)
+    Ok(parse_drive_file(&v))
 }
 
 /// Uploads the conversations snapshot at `path` as a new
@@ -1529,19 +1595,41 @@ pub async fn calendar_delete(app: &AppHandle, gcal_id: &str) -> Result<()> {
 
 // ---------------- Attachment files (SelfManager/files/<sha256>) ----------------
 
-/// Id of `SelfManager/files` (remembered, found, or created), like
-/// `ensure_folder` one level down.
+/// Id of `SelfManager/files`: the remembered one if it is still there, else
+/// found by name (and remembered). Creates nothing: listing must not put a
+/// folder the user deleted back. Used by: `list_files`, `ensure_files_folder`.
+async fn find_files_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<Option<String>> {
+    if let Some(id) = drive_state(app, epoch)?.drive_files_folder_id {
+        if file_by_id(app, token, &id).await?.is_some() {
+            return Ok(Some(id));
+        }
+    }
+    let id = match find_app_folder(app, token, epoch).await? {
+        Some(parent) => find_folder(app, token, "files", Some(&parent)).await?,
+        None => None,
+    };
+    record_drive(app, epoch, |d| d.drive_files_folder_id = id.clone())?;
+    Ok(id)
+}
+
+/// `find_files_folder`, creating the folder when there is none. A remembered
+/// one is taken as it is: this runs for every file, and `list_files` has
+/// checked it at the start of the pass.
 async fn ensure_files_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<String> {
     if let Some(id) = drive_state(app, epoch)?.drive_files_folder_id {
         return Ok(id);
     }
+    if let Some(id) = find_files_folder(app, token, epoch).await? {
+        return Ok(id);
+    }
     let parent = ensure_folder(app, token, epoch).await?;
-    let id = find_or_create_folder(app, token, "files", Some(&parent)).await?;
+    let id = create_folder(app, token, "files", Some(&parent)).await?;
     record_drive(app, epoch, |d| d.drive_files_folder_id = Some(id.clone()))?;
     Ok(id)
 }
 
-/// sha256 -> Drive file id of every stored attachment.
+/// sha256 -> Drive file id of every stored attachment (none when there is no
+/// folder for them, yet or any more).
 pub async fn list_files(
     app: &AppHandle,
     epoch: u64,
@@ -1550,13 +1638,15 @@ pub async fn list_files(
         app,
         || session_at(app, epoch),
         |token| async move {
-            let folder = ensure_files_folder(app, &token, epoch).await?;
+            let mut out = std::collections::HashMap::new();
+            let Some(folder) = find_files_folder(app, &token, epoch).await? else {
+                return Ok(out);
+            };
             let q: Vec<(&str, String)> = vec![
                 ("q", format!("'{folder}' in parents and trashed=false")),
                 ("fields", "nextPageToken,files(id,name)".into()),
                 ("pageSize", "1000".into()),
             ];
-            let mut out = std::collections::HashMap::new();
             each_page(&app.state::<AppState>().http, DRIVE_FILES, &token, q, |v| {
                 for f in v["files"].as_array().into_iter().flatten() {
                     if let (Some(name), Some(id)) = (f["name"].as_str(), f["id"].as_str()) {
@@ -1896,6 +1986,30 @@ mod tests {
             d.drive_epoch, 1,
             "work started before the reset can no longer record anything"
         );
+    }
+
+    /// Drive answers for a file in the trash as if it were in place.
+    #[test]
+    fn a_file_in_the_trash_counts_as_gone() {
+        let v = |trashed| json!({ "id": "f", "trashed": trashed });
+        assert!(not_trashed(&v(true)).is_none());
+        assert_eq!(not_trashed(&v(false)).unwrap().id, "f");
+    }
+
+    #[test]
+    fn another_backup_means_other_folders() {
+        let mut d = crate::device::DeviceConfig::default();
+        let folders = |d: &mut crate::device::DeviceConfig| {
+            d.drive_folder_id = Some("a".into());
+            d.drive_files_folder_id = Some("b".into());
+        };
+        remember_backup(&mut d, "f1");
+        folders(&mut d);
+        remember_backup(&mut d, "f1");
+        assert!(d.drive_folder_id.is_some() && d.drive_files_folder_id.is_some());
+        remember_backup(&mut d, "f2");
+        assert!(d.drive_folder_id.is_none() && d.drive_files_folder_id.is_none());
+        assert_eq!(d.drive_file_id.as_deref(), Some("f2"));
     }
 
     fn api(status: u16, body: &str) -> Error {

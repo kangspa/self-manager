@@ -114,7 +114,8 @@ pub struct DeviceConfig {
     pub drive_folder_id: Option<String>,
     /// SelfManager/files: attachment bytes, one Drive file per sha256.
     pub drive_files_folder_id: Option<String>,
-    /// The Drive backup file (`selfmanager-backup.db`).
+    /// The Drive backup file (`selfmanager-backup.db`) that
+    /// `synced_local_modified` and `base.db` are about.
     pub drive_file_id: Option<String>,
     /// Bumped whenever the Drive state above is reset: for another account,
     /// and on logout (google.rs `forget_drive_ids`).

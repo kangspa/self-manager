@@ -219,15 +219,21 @@ fn usable_base(base: &Path) -> Result<bool> {
 
 /// Uploads the live DB as-is and records it as the new merge base.
 /// The uploaded snapshot itself becomes `base.db`, and its stamp the new
-/// `synced_local_modified`.
-async fn upload_live(app: &AppHandle) -> Result<DriveFile> {
+/// `synced_local_modified`. `remote`: the backup this pass compared with, to be
+/// overwritten. Returns false when Drive turned out to hold something else,
+/// which the next pass has to look at first.
+async fn upload_live(app: &AppHandle, remote: Option<&DriveFile>) -> Result<bool> {
     let state = app.state::<AppState>();
     let tmp = state.cache_dir.join("upload.db");
     state.db.snapshot_to(&tmp)?;
     // Stamp from the snapshot itself, so content and stamp always match even if
     // the user edits while we upload.
     let lm = validate_db_file(&tmp)?;
-    let f = match google::upload_backup(app, &tmp, lm).await {
+    // Another device may have uploaded the first backup in the meantime.
+    if remote.is_none() && google::find_backup(app).await?.is_some() {
+        return Ok(false);
+    }
+    let f = match google::upload_backup(app, &tmp, lm, remote.map(|r| r.id.as_str())).await {
         Ok(f) => f,
         Err(e) => {
             let _ = tokio::fs::remove_file(&tmp).await;
@@ -239,10 +245,13 @@ async fn upload_live(app: &AppHandle) -> Result<DriveFile> {
     put?;
     let now = now_ms();
     state.device.update(|d| {
+        // Not `remember_backup`: the folder it may just have been created in
+        // is the right one.
+        d.drive_file_id = Some(f.id.clone());
         d.synced_local_modified = Some(lm);
         d.last_backup_at = Some(now);
     })?;
-    Ok(f)
+    Ok(true)
 }
 
 /// Downloads the Drive backup to a temp file and checks it is a valid DB.
@@ -298,6 +307,7 @@ enum SyncPoint {
 ///   merge that is the *remote* file, not the merged one, until the merged result
 ///   is uploaded; otherwise a failed upload would make the next sync think only
 ///   Drive changed and overwrite the merged local changes.
+/// - `remote`: the backup on Drive that state is about.
 /// - `why`: sent with the `db-replaced` event ("drive", "merge"), so the
 ///   frontend knows to reload.
 fn adopt(
@@ -307,6 +317,7 @@ fn adopt(
     expected_lm: Option<i64>,
     base_src: &Path,
     synced: SyncPoint,
+    remote: &DriveFile,
 ) -> Result<bool> {
     let state = app.state::<AppState>();
     // The agreed state is the file as received. Opening it may still repair it
@@ -331,6 +342,7 @@ fn adopt(
     };
     let now = now_ms();
     state.device.update(|d| {
+        google::remember_backup(d, &remote.id);
         d.synced_local_modified = synced;
         d.last_load_at = Some(now);
     })?;
@@ -348,7 +360,7 @@ pub async fn drive_load(app: &AppHandle) -> Result<()> {
         .await?
         .ok_or_else(|| Error::msg("드라이브에 백업이 없습니다"))?;
     let tmp = download_remote(app, epoch, &f).await?;
-    adopt(app, &tmp.0, "drive", None, &tmp.0, SyncPoint::Swapped)?;
+    adopt(app, &tmp.0, "drive", None, &tmp.0, SyncPoint::Swapped, &f)?;
     Ok(())
 }
 
@@ -463,7 +475,17 @@ async fn reconcile_inner(
     r
 }
 
-/// One sync attempt. `Ok(None)` = the user edited during it, try again.
+/// Whether the backup `found` on Drive is the one the sync point and `base.db`
+/// are about (`known`). Another one appears when two devices upload their first
+/// backup at once, or when the old one went to the trash: "only Drive changed"
+/// would then replace edits that file never had. Unknown (a new login) counts
+/// as the same, as there is no sync point either.
+fn same_backup(known: Option<&str>, found: Option<&str>) -> bool {
+    known.is_none() || known == found
+}
+
+/// One sync attempt. `Ok(None)` = the user edited during it, or another device
+/// uploaded: try again.
 /// Decision table on (local changed, Drive changed):
 /// (no, no) nothing; (yes, no) upload; (no, yes) download; (yes, yes) merge.
 async fn reconcile_once(
@@ -479,7 +501,14 @@ async fn reconcile_once(
     let cfg = state.device.get();
     let remote = google::find_backup(app).await?;
     let local_lm = state.db.last_modified()?;
-    let synced = cfg.synced_local_modified;
+    // Another file is compared from scratch: without a sync point and a base,
+    // rows on one side are kept and real differences are asked. It stays so
+    // until a pass is finished and remembers the new file.
+    let same_file = same_backup(
+        cfg.drive_file_id.as_deref(),
+        remote.as_ref().map(|f| f.id.as_str()),
+    );
+    let synced = cfg.synced_local_modified.filter(|_| same_file);
     // A brand-new DB nobody has edited yet counts as unchanged.
     let untouched = state
         .db
@@ -495,8 +524,8 @@ async fn reconcile_once(
 
     let Some(remote) = remote else {
         if may_upload {
-            upload_live(app).await?;
-            return Ok(Some(Outcome::Uploaded));
+            let up = upload_live(app, None).await?;
+            return Ok(up.then_some(Outcome::Uploaded));
         }
         return Ok(Some(Outcome::Nothing));
     };
@@ -533,8 +562,8 @@ async fn reconcile_once(
             // Only this device changed. Auto-load also retries a backup that failed
             // earlier (e.g. the phone was offline) when auto-backup is on.
             if may_upload {
-                upload_live(app).await?;
-                Ok(Some(Outcome::Uploaded))
+                let up = upload_live(app, Some(&remote)).await?;
+                Ok(up.then_some(Outcome::Uploaded))
             } else {
                 Ok(Some(Outcome::Nothing))
             }
@@ -555,6 +584,7 @@ async fn reconcile_once(
                 Some(local_lm),
                 &tmp.0,
                 SyncPoint::Swapped,
+                &remote,
             )?;
             Ok(swapped.then_some(Outcome::Downloaded))
         }
@@ -566,7 +596,7 @@ async fn reconcile_once(
                 None => download_remote(app, cfg.drive_epoch, &remote).await?,
             };
             let base = base_path(app);
-            let has_base = usable_base(&base)?;
+            let has_base = same_file && usable_base(&base)?;
             // They live until `adopt` below has read the result.
             let c = |n: &str| TempDb::new(state.cache_dir.join(n));
             let (local_snap, remote_copy, base_copy, out) =
@@ -605,12 +635,13 @@ async fn reconcile_once(
                 Some(lm_before),
                 &remote_file.0,
                 SyncPoint::Drive(remote.local_modified),
+                &remote,
             )?;
             if !swapped {
                 return Ok(None); // edited during the merge: redo with the new edit
             }
-            if may_upload {
-                upload_live(app).await?;
+            if may_upload && !upload_live(app, Some(&remote)).await? {
+                return Ok(None);
             }
             Ok(Some(Outcome::Merged {
                 from_local: rep.from_local,
@@ -691,9 +722,6 @@ async fn backup_if_on(app: &AppHandle) -> Result<Option<Outcome>> {
 /// Used by: reset.rs.
 pub async fn backup_everything(app: &AppHandle) -> Result<i64> {
     let state = app.state::<AppState>();
-    // A remembered backup or folder may sit in Drive's trash by now, where an
-    // upload still "works": everything is looked up again by name.
-    google::forget_places(app)?;
     let mut saved = None;
     for _ in 0..3 {
         let before = state.db.last_modified()?;
@@ -794,6 +822,15 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn a_sync_point_says_nothing_about_another_file() {
+        assert!(same_backup(Some("f1"), Some("f1")));
+        assert!(!same_backup(Some("f1"), Some("f2")));
+        assert!(!same_backup(Some("f1"), None), "deleted, or in the trash");
+        assert!(same_backup(None, Some("f1")), "new login");
+        assert!(same_backup(None, None));
     }
 
     #[test]
