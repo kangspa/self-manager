@@ -292,9 +292,20 @@ class NativePlugin(private val activity: Activity) : Plugin(activity) {
     /**
      * Launcher apps (visible without QUERY_ALL_PACKAGES via the <queries> entry
      * in the manifest), each with a small icon so the list can be scanned by eye.
+     * Off the main thread: hundreds of icons would freeze the app for seconds.
      */
     @Command
     fun listApps(invoke: Invoke) {
+        thread {
+            try {
+                invoke.resolve(JSObject().put("apps", launcherApps()))
+            } catch (e: Exception) {
+                invoke.reject(e.message ?: "앱 목록을 읽지 못했습니다")
+            }
+        }
+    }
+
+    private fun launcherApps(): JSArray {
         val pm = activity.packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
@@ -308,7 +319,7 @@ class NativePlugin(private val activity: Activity) : Plugin(activity) {
             iconOf(info.loadIcon(pm))?.let { o.put("icon", it) }
             arr.put(o)
         }
-        invoke.resolve(JSObject().put("apps", arr))
+        return arr
     }
 
     /** A 48px PNG data URL of an app icon, or null if it can't be drawn. */
