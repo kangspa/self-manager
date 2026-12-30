@@ -36,6 +36,38 @@ pub(super) fn web_on() -> bool {
 pub(super) const TOO_MANY_REDIRECTS: &str =
     "페이지가 다른 주소로 너무 여러 번 넘어가서 읽지 않았습니다";
 
+/// Error text when a page redirects from the internet into the home network.
+pub(super) const PRIVATE_ADDRESS: &str =
+    "페이지가 이 기기나 집 안 네트워크의 주소로 넘어가서 읽지 않았습니다";
+
+/// `u` is on this device or the home network, by its address: a page on the
+/// internet must not send the app to the router's or a local service's
+/// commands. A public name that resolves to such an address is not caught
+/// (that would need a DNS resolver of our own).
+pub(super) fn private_host(u: &reqwest::Url) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    let v4 = |a: Ipv4Addr| {
+        // 100.64.0.0/10: shared by a provider's customers, and VPNs.
+        let carrier = a.octets()[0] == 100 && (64..128).contains(&a.octets()[1]);
+        a.is_loopback() || a.is_private() || a.is_link_local() || a.is_unspecified() || carrier
+    };
+    let host = u.host_str().unwrap_or("");
+    let host = host.trim_matches(['[', ']']).trim_end_matches('.');
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(a)) => v4(a),
+        Ok(IpAddr::V6(a)) => match a.to_ipv4_mapped() {
+            Some(a) => v4(a),
+            None => {
+                a.is_loopback()
+                    || a.is_unspecified()
+                    || a.is_unique_local()
+                    || a.is_unicast_link_local()
+            }
+        },
+        Err(_) => host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local"),
+    }
+}
+
 /// A failed request as the model should hear it. The redirect checks' own
 /// reasons sit under the HTTP library's generic wording; bring them up.
 pub(super) fn sent_error(e: reqwest::Error) -> Error {
@@ -45,7 +77,7 @@ pub(super) fn sent_error(e: reqwest::Error) -> Error {
         let mut src: Option<&dyn std::error::Error> = std::error::Error::source(&e);
         while let Some(s) = src {
             let m = s.to_string();
-            if m == WEB_OFF || m == TOO_MANY_REDIRECTS {
+            if [WEB_OFF, TOO_MANY_REDIRECTS, PRIVATE_ADDRESS].contains(&m.as_str()) {
                 return Error::msg(m);
             }
             src = s.source();
@@ -73,6 +105,51 @@ pub(super) fn read_error(e: reqwest::Error) -> Error {
     Error::msg(format!("페이지 내용을 받다가 끊겼습니다: {e}"))
 }
 
+/// Most of a page that is read (bytes).
+const MAX_PAGE: usize = 5_000_000;
+
+/// The text of a page of at most `max` bytes, decoded as its charset says.
+/// The length a server states is no limit (a chunked page states none), so
+/// the parts are counted as they come in.
+async fn body_text(mut resp: reqwest::Response, max: usize) -> Result<String> {
+    use reqwest::header::CONTENT_TYPE;
+    let ctype = resp.headers().get(CONTENT_TYPE).cloned();
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(part) = resp.chunk().await.map_err(read_error)? {
+        if bytes.len() + part.len() > max {
+            return Err(Error::msg("페이지가 너무 큽니다"));
+        }
+        bytes.extend_from_slice(&part);
+    }
+    // As a response again: reqwest decodes it (older pages are EUC-KR).
+    let mut page = tauri::http::Response::new(bytes);
+    if let Some(t) = ctype {
+        page.headers_mut().insert(CONTENT_TYPE, t);
+    }
+    reqwest::Response::from(page)
+        .text()
+        .await
+        .map_err(read_error)
+}
+
+/// Waits for `fut` unless the answer is stopped (`cancel`, looked at ten
+/// times a second and before it starts); then it is dropped, which ends its
+/// request.
+pub(super) async fn until_cancelled<T>(
+    fut: impl std::future::Future<Output = Result<T>>,
+    cancel: &AtomicBool,
+) -> Result<T> {
+    tokio::pin!(fut);
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+    while !cancel.load(Ordering::SeqCst) {
+        tokio::select! {
+            done = &mut fut => return done,
+            _ = tick.tick() => {}
+        }
+    }
+    Err(Error::msg(llm::CANCELLED))
+}
+
 /// The client for the chatbot's internet use. A redirect is a new request,
 /// so each hop checks the switch too.
 /// Built once and reused (cloning a `reqwest::Client` is cheap: clones share
@@ -88,6 +165,11 @@ pub(super) fn web_client() -> reqwest::Client {
                     // An error, not stop(): stop() hands back the redirect
                     // itself, which would be read as the page.
                     attempt.error(TOO_MANY_REDIRECTS)
+                } else if private_host(attempt.url())
+                    && !attempt.previous().last().is_some_and(private_host)
+                {
+                    // A page at home the user asked for may move at home.
+                    attempt.error(PRIVATE_ADDRESS)
                 } else {
                     attempt.follow()
                 }
@@ -201,7 +283,7 @@ pub(super) async fn results_page(
     if !status.is_success() {
         return Err(Error::msg(format!("검색 서비스 오류 ({status})")));
     }
-    let html = resp.text().await.map_err(read_error)?;
+    let html = body_text(resp, MAX_PAGE).await?;
     // DuckDuckGo also refuses with a normal-looking page.
     if html.contains("anomaly-modal") {
         return Err(Error::msg(BLOCKED));
@@ -354,13 +436,15 @@ pub(super) async fn web_search(
         },
     };
     let mut out = Vec::new();
-    for h in hits.into_iter().take(6) {
+    // A result is a page on the internet, never an address at home.
+    let public = |h: &Hit| !reqwest::Url::parse(&h.url).is_ok_and(|u| private_host(&u));
+    for h in hits.into_iter().filter(public).take(6) {
         seen.insert(h.url.clone());
         links.push(json!({ "title": h.title, "url": h.url }));
         out.push(format!(
             "{}. {}\n   {}\n   {}",
             out.len() + 1,
-            h.title,
+            clip(&h.title, MAX_TITLE),
             h.url,
             clip(h.snippet.trim(), 240)
         ));
@@ -373,6 +457,32 @@ pub(super) async fn web_search(
         format!("'{q}' 인터넷 검색 결과:\n{}", out.join("\n")),
         format!("{n}건"),
     ))
+}
+
+/// The web addresses in the user's `text`. Korean is written against them
+/// ("https://example.com을 요약해줘"), and an address may hold Hangul itself
+/// ("…/wiki/대한민국은"), so each is given as typed, without the particle, and
+/// up to its first Hangul letter; `allowed_url` takes the one that fits.
+pub(super) fn urls_in(text: &str) -> Vec<String> {
+    let hangul = |c: char| ('\u{AC00}'..='\u{D7A3}').contains(&c);
+    let end = |u: &str| {
+        u.trim_end_matches(['.', ',', '!', '?', '…', ':', ';'])
+            .to_string()
+    };
+    let mut out = Vec::new();
+    for m in crate::literal_regex(r#"https?://[^\s<>"')\]]+"#).find_iter(text) {
+        let whole = end(m.as_str());
+        if let Some(i) = whole.find(hangul) {
+            let before = end(&whole[..i]);
+            // Not "https://" or "https://www" of a Hangul domain.
+            if before.split('/').nth(2).is_some_and(|h| h.contains('.')) {
+                out.push(before);
+            }
+            out.push(bare(&whole));
+        }
+        out.push(whole);
+    }
+    out
 }
 
 /// URL for comparison: no "#fragment", no trailing slash.
@@ -406,6 +516,50 @@ pub(super) fn allowed_url(url: &str, seen: &HashSet<String>) -> Option<String> {
         .filter(|s| host(s).as_deref() == Some(h.as_str()))
         .max_by_key(|s| (common(s, url), std::cmp::Reverse(s.len())))
         .cloned()
+}
+
+/// Letters kept of a page's title (one with no end is no title).
+const MAX_TITLE: usize = 200;
+
+/// A page's title and its plain text, a line per block: scripts, styles and
+/// navigation removed, table cells kept apart, not yet cut.
+fn page_text(html: &str) -> (String, String) {
+    let title = crate::literal_regex(r"(?is)<title[^>]*>(.*?)</title>")
+        .captures(html)
+        .map(|c| strip_tags(&c[1]))
+        .unwrap_or_default();
+    // Each kind with its own closing tag, or a menu ends at the first icon
+    // in it. First what may hold any text, whichever comes first: a script
+    // with "</nav>" in it, a comment with "<script>".
+    let mut body = html.to_string();
+    for block in [
+        r"(?is)<!--.*?-->|<script\b.*?</script\s*>|<style\b.*?</style\s*>",
+        r"(?is)<svg\b.*?</svg\s*>",
+        r"(?is)<noscript\b.*?</noscript\s*>",
+        r"(?is)<iframe\b.*?</iframe\s*>",
+        r"(?is)<head\b.*?</head\s*>",
+        r"(?is)<nav\b.*?</nav\s*>",
+        r"(?is)<footer\b.*?</footer\s*>",
+    ] {
+        body = crate::literal_regex(block)
+            .replace_all(&body, " ")
+            .into_owned();
+    }
+    let body = crate::literal_regex(r"(?i)</(td|th)\s*>").replace_all(&body, " | ");
+    let body = crate::literal_regex(
+        r"(?i)<br\s*/?>|</(p|div|li|h[1-6]|tr|section|article|dt|dd|option|figcaption|blockquote|pre|table|ul|ol)\s*>",
+    )
+    .replace_all(&body, "\n");
+    let mut lines = Vec::new();
+    for l in strip_tags(&body).lines() {
+        let l = l.split_whitespace().collect::<Vec<_>>().join(" ");
+        // The last cell's mark, or a row of empty cells.
+        let l = l.trim_end_matches([' ', '|']);
+        if !l.is_empty() {
+            lines.push(l.to_string());
+        }
+    }
+    (clip(title.trim(), MAX_TITLE), lines.join("\n"))
 }
 
 /// The fetch_page tool: reads an allowed page (see `allowed_url`) and
@@ -468,29 +622,195 @@ pub(super) async fn fetch_page(
     {
         return Err(Error::msg(format!("글이 아닌 파일입니다 ({ctype})")));
     }
-    if resp.content_length().is_some_and(|n| n > 5_000_000) {
+    if resp.content_length().is_some_and(|n| n > MAX_PAGE as u64) {
         return Err(Error::msg("페이지가 너무 큽니다"));
     }
-    let html = resp.text().await.map_err(read_error)?;
-    let title = crate::literal_regex(r"(?is)<title[^>]*>(.*?)</title>")
-        .captures(&html)
-        .map(|c| strip_tags(&c[1]))
-        .unwrap_or_default();
-    let body = crate::literal_regex(r"(?is)<(script|style|noscript|svg|head|nav|footer|iframe)\b.*?</(script|style|noscript|svg|head|nav|footer|iframe)>").replace_all(&html, " ");
-    let body = crate::literal_regex(r"(?i)<br\s*/?>|</(p|div|li|h[1-6]|tr|section|article)>")
-        .replace_all(&body, "\n");
-    let text = strip_tags(&body);
-    let mut lines = Vec::new();
-    for l in text.lines() {
-        let l = l.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !l.is_empty() {
-            lines.push(l);
-        }
-    }
-    let text = clip(&lines.join("\n"), 3500);
-    links.push(json!({ "title": title.trim(), "url": url }));
+    let (title, text) = page_text(&body_text(resp, MAX_PAGE).await?);
+    let text = clip(&text, 3500);
+    links.push(json!({ "title": title, "url": url }));
     Ok((
-        format!("페이지: {}\n주소: {url}\n\n{text}", title.trim()),
+        format!("페이지: {title}\n주소: {url}\n\n{text}"),
         "읽음".into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Runtime::new().unwrap()
+    }
+
+    #[test]
+    fn addresses_are_read_out_of_korean_text() {
+        let pick = |text: &str, asked: &str| {
+            let seen: HashSet<String> = urls_in(text).into_iter().collect();
+            allowed_url(asked, &seen)
+        };
+        for (text, url) in [
+            ("https://example.com을 요약해줘", "https://example.com"),
+            (
+                "https://example.com/a에서 뭐라고 해?",
+                "https://example.com/a",
+            ),
+            ("이거 봐 https://example.com/a.", "https://example.com/a"),
+            (
+                "https://ko.wikipedia.org/wiki/대한민국 요약",
+                "https://ko.wikipedia.org/wiki/대한민국",
+            ),
+            (
+                "https://ko.wikipedia.org/wiki/대한민국은 어때",
+                "https://ko.wikipedia.org/wiki/대한민국",
+            ),
+            ("https://한글.한국/소개 읽어줘", "https://한글.한국/소개"),
+            (
+                "(https://example.com/a?b=1&c=2)",
+                "https://example.com/a?b=1&c=2",
+            ),
+        ] {
+            assert_eq!(pick(text, url).as_deref(), Some(url), "{text}");
+        }
+        assert_eq!(pick("https://example.com을 봐", "https://other.com"), None);
+        assert_eq!(
+            urls_in("https://www.한글.한국에 있어")
+                .iter()
+                .find(|u| !u.contains("한글")),
+            None
+        );
+        assert!(urls_in("주소 없이 그냥 하는 말").is_empty());
+    }
+
+    #[test]
+    fn a_page_keeps_its_cells_apart_and_loses_its_menu() {
+        let (title, text) = page_text(
+            "<html><head><title>환율 &amp; 날씨</title><style>a{}</style></head><body>\
+             <!-- <script> --><header>오늘의 <b>환율</b></header>\
+             <script>var s = '</nav><!--';</script>\
+             <nav><svg><path/></svg><ul><li>메뉴 하나</li></ul></nav>\
+             <table><tr><td>1,350.20</td><td>1,380.10</td></tr><tr><td>서울</td><td>13</td><td>5</td></tr><tr><td></td><td></td></tr></table>\
+             <dl><dt>출처</dt><dd>은행</dd></dl><footer><svg></svg>회사 소개</footer></body></html>",
+        );
+        assert_eq!(title, "환율 & 날씨");
+        assert_eq!(
+            text,
+            "오늘의 환율 1,350.20 | 1,380.10\n서울 | 13 | 5\n출처\n은행"
+        );
+        let (title, _) = page_text(&format!("<title>{}</title>", "가".repeat(5000)));
+        assert_eq!(title.chars().count(), MAX_TITLE + 1);
+    }
+
+    #[test]
+    fn addresses_at_home_are_told_from_the_internet() {
+        let private = |u: &str| private_host(&reqwest::Url::parse(u).unwrap());
+        for u in [
+            "http://127.0.0.1:8080/x",
+            "http://192.168.0.1/",
+            "http://10.1.2.3/",
+            "http://172.16.0.1/",
+            "http://169.254.169.254/",
+            "http://0.0.0.0/",
+            "http://100.64.0.1/",
+            // Other ways to write 127.0.0.1.
+            "http://2130706433/",
+            "http://0x7f.1/",
+            "http://localhost:3000/",
+            "http://localhost./",
+            "http://a.localhost/",
+            "http://printer.local/",
+            "http://[::1]/",
+            "http://[::]/",
+            "http://[fd00::1]/",
+            "http://[fe80::1]/",
+            "http://[::ffff:192.168.0.1]/",
+        ] {
+            assert!(private(u), "{u}");
+        }
+        for u in [
+            "https://example.com/",
+            "http://8.8.8.8/",
+            "http://172.32.0.1/",
+            "http://100.128.0.1/",
+            "http://[2606:4700::1]/",
+            "https://localhost.example.com/",
+            "https://mylocal/",
+        ] {
+            assert!(!private(u), "{u}");
+        }
+    }
+
+    #[test]
+    fn a_page_is_read_up_to_the_limit_in_its_own_charset() {
+        let page = |ctype: Option<&str>, body: Vec<u8>| {
+            let mut r = tauri::http::Response::new(body);
+            if let Some(t) = ctype {
+                r.headers_mut()
+                    .insert(reqwest::header::CONTENT_TYPE, t.parse().unwrap());
+            }
+            reqwest::Response::from(r)
+        };
+        let rt = rt();
+        let read = |r| rt.block_on(body_text(r, 100)).map_err(|e| e.to_string());
+        // "한글" in EUC-KR.
+        let euc = vec![0xC7, 0xD1, 0xB1, 0xDB];
+        assert_eq!(
+            read(page(Some("text/html; charset=euc-kr"), euc)).as_deref(),
+            Ok("한글")
+        );
+        assert_eq!(
+            read(page(None, "한글".as_bytes().to_vec())).as_deref(),
+            Ok("한글")
+        );
+        assert!(read(page(None, vec![b'a'; 100])).is_ok());
+
+        // Sent in chunks: no length to go by, so the parts are counted.
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut conn in server.incoming().flatten() {
+                let _ = conn.read(&mut [0u8; 2048]);
+                let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n");
+                while conn
+                    .write_all(b"20\r\naaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n")
+                    .is_ok()
+                {}
+            }
+        });
+        let endless = rt
+            .block_on(reqwest::get(format!("http://127.0.0.1:{port}/")))
+            .unwrap();
+        assert_eq!(endless.content_length(), None);
+        assert_eq!(read(endless), Err("페이지가 너무 큽니다".to_string()));
+    }
+
+    #[test]
+    fn a_stop_ends_a_request_under_way() {
+        let rt = rt();
+        let stop = AtomicBool::new(false);
+        assert_eq!(
+            rt.block_on(until_cancelled(async { Ok(1) }, &stop)).ok(),
+            Some(1)
+        );
+        let started = std::time::Instant::now();
+        let r: Result<()> = rt.block_on(until_cancelled(
+            async {
+                stop.store(true, Ordering::SeqCst);
+                std::future::pending().await
+            },
+            &stop,
+        ));
+        assert!(r.is_err_and(|e| e.to_string() == llm::CANCELLED));
+        assert!(started.elapsed().as_secs() < 5);
+        // Stopped before it began: nothing is sent.
+        let sent = std::cell::Cell::new(false);
+        let r: Result<()> = rt.block_on(until_cancelled(
+            async {
+                sent.set(true);
+                Ok(())
+            },
+            &stop,
+        ));
+        assert!(r.is_err() && !sent.get());
+    }
 }

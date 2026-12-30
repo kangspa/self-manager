@@ -1248,11 +1248,7 @@ fn answer_with(
     let past = open(app).map(|c| past_in(&c, sid)).unwrap_or_default();
     // Pages the model may read: the ones the user named, and search results
     // (also those found earlier in this conversation: "그 페이지 읽어 줘").
-    let url_re = crate::literal_regex(r#"https?://[^\s<>"')\]]+"#);
-    let mut seen: HashSet<String> = url_re
-        .find_iter(text)
-        .map(|m| m.as_str().to_string())
-        .collect();
+    let mut seen: HashSet<String> = urls_in(text).into_iter().collect();
     seen.extend(past.urls.iter().cloned());
     let mut searches = 0usize;
     let mut privacy = guard(history, text, &past.no_records, today);
