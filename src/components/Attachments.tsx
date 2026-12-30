@@ -135,19 +135,26 @@ function usePressMenu(open: () => void) {
 /**
  * Dialog for one file: rename, open, delete, and its Drive sync mode
  * (auto = sync only if not bigger than `limitMb`, on, off). The sync mode is
- * saved at once; the name only on 완료 (done).
+ * saved at once; the name only on 완료 (done), and closing asks before dropping it.
  * Used by: this file, components/RichEditor (files inside the text).
  */
 export function AttachmentEditor({ a, limitMb, onClose }: { a: Attachment; limitMb: number; onClose: () => void }) {
   const [name, setName] = useState(a.name);
-  useUnsaved(!!name.trim() && name !== a.name);
+  const box = useRef<HTMLInputElement>(null);
+  const changed = !!name.trim() && name !== a.name;
+  useUnsaved(changed);
+  // Not `form` on the dialog: it would ask after a sync mode change too, which is already saved.
+  const close = async () => {
+    if (!changed || (await confirmDialog("저장하지 않은 이름이 있습니다. 닫으면 사라집니다.", true, "저장 안 하고 닫기"))) onClose();
+    else box.current?.focus({ preventScroll: true });
+  };
   const autoSyncs = a.size <= limitMb * 1024 * 1024;
   const setMode = (sync_mode: Attachment["sync_mode"]) => db.upsert("attachments", { id: a.id, sync_mode });
   const label = syncLabel(a);
   return (
     <Modal
       open
-      onClose={onClose}
+      onClose={() => void close()}
       title="첨부 파일"
       footer={
         <>
@@ -160,7 +167,7 @@ export function AttachmentEditor({ a, limitMb, onClose }: { a: Attachment; limit
     >
       <label className="field">
         <span className="field-label">이름</span>
-        <input value={name} onChange={(e) => setName(e.target.value)} />
+        <input ref={box} value={name} onChange={(e) => setName(e.target.value)} />
       </label>
       <div className="kv" style={{ marginBottom: 14 }}>
         <span>크기</span><span>{fmtSize(a.size)}</span>
