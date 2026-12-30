@@ -575,23 +575,36 @@ fn watched_packages(app: &AppHandle) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Android: push the watched list to the listener and import its queue.
+/// Android: push the watched list to the listener and import its queue. What
+/// was taken from the queue is let go only once it is in the DB; else the same
+/// profile's next sync brings it again (repeats are dropped by `notif::ingest`).
 /// A no-op on desktop. Emits `notif-imported` with the count when any came in.
 /// Used by: `notif_sync`, `before_switch`, `spawn_auto_load`.
 fn notif_sync_inner(app: &AppHandle) -> Result<usize> {
     if !cfg!(target_os = "android") {
         return Ok(0);
     }
+    // One at a time: two at once could let go what the other has not stored.
+    static ONE: Mutex<()> = Mutex::new(());
     let _profile = hold(app.state::<AppState>().inner(), None)?;
+    let _one = ONE.locked();
     mobile::set_watched(app, watched_packages(app)?)?;
-    let items = mobile::drain_notifications(app)?;
+    let profile = profiles::active_id(app);
+    let items = mobile::drain_notifications(app, &profile)?;
+    let n = if items.is_empty() {
+        0
+    } else {
+        app.state::<AppState>()
+            .db
+            .write(|tx| notif::ingest(tx, &items))?
+    };
+    // They are stored: not an error of this sync, the next one drops the repeats.
+    if let Err(e) = mobile::ack_notifications(app, &profile) {
+        eprintln!("notif ack: {e}");
+    }
     if items.is_empty() {
         return Ok(0);
     }
-    let n = app
-        .state::<AppState>()
-        .db
-        .write(|tx| notif::ingest(tx, &items))?;
     let _ = app.emit("notif-imported", n);
     Ok(n)
 }

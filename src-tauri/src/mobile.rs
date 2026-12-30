@@ -22,9 +22,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 use tauri::plugin::{Builder, TauriPlugin};
-#[cfg(target_os = "android")]
-use tauri::Manager;
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 
 use crate::error::{Error, Result};
 
@@ -235,14 +233,56 @@ impl Drop for Busy {
 #[derive(Deserialize, Serialize, Default)]
 pub struct Empty {}
 
-/// Pulls queued notifications captured by the listener service (and clears the queue).
-pub fn drain_notifications(app: &AppHandle) -> Result<Vec<crate::notif::RawNotification>> {
+/// Which profile's taken notifications are meant (see `drain_notifications`).
+#[derive(Serialize)]
+struct ProfileArgs<'a> {
+    profile: &'a str,
+}
+
+/// Pulls queued notifications captured by the listener service. They are set
+/// aside for `profile` and come again with its next drain until
+/// `ack_notifications` says they are stored; never into another profile's ledger.
+pub fn drain_notifications(
+    app: &AppHandle,
+    profile: &str,
+) -> Result<Vec<crate::notif::RawNotification>> {
     #[derive(Deserialize)]
     struct R {
         items: Vec<crate::notif::RawNotification>,
     }
-    let r: R = run(app, "drainNotifications", Empty {})?;
+    let r: R = run(app, "drainNotifications", ProfileArgs { profile })?;
     Ok(r.items)
+}
+
+/// Lets go what `drain_notifications` set aside for `profile` (it is stored, or
+/// the profile is removed).
+pub fn ack_notifications(app: &AppHandle, profile: &str) -> Result<()> {
+    let _: Value = run(app, "ackNotifications", ProfileArgs { profile })?;
+    Ok(())
+}
+
+/// Copies a file the user picked (a content:// address, which only Android can
+/// open) into the cache folder. Returns the copy, which the caller deletes, and
+/// the file's name as the other app gives it: never use it as a path. Blocks.
+pub fn copy_picked(app: &AppHandle, uri: &str) -> Result<(std::path::PathBuf, String)> {
+    #[derive(Serialize)]
+    struct A<'a> {
+        uri: &'a str,
+    }
+    #[derive(Deserialize)]
+    struct R {
+        path: std::path::PathBuf,
+        name: String,
+    }
+    let r: R = run(app, "copyPicked", A { uri })?;
+    Ok((r.path, r.name))
+}
+
+/// Deletes copies of picked files left by an import the end of the app cut off
+/// (`cacheDir/import` in NativePlugin.kt). Used by: lib.rs (start).
+pub fn clear_picked(app: &AppHandle) {
+    let cache = &app.state::<crate::AppState>().cache_dir;
+    let _ = std::fs::remove_dir_all(cache.join("import"));
 }
 
 /// Tells the listener which packages to capture.
