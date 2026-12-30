@@ -388,6 +388,8 @@ pub async fn download(
     }
     .await;
     state.downloads.cancel.locked().remove(&file);
+    // However it ended: the settings tab re-reads the list.
+    let _ = app.emit("model-ended", &file);
     result
 }
 
