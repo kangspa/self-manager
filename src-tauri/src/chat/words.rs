@@ -206,6 +206,37 @@ pub(super) fn unhonored(w: &str) -> String {
     name.unwrap_or(b)
 }
 
+/// `w` and every shorter form of it a particle may have been put on:
+/// "민준이는" -> "민준이", "민준"; "민지의" -> "민지". `bare` keeps a
+/// one-letter particle on two letters and takes off one layer only, which
+/// would let a name from the records pass as another word. For telling whose
+/// a word is (`Privacy`), never for making a query.
+pub(super) fn stems(w: &str) -> Vec<String> {
+    let mut out = vec![w.to_string()];
+    let mut cur = w.to_string();
+    for _ in 0..4 {
+        let (b, u) = (bare(&cur), unhonored(&cur));
+        let next = if u != cur {
+            if b != cur && b != u {
+                out.push(b);
+            }
+            u
+        } else {
+            let cut = ["도", "의", "에", "만", "요", "이", "네", "야"]
+                .iter()
+                .find_map(|p| cur.strip_suffix(p))
+                .filter(|s| s.chars().count() >= 2);
+            match cut {
+                Some(s) => s.to_string(),
+                None => break,
+            }
+        };
+        out.push(next.clone());
+        cur = next;
+    }
+    out
+}
+
 /// A word that is grammar, not a subject: a verb or adjective form, or a
 /// one-letter stem left after a particle ("먹는" -> "먹").
 pub(super) fn verbish(w: &str) -> bool {
@@ -453,4 +484,33 @@ pub(super) fn unit_word(w: &str) -> bool {
     CODES.contains(&w)
         || ((1..=5).contains(&digits)
             && (CURRENCIES.contains(&&w[digits..]) || ["원", "도"].contains(&&w[digits..])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_particle_comes_off_a_stem() {
+        for (w, stem) in [
+            ("민지의", "민지"),
+            ("민준이는", "민준"),
+            ("지은이가", "지은"),
+            ("수진도", "수진"),
+            ("김민준씨가", "김민준"),
+        ] {
+            assert!(stems(w).contains(&stem.to_string()), "{w}: {:?}", stems(w));
+        }
+        for w in [
+            "서연이화",
+            "김해인",
+            "김민준호",
+            "서연한",
+            "이수역",
+            "민지",
+            "의의",
+        ] {
+            assert_eq!(stems(w), [w], "{w}");
+        }
+    }
 }

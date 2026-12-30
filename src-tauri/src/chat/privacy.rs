@@ -95,6 +95,14 @@ pub(super) const OWN_WORDS: &[&str] = &[
     "데일리",
 ];
 
+/// Latin words that tell nothing of the records, so a query may carry them.
+/// Any other short one may ("hiv", a company's initials).
+pub(super) const COMMON_LATIN: &[&str] = &[
+    "a", "an", "the", "of", "in", "on", "at", "to", "for", "and", "or", "by", "is", "are", "be",
+    "it", "as", "if", "no", "not", "vs", "with", "from", "how", "new", "pc", "tv", "app", "km",
+    "kg",
+];
+
 /// Whole endings a typed word may carry after a word it names
 /// (`Privacy::said_word`): copulas, quoting, honorifics and 하다/되다 forms.
 /// One letter only for 씨 and 님: any other one letter may be part of
@@ -141,8 +149,8 @@ pub(super) const SAID_ENDINGS: &[&str] = &[
 impl Privacy {
     /// Marks the words of record text the model saw (a search_records result,
     /// an earlier answer) as private.
-    /// Each word is kept as written and without its particle ("설화수에서"
-    /// -> also "설화수", "김철수가" -> also "김철수"), and dates with marks
+    /// Each word is kept as written and without its particles (`stems`:
+    /// "설화수에서" -> also "설화수", "민지의" -> also "민지"), and dates with marks
     /// also as said ("2026-03-15" -> also "3월", "15일"), so a query that
     /// writes them another way is still caught (`leaks`).
     pub(super) fn read(&mut self, text: &str) {
@@ -154,7 +162,8 @@ impl Privacy {
         // Two words written apart also as one ("모모 카페" -> "모모카페").
         for p in words.windows(2) {
             if !p.iter().any(|w| OWN_WORDS.contains(&w.as_str())) {
-                self.private.insert(format!("{}{}", p[0], bare(&p[1])));
+                let second = stems(&p[1]).into_iter();
+                self.private.extend(second.map(|s| format!("{}{s}", p[0])));
             }
         }
         for w in words {
@@ -165,11 +174,11 @@ impl Privacy {
                 .collect();
             self.numbers.extend(runs);
             if !OWN_WORDS.contains(&w.as_str()) {
-                let stem = bare(&w);
-                if stem != w && !OWN_WORDS.contains(&stem.as_str()) {
-                    self.private.insert(stem);
-                }
-                self.private.insert(w);
+                self.private.extend(
+                    stems(&w)
+                        .into_iter()
+                        .filter(|s| !OWN_WORDS.contains(&s.as_str())),
+                );
             }
         }
     }
@@ -208,11 +217,10 @@ impl Privacy {
             }
             self.numbers.retain(|n| !w.contains(n.as_str()));
             self.said_numbers.extend(digit_runs(w));
-            self.said.insert(unhonored(w));
-            self.said.insert(bare(w));
-            self.said.insert(w.clone());
+            self.said.extend(stems(w));
             if let Some(n) = raw.get(i + 1) {
-                self.said.insert(format!("{w}{}", bare(n)));
+                self.said
+                    .extend(stems(n).into_iter().map(|s| format!("{w}{s}")));
             }
         }
         // Dates typed with marks count as said the way a query spells
@@ -272,8 +280,8 @@ impl Privacy {
                 })
         };
         let said = |w: &str| self.said_word(w);
-        // "of", "the": too common to tell anything.
-        let common = |w: &str| w.len() <= 3 && w.chars().all(|c| c.is_ascii_alphabetic());
+        let common = |w: &str| COMMON_LATIN.contains(&w) || CODES.contains(&w);
+        let private = |w: &str| stems(w).iter().any(|s| self.private.contains(s));
         // Two query words the user typed as one ("모모카페" -> "모모 카페").
         let paired: HashSet<usize> = words
             .windows(2)
@@ -286,19 +294,14 @@ impl Privacy {
             .enumerate()
             .filter(|(i, w)| !paired.contains(i) && !said(w) && !common(w) && !generic(w))
             .map(|(_, w)| w)
-            .filter(|w| {
-                self.private.contains(*w)
-                    || self.private.contains(&bare(w))
-                    || self.private.contains(&unhonored(w))
-                    || digit_runs(w).iter().any(|d| self.numbers.contains(d))
-            })
+            .filter(|w| private(w) || digit_runs(w).iter().any(|d| self.numbers.contains(d)))
             .cloned()
             .collect();
         // A record word written apart in the query ("카카오 모빌리티" for
         // "카카오모빌리티"): the words of it the user did not say.
         for p in words.windows(2) {
             let joined = format!("{}{}", p[0], bare(&p[1]));
-            if self.private.contains(&joined) && !said(&joined) {
+            if private(&joined) && !said(&joined) {
                 out.extend(
                     p.iter()
                         .filter(|w| !said(w) && !common(w) && !generic(w))
@@ -311,14 +314,13 @@ impl Privacy {
         out
     }
 
-    /// The user typed `w`: as written, without its particle (`bare`,
+    /// The user typed `w`: as written, without its particles (`stems`,
     /// `said_person`), or with a whole copula or verb ending from
     /// `SAID_ENDINGS` on it ("김민준이야", "지수라는", "결혼한대"). The rest
     /// after `w` must be one of those endings exactly: a record's "서연" is
     /// not typed by "서연이화".
     pub(super) fn said_word(&self, w: &str) -> bool {
-        self.said.contains(w)
-            || self.said.contains(&bare(w))
+        stems(w).iter().any(|s| self.said.contains(s))
             || self.said_person(w)
             || (w.chars().count() >= 2
                 && self.said.iter().any(|s| {
@@ -335,5 +337,57 @@ impl Privacy {
                 .said
                 .iter()
                 .any(|s| s == w || (s.starts_with(w) && people_word(s)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_name_is_caught_whatever_its_particle() {
+        for (record, query) in [
+            ("민지의 생일은 1월 5일", "민지 선물 추천"),
+            ("민준이는 매운 걸 못 먹음", "민준 선물 추천"),
+            ("지은이가 좋아하는 것", "지은 선물 추천"),
+            ("수진도 같이 감", "수진 선물 추천"),
+            ("민지 생일", "민지의 선물 추천"),
+        ] {
+            let mut p = Privacy::default();
+            p.typed("선물 추천 검색해줘");
+            p.read(record);
+            assert_eq!(p.leaks(query).len(), 1, "{record}: {query}");
+        }
+        let mut p = Privacy::default();
+        p.read("모모 카페의 쿠폰");
+        assert!(!p.leaks("모모카페 메뉴").is_empty());
+    }
+
+    #[test]
+    fn a_short_name_the_user_typed_may_go_out() {
+        for (typed, record, query) in [
+            ("민지의 콘서트 언제야", "민지", "민지 콘서트"),
+            ("민준이는 어떤 배우야", "민준", "민준 배우"),
+            ("지은이가 나온 드라마", "지은이", "지은 드라마"),
+            ("수진도 나와?", "수진이", "수진"),
+            ("민지 콘서트 언제야", "민지의 생일", "민지의 콘서트"),
+            ("모모 카페의 메뉴", "모모카페", "모모카페 메뉴"),
+        ] {
+            let mut p = Privacy::default();
+            p.typed(typed);
+            p.read(record);
+            assert!(p.leaks(query).is_empty(), "{typed}: {:?}", p.leaks(query));
+        }
+    }
+
+    #[test]
+    fn short_latin_words_of_the_records_stay_in() {
+        let mut p = Privacy::default();
+        p.typed("병원 추천해줘");
+        p.read("HIV 검사 받음, the usd of pc");
+        assert_eq!(p.leaks("병원 추천 hiv"), ["hiv"]);
+        assert!(p.leaks("the usd of pc").is_empty());
+        p.typed("hiv 검사 병원 알려줘");
+        assert!(p.leaks("병원 추천 hiv").is_empty());
     }
 }
