@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { api, db, Row } from "../../lib/api";
-import { useLoad, useRows } from "../../lib/hooks";
-import { addDays, daysUntil, fmtDate, monthRange, today, WEEKDAYS, won } from "../../lib/date";
+import { useLoad, useRows, useToday } from "../../lib/hooks";
+import { changedOnly } from "../../lib/json";
+import { addDays, daysUntil, fmtDate, monthRange, parseYmd, WEEKDAYS, won } from "../../lib/date";
 import { confirmDialog, Empty, Field, Modal, MoneyInput, OptionChip, OptionSelect, pressable, run, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
@@ -31,9 +32,13 @@ function cycleText(s: Row) {
   return `매월 ${s.day ?? 1}일`;
 }
 
+/** A typed day or month as a whole number from 1 to `max`, as Rust reads it (an emptied box is 0). */
+const within = (v: unknown, max: number) => Math.min(max, Math.max(1, Math.trunc(Number(v)) || 1));
+
 /**
  * Add/edit dialog for one subscription (`row` without id = new). Unlike
- * ExpenseEditor it does not autosave: changes are written on "저장".
+ * ExpenseEditor it does not autosave: changes are written on "저장", and of an
+ * existing one only the fields changed here (see changedOnly).
  */
 function SubEditor({ row, onClose }: { row: Partial<Row>; onClose: () => void }) {
   const o = useLedgerOptions();
@@ -41,6 +46,10 @@ function SubEditor({ row, onClose }: { row: Partial<Row>; onClose: () => void })
   const set = (k: string, v: unknown) => setD((x) => ({ ...x, [k]: v }));
   // One write at a time: a double tap on 저장 must not add the subscription twice.
   const [busy, setBusy] = useState(false);
+  // `day` is a weekday (0-6) for a weekly payment and a day of the month for the
+  // others, so it is chosen anew between the two; the stored cycle gets its stored day back.
+  const setCycle = (c: string) =>
+    setD((x) => (c === x.cycle ? x : { ...x, cycle: c, day: c === row.cycle ? row.day : c === "weekly" ? new Date().getDay() : x.cycle === "weekly" ? new Date().getDate() : x.day }));
   /** Runs `fn` (save or delete) once; closes on success, keeps the dialog open with a message on failure. */
   const write = async (fn: () => Promise<unknown>) => {
     if (busy) return;
@@ -56,7 +65,14 @@ function SubEditor({ row, onClose }: { row: Partial<Row>; onClose: () => void })
   const save = () => {
     // Drop the timestamp columns (the backend sets them) and send id only when editing.
     const { id, created_at, updated_at, ...rest } = d;
-    return write(() => db.upsert("subscriptions", { ...rest, ...(id ? { id } : {}), amount: Number(d.amount) || 0 }));
+    const next: Record<string, unknown> = { ...rest, amount: Number(d.amount) || 0 };
+    // A weekly `day` stays as stored: an old one above 6 is read as day % 7.
+    if (d.cycle !== "weekly") next.day = within(d.day, 31);
+    if (d.cycle === "yearly") next.month = within(d.month, 12);
+    const cols = id ? changedOnly(row, next) : next;
+    return write(async () => {
+      if (Object.keys(cols).length) await db.upsert("subscriptions", id ? { id, ...cols } : cols);
+    });
   };
   const del = async () => {
     if (row.id && (await confirmDialog("삭제할까요?", true))) await write(() => db.remove("subscriptions", row.id!));
@@ -82,7 +98,7 @@ function SubEditor({ row, onClose }: { row: Partial<Row>; onClose: () => void })
       <div className="grid2" style={{ gap: "0 12px" }}>
         <Field label="금액 (원)"><MoneyInput value={d.amount} onChange={(v) => set("amount", v)} /></Field>
         <Field label="주기">
-          <select value={d.cycle} onChange={(e) => set("cycle", e.target.value)}>
+          <select value={d.cycle} onChange={(e) => setCycle(e.target.value)}>
             {CYCLES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
           </select>
         </Field>
@@ -96,7 +112,7 @@ function SubEditor({ row, onClose }: { row: Partial<Row>; onClose: () => void })
               </>
             )}
             {d.cycle === "weekly" ? (
-              <select aria-label="결제 요일" value={d.day ?? 1} onChange={(e) => set("day", Number(e.target.value))}>
+              <select aria-label="결제 요일" value={(d.day ?? 1) % 7} onChange={(e) => set("day", Number(e.target.value))}>
                 {WEEKDAYS.map((w, i) => <option key={i} value={i}>{w}요일</option>)}
               </select>
             ) : (
@@ -131,8 +147,8 @@ export default function Subscriptions() {
   const o = useLedgerOptions();
   const [edit, setEdit] = useState<Partial<Row> | null>(null);
   const { rows, loading } = useRows("subscriptions", { order: [["active", "desc"], ["day", "asc"]] });
-  const t = today();
-  const [mFrom, mTo] = monthRange(new Date());
+  const t = useToday();
+  const [mFrom, mTo] = monthRange(parseYmd(t));
   // Payments from today on; 400 days so even a yearly one has its next date.
   const next = useLoad(() => schedule(t, addDays(t, 400)), [t], ["subscriptions"]);
   const month = useLoad(() => schedule(mFrom, mTo), [mFrom], ["subscriptions"]);
@@ -146,12 +162,21 @@ export default function Subscriptions() {
   const monthlyTotal = rows.filter((r) => r.active).reduce((s, r) => s + (r.cycle === "yearly" ? r.amount / 12 : r.cycle === "weekly" ? (r.amount * 52) / 12 : r.amount), 0);
   const isRecorded = (sid: number, date: string) => recorded.rows.some((e) => e.subscription_id === sid && (e.purchased_at ?? "").startsWith(date));
 
+  // Payments being recorded: kept until the list shows the new expense (and so
+  // hides the button), or a double tap would record it twice.
+  const recording = useRef(new Set<string>());
   /** Copies one scheduled payment `s` into the expense list, tagged with its subscription_id. */
-  const record = (s: any) =>
-    run(
+  const record = async (s: any) => {
+    const key = `${s.subscription_id}|${s.date}`;
+    if (recording.current.has(key)) return;
+    recording.current.add(key);
+    const r = await run(
       () => db.upsert("expenses", { name: s.name, amount: s.amount, purchased_at: s.date, item_id: s.item_id, location_id: s.location_id, status_id: firstLive(o.status), subscription_id: s.subscription_id, source: "subscription" }),
       "지출 내역에 기록했습니다",
     );
+    if (r) await recorded.reload();
+    recording.current.delete(key);
+  };
 
   return (
     <div>

@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { db, Row } from "../../lib/api";
+import { useOnce } from "../../lib/hooks";
+import { changedOnly } from "../../lib/json";
 import { confirmDialog, Field, Modal } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { ColorField } from "../../components/ColorField";
@@ -13,10 +15,18 @@ import { STATUSES } from "./WorkItem";
  * go to a local copy `d` and are written only on 저장 (save), unlike most of the
  * app which autosaves. Deleting a project keeps its items and AI notes, only
  * unlinking them (done by `delete` in src-tauri/src/db.rs). The timestamp
- * columns are dropped before saving; the database sets them itself.
+ * columns are dropped before saving; the database sets them itself. An existing
+ * project gets only the fields changed here (see changedOnly).
  */
 export function ProjectModal({ p, onClose }: { p: Partial<Row>; onClose: () => void }) {
   const [d, setD] = useState<Partial<Row>>({ ...p });
+  const save = useOnce(async () => {
+    const { id, created_at, updated_at, ...rest } = d;
+    const next = { ...rest, name: (rest.name ?? "").trim() || "새 프로젝트" };
+    const cols = p.id ? changedOnly(p, next) : next;
+    if (Object.keys(cols).length) await db.upsert("projects", p.id ? { id: p.id, ...cols } : cols);
+    onClose();
+  });
   return (
     // steady: the description grows while typing, which would lift a phone's bottom sheet.
     <Modal open form steady onClose={onClose} title={p.id ? "프로젝트 설정" : "새 프로젝트"} footer={
@@ -24,7 +34,7 @@ export function ProjectModal({ p, onClose }: { p: Partial<Row>; onClose: () => v
         {p.id && <button className="btn danger" onClick={async () => { if (await confirmDialog("프로젝트를 삭제할까요? 안의 업무와 AI 노트는 남고 프로젝트 연결만 해제됩니다.", true)) { await db.remove("projects", p.id!); onClose(); } }}>삭제</button>}
         <span className="spacer" />
         <button className="btn" onClick={onClose}>취소</button>
-        <button className="btn primary" onClick={async () => { const { created_at, updated_at, ...rest } = d; await db.upsert("projects", { ...rest, name: (rest.name ?? "").trim() || "새 프로젝트" }); onClose(); }}>저장</button>
+        <button className="btn primary" onClick={save}>저장</button>
       </>
     }>
       {/* An existing project opens without a phone's keyboard. */}
