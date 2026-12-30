@@ -17,7 +17,7 @@
 //! Time formats: local rows store "YYYY-MM-DDTHH:MM" in local time (or
 //! "YYYY-MM-DD" for all-day); Google uses RFC 3339 with an offset.
 //!
-//! The REST calls live in google.rs (`calendar_put/list/delete`).
+//! The REST calls live in google.rs (`calendar_get/put/list/delete`).
 
 use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use rusqlite::{params, Connection};
@@ -50,14 +50,21 @@ fn local_to_rfc3339(s: &str) -> Option<String> {
 /// A missing end falls back to the start; a timed event whose end is before
 /// its start gets a one-hour duration. `remind_minutes` becomes a single popup
 /// reminder; none means "use the calendar's default reminders".
-fn to_google(ev: &Value) -> Value {
+///
+/// `now` is the event as Google has it, for changing one that is there already
+/// (a PATCH, which merges `start`, `end` and `reminders` key by key): the keys
+/// of the other shape are then cleared, or Google refuses the event for having
+/// both. Reminders the app would show as they are stay out of the body, so an
+/// event's further reminders are kept. One deleted there comes back, as the
+/// local edit wins.
+fn to_google(ev: &Value, now: Option<&Value>) -> Value {
     let all_day = ev["all_day"].as_i64() == Some(1);
     let start = ev["start_at"].as_str().unwrap_or("");
     let end = ev["end_at"]
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or(start);
-    let (s, e) = if all_day {
+    let (mut s, mut e) = if all_day {
         let sd = start.get(0..10).unwrap_or("").to_string();
         // Google's all-day end date is exclusive; ours is inclusive.
         let ed = parse_date(end)
@@ -75,16 +82,43 @@ fn to_google(ev: &Value) -> Value {
             });
         (json!({ "dateTime": st }), json!({ "dateTime": en }))
     };
-    let reminders = match ev["remind_minutes"].as_i64() {
+    let remind = ev["remind_minutes"].as_i64();
+    let mut reminders = match remind {
         Some(m) => {
             json!({ "useDefault": false, "overrides": [{ "method": "popup", "minutes": m }] })
         }
         None => json!({ "useDefault": true }),
     };
-    json!({
+    if now.is_some() {
+        for t in [&mut s, &mut e] {
+            if all_day {
+                t["dateTime"] = Value::Null;
+                t["timeZone"] = Value::Null;
+            } else {
+                t["date"] = Value::Null;
+            }
+        }
+        if remind.is_none() {
+            reminders["overrides"] = json!([]);
+        }
+    }
+    let mut body = json!({
         "summary": ev["title"], "description": ev["description"], "location": ev["location"],
-        "start": s, "end": e, "reminders": reminders,
-    })
+        "start": s, "end": e,
+    });
+    if now.is_none_or(|g| remind_of(g) != remind) {
+        body["reminders"] = reminders;
+    }
+    if now.is_some_and(|g| g["status"].as_str() == Some("cancelled")) {
+        body["status"] = json!("confirmed");
+    }
+    body
+}
+
+/// The one reminder of a Google event that the app keeps: the minutes of the
+/// first set on the event itself. None: the calendar's default, or none.
+fn remind_of(g: &Value) -> Option<i64> {
+    g["reminders"]["overrides"].as_array()?.first()?["minutes"].as_i64()
 }
 
 /// (start_at, end_at, all_day) in local format from a Google event.
@@ -191,8 +225,13 @@ pub async fn sync(app: &AppHandle) -> Result<SyncReport> {
     // set to the row's `updated_at`, marking it as matching Google again.
     let dirty = state.db.with(|c| query_json(c, "SELECT * FROM events WHERE gcal_id IS NULL OR gcal_updated IS NULL OR CAST(gcal_updated AS INTEGER) != updated_at", &[]))?;
     for ev in dirty {
-        let body = to_google(&ev);
-        let res = google::calendar_put(app, ev["gcal_id"].as_str(), &body).await?;
+        let gid = ev["gcal_id"].as_str();
+        let on_google = match gid {
+            Some(g) => Some(google::calendar_get(app, g).await?),
+            None => None,
+        };
+        let body = to_google(&ev, on_google.as_ref());
+        let res = google::calendar_put(app, gid, &body).await?;
         let id = ev["id"].as_i64().unwrap_or(0);
         state.db.write(|tx| {
             tx.execute(
@@ -228,7 +267,7 @@ pub async fn sync(app: &AppHandle) -> Result<SyncReport> {
                 continue;
             }
             let Some((start, end, all_day)) = from_google(g) else { continue };
-            let remind = g["reminders"]["overrides"].as_array().and_then(|a| a.first()).and_then(|o| o["minutes"].as_i64());
+            let remind = remind_of(g);
             let etag = g["etag"].as_str();
             match local {
                 Some((id, letag, updated, synced)) => {
@@ -428,6 +467,56 @@ mod tests {
         .unwrap();
         assert!(due("2026-12-14T21:31").is_empty(), "already logged today");
         assert_eq!(due("2026-12-16T09:00").len(), 1, "Wednesday again");
+    }
+
+    /// A new event is sent whole; a change names only what the app knows, and
+    /// clears the keys of the other shape (all-day <-> timed), which a PATCH
+    /// would leave beside the new ones.
+    #[test]
+    fn a_change_sends_only_what_the_app_knows() {
+        let timed = json!({"title": "회의", "start_at": "2026-12-01T10:00", "end_at": "2026-12-01T11:00", "all_day": 0, "remind_minutes": 10});
+        let all_day = json!({"title": "여행", "start_at": "2026-12-01", "end_at": "2026-12-02", "all_day": 1, "remind_minutes": null});
+        let popup = json!({"useDefault": false, "overrides": [{"method": "popup", "minutes": 10}]});
+
+        let new = to_google(&timed, None);
+        assert_eq!(new["start"].as_object().unwrap().len(), 1);
+        assert!(new["start"]["dateTime"].is_string());
+        assert_eq!(new["reminders"], popup);
+        assert!(new.get("status").is_none());
+        let new = to_google(&all_day, None);
+        assert_eq!(new["start"], json!({"date": "2026-12-01"}));
+        assert_eq!(new["end"], json!({"date": "2026-12-03"}));
+        assert_eq!(new["reminders"], json!({"useDefault": true}));
+
+        let there = json!({"status": "confirmed", "reminders": {"useDefault": false, "overrides": [
+            {"method": "email", "minutes": 30}, {"method": "popup", "minutes": 5}]}});
+        let change = to_google(&timed, Some(&there));
+        assert_eq!(change["start"]["date"], Value::Null);
+        assert!(change["start"].as_object().unwrap().contains_key("date"));
+        assert!(change["start"]["dateTime"].is_string());
+        assert_eq!(change["reminders"], popup);
+        assert!(change.get("status").is_none());
+        let change = to_google(&all_day, Some(&there));
+        assert_eq!(
+            change["end"],
+            json!({"date": "2026-12-03", "dateTime": null, "timeZone": null})
+        );
+        assert_eq!(
+            change["reminders"],
+            json!({"useDefault": true, "overrides": []})
+        );
+        // Shown here as "30분 전", which the user did not touch.
+        let mut same = timed.clone();
+        same["remind_minutes"] = json!(30);
+        assert!(to_google(&same, Some(&there)).get("reminders").is_none());
+        assert!(
+            to_google(&all_day, Some(&json!({"reminders": {"useDefault": false}})))
+                .get("reminders")
+                .is_none()
+        );
+        // Deleted on Google, edited here: the edit wins.
+        let change = to_google(&timed, Some(&json!({"id": "g", "status": "cancelled"})));
+        assert_eq!(change["status"], "confirmed");
     }
 
     /// Deletions queued at the same moment are all kept (each reads and writes

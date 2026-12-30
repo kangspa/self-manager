@@ -18,7 +18,7 @@
 //!   `upload_chat`, `download_to`, `retire_chat_copy`, `delete_file`, for
 //!   `SelfManager/selfmanager-chat.db` (in the folder
 //!   itself, never under `files/`, whose unused files are cleaned up).
-//! - Calendar (calendar.rs): `calendar_list`, `calendar_put`, `calendar_delete`.
+//! - Calendar (calendar.rs): `calendar_list`, `calendar_get`, `calendar_put`, `calendar_delete`.
 //! - Attachment files (attachments.rs): `list_files`, `upload_file`,
 //!   `download_file`, `delete_file`, under `SelfManager/files/<sha256>`.
 //!
@@ -1486,7 +1486,29 @@ pub async fn calendar_list(app: &AppHandle, time_min: &str, time_max: &str) -> R
     .await
 }
 
-/// Insert (id = None) or update a primary-calendar event. Returns the API object.
+/// One primary-calendar event as it is on Google now.
+pub async fn calendar_get(app: &AppHandle, gcal_id: &str) -> Result<Value> {
+    let url = format!("{EVENTS_URL}/{}", urlencoding::encode(gcal_id));
+    authed(
+        app,
+        || access_token(app),
+        |token| {
+            let url = url.clone();
+            async move {
+                let http = &app.state::<AppState>().http;
+                Ok(check(http.get(url).bearer_auth(&token).send().await?)
+                    .await?
+                    .json()
+                    .await?)
+            }
+        },
+    )
+    .await
+}
+
+/// Insert (id = None) or change a primary-calendar event. Returns the API object.
+/// A change is a PATCH: a PUT would replace the whole event and so clear what
+/// `body` does not name (guests, colour, visibility, ...).
 pub async fn calendar_put(app: &AppHandle, gcal_id: Option<&str>, body: &Value) -> Result<Value> {
     authed(
         app,
@@ -1495,7 +1517,7 @@ pub async fn calendar_put(app: &AppHandle, gcal_id: Option<&str>, body: &Value) 
             let state = app.state::<AppState>();
             let http = &state.http;
             let req = match gcal_id {
-                Some(id) => http.put(format!("{EVENTS_URL}/{}", urlencoding::encode(id))),
+                Some(id) => http.patch(format!("{EVENTS_URL}/{}", urlencoding::encode(id))),
                 None => http.post(EVENTS_URL),
             };
             Ok(check(req.bearer_auth(&token).json(body).send().await?)
