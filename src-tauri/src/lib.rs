@@ -36,6 +36,7 @@ mod merge;
 mod mobile;
 mod models;
 mod notif;
+mod opened;
 mod profiles;
 mod queries;
 mod reset;
@@ -251,7 +252,28 @@ async fn profile_add(app: AppHandle) -> Result<String> {
 
 #[tauri::command]
 async fn profile_remove(app: AppHandle, id: String) -> Result<()> {
-    profiles::remove(&app, &id)
+    let state = app.state::<AppState>();
+    // Read before the DB is gone: the copies of its files opened in other
+    // programs are in the shared cache folder, under their real names.
+    let files = attachments::ids_in(&profiles::dir_of(&state.data_dir, &id));
+    profiles::remove(&app, &id)?;
+    if cfg!(target_os = "android") {
+        // Notifications taken for it but never stored.
+        if let Err(e) = mobile::ack_notifications(&app, &id) {
+            eprintln!("notifications of a removed profile: {e}");
+        }
+    }
+    let open: Vec<String> = files
+        .into_iter()
+        .filter_map(|a| opened::forget(&state.cache_dir, a))
+        .collect();
+    if !open.is_empty() {
+        return Err(Error::msg(format!(
+            "계정은 지웠습니다. 다만 이 앱에서 연 파일이 다른 프로그램에 열려 있어 사본이 남았습니다. 그 프로그램을 닫고 앱을 다시 시작하면 지워집니다: {}",
+            open.join(", ")
+        )));
+    }
+    Ok(())
 }
 
 /// What "초기화" would do to each account here (see reset.rs).
@@ -328,21 +350,27 @@ async fn save_before_close(window: &tauri::Window, round: u64) -> Option<bool> {
     }
 }
 
-/// The system's own question box (the screen may be the part that hangs):
-/// close although the save has not finished? True = close.
+/// Close although the save has not finished? True = close.
 async fn ask_close_unsaved(window: &tauri::Window) -> bool {
+    ask(window, "저장이 아직 끝나지 않았습니다. 지금 닫으면 방금 입력한 내용이 사라질 수 있습니다.\n\n확인: 저장하지 않고 닫기\n취소: 저장이 끝날 때까지 기다리기").await
+}
+
+/// The system's own question box (the screen may be the part that hangs, or
+/// the part that must not answer). True = 확인.
+/// Used by: `ask_close_unsaved`, `may_open`.
+async fn ask(window: &tauri::Window, text: &str) -> bool {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
     let (tx, rx) = tokio::sync::oneshot::channel();
     let question = window
         .dialog()
-        .message("저장이 아직 끝나지 않았습니다. 지금 닫으면 방금 입력한 내용이 사라질 수 있습니다.\n\n확인: 저장하지 않고 닫기\n취소: 저장이 끝날 때까지 기다리기")
+        .message(text)
         .title("Self Manager")
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancel);
     #[cfg(desktop)]
     let question = question.parent(window);
-    question.show(move |close| {
-        let _ = tx.send(close);
+    question.show(move |yes| {
+        let _ = tx.send(yes);
     });
     rx.await.unwrap_or(false)
 }
@@ -1315,12 +1343,14 @@ async fn att_delete(app: AppHandle, id: i64, profile_token: String) -> Result<()
     app.state::<AppState>()
         .db
         .write(|tx| db::delete(tx, "attachments", id))?;
+    // Best effort: one still open in a program goes at a later start.
+    opened::forget(&app.state::<AppState>().cache_dir, id);
     attachments::gc_local(&app)?;
     Ok(())
 }
 
 /// The attachment row `id`, its stored file on this device, and its name as a
-/// file name (characters Windows forbids in names become `_`). Errors when the
+/// file name (see `opened::file_name`). Errors when the
 /// row is gone or its file is not on this device.
 /// Used by: `att_export`, `att_open`.
 fn attachment_source(app: &AppHandle, id: i64) -> Result<(Value, PathBuf, String)> {
@@ -1329,73 +1359,119 @@ fn attachment_source(app: &AppHandle, id: i64) -> Result<(Value, PathBuf, String
         .db
         .with(|c| db::get(c, "attachments", id))?
         .ok_or_else(|| Error::msg("첨부 파일이 없습니다"))?;
-    let src = attachments::local_path(app, row["sha256"].as_str().unwrap_or(""));
-    if !src.exists() {
+    // Checked: the column is writable by the screen, and as a path it could
+    // name any file of the app (device.json holds the Google session).
+    let sha = row["sha256"].as_str().unwrap_or("");
+    let src = attachments::local_path(app, sha);
+    if !attachments::valid_sha(sha) || !src.exists() {
         return Err(Error::msg("이 기기에 파일이 없습니다 (동기화되지 않음)"));
     }
-    let name: String = row["name"]
-        .as_str()
-        .unwrap_or("file")
-        .chars()
-        .map(|c| if r#"/\:*?"<>|"#.contains(c) { '_' } else { c })
-        .collect();
+    let name = opened::file_name(row["name"].as_str().unwrap_or("file"));
     Ok((row, src, name))
 }
 
-/// Saves a copy of an attachment where the user can find it: to `dest` (the
-/// path picked in the save dialog, desktop) or to the phone's Download folder.
-/// With `open` the saved copy is then opened in the system's default app (a
-/// phone without a default asks which one). Returns where it was saved.
+/// The system's save dialog; None when cancelled. Asked here and not by the
+/// screen, so a script in the page can't have a file written where it likes.
+#[cfg(desktop)]
+async fn ask_where(window: &tauri::Window, name: &str) -> Result<Option<PathBuf>> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window
+        .dialog()
+        .file()
+        .set_parent(window)
+        .set_file_name(name)
+        .save_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+    rx.await
+        .ok()
+        .flatten()
+        .map(|p| p.into_path().map_err(|e| Error::msg(e.to_string())))
+        .transpose()
+}
+
+/// Opens a file with the system's default app, on a worker thread: Windows may
+/// first ask about it. A program is only started when the user says so.
+#[cfg(desktop)]
+async fn open_file(window: &tauri::Window, path: PathBuf) -> Result<()> {
+    if opened::is_program(&path) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let text = format!("'{name}'은(는) 열면 바로 실행되는 프로그램 파일입니다. 믿을 수 있는 파일일 때만 여세요.\n\n확인: 열기\n취소: 열지 않기");
+        if !ask(window, &text).await {
+            return Ok(());
+        }
+    }
+    blocking(move || tauri_plugin_opener::open_path(path, None::<&str>))
+        .await?
+        .map_err(|e| Error::msg(e.to_string()))
+}
+
+/// Saves a copy of an attachment where the user can find it: where the save
+/// dialog says (desktop) or in the phone's Download folder. With `open` the
+/// saved copy is then opened in the system's default app (a phone without a
+/// default asks which one). Returns where it was saved, None when cancelled.
 #[tauri::command]
 async fn att_export(
-    app: AppHandle,
+    window: tauri::Window,
     id: i64,
-    dest: Option<String>,
     open: bool,
     profile_token: String,
-) -> Result<String> {
+) -> Result<Option<String>> {
+    let app = window.app_handle().clone();
     // The profile is held only while the file is looked up: the phone may ask
     // for a permission or a place, and a profile switch must not wait for that.
     let (row, src, name) = {
         let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
         attachment_source(&app, id)?
     };
-    blocking(move || match dest {
-        Some(d) => {
-            std::fs::copy(&src, &d)?;
-            if open {
-                tauri_plugin_opener::open_path(&d, None::<&str>)
-                    .map_err(|e| Error::msg(format!("저장했지만 열지 못했습니다 ({d}): {e}")))?;
-            }
-            Ok(d)
-        }
-        None => mobile::save_to_downloads(
-            &app,
-            &src,
-            &name,
-            row["mime"].as_str().unwrap_or("application/octet-stream"),
-            open,
-        ),
+    #[cfg(mobile)]
+    return blocking(move || {
+        let mime = row["mime"].as_str().unwrap_or("application/octet-stream");
+        mobile::save_to_downloads(&app, &src, &name, mime, open).map(Some)
     })
-    .await?
+    .await?;
+    #[cfg(desktop)]
+    {
+        let _ = row;
+        let Some(dest) = ask_where(&window, &name).await? else {
+            return Ok(None);
+        };
+        let place = dest.to_string_lossy().to_string();
+        let to = dest.clone();
+        blocking(move || -> Result<()> {
+            std::fs::copy(&src, &to)?;
+            opened::mark_downloaded(&to);
+            Ok(())
+        })
+        .await??;
+        if open {
+            open_file(&window, dest)
+                .await
+                .map_err(|e| Error::msg(format!("저장했지만 열지 못했습니다 ({place}): {e}")))?;
+        }
+        Ok(Some(place))
+    }
 }
 
-/// Opens an attachment with the system's default app. Stored files are named by
-/// hash, so a copy with the real name (and extension) is opened instead
-/// (in the cache folder; characters Windows forbids in names become `_`).
+/// Opens an attachment with the system's default app (PC; a phone uses
+/// `att_export`). Stored files are named by hash, so a write-protected copy with
+/// the real name is opened instead (see `opened::copy_for`).
 #[tauri::command]
-async fn att_open(app: AppHandle, id: i64, profile_token: String) -> Result<()> {
-    let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
-    let (_, src, name) = attachment_source(&app, id)?;
-    let dir = app
-        .state::<AppState>()
-        .cache_dir
-        .join("open")
-        .join(id.to_string());
-    std::fs::create_dir_all(&dir)?;
-    let dest = dir.join(name);
-    std::fs::copy(&src, &dest)?;
-    tauri_plugin_opener::open_path(dest, None::<&str>).map_err(|e| Error::msg(e.to_string()))
+async fn att_open(window: tauri::Window, id: i64, profile_token: String) -> Result<()> {
+    let app = window.app_handle().clone();
+    let state = app.state::<AppState>();
+    let copy = {
+        let _profile = hold(&state, Some(&profile_token))?;
+        let (_, src, name) = attachment_source(&app, id)?;
+        let dir = opened::dir(&state.cache_dir, id);
+        blocking(move || opened::copy_for(&src, &dir, &name)).await??
+    };
+    #[cfg(desktop)]
+    return open_file(&window, copy).await;
+    #[cfg(mobile)]
+    return tauri_plugin_opener::open_path(copy, None::<&str>)
+        .map_err(|e| Error::msg(e.to_string()));
 }
 
 /// Totals for the storage settings (counts and sizes of attachments).

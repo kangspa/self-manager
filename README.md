@@ -29,7 +29,8 @@ src-tauri/src/
   llm.rs            회의 요약·챗봇 모델과 임베딩 실행 (llama.cpp, 기기 안에서 실행)
   chat.rs, chat/    챗봇 (chat/ 안에 날짜·단어·웹 검색·기록 검색 규칙, recall.rs: 기록 질문을 어느 기록에서 어떤 말로 찾을지)
   embed.rs          임베딩 벡터와 캐시 (embed-cache.db, 동기화 안 함)
-  models.rs         AI 모델 목록·이어받기·삭제·가져오기
+  models.rs         AI 모델 목록·이어받기·해시 확인·삭제·가져오기
+  opened.rs         다른 프로그램으로 연 첨부 파일의 사본 (cache/open, 읽기 전용)
   merge.rs          두 DB의 3-way 병합 (git 방식)
 src-tauri/crates/whisper-lite/  whisper.cpp v1.9.5를 llama.cpp의 ggml 위에 빌드하는 작은 크레이트
   mobile.rs         Android 네이티브 플러그인 연결

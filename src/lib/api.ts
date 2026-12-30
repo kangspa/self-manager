@@ -413,15 +413,11 @@ export const api = {
   },
   attOpen: (id: number) => invoke("att_open", { id }),
   /**
-   * Saves a copy: PC asks where; Android puts it in Download. `open`: then
-   * opens it in the default app. The place, or null if cancelled.
+   * Saves a copy: PC asks where (Rust shows the dialog); Android puts it in
+   * Download. `open`: then opens it in the default app. The place, or null if
+   * cancelled.
    */
-  async attExport(a: { id: number; name: string }, open = false) {
-    if (isAndroid) return invoke<string>("att_export", { id: a.id, dest: null, open });
-    const { save } = await import("@tauri-apps/plugin-dialog");
-    const dest = await save({ defaultPath: a.name });
-    return dest ? invoke<string>("att_export", { id: a.id, dest, open }) : null;
-  },
+  attExport: (a: { id: number }, open = false) => invoke<string | null>("att_export", { id: a.id, open }),
   async attDelete(id: number) {
     await invoke("att_delete", { id });
     notifyChange("attachments");
