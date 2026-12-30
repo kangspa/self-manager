@@ -33,6 +33,9 @@ use crate::google;
 use crate::queries::{format_date, parse_date, rule_hits};
 use crate::AppState;
 
+/// Held while a sync runs: a second one would create the same new events again.
+static SYNCING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// `meta` key holding a JSON array of Google event ids still to delete there.
 const TOMBSTONES: &str = "gcal_tombstones";
 
@@ -271,6 +274,9 @@ pub async fn sync(app: &AppHandle) -> Result<SyncReport> {
     let state = app.state::<AppState>();
     // Bound to the active profile: no switch while this runs (see profiles.rs).
     let _profile = crate::hold(&state, None)?;
+    let _one = SYNCING
+        .try_lock()
+        .map_err(|_| Error::msg("이미 구글 캘린더와 동기화하는 중입니다"))?;
     let mut rep = SyncReport::default();
 
     // 1. Deletions made locally.
