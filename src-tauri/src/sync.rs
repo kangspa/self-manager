@@ -700,7 +700,6 @@ async fn reconcile_once(
                 None => download_remote(app, cfg.drive_epoch, &remote).await?,
             };
             let base = base_path(app);
-            let has_base = same_file && usable_base(&base)?;
             // They live until `adopt` below has read the result.
             let c = |n: &str| TempDb::new(state.cache_dir.join(n));
             let (local_snap, remote_copy, base_copy, out) =
@@ -708,8 +707,14 @@ async fn reconcile_once(
             let lm_before = state.db.last_modified()?;
             state.db.snapshot_to(&local_snap.0)?;
             std::fs::copy(&remote_file.0, &remote_copy.0)?;
+            // Merged only for what an older app's copy lacks (`keep_local`): the
+            // live DB is the last agreed state itself, whatever became of the base
+            // file. Not once something was typed during the download.
+            let agreed = !local_changed && lm_before == local_lm;
+            let has_base = agreed || (same_file && usable_base(&base)?);
             if has_base {
-                std::fs::copy(&base, &base_copy.0)?;
+                let from = if agreed { &local_snap.0 } else { &base };
+                std::fs::copy(from, &base_copy.0)?;
             }
             let rep = merge_files(
                 has_base.then_some(base_copy.0.as_path()),

@@ -446,6 +446,24 @@ fn keep_formatting(b: &mut Table, l: &mut Table, r: &mut Table) {
     let (Some(d), Some(g), Some(e)) = (pos("description"), pos("gcal_id"), pos("gcal_etag")) else {
         return;
     };
+    // A text put back by an earlier merge whose result is not uploaded yet: the
+    // base still has the words only, and the row was not edited since (its time
+    // is the base's), so the base reads as that text.
+    if let Some(u) = pos("updated_at") {
+        for (id, row) in &mut b.rows {
+            let Value::Text(plain) = &row[d] else {
+                continue;
+            };
+            let full = [&*l, &*r]
+                .into_iter()
+                .filter_map(|t| t.rows.get(id))
+                .find(|x| x[u] == row[u] && is_plain_copy(plain, &x[d]))
+                .map(|x| x[d].clone());
+            if let Some(full) = full {
+                row[d] = full;
+            }
+        }
+    }
     let restored = |mine: &Table, other: &Table| -> Vec<(i64, Value)> {
         let linked: HashMap<&str, &Row> = other
             .rows
@@ -511,8 +529,11 @@ fn is_plain_copy(plain: &str, full: &Value) -> bool {
     let Value::Text(full) = full else {
         return false;
     };
+    if full == plain {
+        return false;
+    }
     let text = rich_plain(full);
-    full != plain && text != *full && text.trim() == plain.trim()
+    text != *full && text.trim() == plain.trim()
 }
 
 /// `remote` has only the words of an event description that `local` (the live
@@ -1649,6 +1670,30 @@ mod tests {
             describe(&d, f, text);
         }
         assert_eq!(result(&d).1, "회의실 3층");
+        // Put back by a merge that was not uploaded, then changed or deleted on
+        // the other device: nobody edited it here, so nothing is asked.
+        for (mine, other) in [("l.db", "r.db"), ("r.db", "l.db")] {
+            for gone in [false, true] {
+                let d = test_dir("merge", &format!("gcal-text-waiting-{gone}-{mine}"));
+                three(&d, |_| {});
+                for (f, updated, text) in [
+                    ("b.db", 100, "회의실 3층"),
+                    (mine, 100, &*one),
+                    (other, 200, "로비"),
+                ] {
+                    synced(&d, f, 1, "E", "10", updated);
+                    describe(&d, f, text);
+                }
+                if gone {
+                    let c = Connection::open(d.join(other)).unwrap();
+                    c.execute("DELETE FROM events", []).unwrap();
+                    let (conflicts, rows) = merged_events(&d);
+                    assert_eq!((conflicts, rows.len()), (0, 0), "{mine}");
+                } else {
+                    assert_eq!(result(&d), (0, "로비".to_string(), false), "{mine}");
+                }
+            }
+        }
     }
 
     /// An older app's copy with the words only is told from one that is the same
