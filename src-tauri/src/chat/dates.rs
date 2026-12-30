@@ -355,7 +355,7 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
     // 월요일부터 수요일까지"); alone, the latest one begun by today. 평일,
     // 주중, 주초, 중반 and 후반 need a week.
     let day_re = crate::literal_regex(
-        r"(지지난주|저저번주|지난주|저번주|이번주|요번주|다음주|담주|(\d{1,2})주전|지지난|저저번|지난|저번|이번|요번|다음|담)?(?:([월화수목금토일])요일|(주말|평일|주중|주초|중반|후반))",
+        r"(지지난주|저저번주|지난주|저번주|이번주|요번주|다다음주|다다음|다음주|담주|(\d{1,2})주전|지지난|저저번|지난|저번|이번|요번|다음|담)?(?:([월화수목금토일])요일|(주말|평일|주중|주초|중반|후반))",
     );
     let mut prev_week = None;
     // The last day that took its own coming week, and that week's Monday.
@@ -407,6 +407,7 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
         };
         let named = match lead {
             _ if next_week => Some(monday + Duration::days(7)),
+            Some("다다음주" | "다다음") => Some(monday + Duration::days(14)),
             Some("지지난주" | "저저번주") => Some(monday - Duration::days(14)),
             Some("지난주" | "저번주") => Some(monday - Duration::days(7)),
             Some("이번주" | "요번주" | "이번" | "요번") => Some(monday),

@@ -757,7 +757,11 @@ pub(super) fn says_done(text: &str) -> bool {
     ]
     .iter()
     .fold(t.clone(), |s, f| s.replace(f, ""));
-    says_past(&t) || spent || done_thing(&rest)
+    // "주말에 끝낸 할 일", not "안 끝낸 할 일".
+    let finished = crate::literal_regex("(안|못)?(끝낸|끝난|완료한|완료된)할일")
+        .captures(&t)
+        .is_some_and(|c| c.get(1).is_none());
+    says_past(&t) || spent || finished || done_thing(&rest)
 }
 
 /// A done thing in `t` (no spaces): a syllable ending in ㄴ (not 는) before

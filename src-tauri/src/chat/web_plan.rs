@@ -442,6 +442,23 @@ pub(super) fn seen_before(prior: &Before, text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The web search of the answer right before, if it was for a subject of its
+/// own ("코엑스 전시"), not the weather or the news.
+fn subject_searched(before: &Before) -> Option<&str> {
+    before
+        .searched
+        .as_deref()
+        .filter(|q| !about_weather(q) && terms_of(q, true).unknown())
+}
+
+/// "1월 일정은?" right after "임영웅 콘서트 일정 검색해줘": about that, not a
+/// question for the user's records.
+/// Used by: `answer_with`.
+pub(super) fn of_searched_dates(text: &str, before: &Before) -> bool {
+    subject_searched(before).is_some_and(|q| q.contains("일정") || q.contains("스케줄"))
+        && plans::asks_events_on(text)
+}
+
 /// Decides, in code, whether this message gets a web search before the
 /// model answers - a 2B model cannot be trusted to search when it should,
 /// or to read "응, 서울 기준으로" as a yes. A search of whitelisted words
@@ -465,11 +482,8 @@ pub(super) fn seen_before(prior: &Before, text: &str) -> Vec<String> {
 pub(super) fn plan_web(text: &str, before: &Before) -> WebPlan {
     // "내일 뭐 있어?" after the weather: the user's plans, not tomorrow's. But
     // "주말에는 뭐 있어?" after an exhibition was searched is about that.
-    let subject = before
-        .searched
-        .as_deref()
-        .is_some_and(|q| !about_weather(q) && terms_of(q, true).unknown());
-    let plans_asked = plans::asks_list(text) && !(subject && plans::asks_whats_on(text));
+    let on_subject = subject_searched(before).is_some() && plans::asks_whats_on(text);
+    let plans_asked = plans::asks_list(text) && !on_subject;
     let own =
         !text.contains("http") && !about_records(text) && !about_own_past(text) && !plans_asked;
     // A question for the plans is no reply to "검색해 드릴까요?".
@@ -596,6 +610,18 @@ mod tests {
         };
         assert_ne!(plan_web("주말에는 뭐 있어?", &shows), WebPlan::Model);
         assert_eq!(plan_web("주말 일정 알려줘", &shows), WebPlan::Model);
+        // Whose dates "1월 일정은?" is about.
+        let concert = Before {
+            searched: Some("임영웅 콘서트 일정".into()),
+            ..Default::default()
+        };
+        assert!(of_searched_dates("1월 일정은?", &concert));
+        for t in ["내 일정은?", "할 일은?", "1월 일정 알려줘", "식비는?"] {
+            assert!(!of_searched_dates(t, &concert), "{t}");
+        }
+        for b in [&shows, &offered, &Before::default()] {
+            assert!(!of_searched_dates("1월 일정은?", b));
+        }
     }
 
     #[test]

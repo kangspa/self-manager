@@ -1942,12 +1942,19 @@ impl Prior {
         if read.is_empty() && !self.carried && self.exact.is_none() {
             return Vec::new();
         }
-        let mut days = if self.carried || read != self.days {
-            self.days.clone()
-        } else {
-            record_spans(&format!("{} 일정", self.said), today)
-        };
         let plan = self.domain == Some(Domain::Plan);
+        // "이번 주 지출", "식비는?" on a Monday: the week as far as it went.
+        if self.carried && !plan && read.is_empty() && self.days == [(today, today)] {
+            return Vec::new();
+        }
+        // Made longer, never moved: "5일 식비" is the 5th gone by.
+        let whole = record_spans(&format!("{} 일정", self.said), today);
+        let same_start = whole.iter().map(|d| d.0).eq(self.days.iter().map(|d| d.0));
+        let mut days = if !self.carried && read == self.days && same_start {
+            whole
+        } else {
+            self.days.clone()
+        };
         // "최근 지출": a month gone by, up to today. "올해 지출": no list.
         let gone = |d: &Days| d.0 < today && d.1 == today && !self.said.contains("이번");
         days.retain(|d| plan || !(gone(d) || (d.1 - d.0).num_days() > 31));
@@ -2483,7 +2490,7 @@ fn ask_routed(
     // plans: the same list for that day.
     let routed = prior
         .filter(|p| p.age == 0)
-        .and_then(|p| plans::same_for_day(&p.said, text))
+        .and_then(|p| plans::same_for_day(&p.said, &p.days, text))
         .unwrap_or_else(|| routing_text(text));
     let text = routed.as_str();
     let carry = |a: &mut RecordAsk, p: &Prior| {
@@ -2557,9 +2564,9 @@ fn ask_routed(
             // that week.
             let list = plans::asks_list(text);
             let listing = (whats_on(text) && a.asked.is_empty()) || list;
-            // Plans of a week gone by are not asked for: "금요일에 약속 있어?"
-            // after "지난주 지출" is the coming Friday.
-            let over = list && p.days.iter().all(|d| d.1 < today);
+            // "금요일에 약속 있어?" after "지난주 지출" is the coming Friday,
+            // after "지난주 일정" the one of that week.
+            let over = list && p.domain != Some(Domain::Plan) && p.days.iter().all(|d| d.1 < today);
             if listing && a.topic.is_none() && !over {
                 let there = weekend_of(text, &p.days, today)
                     .map(|w| vec![w])

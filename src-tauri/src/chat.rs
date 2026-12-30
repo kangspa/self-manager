@@ -1493,7 +1493,7 @@ fn answer_with(
     // the app searches them now and puts what it found under the question,
     // so the answer does not rest on the model calling the tool. The model
     // may still search more.
-    if !matches!(plan, WebPlan::Search(_)) {
+    if !matches!(plan, WebPlan::Search(_)) && !of_searched_dates(text, &prior) {
         // What a follow-up leaves out ("음식으로 찾아봐") comes from the
         // record question before: its days, its kind.
         let prior = open(app).ok().and_then(|c| recall::prior_in(&c, sid));
