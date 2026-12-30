@@ -206,14 +206,21 @@ fn stale_token(info: &Result<TokenInfo>) -> bool {
 }
 
 /// The error for a failed Google call: the status and the first 400
-/// characters of the body. Callers match on the text "Google API 4..." to
-/// detect 4xx errors. Used by: `check`, `access_token` (desktop refresh,
+/// characters of the body. Used by: `check`, `access_token` (desktop refresh,
 /// which reads the body itself first).
 fn api_error(status: reqwest::StatusCode, body: &str) -> Error {
-    Error::msg(format!(
-        "Google API {status}: {}",
-        body.chars().take(400).collect::<String>()
-    ))
+    Error::Google {
+        status,
+        body: body.chars().take(400).collect(),
+    }
+}
+
+/// The status of a Google reply that was an error; None for any other error.
+fn status_of(e: &Error) -> Option<u16> {
+    match e {
+        Error::Google { status, .. } => Some(status.as_u16()),
+        _ => None,
+    }
 }
 
 /// Passes a successful response through; otherwise `api_error`.
@@ -229,13 +236,13 @@ async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
 /// Google refused the access token itself (HTTP 401): it expired early, was
 /// revoked, or is a stale copy handed back from a cache.
 fn is_unauthorized(e: &Error) -> bool {
-    matches!(e, Error::Msg(m) if m.starts_with("Google API 401"))
+    status_of(e) == Some(401)
 }
 
 /// Google refused the token: tokeninfo answers 400 (`invalid_token`) for a
 /// dead one, userinfo 401. Other replies (429, 5xx) say nothing about it.
 fn is_refused(e: &Error) -> bool {
-    matches!(e, Error::Msg(m) if m.starts_with("Google API 400") || m.starts_with("Google API 401"))
+    matches!(status_of(e), Some(400 | 401))
 }
 
 /// Google refused even a freshly fetched token: shown instead of its raw 401
@@ -1327,7 +1334,9 @@ pub async fn upload_backup(
         },
     );
     let v = match upload.await {
-        Err(Error::Msg(m)) if m == "drive-file-missing" => {
+        // Only for a file to overwrite: a new one gets a 404 when its folder
+        // is gone, and trying again would end the same way.
+        Err(e) if existing.is_some() && status_of(&e) == Some(404) => {
             // The file was deleted from Drive; forget the id and create a new one.
             record_drive(app, epoch, |d| d.drive_file_id = None)?;
             // An async fn calling itself must box the future (its size would
@@ -1588,9 +1597,8 @@ pub async fn list_files(
 /// held in memory). `existing` = Drive id to overwrite, else a new file.
 /// Two requests: the first sends the metadata and gets an upload URL (the
 /// `location` header); the second streams the bytes there in 1 MB pieces.
-/// Returns the Drive file JSON. Fails with the special message
-/// "drive-file-missing" when `existing` no longer exists (handled by
-/// `upload_backup`).
+/// Returns the Drive file JSON. Fails with a 404 when `existing` no longer
+/// exists (handled by `upload_backup`).
 pub async fn resumable_upload(
     app: &AppHandle,
     token: &str,
@@ -1622,9 +1630,6 @@ pub async fn resumable_upload(
         .json(&meta)
         .send()
         .await?;
-    if init.status().as_u16() == 404 && existing.is_some() {
-        return Err(Error::msg("drive-file-missing"));
-    }
     let init = check(init).await?;
     let session = init
         .headers()
@@ -1900,7 +1905,31 @@ mod tests {
         );
     }
 
-    const REFUSED: &str = r#"Google API 401 Unauthorized: { "error": { "code": 401, "message": "Request had invalid authentication credentials." } }"#;
+    fn api(status: u16, body: &str) -> Error {
+        api_error(reqwest::StatusCode::from_u16(status).unwrap(), body)
+    }
+
+    fn refused() -> Error {
+        api(
+            401,
+            r#"{ "error": { "code": 401, "message": "Request had invalid authentication credentials." } }"#,
+        )
+    }
+
+    /// The text the user sees, and which errors count as a refused token.
+    #[test]
+    fn a_google_error_keeps_its_status_and_text() {
+        let e = api(404, &"x".repeat(500));
+        assert_eq!(
+            e.to_string(),
+            format!("Google API 404 Not Found: {}", "x".repeat(400))
+        );
+        assert_eq!(status_of(&e), Some(404));
+        assert!(is_unauthorized(&refused()) && is_refused(&refused()));
+        assert!(!is_unauthorized(&api(400, "")) && is_refused(&api(400, "")));
+        assert!(!is_refused(&api(500, "Google API 401")));
+        assert!(!is_refused(&Error::msg("Google API 401 Unauthorized")));
+    }
 
     /// A token Google refuses is dropped and the call made once more with a
     /// fresh one, instead of failing every call until the stored expiry.
@@ -1919,7 +1948,7 @@ mod tests {
                 calls.borrow_mut().push(t.clone());
                 async move {
                     if t == "stale" {
-                        Err(Error::msg(REFUSED))
+                        Err(refused())
                     } else {
                         Ok("done")
                     }
@@ -1951,7 +1980,7 @@ mod tests {
             },
             |_| {
                 calls.set(calls.get() + 1);
-                async { Err(Error::msg(REFUSED)) }
+                async { Err(refused()) }
             },
             |_| {
                 rejects.set(rejects.get() + 1);
@@ -1977,7 +2006,7 @@ mod tests {
             || async { Ok("t".to_string()) },
             |_| {
                 calls.set(calls.get() + 1);
-                async { Err(Error::msg("Google API 403 Forbidden: quota")) }
+                async { Err(api(403, "quota")) }
             },
             |_| {
                 if true {
@@ -1990,7 +2019,7 @@ mod tests {
         assert!(forbidden.is_err());
         assert_eq!(calls.get(), 1);
         assert!(
-            !is_unauthorized(&Error::session(REFUSED)),
+            !is_unauthorized(&Error::session(refused().to_string())),
             "only a Google API reply counts"
         );
     }
@@ -2005,7 +2034,7 @@ mod tests {
             || async { Ok("t".to_string()) },
             |_| {
                 calls.set(calls.get() + 1);
-                async { Err(Error::msg(REFUSED)) }
+                async { Err(refused()) }
             },
             // The switch happens while the first (refused) call is out.
             |_| {
@@ -2098,17 +2127,13 @@ mod tests {
             !stale_token(&Ok(TokenInfo::default())),
             "unknown time: kept, with a short expiry"
         );
-        assert!(stale_token(&Err(Error::msg(
-            r#"Google API 400 Bad Request: {"error": "invalid_token"}"#
-        ))));
+        assert!(stale_token(&Err(api(400, r#"{"error": "invalid_token"}"#))));
         assert!(
             !stale_token(&Err(Error::msg("http: connection refused"))),
             "offline: not the token's fault"
         );
         assert!(
-            !stale_token(&Err(Error::msg(
-                "Google API 429 Too Many Requests: slow down"
-            ))),
+            !stale_token(&Err(api(429, "slow down"))),
             "busy: not the token's fault"
         );
     }

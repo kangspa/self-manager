@@ -27,6 +27,13 @@ pub enum Error {
     /// Built only by the `From` below, which leaves the address out.
     #[error("http: {0}")]
     Http(#[source] reqwest::Error),
+    /// Google answered with something else than success (google.rs `check`);
+    /// callers tell the cases apart by `status`.
+    #[error("Google API {status}: {body}")]
+    Google {
+        status: reqwest::StatusCode,
+        body: String,
+    },
     #[error("tauri: {0}")]
     Tauri(#[from] tauri::Error),
     /// A plain message written for the user (most app-level errors, in Korean).
