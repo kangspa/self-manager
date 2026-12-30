@@ -13,7 +13,7 @@
 //!   REST call below runs through `authed`: a token Google refuses (401) is
 //!   dropped - on Android from Play services' cache too - and the call made
 //!   once more with a fresh one.
-//! - Drive backup (sync.rs): `find_backup`, `upload_backup`, `download_backup`.
+//! - Drive backup (sync.rs): `find_backup`, `upload_backup`, `download_to`.
 //! - Conversations (chat_sync.rs): `find_chat`, `find_chat_trashed`,
 //!   `upload_chat`, `download_to`, `retire_chat_copy`, `delete_file`, for
 //!   `SelfManager/selfmanager-chat.db` (in the folder
@@ -1440,28 +1440,6 @@ pub fn chat_mark(stamp: Option<i64>) -> String {
     stamp.map_or_else(|| "-".to_string(), |s| s.to_string())
 }
 
-/// The whole backup file's bytes, in memory (the DB is small; attachments
-/// use the streaming `download_file`).
-pub async fn download_backup(app: &AppHandle, id: &str) -> Result<Vec<u8>> {
-    authed(
-        app,
-        || access_token(app),
-        |token| async move {
-            let resp = check(
-                app.state::<AppState>()
-                    .http
-                    .get(format!("{DRIVE_FILES}/{id}?alt=media"))
-                    .bearer_auth(&token)
-                    .send()
-                    .await?,
-            )
-            .await?;
-            Ok(resp.bytes().await?.to_vec())
-        },
-    )
-    .await
-}
-
 // ---------------- Calendar ----------------
 
 /// All primary-calendar events between the two RFC 3339 times, following
@@ -1706,7 +1684,8 @@ pub async fn download_file(
 /// Streams Drive file `id` to `<dest>.part` (never whole in memory), checks
 /// its sha256 when `sha` is given, then moves it into place. Refused if the
 /// account changed since `epoch`.
-/// Used by: `download_file`, chat_sync.rs (no hash: the file has no fixed content).
+/// Used by: `download_file`, sync.rs and chat_sync.rs (no hash: their files
+/// have no fixed content).
 pub async fn download_to(
     app: &AppHandle,
     epoch: u64,
@@ -1726,8 +1705,8 @@ pub async fn download_to(
                 .http
                 .get(format!("{DRIVE_FILES}/{id}?alt=media"))
                 .bearer_auth(&token);
-            // Large attachments get hours; the conversations file (run under
-            // the sync lock) keeps the client's default limit.
+            // Large attachments get hours; the DB and the conversations file
+            // (run under the sync lock) keep the client's default limit.
             if sha.is_some() {
                 req = req.timeout(std::time::Duration::from_secs(6 * 3600));
             }
@@ -1754,6 +1733,20 @@ pub async fn download_to(
         return Err(Error::msg("받은 파일이 손상됐습니다 (해시 불일치)"));
     }
     tokio::fs::rename(&part, dest).await?;
+    Ok(())
+}
+
+/// Fails (as a passing network error, not as a damaged copy) when the file
+/// at `path` is not `expected` bytes long, as Drive listed it: a download cut
+/// short must not count as a bad file on Drive.
+/// Used by: sync.rs, chat_sync.rs.
+pub(crate) fn check_size(path: &std::path::Path, expected: Option<&str>) -> Result<()> {
+    let Some(want) = expected.and_then(|s| s.parse::<u64>().ok()) else {
+        return Ok(());
+    };
+    if std::fs::metadata(path)?.len() != want {
+        return Err(Error::msg("파일을 끝까지 받지 못했습니다"));
+    }
     Ok(())
 }
 

@@ -1831,6 +1831,7 @@ pub fn run() {
             calendar::spawn_reminder_loop(app.handle().clone());
             // Files left behind by records deleted while offline / not logged in.
             attachments::clear_stale_uploads(app.handle());
+            sync::clear_stale_copies(&app.state::<AppState>().cache_dir);
             let _ = attachments::gc_local(app.handle());
             spawn_auto_load(app.handle());
             Ok(())

@@ -35,6 +35,7 @@
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::chat_sync::{remove_temp_db, TempDb};
 use crate::db::{now_ms, validate_db_file};
 use crate::error::{Error, Result};
 use crate::google::{self, DriveFile};
@@ -188,18 +189,41 @@ async fn upload_live(app: &AppHandle) -> Result<DriveFile> {
     Ok(f)
 }
 
-/// Downloads the Drive backup to a temp file (`download.db` in the cache) and
-/// checks it is a valid DB; returns its path. The caller removes the file.
-async fn download_remote(app: &AppHandle, f: &DriveFile) -> Result<std::path::PathBuf> {
-    let state = app.state::<AppState>();
-    let bytes = google::download_backup(app, &f.id).await?;
-    let tmp = state.cache_dir.join("download.db");
-    tokio::fs::write(&tmp, &bytes).await?;
-    if let Err(e) = validate_db_file(&tmp) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
+/// Downloads the Drive backup to a temp file and checks it is a valid DB.
+/// The file is removed when the returned guard goes out of scope.
+async fn download_remote(app: &AppHandle, epoch: u64, f: &DriveFile) -> Result<TempDb> {
+    let tmp = TempDb::new(app.state::<AppState>().cache_dir.join(DOWNLOAD));
+    google::download_to(app, epoch, &f.id, &tmp.0, None).await?;
+    google::check_size(&tmp.0, f.size.as_deref())?;
+    validate_db_file(&tmp.0)?;
     Ok(tmp)
+}
+
+/// Working copies of the DB in the cache folder (`TempDb`), each in use only
+/// under the sync lock.
+const DOWNLOAD: &str = "download.db";
+const MERGE_LOCAL: &str = "merge-local.db";
+const MERGE_REMOTE: &str = "merge-remote.db";
+const MERGE_BASE: &str = "merge-base.db";
+const MERGE_OUT: &str = "merge-out.db";
+
+/// Removes working copies left behind by a killed app, and by 0.6.1 and older,
+/// which never removed the merge's: each is a whole copy of the user's data.
+/// Only at start, before any sync: a merge must never lose its files.
+/// Used by: lib.rs (`run`).
+pub fn clear_stale_copies(cache_dir: &std::path::Path) {
+    let names = [
+        DOWNLOAD,
+        MERGE_LOCAL,
+        MERGE_REMOTE,
+        MERGE_BASE,
+        MERGE_OUT,
+        // Older versions made the upload's snapshot here.
+        "upload.db",
+    ];
+    for name in names {
+        remove_temp_db(&cache_dir.join(name));
+    }
 }
 
 /// What to record as the stamp both sides agree on after a swap (see `adopt`).
@@ -264,13 +288,13 @@ pub async fn drive_load(app: &AppHandle) -> Result<()> {
     // Bound to the active profile: no switch while this runs (see profiles.rs).
     let _profile = crate::hold(&state, None)?;
     let _one_at_a_time = state.sync_lock.lock().await;
+    let epoch = state.device.get().drive_epoch;
     let f = google::find_backup(app)
         .await?
         .ok_or_else(|| Error::msg("드라이브에 백업이 없습니다"))?;
-    let tmp = download_remote(app, &f).await?;
-    let r = adopt(app, &tmp, "drive", None, &tmp, SyncPoint::Swapped);
-    let _ = std::fs::remove_file(&tmp);
-    r.map(|_| ())
+    let tmp = download_remote(app, epoch, &f).await?;
+    adopt(app, &tmp.0, "drive", None, &tmp.0, SyncPoint::Swapped)?;
+    Ok(())
 }
 
 /// Why a sync runs, which limits what it may do.
@@ -435,15 +459,15 @@ async fn reconcile_once(
     let mut fetched = None;
     let mut keep_local = false;
     if !local_changed && remote_changed && mode != Mode::Backup {
-        let tmp = download_remote(app, &remote).await?;
+        let tmp = download_remote(app, cfg.drive_epoch, &remote).await?;
         let has = |sql: &'static str| {
             state
                 .db
                 .with(|c| Ok(c.query_row(sql, [], |r| r.get::<_, bool>(0))?))
         };
-        keep_local = (crate::db::schema_version(&tmp)? < crate::schema::EXPENSE_PAID_SINCE
+        keep_local = (crate::db::schema_version(&tmp.0)? < crate::schema::EXPENSE_PAID_SINCE
             && has("SELECT EXISTS(SELECT 1 FROM expenses WHERE paid_at IS NOT NULL)")?)
-            || (!crate::db::writer_knows_bookings(&tmp)?
+            || (!crate::db::writer_knows_bookings(&tmp.0)?
                 && has("SELECT EXISTS(SELECT 1 FROM bookings)")?);
         fetched = Some(tmp);
     }
@@ -465,53 +489,47 @@ async fn reconcile_once(
                 return Ok(Some(Outcome::RemoteNewer));
             }
             let tmp = match fetched {
-                Some(p) => p,
-                None => download_remote(app, &remote).await?,
+                Some(t) => t,
+                None => download_remote(app, cfg.drive_epoch, &remote).await?,
             };
             // Swap only if nothing was typed while downloading.
-            let r = adopt(app, &tmp, "drive", Some(local_lm), &tmp, SyncPoint::Swapped);
-            let _ = std::fs::remove_file(&tmp);
-            Ok(r?.then_some(Outcome::Downloaded))
+            let swapped = adopt(
+                app,
+                &tmp.0,
+                "drive",
+                Some(local_lm),
+                &tmp.0,
+                SyncPoint::Swapped,
+            )?;
+            Ok(swapped.then_some(Outcome::Downloaded))
         }
         (true, true) => {
             // Both changed: merge throwaway copies in the cache folder (the
             // merge migrates its inputs in place), then swap the result in.
             let remote_file = match fetched {
-                Some(p) => p,
-                None => download_remote(app, &remote).await?,
+                Some(t) => t,
+                None => download_remote(app, cfg.drive_epoch, &remote).await?,
             };
             let base = base_path(app);
             let has_base = base.exists();
-            let c = |n: &str| state.cache_dir.join(n);
-            let (local_snap, remote_copy, base_copy, out) = (
-                c("merge-local.db"),
-                c("merge-remote.db"),
-                c("merge-base.db"),
-                c("merge-out.db"),
-            );
-            let _ = std::fs::remove_file(&out);
+            // They live until `adopt` below has read the result.
+            let c = |n: &str| TempDb::new(state.cache_dir.join(n));
+            let (local_snap, remote_copy, base_copy, out) =
+                (c(MERGE_LOCAL), c(MERGE_REMOTE), c(MERGE_BASE), c(MERGE_OUT));
             let lm_before = state.db.last_modified()?;
-            state.db.snapshot_to(&local_snap)?;
-            std::fs::copy(&remote_file, &remote_copy)?;
+            state.db.snapshot_to(&local_snap.0)?;
+            std::fs::copy(&remote_file.0, &remote_copy.0)?;
             if has_base {
-                std::fs::copy(&base, &base_copy)?;
+                std::fs::copy(&base, &base_copy.0)?;
             }
             let rep = merge_files(
-                has_base.then_some(base_copy.as_path()),
-                &local_snap,
-                &remote_copy,
-                &out,
+                has_base.then_some(base_copy.0.as_path()),
+                &local_snap.0,
+                &remote_copy.0,
+                &out.0,
                 prefer,
-            );
-            let rep = match rep {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = std::fs::remove_file(&remote_file);
-                    return Err(e);
-                }
-            };
+            )?;
             if !rep.applied {
-                let _ = std::fs::remove_file(&remote_file);
                 let o = Outcome::NeedsChoice {
                     local_saved_at: local_lm,
                     drive_saved_at: drive_saved_ms(&remote),
@@ -527,14 +545,13 @@ async fn reconcile_once(
             // file as the agreed state until the upload below succeeds.
             let swapped = adopt(
                 app,
-                &out,
+                &out.0,
                 "merge",
                 Some(lm_before),
-                &remote_file,
+                &remote_file.0,
                 SyncPoint::Drive(remote.local_modified),
-            );
-            let _ = std::fs::remove_file(&remote_file);
-            if !swapped? {
+            )?;
+            if !swapped {
                 return Ok(None); // edited during the merge: redo with the new edit
             }
             if may_upload {
@@ -712,6 +729,86 @@ pub async fn auto_load(app: &AppHandle) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::{test_dir, Db};
+
+    /// Every file named like a DB in `dir`.
+    fn dbs(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn the_start_clears_only_working_copies() {
+        let d = test_dir("sync", "stale");
+        for n in [
+            "merge-out.db",
+            "merge-out.db-wal",
+            "merge-remote.db-shm",
+            "merge-local.db",
+            "merge-base.db",
+            "download.db",
+            "download.part",
+            "upload.db",
+            "other.db",
+        ] {
+            std::fs::write(d.join(n), "x").unwrap();
+        }
+        clear_stale_copies(&d);
+        assert_eq!(dbs(&d), vec!["other.db"]);
+    }
+
+    /// The side file of a merge the app was killed in must not be read into
+    /// the next one, and nothing stays behind however a merge ends.
+    #[test]
+    fn a_merge_starts_clean_and_leaves_no_copies() {
+        let (d, cache) = (test_dir("sync", "merge"), test_dir("sync", "merge-cache"));
+        let add = |db: &Db, title: &str| {
+            let row = serde_json::json!({ "title": title });
+            db.write(|tx| crate::db::upsert(tx, "memos", row.as_object().unwrap()))
+                .unwrap();
+        };
+        let (a, b) = (
+            Db::open(d.join("a.db")).unwrap(),
+            Db::open(d.join("b.db")).unwrap(),
+        );
+        add(&a, "here");
+        add(&b, "there");
+        // A result with a commit that only its -wal holds, as after a kill.
+        let killed = Db::open(cache.join("k.db")).unwrap();
+        add(&killed, "stale");
+        std::fs::copy(cache.join("k.db-wal"), cache.join("merge-out.db-wal")).unwrap();
+        drop(killed);
+        for ends_well in [true, false] {
+            let c = |n: &str| TempDb::new(cache.join(n));
+            let (l, r, out) = (c(MERGE_LOCAL), c(MERGE_REMOTE), c(MERGE_OUT));
+            assert!(!cache.join("merge-out.db-wal").exists());
+            a.snapshot_to(&l.0).unwrap();
+            if ends_well {
+                b.snapshot_to(&r.0).unwrap();
+            }
+            let rep = merge_files(None, &l.0, &r.0, &out.0, None);
+            assert_eq!(rep.is_ok(), ends_well);
+            if ends_well {
+                let titles: Vec<String> = Db::open(out.0.clone())
+                    .unwrap()
+                    .with(|c| {
+                        let mut s = c.prepare("SELECT title FROM memos ORDER BY id")?;
+                        let v = s
+                            .query_map([], |r| r.get(0))?
+                            .collect::<rusqlite::Result<_>>();
+                        Ok(v?)
+                    })
+                    .unwrap();
+                assert_eq!(titles, vec!["here", "there"]);
+            }
+        }
+        let left = dbs(&cache);
+        assert!(!left.iter().any(|n| n.starts_with("merge-")), "{left:?}");
+    }
 
     #[test]
     fn only_what_drive_really_holds_counts_as_backed_up() {
