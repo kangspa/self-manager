@@ -116,6 +116,17 @@ const WORK: &[&str] = &[
 /// Words that make a question one about goals.
 const GOAL: &[&str] = &["목표", "다짐"];
 
+/// "가장 많이 쓴 날", "이번 달엔 덜 썼나": money, unless the message names
+/// what else is written or used up.
+fn spent_word(t: &str) -> bool {
+    crate::literal_regex("(많이|적게|크게|덜|조금)(쓴|썼)").is_match(t)
+        && ![
+            "일기", "메모", "노트", "기록", "글", "단어", "표현", "말을", "앱", "시간", "신경",
+        ]
+        .iter()
+        .any(|k| t.contains(k))
+}
+
 /// "산 거", "산 게": bought (alone, "산" may be a mountain).
 const BOUGHT: &[&str] = &["산", "산거", "산게", "산건", "산것", "산걸", "샀던"];
 
@@ -136,7 +147,7 @@ fn signal_of(text: &str, topic: Option<&str>) -> Option<Domain> {
     };
     if has(GOAL) {
         Some(Domain::Goal)
-    } else if has(MONEY) || word(&money_word) || word(&|w| BOUGHT.contains(&w)) {
+    } else if has(MONEY) || spent_word(&t) || word(&money_word) || word(&|w| BOUGHT.contains(&w)) {
         Some(Domain::Money)
     } else if about_plans(text) {
         Some(Domain::Plan)
@@ -773,8 +784,67 @@ fn rows_in(c: &Connection, src: &Source, ask: &RecordAsk, cap: usize) -> Result<
     if !spans.is_empty() {
         sql += &format!(" AND ({})", spans.join(" OR "));
     }
+    if lists_overdue(src, ask) {
+        if let Some(t) = ask.today {
+            ps.push(rusqlite::types::Value::Text(
+                t.format("%Y-%m-%d").to_string(),
+            ));
+            sql += &format!(
+                " AND coalesce(done_at,'') = '' AND coalesce(due_at,'') <> '' AND substr(due_at,1,10) < ?{}",
+                ps.len()
+            );
+        }
+    }
     sql += &format!(" ORDER BY {} DESC LIMIT {cap}", src.date);
     db::query_json(c, &sql, &ps)
+}
+
+/// `src` holds the to-dos of a question about those past their due date:
+/// only these count, not every to-do of the days.
+fn lists_overdue(src: &Source, ask: &RecordAsk) -> bool {
+    src.key == "tasks" && ask.table == Some("tasks") && asks_overdue(&ask.said)
+}
+
+/// "가장 많이 쓴 날은 언제야?", "제일 적게 쓴 날": the days by what was spent
+/// on each (the biggest first, or the smallest), which no single payment
+/// tells. None when no day is asked for.
+fn days_by_total(rows: &[Value], ask: &RecordAsk) -> Option<String> {
+    let said: String = ask.said.chars().filter(|c| !c.is_whitespace()).collect();
+    let least = crate::literal_regex("적게|덜|조금").is_match(&said);
+    let asked = crate::literal_regex(
+        "날(은|이|엔|에|의|을)?($|[^가-힣]|언제|며칠|몇|뭐|얼마|알려|보여|찾)|며칠|몇일|언제",
+    )
+    .is_match(&said);
+    if !asked || !(least || ask.by_amount) {
+        return None;
+    }
+    let mut by: std::collections::BTreeMap<String, (i64, usize)> = Default::default();
+    for r in rows {
+        let day = by.entry(s(r, "d")).or_default();
+        day.0 += r["amount"].as_i64().unwrap_or(0);
+        day.1 += 1;
+    }
+    if by.len() < 2 {
+        return None;
+    }
+    let mut days: Vec<(String, (i64, usize))> = by.into_iter().collect();
+    // Stable: of equal days the earlier one first.
+    if least {
+        days.sort_by_key(|d| d.1 .0);
+    } else {
+        days.sort_by_key(|d| std::cmp::Reverse(d.1 .0));
+    }
+    let list: Vec<String> = days
+        .iter()
+        .take(5)
+        .map(|(d, (sum, n))| format!("{} {} ({n}건)", with_weekday(d), won(*sum)))
+        .collect();
+    let order = if least {
+        "적은 순, 돈을 쓴 날만"
+    } else {
+        "큰 순"
+    };
+    Some(format!("하루에 쓴 합계 ({order}): {}", list.join(", ")))
 }
 
 /// Rows of one table a digest lists; the rest are counted.
@@ -849,7 +919,9 @@ fn digest(c: &Connection, ask: &RecordAsk, only: &[&str]) -> Result<(String, usi
         }
         let n = rows.len();
         all += n;
-        let mut head = if partial {
+        let mut head = if lists_overdue(src, ask) {
+            format!("기한이 지났는데 끝내지 않은 할 일: {n}건")
+        } else if partial {
             format!("{}: 최근 {n}건 기준", src.label)
         } else {
             format!("{}: {n}건", src.label)
@@ -873,6 +945,7 @@ fn digest(c: &Connection, ask: &RecordAsk, only: &[&str]) -> Result<(String, usi
                     }
                 }
                 by.sort_by_key(|b| std::cmp::Reverse(b.1));
+                lines.extend(days_by_total(&rows, ask));
                 if by.len() > 1 {
                     let list: Vec<String> = by
                         .iter()
@@ -1596,6 +1669,10 @@ fn plan(
         if !own_ask.days.is_empty() || !only.is_empty() {
             if let Some(r) = digest_result(c, &own_ask, &only, "")? {
                 return Ok(r);
+            }
+            if own_ask.table == Some("tasks") && asks_overdue(&own_ask.said) {
+                let none = "기한이 지났는데 끝내지 않은 할 일은 없습니다.";
+                return Ok((none.into(), "0건".into(), own_ask.args()));
             }
             if !only.is_empty() && !own_ask.days.is_empty() {
                 let lead = "물은 종류의 기록은 그 기간에 없습니다. 참고로 ";
@@ -2976,6 +3053,91 @@ mod tests {
         // "저녁엔?": the same day again, not a search for food.
         let a = ask_with("저녁엔?", today, Some(&yday)).unwrap();
         assert_eq!((a.query.as_str(), a.days.clone()), ("", yday.days.clone()));
+    }
+
+    /// Asked after a question on another day, whose days must not come along.
+    #[test]
+    fn overdue_to_dos_are_the_open_ones_due_before_today() {
+        let c = db();
+        let today = day("2026-12-16");
+        c.execute_batch(
+            "INSERT INTO tasks(id,title,due_at,done_at) VALUES
+               (1,'여권 갱신','2026-12-10',NULL),(2,'전기요금 내기','2026-10-01',NULL),
+               (3,'책 반납','2026-12-11',1765500000000),(4,'선물 고르기','2026-12-20',NULL),
+               (5,'오늘 마감 보고','2026-12-16',NULL),(6,'언젠가 할 일',NULL,NULL);",
+        )
+        .unwrap();
+        let tomorrow = ask_with("내일 일정 뭐야?", today, None).unwrap();
+        let prior = prior_of(&ask_json(&tomorrow)).unwrap();
+        for q in [
+            "아직 안 끝낸 할 일 중에 기한 지난 것 있어?",
+            "기한 지난 할 일 알려줘",
+            "마감 지난 거 뭐 있어?",
+            "밀린 할 일 뭐야?",
+        ] {
+            for p in [None, Some(&prior)] {
+                let ask = ask_with(q, today, p).unwrap();
+                let (text, note, _) = search_plan(&c, &ask, None).unwrap();
+                assert_eq!(note, "2건", "{q}: {text}");
+                assert!(
+                    text.contains("여권 갱신") && text.contains("전기요금 내기"),
+                    "{q}: {text}"
+                );
+                assert!(!ask.carried, "{q}");
+            }
+        }
+        c.execute("DELETE FROM tasks WHERE id < 3", []).unwrap();
+        let ask = ask_with("밀린 할 일 뭐야?", today, None).unwrap();
+        let (text, note, _) = search_plan(&c, &ask, None).unwrap();
+        assert_eq!(
+            (text.as_str(), note.as_str()),
+            ("기한이 지났는데 끝내지 않은 할 일은 없습니다.", "0건")
+        );
+        for q in [
+            "유통기한 지난 우유 언제 샀지?",
+            "밀린 일기 쓰기",
+            "밀린 월세 얼마야?",
+        ] {
+            assert!(!asks_overdue(q), "{q}");
+        }
+        // A thing named is still looked for.
+        let ask = ask_with("여권 기한 지난 거 언제였지?", today, None).unwrap();
+        assert!(ask.query.contains("여권"), "{ask:?}");
+    }
+
+    #[test]
+    fn the_day_most_was_spent_on_is_told_by_its_total() {
+        let c = db();
+        let today = day("2026-12-16");
+        // 12-04 and 12-10 have two payments each, 12-05 the biggest one.
+        c.execute_batch(
+            "INSERT INTO expenses(id,name,amount,purchased_at) VALUES
+               (20,'택시',21000,'2026-12-04'),(21,'커피',4000,'2026-12-10');",
+        )
+        .unwrap();
+        for (q, first) in [
+            (
+                "이번 달에 가장 많이 쓴 날은 언제야?",
+                "2026-12-04 (금) 41,500원 (2건)",
+            ),
+            (
+                "이번 달 제일 적게 쓴 날이 언제지?",
+                "2026-12-10 (목) 13,000원 (2건)",
+            ),
+        ] {
+            let ask = ask_with(q, today, None).unwrap();
+            assert_eq!(ask.domain, Some(Domain::Money), "{q}");
+            let (text, _, _) = search_plan(&c, &ask, None).unwrap();
+            let line = text.lines().find(|l| l.starts_with("하루에 쓴 합계"));
+            let list = line.and_then(|l| l.split_once("): ")).map(|l| l.1);
+            assert!(list.is_some_and(|l| l.starts_with(first)), "{q}: {text}");
+        }
+        for q in ["일기를 가장 많이 쓴 날은?", "시간을 제일 많이 쓴 업무"] {
+            assert_ne!(signal_of(q, None), Some(Domain::Money), "{q}");
+        }
+        let ask = ask_with("이번 달 제일 비싼 거 뭐였어?", today, None).unwrap();
+        let (text, _, _) = search_plan(&c, &ask, None).unwrap();
+        assert!(!text.contains("하루에 쓴 합계"), "{text}");
     }
 
     #[test]

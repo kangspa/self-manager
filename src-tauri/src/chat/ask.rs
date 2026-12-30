@@ -824,6 +824,13 @@ pub(super) fn record_ask_scored(
     today: chrono::NaiveDate,
     bonus: i32,
 ) -> Option<RecordAsk> {
+    // Before the score: "마감 지난 거 있어?" has no other sign of the records.
+    if asks_overdue(text) {
+        let (own, topic) = record_words(text);
+        if topic.is_none() && own.iter().all(|w| late_word(w)) {
+            return overdue_ask(text, today, &record_spans(text, today));
+        }
+    }
     if record_score(text) + bonus < RECORD_SCORE || about_weather(text) || general_ask(text, true) {
         return None;
     }
@@ -897,6 +904,77 @@ pub(super) fn about_plans(text: &str) -> bool {
         ]
         .iter()
         .any(|k| t.contains(k))
+}
+
+/// The message asks for to-dos past their due date ("기한 지난 거 있어?",
+/// "밀린 할 일 뭐야"), not for what else runs out ("유통기한 지난 우유").
+pub(super) fn asks_overdue(text: &str) -> bool {
+    let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    !["유통기한", "소비기한", "유효기", "사용기한"]
+        .iter()
+        .any(|k| t.contains(k))
+        && crate::literal_regex(concat!(
+            "(기한|마감일?|기일)(이|을|은|도)?(벌써|이미)?(지난|지났|지나버|넘긴|넘겼|넘은|놓친)",
+            "|밀린(할일|할거|할것|거|것|게|일(이|은|들|도|뭐|있|좀|알려|보여|$))",
+        ))
+        .is_match(&t)
+}
+
+/// The words `asks_overdue` stands for: nothing to look for in a row.
+fn late_word(w: &str) -> bool {
+    [
+        "기한",
+        "마감",
+        "기일",
+        "지난",
+        "지났",
+        "넘긴",
+        "넘겼",
+        "넘은",
+        "놓친",
+        "밀린",
+        "아직",
+        "벌써",
+        "이미",
+        "끝낸",
+        "끝내",
+        "안끝",
+        "못끝",
+        "안한",
+        "못한",
+        "미완료",
+        "할일",
+        "일",
+    ]
+    .iter()
+    .any(|k| w.strip_prefix(k).is_some_and(|r| r.chars().count() <= 2))
+        || GENERIC.contains(&w)
+}
+
+/// The to-dos due before today, or in `days` as far as they are past.
+fn overdue_ask(text: &str, today: chrono::NaiveDate, days: &[Days]) -> Option<RecordAsk> {
+    let yesterday = today.pred_opt()?;
+    let long_ago = chrono::NaiveDate::from_ymd_opt(1900, 1, 1)?;
+    let from = days.first().map_or(long_ago, |d| d.0).min(yesterday);
+    let to = days.last().map_or(yesterday, |d| d.1.min(yesterday));
+    Some(RecordAsk {
+        query: String::new(),
+        asked: String::new(),
+        topic: None,
+        table: Some("tasks"),
+        from: Some(from),
+        to: Some(to),
+        days: vec![(from, to.max(from))],
+        domain: Some(recall::Domain::Plan),
+        carried: false,
+        follow_up: false,
+        exact: None,
+        said: text.to_string(),
+        by_amount: false,
+        today: Some(today),
+        now: None,
+        missing: Vec::new(),
+    })
 }
 
 /// The message asks for the biggest payments ("제일 비싼 건?", "어디에 젤
