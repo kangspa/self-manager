@@ -7,6 +7,15 @@ pub(super) fn words_of(s: &str) -> Vec<String> {
     words_cased(s).iter().map(|w| w.to_lowercase()).collect()
 }
 
+/// `text` lowercased, letters and digits only, for matching phrases however
+/// they are spaced ("안 됩니다", "안됩니다").
+pub(super) fn squeezed(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
 /// `words_of` with the case kept.
 pub(super) fn words_cased(s: &str) -> Vec<String> {
     let chars: Vec<char> = s.chars().collect();
@@ -35,11 +44,16 @@ pub(super) fn digit_runs(w: &str) -> Vec<String> {
         .collect()
 }
 
+/// Things that read like a one-letter `PERSONAL` word and its particle
+/// ("나이" is not 나 + 이, "내의" not 내 + 의).
+pub(super) const NOT_PERSONAL: &[&str] = &["나이", "제도", "제로", "저가", "제과", "내의", "제의"];
+
 /// A word that makes the message about the user's own life.
 pub(super) fn personal(w: &str) -> bool {
     DEEDS.contains(&w)
         || w == "돈"
-        || PERSONAL_TAILS.iter().any(|t| w.strip_suffix(t).is_some_and(|b| PERSONAL.contains(&b)))
+        || (!NOT_PERSONAL.contains(&w)
+            && PERSONAL_TAILS.iter().any(|t| w.strip_suffix(t).is_some_and(|b| PERSONAL.contains(&b))))
         || PRIVATE_STARTS.iter().any(|p| w.starts_with(p))
         || PRIVATE_PARTS.iter().any(|p| w.contains(p))
         || w.strip_prefix("암").is_some_and(|r| CANCER_TAILS.contains(&r))
@@ -60,6 +74,9 @@ pub(super) fn people_word(w: &str) -> bool {
     const SHORT_TAILS: &[&str] = &[
         "", "가", "는", "를", "의", "랑", "한테", "에게", "하고", "이", "은", "을", "이랑",
     ];
+    if NOT_PERSONAL.contains(&w) {
+        return false;
+    }
     PERSONAL_TAILS.iter().any(|t| {
         w.strip_suffix(t).is_some_and(|b| {
             PERSONAL.contains(&b)
@@ -67,8 +84,7 @@ pub(super) fn people_word(w: &str) -> bool {
                 && (b.chars().count() > 1
                     || (SHORT_TAILS.contains(t)
                         // 이/은/을 only after a final consonant ("딸이", "형은").
-                        && (!["이", "은", "을", "이랑"].contains(t) || batchim(b) == Some(true))
-                        && w != "저가"))
+                        && (!["이", "은", "을", "이랑"].contains(t) || batchim(b) == Some(true))))
         })
     })
 }
@@ -104,13 +120,16 @@ pub(super) fn phone_number(text: &str) -> bool {
     crate::literal_regex(r"\d{2,4}[\s.\-]+\d{3,4}[\s.\-]+\d{4}").is_match(text)
 }
 
+/// The final consonant of a Hangul syllable as its place among the 28 (0:
+/// none, 4: ㄴ, 8: ㄹ, 17: ㅂ, 19: ㅅ, 20: ㅆ). None: not a syllable.
+pub(super) fn jong(c: char) -> Option<u32> {
+    ('가'..='힣').contains(&c).then(|| (c as u32 - 0xAC00) % 28)
+}
+
 /// The last letter of `w` is a Hangul syllable with a final consonant
 /// (None: not Hangul, either particle form may follow).
 pub(super) fn batchim(w: &str) -> Option<bool> {
-    let c = w.chars().last()? as u32;
-    (0xAC00..=0xD7A3)
-        .contains(&c)
-        .then(|| !(c - 0xAC00).is_multiple_of(28))
+    Some(jong(w.chars().last()?)? != 0)
 }
 
 /// A word the whitelist does not know, with its particle off where that is
@@ -160,10 +179,7 @@ pub(super) fn bare(w: &str) -> String {
                 None => true,
                 Some(has) => {
                     has == after_consonant
-                        || (p == "로"
-                            && b.chars()
-                                .last()
-                                .is_some_and(|c| (c as u32 - 0xAC00) % 28 == 8))
+                        || (p == "로" && b.chars().last().and_then(jong) == Some(8))
                 }
             };
             if fits && !(p == "로" && b.ends_with('도')) {
@@ -206,15 +222,51 @@ pub(super) fn unhonored(w: &str) -> String {
     name.unwrap_or(b)
 }
 
+/// `w` and every shorter form of it a particle may have been put on:
+/// "민준이는" -> "민준이", "민준"; "민지의" -> "민지". `bare` keeps a
+/// one-letter particle on two letters and takes off one layer only, which
+/// would let a name from the records pass as another word. For telling whose
+/// a word is (`Privacy`), never for making a query.
+pub(super) fn stems(w: &str) -> Vec<String> {
+    let mut out = vec![w.to_string()];
+    let mut cur = w.to_string();
+    for _ in 0..4 {
+        let (b, u) = (bare(&cur), unhonored(&cur));
+        let next = if u != cur {
+            if b != cur && b != u {
+                out.push(b);
+            }
+            u
+        } else {
+            let cut = ["도", "의", "에", "만", "요", "이", "네", "야"]
+                .iter()
+                .find_map(|p| cur.strip_suffix(p))
+                .filter(|s| s.chars().count() >= 2);
+            match cut {
+                Some(s) => s.to_string(),
+                None => break,
+            }
+        };
+        out.push(next.clone());
+        cur = next;
+    }
+    out
+}
+
+/// A first-person "will" (ㄹ + 게: "기다릴게", "물어볼게요").
+pub(super) fn will_form(w: &str) -> bool {
+    ["게요", "께요", "게", "께"]
+        .iter()
+        .find_map(|e| w.strip_suffix(e))
+        .and_then(|s| s.chars().last())
+        .and_then(jong)
+        == Some(8)
+}
+
 /// A word that is grammar, not a subject: a verb or adjective form, or a
 /// one-letter stem left after a particle ("먹는" -> "먹").
 pub(super) fn verbish(w: &str) -> bool {
     let b = bare(w);
-    let jong = |c: char| {
-        (0xAC00..=0xD7A3)
-            .contains(&(c as u32))
-            .then(|| (c as u32 - 0xAC00) % 28)
-    };
     let last_two: Vec<char> = w.chars().rev().take(2).collect();
     // "맞는", "먹는": 는 after a final consonant is a verb ending, not a particle.
     let verb_neun =
@@ -225,17 +277,10 @@ pub(super) fn verbish(w: &str) -> bool {
             .next()
             .and_then(jong)
             .is_some_and(|j| j == 4 || j == 8);
-    // "기다릴게", "물어볼게요": a first-person "will" (ㄹ + 게).
-    let will = ["게요", "께요", "게", "께"]
-        .iter()
-        .find_map(|e| w.strip_suffix(e))
-        .and_then(|s| s.chars().last())
-        .and_then(jong)
-        .is_some_and(|j| j == 8);
     (b != w && b.chars().count() < 2)
         || verb_neun
         || short_verb
-        || will
+        || will_form(w)
         || VERBISH.iter().any(|e| w.ends_with(e))
         || VERB_ENDINGS.iter().any(|e| w.ends_with(e))
 }
@@ -374,11 +419,7 @@ pub(super) fn asking_word(w: &str) -> bool {
 /// "좋은") followed by a guess ("추울 것 같아", "더울 거야", "좋을 듯") -
 /// not a noun before 거 ("애플 거 주가": Apple's).
 pub(super) fn guess_form(w: &str, next: Option<&String>, then: Option<&String>) -> bool {
-    let jong = w
-        .chars()
-        .last()
-        .filter(|c| (0xAC00..=0xD7A3).contains(&(*c as u32)))
-        .map(|c| (c as u32 - 0xAC00) % 28);
+    let last = w.chars().last().and_then(jong);
     let guess = next.is_some_and(|n| {
         n.starts_with('듯')
             || ((n.starts_with('것') || n.starts_with('거'))
@@ -387,7 +428,7 @@ pub(super) fn guess_form(w: &str, next: Option<&String>, then: Option<&String>) 
                     || (["것", "거"].contains(&n.as_str())
                         && then.is_some_and(|t| t.starts_with('같')))))
     });
-    jong.is_some_and(|j| j == 4 || j == 8) && guess
+    last.is_some_and(|j| j == 4 || j == 8) && guess
 }
 
 /// `w` read as known pieces written together: whitelisted words (with
@@ -453,4 +494,60 @@ pub(super) fn unit_word(w: &str) -> bool {
     CODES.contains(&w)
         || ((1..=5).contains(&digits)
             && (CURRENCIES.contains(&&w[digits..]) || ["원", "도"].contains(&&w[digits..])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn things_that_look_like_a_pronoun_are_not_personal() {
+        for w in [
+            "나이",
+            "제도",
+            "제로",
+            "저가",
+            "제과",
+            "내의",
+            "제의",
+            "나이는",
+            "제도가",
+        ] {
+            assert!(!personal(w), "{w}");
+            assert!(!people_word(w), "{w}");
+        }
+        for w in [
+            "나", "내가", "나도", "저도", "너도", "나만", "딸도", "형도", "집에", "팀은", "약이",
+            "내과",
+        ] {
+            assert!(personal(w), "{w}");
+        }
+        for w in ["나는", "제가", "내", "딸이"] {
+            assert!(people_word(w), "{w}");
+        }
+    }
+
+    #[test]
+    fn every_particle_comes_off_a_stem() {
+        for (w, stem) in [
+            ("민지의", "민지"),
+            ("민준이는", "민준"),
+            ("지은이가", "지은"),
+            ("수진도", "수진"),
+            ("김민준씨가", "김민준"),
+        ] {
+            assert!(stems(w).contains(&stem.to_string()), "{w}: {:?}", stems(w));
+        }
+        for w in [
+            "서연이화",
+            "김해인",
+            "김민준호",
+            "서연한",
+            "이수역",
+            "민지",
+            "의의",
+        ] {
+            assert_eq!(stems(w), [w], "{w}");
+        }
+    }
 }

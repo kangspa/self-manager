@@ -249,7 +249,6 @@ pub(super) const FILLERS: &[&str] = &[
     // Connectives and request words around a yes ("응 해줘 고마워", "알려주고 미세먼지도").
     "같이",
     "함께",
-    "그리고",
     "그런데",
     "부탁",
     "부탁해",
@@ -630,7 +629,7 @@ pub(super) const TOPICS: &[&str] = &[
 pub(super) const SUBJECT_TOPICS: &[&str] = &["주가", "시세", "뉴스", "속보"];
 
 /// Weather topics: the only ones a place carries over to ("서울 날씨" ->
-/// "미세먼지는?" keeps 서울; "환율은?" does not).
+/// "미세먼지는?" keeps 서울; "환율은?" does not). Every one is in `TOPICS` too: add a new one to both.
 pub(super) const WEATHER: &[&str] = &[
     "날씨",
     "미세먼지",

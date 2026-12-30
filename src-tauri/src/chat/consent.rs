@@ -6,17 +6,13 @@ use super::*;
 /// Errs toward no: a wrong "no" only skips the web for one answer.
 pub(super) fn refuses(text: &str) -> bool {
     // Spaces dropped: "안 됩니다" and "안됩니다" read the same.
-    let t: String = text
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect();
+    let t = squeezed(text);
     // Korean says no with a few endings rather than fixed words: 안 + verb
     // (안 돼/됩니다/써/해/찾아), ~면 안, ~지 마/말/않, plus words that mean no.
     let grammar = crate::literal_regex(concat!(
         "안(돼|되|됩|됨|해|하|할|함|써|쓰|씀|찾|봐|궁금)",
         "|면안|지(마|말|않)|(마세요|마요|마라|말아|말고|말자|맙시다)",
-        "|아니|아뇨|싫|그만|취소|됐(어|고|다|습|으|네|거든|지|대)|필요(없|가없|는없)|ㄴㄴ|패스|금지|없이|빼고|않아도|않게|하면안|못하게|자제",
+        "|아니|아뇨|싫|그만|취소(해|하자|하고|할래|할게|요|좀|부탁|시켜|ㄱ|$)|됐(어|고|다|습|으|네|거든|지|대)|필요(없|가없|는없)|ㄴㄴ|패스|금지|없이|빼고|않아도|않게|하면안|못하게|자제",
         // "노땡큐", "스킵", "굳이?", "마음만 받을게", "이미 봤어", "관심 없어".
         "|노땡큐|스킵|스톱|멈춰|굳이|마음만|이미(봤|알|찾|확인|검색)|관심(없|이없)|궁금하지않|몰라도",
         // "내가 볼게", "직접 찾을게": the user will look it up.
@@ -426,15 +422,10 @@ pub(super) enum Reply {
 /// "날씨 안 궁금해", "서울 날씨는 아는데", "이미 봤어").
 pub(super) fn stops_search(text: &str) -> bool {
     // "대충 하지 말고 다시 검색해": how to search, not a no.
-    let t: String = text
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect::<String>()
-        .replace("대충하지", "대충");
+    let t = squeezed(text).replace("대충하지", "대충");
     refuses_web(text)
         || crate::literal_regex(concat!(
-            "(하지|찾지|알려주지|검색하지)(마|말)|필요(없|가없|는없)|안해도|하면안|그만|취소|안돼",
+            "(하지|찾지|알려주지|검색하지)(마|말)|필요(없|가없|는없)|안해도|하면안|그만|취소(해|하자|하고|할래|할게|요|좀|부탁|시켜|ㄱ|$)|안돼",
             "|안(봐|볼|읽|찾아)|몰라도|안궁금|궁금하지않|궁금안|관심(없|이없)|아는데|알고있|이미(봤|알|찾|확인|검색)",
         ))
         .is_match(&t)
@@ -443,11 +434,7 @@ pub(super) fn stops_search(text: &str) -> bool {
 /// A firm no ("됐어", "싫어", "괜찮아", "ㄴㄴ", "패스"): unlike a bare "아니",
 /// it turns the offer down whatever follows ("됐어 내일", "싫어 그냥 뉴스").
 pub(super) fn firm_no(text: &str) -> bool {
-    let t: String = text
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect();
+    let t = squeezed(text);
     crate::literal_regex("됐|괜찮|싫|ㄴㄴ|패스|필요(없|가없|는없)|노땡큐|스킵").is_match(&t)
         || words_of(text)
             .iter()
@@ -456,11 +443,7 @@ pub(super) fn firm_no(text: &str) -> bool {
 
 /// Says yes by giving leave ("검색해도 돼", "해도 돼", "그렇게 해도 괜찮아").
 pub(super) fn permits(text: &str) -> bool {
-    let t: String = text
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect();
+    let t = squeezed(text);
     crate::literal_regex(
         "^(응|네|어|예|그래)?(검색|찾아|찾아봐|조회|그렇게|그대로)?(해|해봐)?도(돼|되|됩|좋|괜찮)",
     )
@@ -499,10 +482,6 @@ pub(super) fn reply_to_offer(text: &str) -> Reply {
     read_reply(text).0
 }
 
-/// `reply_to_offer`, and whether a yes was said in words (a yes or request
-/// word) rather than read from a reply of only places, times and topics
-/// ("부산은?"). After a no word only a search verb is a yes ("아니 그냥
-/// 검색해줘"); "아니 그냥 알려줘" asks the model, not the web.
 /// A reply that questions or doubts the offer instead of agreeing: the
 /// first word itself is a question ("응?", "네? 무슨 검색이요?"), or it
 /// asks why / whether it is needed, or hesitates ("글쎄", "꺼려지는데").
@@ -537,17 +516,22 @@ pub(super) fn questions_back(text: &str) -> bool {
         "글쎄",
         "고민",
         "내키",
-        "별로",
         "그건좀",
         "좀...",
         "애매",
         "했으면좋겠",
     ]
     .iter()
-    .any(|k| s.contains(k));
+    .any(|k| s.contains(k))
+        // "별로야", not "시간별로".
+        || words_of(text).iter().any(|w| w.starts_with("별로"));
     first_q || doubt
 }
 
+/// `reply_to_offer`, and whether a yes was said in words (a yes or request
+/// word) rather than read from a reply of only places, times and topics
+/// ("부산은?"). After a no word only a search verb is a yes ("아니 그냥
+/// 검색해줘"); "아니 그냥 알려줘" asks the model, not the web.
 pub(super) fn read_reply(text: &str) -> (Reply, bool) {
     let tidy_text = tidy(text);
     let mut words = words_of(&tidy_text);
@@ -683,17 +667,8 @@ pub(super) fn defers(text: &str) -> bool {
     let words = words_of(&tidy_text);
     let t = terms_of(text, false);
     let will = |w: &str| {
-        let stem = w
-            .strip_suffix("게요")
-            .or_else(|| w.strip_suffix("께요"))
-            .or_else(|| w.strip_suffix('게'))
-            .or_else(|| w.strip_suffix('께'));
         // "부탁할게" is a yes; "기다릴게" waits for the answer.
-        !is_yes_word(w)
-            && !w.starts_with("기다릴")
-            && stem.and_then(|s| s.chars().last()).is_some_and(|c| {
-                (0xAC00..=0xD7A3).contains(&(c as u32)) && (c as u32 - 0xAC00) % 28 == 8
-            })
+        !is_yes_word(w) && !w.starts_with("기다릴") && will_form(w)
     };
     // Nothing but a time (no place, topic or subject): the time says when to
     // do it, not what to search.
@@ -819,9 +794,9 @@ pub(super) fn affirms(text: &str) -> bool {
 /// except a new subject for a topic that needs one: "응 애플로" after
 /// "삼성전자 오늘 주가"). A yes that changes nothing sends the shown query
 /// exactly as it was shown. It goes out at once only when every word is one
-/// the user saw in a query or on the whitelist; otherwise the query is
-/// shown first (the model's own "검색할까요?" never showed it: "우리 딸
-/// 김지민 ..." is not sent unseen) - or, when the earlier question has no
+/// the user saw in a query or on the whitelist; otherwise it is an Offer,
+/// which `settle` sends once record and people words are out (the model's
+/// own "검색할까요?" never showed it: "우리 딸 김지민 ...") - or, when the earlier question has no
 /// topic to search ("오늘 비트코인 얼마야", "지금 서울 몇도야"), left to
 /// the model, whose own search is vetted (`vet_model_search`).
 pub(super) fn agreed(text: &str, before: &Before) -> Option<WebPlan> {
@@ -933,7 +908,12 @@ pub(super) fn agreed(text: &str, before: &Before) -> Option<WebPlan> {
     // One unknown word with only a place or time ("비트코인 오늘"): no query
     // worth showing; the model may search, vetted.
     let lone = !m.has_topic() && m.parts.is_empty() && m.others.len() + m.spots.len() < 2;
-    Some(if lone {
+    // "강남 피부과 가격 비교" and a yes to the model's own ask: without the
+    // words left out as personal it is another question, so the model writes
+    // the query (vetted), not the app.
+    let prev = before.prev_question.as_deref().unwrap_or("");
+    let lost = base.personal && terms_in(prev, false, true).others != base.others;
+    Some(if lone || lost {
         WebPlan::Model
     } else {
         WebPlan::Offer(q)
@@ -967,7 +947,7 @@ pub(super) fn subjectless(m: &Terms) -> bool {
 /// (the user said no to the rest) - unless the reply takes one word out of
 /// a query the user saw ("아니 오늘 말고 내일": the rest stays), or the
 /// topic needs the subject the user saw ("아니 내일" after "삼성전자 오늘
-/// 주가"). A new subject in place of one taken out is shown first ("아니
+/// 주가"). A new subject in place of one taken out is an Offer ("아니
 /// 삼성전자 말고 sk하이닉스"). "싫어 내일 엄마 병원 가야 돼", "검색하지 말고
 /// 알려줘", "아니 서울 말고", "오늘은 됐어" and "내일 다시 물어볼게" are a no.
 pub(super) fn redirect(text: &str, before: &Before) -> Option<WebPlan> {
@@ -1043,7 +1023,8 @@ pub(super) fn redirect(text: &str, before: &Before) -> Option<WebPlan> {
             return None;
         }
         // The user said no to the offer, so its subject is no longer agreed
-        // to: a changed query that keeps non-whitelisted words is shown first.
+        // to: a changed query that keeps non-whitelisted words is an Offer
+        // (`settle` sends it once record and people words are out).
         return Some(if whole.unknown() {
             WebPlan::Offer(q)
         } else {
@@ -1054,7 +1035,7 @@ pub(super) fn redirect(text: &str, before: &Before) -> Option<WebPlan> {
     if alone && subjectless(&m) {
         return None;
     }
-    // A subject's topic whose subject the user never saw as a query: shown first.
+    // A subject's topic whose subject the user never saw as a query: an Offer.
     if shown.is_none()
         && !alone
         && m.needs_subject()
@@ -1066,4 +1047,41 @@ pub(super) fn redirect(text: &str, before: &Before) -> Option<WebPlan> {
     }
     let q = m.query();
     (m.fresh() && !same(&q)).then_some(WebPlan::Search(q))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_yes_does_not_search_half_the_question() {
+        let asked = |q: &str| Before {
+            asked: true,
+            prev_question: Some(q.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            agreed("응", &asked("강남 피부과 가격 비교")),
+            Some(WebPlan::Model)
+        );
+        // Nothing left out, or a topic that stands alone: as before.
+        assert_eq!(
+            agreed("응", &asked("강남 맛집 가격 비교")),
+            Some(WebPlan::Offer("강남 맛집 가격 비교".into()))
+        );
+        assert_eq!(
+            agreed("응", &asked("엄마 병원 가는데 서울 날씨 어때?")),
+            Some(WebPlan::Search("서울 날씨".into()))
+        );
+    }
+
+    #[test]
+    fn by_the_hour_is_no_doubt() {
+        for t in ["응 시간별로 알려줘", "네 지역별로 검색해줘"] {
+            assert_eq!(reply_to_offer(t), Reply::Yes, "{t}");
+        }
+        for t in ["응 별로 안 내키는데", "별로야", "별로인데"] {
+            assert_ne!(reply_to_offer(t), Reply::Yes, "{t}");
+        }
+    }
 }

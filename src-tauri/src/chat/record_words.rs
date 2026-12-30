@@ -206,7 +206,6 @@ pub(super) fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
         "현재까지",
         "들어",
         "들어서",
-        "많이",
         "더",
         "이래",
         "이래로",
@@ -277,7 +276,6 @@ pub(super) fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
         "일들",
         "것들",
         "검색만",
-        "그냥",
         "아니",
         "아니야",
         "아니요",
@@ -655,7 +653,7 @@ pub(super) fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
     };
     // Seasons and parts of a year after a year word ("작년 여름에"); alone,
     // "여름" may be what was bought.
-    const YEAR_WORDS: &[&str] = &["재작년", "작년", "지난해", "올해", "금년"];
+    const YEAR_WORDS: &[&str] = &["재작년", "작년", "지난해", "올해", "금년", "내년"];
     const SEASONS: &[&str] = &["봄", "여름", "가을", "겨울", "초", "말"];
     let mut after_year = false;
     let mut out: Vec<String> = Vec::new();
@@ -692,12 +690,35 @@ pub(super) fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
                 || (n == 3
                     && w.ends_with("은지")
                     && w.chars().next().is_some_and(|c| SURNAMES.contains(c)))
-                || ["설거지", "본거지", "근거지"]
+                || ["설거지", "본거지", "근거지", "김치면", "꼬치면"]
                     .iter()
                     .any(|t| w.ends_with(t))
         };
+        // "유나와", "누나와": a name with 와 ("안 나와", "많이나와" are verbs).
+        let with_name = |w: &str| {
+            w.strip_suffix("나와").is_some_and(|r| {
+                !r.is_empty()
+                    && ![
+                        "안",
+                        "잘",
+                        "못",
+                        "또",
+                        "왜",
+                        "더",
+                        "다",
+                        "많이",
+                        "자주",
+                        "얼마",
+                        "왜안",
+                        "잘안",
+                        "아직안",
+                    ]
+                    .contains(&r)
+            })
+        };
         let verb = |w: &str| {
             !named(w)
+                && !with_name(w)
                 && (VERB_ENDS.contains(&w)
                     || VERB_ENDS
                         .iter()
@@ -1103,5 +1124,38 @@ pub(super) fn topic_words(topic: &str) -> &'static [&'static str] {
         "음식" => &["음식", "식비", "먹"],
         "선물" => &["선물"],
         _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_with_a_particle_are_no_verbs() {
+        for (q, word) in [
+            ("유나와 언제 만났지?", "유나"),
+            ("누나와 뭐 먹었지?", "누나"),
+            ("하나와 뭐 샀지?", "하나"),
+            ("김치면 언제 샀지", "김치면"),
+        ] {
+            assert!(record_words(q).0.contains(&word.to_string()), "{q}");
+        }
+        for q in [
+            "왜 안 나와",
+            "왜 안나와",
+            "많이나와",
+            "월급으로 치면",
+            "옷값 다합치면",
+            "야근땜에 탄거만 치면",
+        ] {
+            let words = record_words(q).0;
+            assert!(
+                !words
+                    .iter()
+                    .any(|w| w.ends_with("나") || w.contains("나와") || w.ends_with("치면")),
+                "{q}: {words:?}"
+            );
+        }
     }
 }

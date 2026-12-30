@@ -55,7 +55,6 @@ pub(super) fn disputes(text: &str, answer: &str) -> bool {
         "아닌가요",
         "아닌가",
         "아냐",
-        "아니야",
         "아님",
         "아니었어",
         "아니였어",

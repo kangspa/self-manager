@@ -115,10 +115,8 @@ pub(super) fn span_text((f, t): Days) -> String {
 /// A word in the past tense: a syllable ending in ㅆ ("먹었지", "사줬지",
 /// "샀어", "언제였지"), but not 있 or 겠 ("있어", "하겠지").
 pub(super) fn past_word(w: &str) -> bool {
-    w.chars().any(|c| {
-        let u = c as u32;
-        (0xAC00..=0xD7A3).contains(&u) && (u - 0xAC00) % 28 == 20 && !['있', '겠'].contains(&c)
-    })
+    w.chars()
+        .any(|c| jong(c) == Some(20) && !['있', '겠'].contains(&c))
 }
 
 /// Deeds said with a past form that has no ㅆ ("먹은 게 언제야", "산 거").
@@ -322,7 +320,20 @@ pub(super) fn record_score(text: &str) -> i32 {
     }
     // "주가" but not "자주가나".
     let stock = crate::literal_regex("(^|[^자])주가").is_match(&compact);
+    // "오늘비와?", "내일기온": weather written together with a day. Word by
+    // word: "회비와 선물값" and "전기온수매트" only hold the same letters.
+    let glued_weather = words.iter().any(|w| {
+        let r = ["오늘", "내일", "어제", "모레", "지금", "주말"]
+            .iter()
+            .find_map(|d| w.strip_prefix(d))
+            .unwrap_or(w);
+        ["비온", "비와", "비오나", "비올", "눈와", "눈온"]
+            .iter()
+            .any(|k| r.starts_with(k))
+            || (w.contains("기온") && !w.contains("전기온"))
+    });
     if about_weather(text)
+        || glued_weather
         || stock
         || has(&[
             "뉴스",
@@ -338,14 +349,7 @@ pub(super) fn record_score(text: &str) -> i32 {
             "할수있",
             "가능해",
             "가능한",
-            "비온",
-            "비와",
-            "비오나",
-            "비올",
-            "눈와",
-            "눈온",
             "몇도",
-            "기온",
             "미세먼지",
         ])
     {
@@ -629,9 +633,7 @@ pub(super) fn routing_text(text: &str) -> String {
 /// "갔", "먹었", "삿나" typed for "샀나"), but not 있 ("있는거 같은데") or
 /// 겠 ("하겠지").
 pub(super) fn says_past(text: &str) -> bool {
-    past_tense(text).chars().any(|c| {
-        ('가'..='힣').contains(&c) && (c as u32 - 0xAC00) % 28 == 20 && !"있겠".contains(c)
-    })
+    past_word(&past_tense(text))
 }
 
 /// Whether a bare 주말 not begun yet means the coming one: only with no
@@ -713,12 +715,9 @@ pub(super) fn says_done(text: &str) -> bool {
 /// "같은데", "뭔데".
 pub(super) fn done_thing(t: &str) -> bool {
     let chars: Vec<char> = t.chars().collect();
-    chars.windows(2).any(|w| {
-        ('가'..='힣').contains(&w[0])
-            && (w[0] as u32 - 0xAC00) % 28 == 4
-            && w[0] != '는'
-            && "거것게건걸돈곳".contains(w[1])
-    })
+    chars
+        .windows(2)
+        .any(|w| jong(w[0]) == Some(4) && w[0] != '는' && "거것게건걸돈곳".contains(w[1]))
 }
 
 /// "햇더라", "뛰엇지", "삿나": a past tense typed with ㅅ for ㅆ, made right
@@ -738,7 +737,6 @@ pub(super) fn past_tense(text: &str) -> String {
             if !syllable(c) || !syllable(next) {
                 return c;
             }
-            let code = c as u32 - 0xAC00;
             // Final ㅅ (19) before the first letter of an ending ("햇살",
             // "탓에", "버섯전골", "다섯달" stay).
             let ending = "지더다던데네나냐니는습어었엇음을으".contains(next);
@@ -749,7 +747,7 @@ pub(super) fn past_tense(text: &str) -> String {
                     s.push(c);
                     s == *n
                 });
-            if code % 28 != 19 || !ending || noun {
+            if jong(c) != Some(19) || !ending || noun {
                 return c;
             }
             match char::from_u32(c as u32 + 1) {
@@ -934,4 +932,31 @@ pub(super) fn monthly(text: &str) -> bool {
         .iter()
         .any(|k| compact.contains(k))
         && compact.contains("얼마")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weather_letters_inside_other_words_are_no_weather() {
+        for q in [
+            "전기온수매트 언제 샀지?",
+            "모임 회비와 선물값 얼마였지?",
+            "발표 준비와 회의 언제 했지",
+            "이번 달 식비와 교통비 얼마 썼어?",
+        ] {
+            assert!(asks_records(q), "{q}: {}", record_score(q));
+        }
+        for q in [
+            "오늘비와?",
+            "내일비오나",
+            "내일기온",
+            "서울기온 어때?",
+            "지난주기온 어땠어?",
+            "어제눈온거 맞아?",
+        ] {
+            assert!(record_score(q) < RECORD_SCORE, "{q}: {}", record_score(q));
+        }
+    }
 }

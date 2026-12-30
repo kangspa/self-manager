@@ -171,11 +171,12 @@ impl Terms {
 }
 
 /// An unknown word shaped like a district, station or mountain ("강남구",
-/// "서울역", "한라산") - never whitelisted; only where a place would go.
+/// "서울역", "한라산") - never whitelisted; only where a place would go. Not
+/// 면: "짜장면" and "늦으면" are far more common than a township.
 pub(super) fn district_like(w: &str) -> bool {
     w.chars().count() >= 3
         && w.chars().all(char::is_alphanumeric)
-        && ["구", "군", "역", "읍", "면", "시", "산", "섬"]
+        && ["구", "군", "역", "읍", "시", "산", "섬"]
             .iter()
             .any(|e| w.ends_with(e))
 }
@@ -221,6 +222,13 @@ pub(super) fn qual_group(q: &str) -> u8 {
 /// Reads `text` into `Terms`. With `keep_all` (a query the user already saw
 /// or agreed to), personal and unknown words stay as subject words.
 pub(super) fn terms_of(text: &str, keep_all: bool) -> Terms {
+    terms_in(text, keep_all, false)
+}
+
+/// `terms_of`; with `keep_typed`, health, money and life-event words the user
+/// typed stay as subject words too ("인터넷에서 강남 피부과 추천 검색해줘"),
+/// but not words for people, own deeds and numbers.
+pub(super) fn terms_in(text: &str, keep_all: bool, keep_typed: bool) -> Terms {
     let tidy_text = tidy(text);
     let rain = rain_or_snow(&tidy_text);
     let raw = words_of(&tidy_text);
@@ -276,7 +284,13 @@ pub(super) fn terms_of(text: &str, keep_all: bool) -> Terms {
         }
         if !keep_all && personal(&w) {
             t.personal = true;
-            continue;
+            if !keep_typed
+                || people_word(&w)
+                || DEEDS.contains(&w.as_str())
+                || w.chars().any(|c| c.is_ascii_digit())
+            {
+                continue;
+            }
         }
         let swap_word = SWAPS.contains(&w.as_str());
         let unlisted = classify(&w, as_rain).is_none();
@@ -467,7 +481,8 @@ pub(super) fn terms_of(text: &str, keep_all: bool) -> Terms {
                         // life; left out, like other personal words.
                         t.personal = true;
                     } else {
-                        // A name the whitelist does not know: shown before it goes out.
+                        // A name the whitelist does not know: makes the query an
+                        // Offer (`settle` sends it once record words are out).
                         push(
                             &mut t.others,
                             toks.iter().map(|(_, v)| v.as_str()).collect::<String>(),
@@ -523,6 +538,14 @@ pub(super) fn asks(text: &str) -> bool {
     let Some(last) = words.last() else {
         return false;
     };
+    // "추우니까", "좋구나" say why or what is felt; "어떻습니까" asks.
+    let because = ["니까", "니까요"]
+        .iter()
+        .find_map(|e| last.strip_suffix(e))
+        .is_some_and(|s| s.chars().last().and_then(jong) != Some(17));
+    if because || last.ends_with("구나") {
+        return false;
+    }
     // "비 와" asks; "강수가 집에 와" says; "비 온대" passes on what was said.
     let rain_ask =
         rain_or_snow(&t) && RAIN_VERBS.contains(&last.as_str()) && !last.starts_with("온대");
