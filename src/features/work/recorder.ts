@@ -16,8 +16,9 @@ const WORKLET = "/pcm-tap.js";
 
 /**
  * Records the microphone as 16 kHz mono PCM and streams it to Rust once per
- * second, so a long meeting never sits in webview memory and a crash loses at
- * most a second of audio.
+ * second, so a long meeting never sits in webview memory. After a crash all but
+ * the last second is in a file on this device, which becomes the note's audio
+ * only when the user brings it back (AiNote, '끊긴 녹음 되살리기').
  */
 export class MeetingRecorder {
   private ctx?: AudioContext;

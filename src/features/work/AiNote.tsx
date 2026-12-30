@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { useTauriEvent } from "../../lib/events";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
@@ -6,7 +6,7 @@ import { api, db, Row } from "../../lib/api";
 import { useAutosave, useLoad } from "../../lib/hooks";
 import { appendRich, richToMarkdown } from "../../lib/rich";
 import { fmtDate, today } from "../../lib/date";
-import { deleteNote, fmtClock, importAudio, pauseRecording, startRecording, stopRecording, useRecording } from "./recordings";
+import { deleteNote, fmtClock, importAudio, pauseRecording, recoverRecording, startRecording, stopRecording, useRecording } from "./recordings";
 import { fmtSize, LooseFiles, useAttachmentList } from "../../components/Attachments";
 import { RichText } from "../../components/RichText";
 import { confirmDialog, Empty, run, SteadyText, Tabs, toast } from "../../components/ui";
@@ -40,6 +40,35 @@ export const MEETING_STATUS: Record<string, string> = { recording: "녹음 중",
 type Seg = { start: number; end: number; text: string };
 /** States in which Rust is working on the note: recording and the two steps are disabled. */
 const BUSY = ["transcribing", "summarizing", "importing"];
+
+/**
+ * `working`: work on the note goes on on this device. A BUSY status alone does
+ * not say so: it stays when the app is killed, and it syncs from another
+ * device; the note would be blocked for good. Until Rust has answered it counts
+ * as working, so the buttons never flash enabled during a real job.
+ * `leftover`: seconds of a recording that was cut off (0: none); asked for only
+ * with `withLeftover`.
+ */
+function useWorkHere(m: Row, withLeftover = false) {
+  const busy = BUSY.includes(m.status);
+  const ask = busy || withLeftover;
+  const state = `${m.id} ${m.status}`;
+  const [here, setHere] = useState<{ state: string; running: boolean; leftover: number } | null>(null);
+  // Asked again whenever the row is read anew (`m`): a step started from a left-over state keeps the same status.
+  useEffect(() => {
+    if (!ask) return;
+    let current = true;
+    api.meetingHere(m.id).then(
+      (r) => current && setHere({ state, running: r.running, leftover: r.leftover_sec ?? 0 }),
+      () => undefined,
+    );
+    return () => {
+      current = false;
+    };
+  }, [ask, m, state]);
+  const known = here?.state === state ? here : null;
+  return { working: busy && known?.running !== false, leftover: known?.leftover ?? 0 };
+}
 
 /** "- [ ] item" lines under the 할 일 heading of a summary. */
 function actionItems(value: string) {
@@ -79,6 +108,7 @@ export function AiNoteById({ id, defaultOpen }: { id: number; defaultOpen?: bool
  */
 function RecordControls({ m }: { m: Row }) {
   const rec = useRecording(m.id);
+  const { working } = useWorkHere(m);
   const [busy, setBusy] = useState(false);
   const hasAudio = m.duration_sec > 0;
   const start = async () => {
@@ -107,7 +137,7 @@ function RecordControls({ m }: { m: Row }) {
     );
   }
   return (
-    <button className="btn sm rec-start" onClick={(e) => { stop(e); start(); }} disabled={busy || BUSY.includes(m.status)} title={hasAudio ? "기존 녹음을 지우고 다시 녹음" : "녹음 시작"}>
+    <button className="btn sm rec-start" onClick={(e) => { stop(e); start(); }} disabled={busy || working} title={hasAudio ? "기존 녹음을 지우고 다시 녹음" : "녹음 시작"}>
       <Icon svg={recordIcon} /> {hasAudio ? "다시 녹음" : "녹음"}
     </button>
   );
@@ -192,7 +222,10 @@ function AiNoteBody({ m }: { m: Row }) {
   } catch {
     /* not transcribed */
   }
-  const working = BUSY.includes(m.status);
+  const rec = useRecording(mid);
+  const { working, leftover } = useWorkHere(m, true);
+  // A note whose recording was cut off says so first; on others an error does.
+  const lost = !rec && !working && leftover > 0 && (m.status === "recording" || !m.error);
   const items = actionItems(summary);
 
   // Pick an audio file (mp4 too); Rust converts it into this note's recording
@@ -202,6 +235,13 @@ function AiNoteBody({ m }: { m: Row }) {
     if (typeof path !== "string") return;
     setBusy(true);
     await run(() => importAudio(mid, path), "오디오를 가져왔습니다");
+    setBusy(false);
+  };
+  // It takes the place of the audio the note has, so that one is asked about.
+  const recover = async () => {
+    if (m.duration_sec > 0 && !(await confirmDialog(`지금 있는 녹음(${fmtClock(m.duration_sec)})을 지우고 끊긴 녹음(${fmtClock(leftover)})으로 바꿀까요?`, true))) return;
+    setBusy(true);
+    await run(() => recoverRecording(mid), "녹음을 되살렸습니다");
     setBusy(false);
   };
   // Each "할 일" line of the minutes becomes a checklist task, in one write.
@@ -240,20 +280,28 @@ function AiNoteBody({ m }: { m: Row }) {
       {/* Always one line of one height: a step starting, ending or failing never
           moves the tabs and the minutes under it. */}
       <div className="row nowrap ai-note-status">
-        {m.status === "transcribing" ? (
+        {working && m.status === "transcribing" ? (
           <>
             <div className="progress grow"><div style={{ width: `${Math.round((progress ?? 0) * 100)}%` }} /></div>
             <span className="small muted nowrap tabnum"><SteadyText sizes={["받아쓰는 중 100%"]}>받아쓰는 중 {Math.round((progress ?? 0) * 100)}%</SteadyText></span>
             <button className="btn sm" onClick={() => api.meetingCancel(mid)}>취소</button>
           </>
-        ) : m.status === "summarizing" ? (
+        ) : working && m.status === "summarizing" ? (
           <>
             <div className="progress grow"><div style={{ width: `${llm && llm.total ? Math.round((llm.done / llm.total) * 100) : 5}%` }} /></div>
             <span className="small muted ellipsis">{llm?.stage ?? "모델 불러오는 중…"}</span>
             <button className="btn sm" onClick={() => api.meetingCancel(mid)}>취소</button>
           </>
-        ) : m.status === "importing" ? (
-          <span className="muted small">오디오 변환 중…</span>
+        ) : working ? (
+          <>
+            <span className="muted small grow">오디오 변환 중…</span>
+            <button className="btn sm" onClick={() => api.meetingCancel(mid)}>취소</button>
+          </>
+        ) : lost ? (
+          <>
+            <span className="small muted grow ellipsis">저장되지 않고 끊긴 녹음이 있습니다 ({fmtClock(leftover)})</span>
+            <button className="btn sm" disabled={busy} onClick={recover}>끊긴 녹음 되살리기</button>
+          </>
         ) : m.error ? (
           <>
             <span className="small grow ellipsis" style={{ color: "var(--danger)" }} title={m.error}>{m.error}</span>

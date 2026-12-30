@@ -811,6 +811,22 @@ fn meeting_exists(app: &AppHandle, id: i64) -> Result<bool> {
 
 const NO_MEETING: &str = "이 회의는 이미 지워졌습니다";
 
+/// The row of meeting `id`; an error when it was deleted.
+fn meeting_row(app: &AppHandle, id: i64) -> Result<Value> {
+    app.state::<AppState>()
+        .db
+        .with(|c| db::get(c, "meetings", id))?
+        .ok_or_else(|| Error::msg(NO_MEETING))
+}
+
+/// The states that say work on a meeting is under way.
+fn is_working(m: &Value) -> bool {
+    matches!(
+        m["status"].as_str(),
+        Some("transcribing" | "summarizing" | "importing")
+    )
+}
+
 /// Updates the given fields of meeting `id` and tells the screens
 /// (`meeting-updated` event with the new row).
 fn set_meeting(app: &AppHandle, id: i64, fields: Value) -> Result<Value> {
@@ -824,10 +840,10 @@ fn set_meeting(app: &AppHandle, id: i64, fields: Value) -> Result<Value> {
     Ok(v)
 }
 
-#[tauri::command]
-/// Returns the recording's token; the chunks of this recording must carry it.
 /// Starts recording into a staged file of meeting `id`; the audio itself
-/// arrives through `meeting_rec_append`.
+/// arrives through `meeting_rec_append`. Returns the recording's token; the
+/// chunks of this recording must carry it.
+#[tauri::command]
 async fn meeting_rec_start(app: AppHandle, id: i64, profile_token: String) -> Result<String> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     let state = app.state::<AppState>();
@@ -941,21 +957,101 @@ async fn meeting_rec_stop(app: AppHandle, id: i64, profile_token: String) -> Res
             json!({ "status": status_without_recording(&app, id, &m, stopped.before.as_deref())?, "audio_path": null }),
         );
     }
-    if !meeting_exists(&app, id)? {
-        let _ = std::fs::remove_file(&staged);
+    store_recording(&app, id, &staged, stopped.seconds, chrono::Local::now())
+}
+
+/// Makes a finished recording the audio attachment of meeting `id` (status
+/// "recorded"), named after the time it was made, `at`. The caller holds the
+/// meeting's job. If it can't be stored, the file stays for `meeting_rec_recover`.
+fn store_recording(
+    app: &AppHandle,
+    id: i64,
+    file: &std::path::Path,
+    seconds: f64,
+    at: chrono::DateTime<chrono::Local>,
+) -> Result<Value> {
+    if !meeting_exists(app, id)? {
+        let _ = std::fs::remove_file(file);
         return Err(Error::msg(NO_MEETING));
     }
-    let name = format!("녹음 {}.wav", chrono::Local::now().format("%Y-%m-%d %H%M"));
-    attachments::adopt_file(&app, &staged, "meetings", id, "audio", &name, "audio/wav")?;
+    let name = format!("녹음 {}.wav", at.format("%Y-%m-%d %H%M"));
+    attachments::adopt_file(app, file, "meetings", id, "audio", &name, "audio/wav")?;
     set_meeting(
-        &app,
+        app,
         id,
-        json!({ "status": "recorded", "duration_sec": stopped.seconds, "audio_path": null }),
+        json!({ "status": "recorded", "duration_sec": seconds, "audio_path": null }),
     )
 }
 
+/// What only this device knows about meeting `id`: `running` = work on it goes
+/// on here (a status that says so may be left from a crash, or be another
+/// device's), `leftover_sec` = length of a recording that was cut off and can
+/// be brought back (null: none). Changes nothing.
+#[tauri::command]
+async fn meeting_here(app: AppHandle, id: i64, profile_token: String) -> Result<Value> {
+    let state = app.state::<AppState>();
+    let _profile = hold(&state, Some(&profile_token))?;
+    let running = state.ai_jobs.locked().contains_key(&id);
+    let leftover = (!running && !state.recorder.is_recording(id))
+        .then(|| stt::leftovers(&app, id).into_iter().next())
+        .flatten();
+    Ok(json!({ "running": running, "leftover_sec": leftover.map(|p| stt::seconds_in(&p)) }))
+}
+
+/// Brings back a recording that was cut off (the app was killed, or it could
+/// not be stored): it becomes the meeting's audio, in place of what it has.
+#[tauri::command]
+async fn meeting_rec_recover(app: AppHandle, id: i64, profile_token: String) -> Result<Value> {
+    let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
+    // Refused while this meeting records: that file is not a leftover.
+    let _flag = job_start(&app, id)?;
+    let _job = JobGuard(&app, id);
+    let file = stt::leftovers(&app, id)
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::msg("되살릴 녹음이 이 기기에 없습니다"))?;
+    // Before the header is repaired, which changes the file's time.
+    let at = std::fs::metadata(&file)?.modified()?;
+    let seconds = stt::repair_header(&file)?;
+    store_recording(&app, id, &file, seconds, at.into())
+}
+
+/// Decodes the audio the user picked into `dest`; returns its length and the
+/// file's name. Android hands out a content:// address instead of a path: the
+/// plugin copies that file into the cache first. Blocking.
+fn import_picked(
+    app: &AppHandle,
+    picked: &str,
+    dest: &std::path::Path,
+    cancel: &AtomicBool,
+) -> Result<(f64, String)> {
+    let copied = picked
+        .starts_with("content://")
+        .then(|| mobile::copy_picked(app, picked))
+        .transpose()?;
+    let (src, name) = match &copied {
+        Some((path, name)) => (path.clone(), name.clone()),
+        None => (PathBuf::from(picked), picked.to_string()),
+    };
+    // Only ever a name: on a phone another app chose it.
+    let name = std::path::Path::new(&name)
+        .file_name()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "녹음.wav".into());
+    let ext = name.extension().and_then(|e| e.to_str());
+    let done = stt::import_audio(&src, ext, dest, cancel);
+    if let Some((path, _)) = copied {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok((
+        done?,
+        name.with_extension("wav").to_string_lossy().to_string(),
+    ))
+}
+
 /// Imports an audio file (any format stt.rs can decode) as the meeting's
-/// recording, converted to 16 kHz WAV on a worker thread.
+/// recording, converted to 16 kHz WAV on a worker thread. When it fails or is
+/// cancelled the meeting keeps what it had; only `error` says why.
 #[tauri::command]
 async fn meeting_import(
     app: AppHandle,
@@ -964,48 +1060,39 @@ async fn meeting_import(
     profile_token: String,
 ) -> Result<Value> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
-    let dest = stt::staged_path(&app, id);
-    let src = PathBuf::from(path);
-    let src_name = src
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "녹음.wav".into());
-    let d2 = dest.clone();
-    let _flag = job_start(&app, id)?;
+    let dest = stt::import_path(&app);
+    let cancel = job_start(&app, id)?;
     let _job = JobGuard(&app, id);
     // A delete can't run while this job is registered; one done before is caught here.
-    if !meeting_exists(&app, id)? {
-        return Err(Error::msg(NO_MEETING));
-    }
-    set_meeting(&app, id, json!({ "status": "importing" }))?;
-    let dur = blocking(move || stt::import_audio(&src, &d2)).await?;
-    match dur {
-        Ok(dur) => {
-            let name = std::path::Path::new(&src_name)
-                .with_extension("wav")
-                .to_string_lossy()
-                .to_string();
+    let before = meeting_row(&app, id)?;
+    set_meeting(&app, id, json!({ "status": "importing", "error": null }))?;
+    let (app2, d2) = (app.clone(), dest.clone());
+    // A panic in a decoder (a damaged file) is an error like any other.
+    let imported = blocking(move || import_picked(&app2, &path, &d2, &cancel))
+        .await
+        .and_then(|r| r)
+        .and_then(|(seconds, name)| {
             attachments::adopt_file(&app, &dest, "meetings", id, "audio", &name, "audio/wav")?;
-            set_meeting(
-                &app,
-                id,
-                json!({ "status": "recorded", "duration_sec": dur, "audio_path": null, "error": null }),
-            )
-        }
+            Ok(seconds)
+        });
+    match imported {
+        Ok(seconds) => set_meeting(
+            &app,
+            id,
+            json!({ "status": "recorded", "duration_sec": seconds, "audio_path": null, "error": null }),
+        ),
         Err(e) => {
             // This import's own file; nothing else uses it.
             let _ = std::fs::remove_file(&dest);
-            set_meeting(
-                &app,
-                id,
-                json!({ "status": "error", "error": e.to_string() }),
-            )?;
+            let back = status_without_recording(&app, id, &before, before["status"].as_str())?;
+            set_meeting(&app, id, json!({ "status": back, "error": e.to_string() }))?;
             Err(e)
         }
     }
 }
 
-/// The status to go back to after a recording that got no audio. The status
+/// The status to go back to after work that brought nothing (a recording
+/// without audio, a failed import or transcription). The status
 /// from before it is used if it describes a finished state; one that says work
 /// is under way (left by a crash, say) is not brought back - the status then
 /// follows what the meeting actually has.
@@ -1024,7 +1111,10 @@ fn status_without_recording(
         Some("done".into())
     } else if has("transcript_json") {
         Some("transcribed".into())
-    } else if attachments::role_file(app, "meetings", id, "audio")?.is_some() {
+    } else if m["duration_sec"].as_f64().is_some_and(|s| s > 0.0)
+        || attachments::role_file(app, "meetings", id, "audio")?.is_some()
+    {
+        // The length alone too: the audio may be on another device only.
         Some("recorded".into())
     } else {
         // Nothing yet: the table's default for a new meeting.
@@ -1075,14 +1165,37 @@ impl Drop for JobGuard<'_> {
     }
 }
 
-/// Asks a running transcription / summary of meeting `id` to stop (it checks
-/// the flag and ends with an error).
+/// Asks a running import / transcription / summary of meeting `id` to stop (it
+/// checks the flag and ends with an error). When none runs here, a status that
+/// says so (left by a crash) goes back to what the meeting has.
 #[tauri::command]
 async fn meeting_cancel(app: AppHandle, id: i64, profile_token: String) -> Result<()> {
     // Only the screen of the profile the job runs in may stop it (ids alone could match).
-    let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
-    if let Some(f) = app.state::<AppState>().ai_jobs.locked().get(&id) {
+    let state = app.state::<AppState>();
+    let _profile = hold(&state, Some(&profile_token))?;
+    // Held to the end: no job starts between the check and the write.
+    let jobs = state.ai_jobs.locked();
+    if let Some(f) = jobs.get(&id) {
         f.store(true, Ordering::SeqCst);
+        return Ok(());
+    }
+    let m = meeting_row(&app, id)?;
+    if !is_working(&m) {
+        return Ok(());
+    }
+    let back = status_without_recording(&app, id, &m, None)?;
+    let row = state.db.write(|tx| {
+        // A job that ended just now may have stored its result since.
+        if !db::get(tx, "meetings", id)?.is_some_and(|m| is_working(&m)) {
+            return Ok(None);
+        }
+        let mut row = Map::new();
+        row.insert("id".into(), json!(id));
+        row.insert("status".into(), json!(back));
+        db::upsert(tx, "meetings", &row).map(Some)
+    })?;
+    if let Some(row) = row {
+        let _ = app.emit("meeting-updated", &row);
     }
     Ok(())
 }
@@ -1112,6 +1225,7 @@ async fn meeting_transcribe(app: AppHandle, id: i64, profile_token: String) -> R
     // as the work is done, before the result is stored, as before.
     let cancel = job_start(&app, id)?;
     let job = JobGuard(&app, id);
+    let before = meeting_row(&app, id)?;
     set_meeting(&app, id, json!({ "status": "transcribing", "error": null }))?;
     let app2 = app.clone();
     let lang = if cfg.language == "auto" {
@@ -1130,11 +1244,9 @@ async fn meeting_transcribe(app: AppHandle, id: i64, profile_token: String) -> R
             json!({ "status": "transcribed", "transcript_json": serde_json::to_string(&segs)? }),
         ),
         Err(e) => {
-            set_meeting(
-                &app,
-                id,
-                json!({ "status": "recorded", "error": e.to_string() }),
-            )?;
+            // An earlier transcript or summary is still there.
+            let back = status_without_recording(&app, id, &before, before["status"].as_str())?;
+            set_meeting(&app, id, json!({ "status": back, "error": e.to_string() }))?;
             Err(e)
         }
     }
@@ -1269,10 +1381,18 @@ async fn meeting_delete(app: AppHandle, id: i64, profile_token: String) -> Resul
     let _flag = job_start(&app, id)
         .map_err(|_| Error::msg("녹음·받아쓰기·요약·가져오기가 끝난 뒤 지워 주세요"))?;
     let _job = JobGuard(&app, id);
-    let _ = std::fs::remove_file(stt::audio_path(&app, id));
-    app.state::<AppState>()
+    let state = app.state::<AppState>();
+    let files = state
         .db
-        .write(|tx| db::delete(tx, "meetings", id))?;
+        .with(|c| attachments::ids_of(c, Some(("meetings", id))))?;
+    state.db.write(|tx| db::delete(tx, "meetings", id))?;
+    let _ = std::fs::remove_file(stt::audio_path(&app, id));
+    for leftover in stt::leftovers(&app, id) {
+        let _ = std::fs::remove_file(leftover);
+    }
+    for a in files {
+        opened::forget(&state.cache_dir, a);
+    }
     attachments::gc_local(&app)?;
     Ok(())
 }
@@ -1817,6 +1937,11 @@ pub fn run() {
             calendar::spawn_reminder_loop(app.handle().clone());
             // Files left behind by records deleted while offline / not logged in.
             attachments::clear_stale_uploads(app.handle());
+            // Copies cut off by the end of the app, and copies made to be looked at.
+            stt::clear_stale_imports(app.handle());
+            models::clear_stale_copies(app.handle());
+            mobile::clear_picked(app.handle());
+            opened::clear(&app.state::<AppState>().cache_dir);
             let _ = attachments::gc_local(app.handle());
             spawn_auto_load(app.handle());
             Ok(())
@@ -1909,6 +2034,8 @@ pub fn run() {
             meeting_rec_start,
             meeting_rec_append,
             meeting_rec_stop,
+            meeting_rec_recover,
+            meeting_here,
             meeting_import,
             meeting_transcribe,
             meeting_summarize,
