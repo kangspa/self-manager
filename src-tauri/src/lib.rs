@@ -1702,6 +1702,8 @@ pub fn run() {
             let http = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(600))
                 .connect_timeout(std::time::Duration::from_secs(15))
+                // Also after a redirect: tokens and AI models travel on it.
+                .https_only(true)
                 .build()?;
             app.manage(AppState {
                 db,
