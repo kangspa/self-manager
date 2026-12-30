@@ -847,8 +847,8 @@ fn call_tool(
         ),
     };
     match res {
-        Ok((text, note)) => (label, text, note),
-        Err(e) => (label, format!("오류: {e}"), "실패".into()),
+        Ok((text, note)) => (label, untrusted(&text), note),
+        Err(e) => (label, untrusted(&format!("오류: {e}")), "실패".into()),
     }
 }
 
@@ -1220,6 +1220,11 @@ fn answer_with(
     }
     let mut turns: Vec<(String, String)> = history[start..].to_vec();
     clean_history(&mut turns);
+    // A page pasted into a message is no more to be trusted than one read.
+    for t in turns.iter_mut().filter(|t| t.0 == "user") {
+        t.1 = untrusted(&t.1);
+    }
+    let asked = untrusted(text);
     // The message pushes back on the answer right before (`disputes`).
     let last_of = |role: &str| {
         history
@@ -1237,7 +1242,7 @@ fn answer_with(
     // The time right under the question (`now_note`), only in the prompt.
     turns.push((
         "user".into(),
-        format!("{text}\n{}", now_note(clock, lead.is_some() && disputed)),
+        format!("{asked}\n{}", now_note(clock, lead.is_some() && disputed)),
     ));
 
     let past = open(app).map(|c| past_in(&c, sid)).unwrap_or_default();
@@ -1395,7 +1400,7 @@ fn answer_with(
                 // (a small model copies the time into each of them).
                 let block = record_block(&ask, &result, note != "0건", wide);
                 if let Some(last) = turns.last_mut() {
-                    last.1 = format!("{text}\n\n{block}");
+                    last.1 = format!("{asked}\n\n{block}");
                 }
             }
         }
