@@ -7,7 +7,7 @@ import { getPref, onPref, setPref } from "../../lib/uiPrefs";
 import { useTauriEvent } from "../../lib/events";
 import { useMediaQuery } from "../../lib/hooks";
 import { useUnsaved } from "../../lib/unsaved";
-import { confirmDialog, PageHeader, SteadyText, toast, useEscLayer } from "../../components/ui";
+import { confirmDialog, PageHeader, pressable, SteadyText, toast, useEscLayer } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 // The same icon as the sidebar's 챗봇 menu (app/nav).
 import chatIcon from "@material-symbols/svg-400/rounded/forum.svg?raw";
@@ -214,11 +214,11 @@ function SessionItem({ s, on, onPick, onChanged }: { s: ChatSession; on: boolean
   if (edit !== null)
     return (
       <div className="chat-session on">
-        <input autoFocus value={edit} onChange={(e) => setEdit(e.target.value)} onBlur={save} onKeyDown={(e) => { if (e.key === "Enter") save(); }} />
+        <input autoFocus aria-label="대화 이름" value={edit} onChange={(e) => setEdit(e.target.value)} onBlur={save} onKeyDown={(e) => { if (e.key === "Enter") save(); }} />
       </div>
     );
   return (
-    <div className={`chat-session ${on ? "on" : ""}`} onClick={onPick}>
+    <div className={`chat-session ${on ? "on" : ""}`} {...pressable(onPick)} aria-current={on || undefined} title={s.title}>
       <span className="grow ellipsis">{s.title}</span>
       <button className="icon-btn sm" aria-label="이름 바꾸기" title="이름 바꾸기" onClick={(e) => { e.stopPropagation(); setEdit(s.title); }}><Icon svg={editIcon} size={16} /></button>
       <button className="icon-btn sm" aria-label="삭제" title="삭제" onClick={(e) => { e.stopPropagation(); remove(); }}><Icon svg={deleteIcon} size={16} /></button>

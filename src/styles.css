@@ -1006,7 +1006,7 @@ a.profile-item { text-decoration: none; }
 .chat-session:hover { background: var(--hover); color: var(--text); }
 .chat-session.on { background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
 .chat-session .icon-btn { visibility: hidden; padding: 2px 4px; font-size: 13px; }
-.chat-session:hover .icon-btn, .chat-session.on .icon-btn { visibility: visible; }
+.chat-session:hover .icon-btn, .chat-session:focus-within .icon-btn, .chat-session.on .icon-btn { visibility: visible; }
 /* Renaming: as high as the row's buttons, its text where the title's was (padding + border pulled out). */
 .chat-session input { flex: 1; height: 30px; padding: 2px 6px; margin: 0 -7px; }
 @media (pointer: coarse) {
