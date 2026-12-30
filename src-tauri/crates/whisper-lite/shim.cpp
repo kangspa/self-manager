@@ -1,5 +1,8 @@
 // Narrow C API over whisper.cpp so Rust never mirrors whisper_full_params
 // (a large struct whose layout changes between releases).
+// Loading and transcribing catch every C++ exception: whisper.cpp throws on
+// nonsense sizes in a damaged model file or when memory runs out, and one that
+// reaches Rust ends the app.
 #include "whisper.h"
 
 #include <atomic>
@@ -26,9 +29,13 @@ static bool on_abort(void * user) {
 }
 
 struct whisper_context * sm_whisper_init(const char * model_path) {
-    whisper_context_params cp = whisper_context_default_params();
-    cp.use_gpu = false;
-    return whisper_init_from_file_with_params(model_path, cp);
+    try {
+        whisper_context_params cp = whisper_context_default_params();
+        cp.use_gpu = false;
+        return whisper_init_from_file_with_params(model_path, cp);
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 void sm_whisper_free(struct whisper_context * ctx) {
@@ -36,6 +43,7 @@ void sm_whisper_free(struct whisper_context * ctx) {
 }
 
 // language: "ko", "en" or "auto". cancel_flag points to a Rust AtomicBool (may be null).
+// Returns 0, whisper's error code, or -100 for an exception.
 int sm_whisper_transcribe(struct whisper_context * ctx, const float * samples, int n_samples, const char * language,
                           int n_threads, sm_progress_fn progress, void * user, const void * cancel_flag) {
     sm_cb cb{progress, user, static_cast<const std::atomic<bool> *>(cancel_flag)};
@@ -50,7 +58,11 @@ int sm_whisper_transcribe(struct whisper_context * ctx, const float * samples, i
     p.progress_callback_user_data = &cb;
     p.abort_callback = on_abort;
     p.abort_callback_user_data = &cb;
-    return whisper_full(ctx, p, samples, n_samples);
+    try {
+        return whisper_full(ctx, p, samples, n_samples);
+    } catch (...) {
+        return -100;
+    }
 }
 
 int sm_whisper_n_segments(struct whisper_context * ctx) { return whisper_full_n_segments(ctx); }

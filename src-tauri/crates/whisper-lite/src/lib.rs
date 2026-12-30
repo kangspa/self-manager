@@ -43,12 +43,14 @@ pub struct Whisper {
     ctx: *mut RawCtx,
 }
 
-// whisper_context is used from one thread at a time (we never share &Whisper).
+// SAFETY: the context is not tied to the thread that made it, and it is used
+// from one thread at a time (every use takes `&mut self` or owns it).
 unsafe impl Send for Whisper {}
 
 impl Whisper {
     pub fn load(model: &Path) -> Result<Self, String> {
         let p = CString::new(model.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+        // SAFETY: `p` is a NUL-terminated string that outlives the call.
         let ctx = unsafe { sm_whisper_init(p.as_ptr()) };
         if ctx.is_null() {
             return Err(format!(
@@ -70,6 +72,9 @@ impl Whisper {
         mut progress: impl FnMut(i32),
     ) -> Result<Vec<Segment>, String> {
         extern "C" fn tramp(p: c_int, user: *mut c_void) {
+            // SAFETY: `user` is the pointer to `dynf` made below; whisper passes
+            // it back only during `sm_whisper_transcribe`, while `dynf` lives,
+            // and from the thread that runs that call.
             let f = unsafe { &mut *(user as *mut &mut dyn FnMut(i32)) };
             f(p);
         }
@@ -78,6 +83,9 @@ impl Whisper {
         let user = &mut dynf as *mut &mut dyn FnMut(i32) as *mut c_void;
         // AtomicBool has the same in-memory representation as std::atomic<bool>.
         let cancel_ptr = cancel as *const AtomicBool as *const c_void;
+        // SAFETY: `ctx` is non-null (checked in `load`) and not freed before
+        // `drop`; the samples, `lang`, `user` and `cancel` all outlive the call,
+        // and the length is that of the slice.
         let rc = unsafe {
             sm_whisper_transcribe(
                 self.ctx,
@@ -96,20 +104,26 @@ impl Whisper {
         if rc != 0 {
             return Err(format!("whisper_full 실패 (코드 {rc})"));
         }
+        // SAFETY: `ctx` is valid, as above.
         let n = unsafe { sm_whisper_n_segments(self.ctx) };
         let mut out = Vec::with_capacity(n.max(0) as usize);
         for i in 0..n {
+            // SAFETY: `ctx` is valid and `i` is below the segment count.
             let t = unsafe { sm_whisper_segment_text(self.ctx, i) };
             let text = if t.is_null() {
                 String::new()
             } else {
+                // SAFETY: a non-null, NUL-terminated string owned by `ctx`,
+                // copied before the next call that could change it.
                 unsafe { CStr::from_ptr(t) }
                     .to_string_lossy()
                     .trim()
                     .to_string()
             };
             // whisper timestamps are in 10 ms units
+            // SAFETY: as for the text of segment `i`.
             let start = unsafe { sm_whisper_segment_t0(self.ctx, i) } as f64 / 100.0;
+            // SAFETY: as above.
             let end = unsafe { sm_whisper_segment_t1(self.ctx, i) } as f64 / 100.0;
             out.push(Segment { start, end, text });
         }
@@ -119,6 +133,7 @@ impl Whisper {
 
 impl Drop for Whisper {
     fn drop(&mut self) {
+        // SAFETY: made by `sm_whisper_init`, freed only here, once.
         unsafe { sm_whisper_free(self.ctx) };
     }
 }

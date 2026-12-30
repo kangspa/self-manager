@@ -35,7 +35,9 @@ fn main() {
         .define("_CRT_SECURE_NO_WARNINGS", None)
         .warnings(false);
     if target_env == "msvc" {
-        b.flag("/utf-8").flag("/EHsc");
+        // /EHs, not /EHsc: whisper.h declares its functions extern "C", and with
+        // the c MSVC may take them as never throwing and drop the shim's handlers.
+        b.flag("/utf-8").flag("/EHs");
     }
     b.compile("whisper_lite");
 
