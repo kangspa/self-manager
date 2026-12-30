@@ -116,7 +116,7 @@ async function dueReminders(): Promise<Due[]> {
       for (const t of times) {
         const [h, m] = t.split(":").map(Number);
         const at = new Date(d.getFullYear(), d.getMonth(), d.getDate(), h, m);
-        // Not one about to fire: the reschedule cancelled its alarm a moment ago.
+        // Not one about to fire: it would be past before it is handed over.
         if (at.getTime() > now.getTime() + 1_000) due.push({ at, p });
       }
     }
@@ -147,23 +147,41 @@ let channelMade = false;
 /** Schedules after another is done, so two never interleave their cancel and add. */
 let running: Promise<void> = Promise.resolve();
 
+/** What the OS holds now, as text (see rescheduleDailyReminders); null = not known. */
+let applied: string | null = null;
+/** The ids handed over last; null = not known (the first run, after a failure): any of the range. */
+let handed: number[] | null = null;
+
 /**
  * Android: replaces every daily reminder handed to the OS with the ones due
- * now (see dueReminders). Does nothing elsewhere, and nothing without
- * notification permission (asked when a time is added in settings). Never throws.
+ * now (see dueReminders), unless they are the same ones: any setting stored
+ * leads here, and each id cancelled or added costs the phone several calls.
+ * Does nothing elsewhere, and nothing without notification permission (asked
+ * when a time is added in settings). Never throws.
  */
 export function rescheduleDailyReminders(): Promise<void> {
   if (!isAndroid) return Promise.resolve();
   running = running.then(async () => {
     try {
+      const all = await dueReminders();
+      const allowed = all.length > 0 && (await notifyAllowed());
+      const now = JSON.stringify([allowed, all.map((d) => [d.at.getTime(), title(d.p)])]);
+      if (now === applied) return;
+      applied = null;
       // Reminders showing in the notification shade stay: cancelling an id
       // also takes its notification away, and so does reusing the id.
       const shown = new Set((await active().catch(() => [])).map((n) => n.id));
-      const ids = Array.from({ length: MAX }, (_, i) => BASE + i).filter((id) => !shown.has(id));
-      // Every free id of the range, not just the last ones: also clears alarms of a profile switched away from.
-      await cancel(ids);
-      const due = (await dueReminders()).slice(0, ids.length);
-      if (!due.length || !(await notifyAllowed())) return;
+      const range = Array.from({ length: MAX }, (_, i) => BASE + i);
+      const ids = range.filter((id) => !shown.has(id));
+      // The first run clears the whole range: also alarms of a profile switched away from.
+      const old = (handed ?? range).filter((id) => !shown.has(id));
+      if (old.length) await cancel(old);
+      handed = [];
+      if (!allowed) {
+        applied = now;
+        return;
+      }
+      const due = all.slice(0, ids.length);
       if (!channelMade) {
         // Android 7 has no channels (rejected there); its notifications vibrate by the phone's own setting.
         await createChannel({ id: CHANNEL, name: "일일 관리 알림", description: "꼭 해야 하는 날의 일일 관리 항목", importance: Importance.High, vibration: true }).catch(() => undefined);
@@ -172,7 +190,11 @@ export function rescheduleDailyReminders(): Promise<void> {
       await invoke("plugin:notification|batch", {
         notifications: due.map((d, i) => keepAfterRestart({ id: ids[i], channelId: CHANNEL, title: title(d.p), body: body(d.at), schedule: Schedule.at(d.at, false, true), autoCancel: true })),
       });
+      handed = ids.slice(0, due.length);
+      applied = now;
     } catch (e) {
+      applied = null;
+      handed = null;
       console.warn("daily reminders", e);
     }
   });
