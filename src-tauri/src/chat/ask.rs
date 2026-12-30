@@ -322,7 +322,20 @@ pub(super) fn record_score(text: &str) -> i32 {
     }
     // "주가" but not "자주가나".
     let stock = crate::literal_regex("(^|[^자])주가").is_match(&compact);
+    // "오늘비와?", "내일기온": weather written together with a day. Word by
+    // word: "회비와 선물값" and "전기온수매트" only hold the same letters.
+    let glued_weather = words.iter().any(|w| {
+        let r = ["오늘", "내일", "어제", "모레", "지금", "주말"]
+            .iter()
+            .find_map(|d| w.strip_prefix(d))
+            .unwrap_or(w);
+        ["비온", "비와", "비오나", "비올", "눈와", "눈온"]
+            .iter()
+            .any(|k| r.starts_with(k))
+            || (w.contains("기온") && !w.contains("전기온"))
+    });
     if about_weather(text)
+        || glued_weather
         || stock
         || has(&[
             "뉴스",
@@ -338,14 +351,7 @@ pub(super) fn record_score(text: &str) -> i32 {
             "할수있",
             "가능해",
             "가능한",
-            "비온",
-            "비와",
-            "비오나",
-            "비올",
-            "눈와",
-            "눈온",
             "몇도",
-            "기온",
             "미세먼지",
         ])
     {
@@ -934,4 +940,31 @@ pub(super) fn monthly(text: &str) -> bool {
         .iter()
         .any(|k| compact.contains(k))
         && compact.contains("얼마")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weather_letters_inside_other_words_are_no_weather() {
+        for q in [
+            "전기온수매트 언제 샀지?",
+            "모임 회비와 선물값 얼마였지?",
+            "발표 준비와 회의 언제 했지",
+            "이번 달 식비와 교통비 얼마 썼어?",
+        ] {
+            assert!(asks_records(q), "{q}: {}", record_score(q));
+        }
+        for q in [
+            "오늘비와?",
+            "내일비오나",
+            "내일기온",
+            "서울기온 어때?",
+            "지난주기온 어땠어?",
+            "어제눈온거 맞아?",
+        ] {
+            assert!(record_score(q) < RECORD_SCORE, "{q}: {}", record_score(q));
+        }
+    }
 }
