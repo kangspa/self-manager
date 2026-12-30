@@ -3,7 +3,7 @@ import { api, db, onChange, type Row, type Table } from "../../lib/api";
 import { ItemExpenses, type PickedItem } from "./ItemExpenses";
 import { useLoad } from "../../lib/hooks";
 import { addDays, dayDiff, fmtDate, today, won } from "../../lib/date";
-import { Empty, run, Seg, useEscLayer } from "../../components/ui";
+import { Empty, run, Seg, toast, useEscLayer } from "../../components/ui";
 import { BasisToggle, useBasis } from "./ledgerShared";
 import { RangeBoxes } from "../../components/DayBox";
 import { dashRange, DASH_PERIODS, DashPeriod, unnamed } from "./ledgerMath";
@@ -398,7 +398,7 @@ function Figures({ v, onPick, onEdit }: { v: Loaded; onPick: (item: PickedItem) 
           <div className="section-title">큰 지출 TOP 5 <span className="faint small">눌러서 열기</span></div>
           {data.top.length === 0 && <Empty>이 기간에 지출이 없습니다</Empty>}
           {data.top.map((t: any) => (
-            <button key={t.id} type="button" className="row-btn dash-top" onClick={() => void run(async () => { const r = await db.get("expenses", t.id); if (r) onEdit(r); })}>
+            <button key={t.id} type="button" className="row-btn dash-top" onClick={() => void run(async () => { const r = await db.get("expenses", t.id); if (r) onEdit(r); else toast("지출을 찾을 수 없습니다 (지워졌을 수 있습니다)", "error"); })}>
               <span className="meta" style={{ width: 70 }}>{fmtDate(t.day)}</span>
               <span className="ellipsis grow">{t.name}</span>
               <b className="small">{won(t.amount)}</b>
