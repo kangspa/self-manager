@@ -46,6 +46,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager};
 
+use crate::device::SeenBackup;
 use crate::error::{Error, Result};
 use crate::AppState;
 
@@ -563,6 +564,7 @@ fn forget_drive_ids(d: &mut crate::device::DeviceConfig) {
     d.drive_file_id = None;
     d.drive_folder_id = None;
     d.drive_files_folder_id = None;
+    d.upload_over = None;
 }
 
 /// Remembers `id` as the backup this device is now in step with. Set together
@@ -1141,6 +1143,9 @@ pub struct DriveFile {
     /// Drive's hash of the content (hex): tells whether it is a certain file here.
     #[serde(skip_serializing)]
     pub sha256: Option<String>,
+    /// The revision that is its content now (see `overwritten`).
+    #[serde(skip_serializing)]
+    pub head_revision: Option<String>,
     /// Conversations copies only (chat_sync.rs): `appProperties.mergedAs`,
     /// the stamp a device had merged when it moved the copy to the trash.
     #[serde(skip_serializing)]
@@ -1150,6 +1155,27 @@ pub struct DriveFile {
     /// filled in on shared drives.)
     #[serde(skip_serializing)]
     pub retired_at: Option<i64>,
+}
+
+impl DriveFile {
+    /// When the file was last modified (Drive's own clock), in ms.
+    pub fn modified_ms(&self) -> Option<i64> {
+        rfc3339_ms(self.modified_time.as_deref()?)
+    }
+
+    /// Its present state, to recognise later what came after it.
+    pub fn seen(&self) -> Option<SeenBackup> {
+        Some(SeenBackup {
+            revision: self.head_revision.clone()?,
+            at: self.modified_ms()?,
+        })
+    }
+}
+
+fn rfc3339_ms(t: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(t)
+        .ok()
+        .map(|d| d.timestamp_millis())
 }
 
 /// Drive API file JSON -> `DriveFile` (missing fields become None / "").
@@ -1163,6 +1189,7 @@ fn parse_drive_file(v: &Value) -> DriveFile {
             .and_then(|s| s.parse().ok()),
         device: v["appProperties"]["device"].as_str().map(String::from),
         sha256: v["sha256Checksum"].as_str().map(String::from),
+        head_revision: v["headRevisionId"].as_str().map(String::from),
         merged_as: v["appProperties"]["mergedAs"].as_str().map(String::from),
         retired_at: v["appProperties"]["retiredAt"]
             .as_str()
@@ -1171,7 +1198,7 @@ fn parse_drive_file(v: &Value) -> DriveFile {
 }
 
 /// What the app asks Drive to tell about a file (`parse_drive_file`).
-const FILE_FIELDS: &str = "id,name,modifiedTime,size,appProperties,sha256Checksum";
+const FILE_FIELDS: &str = "id,name,modifiedTime,size,appProperties,sha256Checksum,headRevisionId";
 
 /// File or folder `id` as it is on Drive now; None when it is deleted or in
 /// the trash (also with the folder it is in). Drive goes on taking uploads
@@ -1421,6 +1448,92 @@ pub async fn upload_backup(
         r => r?,
     };
     Ok(parse_drive_file(&v))
+}
+
+/// The revision of another device's upload that `ours` was written over, if any:
+/// Drive has no conditional update, so two devices that compared with the same
+/// state (`seen`) both upload onto it and only the later one stays. Asked after
+/// the upload; Drive keeps the overwritten content as a revision.
+/// Used by: sync.rs (`put_back_overwritten`).
+pub async fn overwritten(
+    app: &AppHandle,
+    epoch: u64,
+    ours: &DriveFile,
+    seen: &SeenBackup,
+) -> Result<Option<String>> {
+    let Some(head) = &ours.head_revision else {
+        return Ok(None);
+    };
+    let url = format!("{DRIVE_FILES}/{}/revisions", ours.id);
+    let q: Vec<(&str, String)> = vec![
+        (
+            "fields",
+            "nextPageToken,revisions(id,modifiedTime)".to_string(),
+        ),
+        ("pageSize", "1000".to_string()),
+    ];
+    let all = authed(
+        app,
+        || session_at(app, epoch),
+        |token| {
+            let (url, q) = (url.clone(), q.clone());
+            async move {
+                let mut all = Vec::new();
+                each_page(&app.state::<AppState>().http, &url, &token, q, |v| {
+                    for r in v["revisions"].as_array().into_iter().flatten() {
+                        let at = r["modifiedTime"].as_str().and_then(rfc3339_ms);
+                        if let (Some(id), Some(at)) = (r["id"].as_str(), at) {
+                            all.push((id.to_string(), at));
+                        }
+                    }
+                })
+                .await?;
+                Ok(all)
+            }
+        },
+    )
+    .await?;
+    Ok(revision_between(all, head, seen))
+}
+
+/// The last revision before `ours`, if it came after `seen`. Its time decides
+/// as well as its id: Drive drops old revisions, and what then comes before
+/// ours may be one from long ago that the user told Drive to keep.
+fn revision_between(mut all: Vec<(String, i64)>, ours: &str, seen: &SeenBackup) -> Option<String> {
+    all.sort_by_key(|(_, at)| *at);
+    let i = all.iter().position(|(id, _)| id == ours)?;
+    let (id, at) = all.get(i.checked_sub(1)?)?;
+    (ours != seen.revision && *id != seen.revision && *at > seen.at).then(|| id.clone())
+}
+
+/// Downloads revision `revision` of Drive file `id` (see `download_to`).
+/// Used by: sync.rs (`put_back_overwritten`).
+pub async fn download_revision(
+    app: &AppHandle,
+    epoch: u64,
+    id: &str,
+    revision: &str,
+    dest: &std::path::Path,
+) -> Result<()> {
+    download_to(
+        app,
+        epoch,
+        &format!("{id}/revisions/{revision}"),
+        dest,
+        None,
+    )
+    .await
+}
+
+/// Whether the same call may well succeed later: the connection, the session or
+/// this device's disk was the problem, not what was asked for.
+/// Used by: sync.rs (`put_back_overwritten`).
+pub fn is_passing(e: &Error) -> bool {
+    match e {
+        Error::Http(h) => !h.is_decode(),
+        Error::Session(_) | Error::Io(_) => true,
+        _ => false,
+    }
 }
 
 /// Uploads the conversations snapshot at `path` as a new
@@ -1993,6 +2106,36 @@ mod tests {
             d.drive_epoch, 1,
             "work started before the reset can no longer record anything"
         );
+    }
+
+    /// Two devices uploaded over the same state: the later one has to notice.
+    #[test]
+    fn an_upload_that_overwrote_another_one_is_noticed() {
+        let seen = SeenBackup {
+            revision: "x".into(),
+            at: 100,
+        };
+        let revs = |l: &[(&str, i64)]| l.iter().map(|(id, at)| (id.to_string(), *at)).collect();
+        let lost = |l: &[(&str, i64)], ours| revision_between(revs(l), ours, &seen);
+        assert_eq!(lost(&[("w", 50), ("x", 100), ("a", 200)], "a"), None);
+        let both = [("b", 210), ("x", 100), ("a", 200)];
+        assert_eq!(lost(&both, "b").as_deref(), Some("a"));
+        assert_eq!(
+            lost(&both, "a"),
+            None,
+            "the one that came first lost nothing"
+        );
+        assert_eq!(
+            lost(&[("x", 100), ("a", 200), ("a2", 205), ("b", 210)], "b").as_deref(),
+            Some("a2"),
+            "the other device's latest"
+        );
+        // Drive has dropped the state we saw.
+        assert_eq!(lost(&[("a", 200), ("b", 210)], "b").as_deref(), Some("a"));
+        assert_eq!(lost(&[("kept", 10), ("b", 210)], "b"), None, "years old");
+        assert_eq!(lost(&[("b", 210)], "b"), None, "a new file");
+        assert_eq!(lost(&[("x", 100)], "b"), None, "not listed yet");
+        assert_eq!(lost(&[("w", 50), ("x", 100)], "x"), None, "nothing new");
     }
 
     /// Drive answers for a file in the trash as if it were in place.

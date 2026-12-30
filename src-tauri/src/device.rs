@@ -103,6 +103,15 @@ impl SttConfig {
     }
 }
 
+/// A state of the Drive backup: its revision id, and when Drive got it (ms, by
+/// Drive's clock).
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+#[serde(default)]
+pub struct SeenBackup {
+    pub revision: String,
+    pub at: i64,
+}
+
 /// Everything stored in one profile's `device.json`. All timestamps are
 /// unix milliseconds unless noted.
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -117,6 +126,9 @@ pub struct DeviceConfig {
     /// The Drive backup file (`selfmanager-backup.db`) that
     /// `synced_local_modified` and `base.db` are about.
     pub drive_file_id: Option<String>,
+    /// What Drive held when the last upload began. A newer revision under that
+    /// upload is another device's, overwritten unseen (sync.rs `finish_upload`).
+    pub upload_over: Option<SeenBackup>,
     /// Bumped whenever the Drive state above is reset: for another account,
     /// and on logout (google.rs `forget_drive_ids`).
     /// Work that started before (a status check, a file sync) records what it

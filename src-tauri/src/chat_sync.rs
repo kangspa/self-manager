@@ -1717,6 +1717,7 @@ mod tests {
             local_modified: lm,
             device: None,
             sha256: None,
+            head_revision: None,
             merged_as: mark.map(String::from),
             retired_at: Some(100),
         };

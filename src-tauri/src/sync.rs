@@ -41,6 +41,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::chat_sync::{remove_temp_db, TempDb};
 use crate::db::{now_ms, validate_db_file};
+use crate::device::SeenBackup;
 use crate::error::{Error, Result};
 use crate::google::{self, DriveFile};
 use crate::merge::{merge_files, Prefer};
@@ -244,18 +245,29 @@ async fn upload_live(app: &AppHandle, remote: Option<&DriveFile>) -> Result<bool
     if remote.is_none() && google::find_backup(app).await?.is_some() {
         return Ok(false);
     }
+    // Kept in the file too: the app may be killed before `finish_upload`.
+    let seen = remote.and_then(DriveFile::seen);
+    state.device.update(|d| d.upload_over = seen)?;
     // After an error the snapshot stays: Drive may have taken the upload all the
     // same (see `lost_upload`).
     let f = google::upload_backup(app, &next, lm, remote.map(|r| r.id.as_str())).await?;
-    finish_upload(app, &f, lm)
+    finish_upload(app, &f, lm).await
 }
 
 /// Drive holds the snapshot `base.next.db` (stamp `lm`) as `f`: records it as
 /// the state both sides agree on. An error leaves the snapshot in place, and
-/// the next pass finishes this (see `lost_upload`).
-fn finish_upload(app: &AppHandle, f: &DriveFile, lm: i64) -> Result<bool> {
+/// the next pass finishes this (see `lost_upload`). Returns false when the
+/// upload was undone for another device's: nothing is recorded, so the next
+/// pass sees both sides changed and merges with the old base, asking as usual.
+async fn finish_upload(app: &AppHandle, f: &DriveFile, lm: i64) -> Result<bool> {
     let state = app.state::<AppState>();
     let next = next_base_path(app);
+    if let Some(seen) = state.device.get().upload_over {
+        if put_back_overwritten(app, f, seen).await? {
+            remove_temp_db(&next);
+            return Ok(false);
+        }
+    }
     flush_file(&next)?;
     std::fs::rename(&next, base_path(app))?;
     let now = now_ms();
@@ -267,6 +279,50 @@ fn finish_upload(app: &AppHandle, f: &DriveFile, lm: i64) -> Result<bool> {
         d.last_backup_at = Some(now);
     })?;
     Ok(true)
+}
+
+/// Our upload `f` was meant for the state `seen`. If it overwrote another
+/// device's upload instead, that one is put back on Drive, with its own stamp:
+/// ours is still here in full, while the other device takes its edits for
+/// synced and would drop them for whatever is on Drive. Returns whether it did.
+async fn put_back_overwritten(app: &AppHandle, f: &DriveFile, seen: SeenBackup) -> Result<bool> {
+    let epoch = app.state::<AppState>().device.get().drive_epoch;
+    let (mut head, mut seen) = (f.clone(), seen);
+    let mut undone = false;
+    // Again after putting one back, which may have overwritten the next one.
+    for _ in 0..3 {
+        let put = async {
+            let Some(lost) = google::overwritten(app, epoch, &head, &seen).await? else {
+                return Ok(None);
+            };
+            eprintln!("sync: this upload replaced another device's, putting that one back");
+            let tmp = TempDb::new(app.state::<AppState>().cache_dir.join(OVERWRITTEN));
+            google::download_revision(app, epoch, &head.id, &lost, &tmp.0).await?;
+            let lm = validate_db_file(&tmp.0)?;
+            google::upload_backup(app, &tmp.0, lm, Some(&head.id))
+                .await
+                .map(Some)
+        }
+        .await;
+        match put {
+            Ok(Some(back)) => {
+                undone = true;
+                let ours = std::mem::replace(&mut head, back).seen();
+                let Some(ours) = ours else { break };
+                seen = ours;
+            }
+            Ok(None) => break,
+            // Not finished: the next pass finds the snapshot and asks again.
+            Err(e) if google::is_passing(&e) => return Err(e),
+            // Never possible (Drive won't list or give the revision, or it is no
+            // DB): the upload counts, or no sync would ever finish.
+            Err(e) => {
+                eprintln!("sync: check for an overwritten upload: {e}");
+                break;
+            }
+        }
+    }
+    Ok(undone)
 }
 
 /// The stamp of the snapshot at `next` when `remote` is that very file: an
@@ -296,6 +352,7 @@ async fn download_remote(app: &AppHandle, epoch: u64, f: &DriveFile) -> Result<T
 /// Working copies of the DB in the cache folder (`TempDb`), each in use only
 /// under the sync lock.
 const DOWNLOAD: &str = "download.db";
+const OVERWRITTEN: &str = "overwritten.db";
 const MERGE_LOCAL: &str = "merge-local.db";
 const MERGE_REMOTE: &str = "merge-remote.db";
 const MERGE_BASE: &str = "merge-base.db";
@@ -308,6 +365,7 @@ const MERGE_OUT: &str = "merge-out.db";
 pub fn clear_stale_copies(cache_dir: &Path) {
     let names = [
         DOWNLOAD,
+        OVERWRITTEN,
         MERGE_LOCAL,
         MERGE_REMOTE,
         MERGE_BASE,
@@ -430,14 +488,6 @@ pub enum Outcome {
     },
 }
 
-/// When the Drive file was last modified (Drive's own clock), in ms.
-fn drive_saved_ms(f: &DriveFile) -> Option<i64> {
-    f.modified_time
-        .as_deref()
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-        .map(|d| d.timestamp_millis())
-}
-
 /// Decides from the saved timestamps what to do:
 /// only one side changed since the last sync -> download or upload;
 /// both changed -> three-way merge; real conflicts -> ask (or skip when not interactive).
@@ -534,7 +584,9 @@ async fn reconcile_once(
     if let Some(r) = &remote {
         if r.local_modified != cfg.synced_local_modified {
             if let Some(lm) = lost_upload(&next_base_path(app), r)? {
-                finish_upload(app, r, lm)?;
+                if !finish_upload(app, r, lm).await? {
+                    return Ok(None);
+                }
                 cfg = state.device.get();
             }
         }
@@ -656,7 +708,7 @@ async fn reconcile_once(
             if !rep.applied {
                 let o = Outcome::NeedsChoice {
                     local_saved_at: local_lm,
-                    drive_saved_at: drive_saved_ms(&remote),
+                    drive_saved_at: remote.modified_ms(),
                     conflicts: rep.conflicts,
                 };
                 if interactive {
@@ -927,6 +979,7 @@ mod tests {
             local_modified: Some(1),
             device: None,
             sha256: sha256.map(String::from),
+            head_revision: None,
             merged_as: None,
             retired_at: None,
         }
