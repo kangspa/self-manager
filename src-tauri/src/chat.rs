@@ -1132,6 +1132,75 @@ fn as_refs(t: &[(String, String)]) -> Vec<(&str, &str)> {
     t.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect()
 }
 
+/// Tokens an answer should have room for after the prompt.
+const ANSWER_ROOM: usize = 1400;
+
+/// Fewest tokens worth starting an answer with.
+const LEAST_ROOM: usize = 200;
+
+/// The newest turns of `history` that take at most a third of the context
+/// (`count`: tokens of a text).
+/// Used by: `answer_with`.
+fn history_turns(
+    count: &dyn Fn(&str) -> usize,
+    history: &[(String, String)],
+    n_ctx: usize,
+) -> Vec<(String, String)> {
+    let budget = n_ctx / 3;
+    let mut used = 0;
+    let mut start = history.len();
+    for (i, (_, c)) in history.iter().enumerate().rev() {
+        let n = count(c) + 8;
+        if used + n > budget {
+            break;
+        }
+        used += n;
+        start = i;
+    }
+    history[start..].to_vec()
+}
+
+/// A turn of the conversation: ("user" | "assistant", text).
+type Turn = (String, String);
+
+/// Leaves out the oldest of `turns` until the prompt they make (`prompt`:
+/// its tokens) has room for the answer after it, for a long question; the
+/// question itself, the last turn, always stays. A small model's context
+/// keeps a quarter for the answer. Err when the question alone leaves too
+/// little to answer in.
+/// Used by: `answer_with`.
+fn make_room(
+    turns: &mut Vec<Turn>,
+    n_ctx: usize,
+    prompt: &dyn Fn(&[Turn]) -> Result<usize>,
+) -> Result<()> {
+    let room = ANSWER_ROOM.min(n_ctx / 4);
+    let mut used = prompt(turns)?;
+    while used + room > n_ctx && turns.len() > 1 {
+        turns.remove(0);
+        used = prompt(turns)?;
+    }
+    if used + LEAST_ROOM > n_ctx {
+        return Err(Error::msg(
+            "질문이 모델이 한 번에 읽을 수 있는 길이를 넘었습니다. 내용을 나누어 보내 주세요.",
+        ));
+    }
+    Ok(())
+}
+
+/// `text` cut by a quarter at a time until it takes at most `room` tokens
+/// (or is down to 200 letters), and whether it was cut.
+/// Used by: `answer_with`.
+fn fit(count: &dyn Fn(&str) -> usize, mut text: String, room: usize) -> (String, bool) {
+    let mut cut = false;
+    while count(&text) > room && text.chars().count() > 200 {
+        let keep = text.chars().count() * 3 / 4;
+        text = clip(&text, keep);
+        cut = true;
+    }
+    (text, cut)
+}
+
 /// The app's search for a record question (`recall::search_plan`) on a
 /// read-only connection of its own, so the screens are not kept waiting
 /// while rows are compared by meaning; the embedding model is loaded only if
@@ -1179,7 +1248,8 @@ fn records_read(app: &AppHandle) -> Option<Connection> {
 /// The answering loop on a loaded engine.
 /// 1. Prompt: system text (the user's date and time from `clock`; the web
 ///    tools only when the web may be used) + the newest history turns
-///    within a third of the context + the question.
+///    within a third of the context (fewer for a long question) + the
+///    question.
 /// 2. Set up what the tools may do: readable URLs (`seen`), the privacy
 ///    filter, and whether the user is replying to an earlier ask.
 ///    `plan_web` may search right away (a yes to "검색할까요?", a follow-up
@@ -1206,19 +1276,8 @@ fn answer_with(
 ) -> Result<(String, Vec<Value>)> {
     let today = clock.today();
     let n_ctx = eng.n_ctx();
-    // Newest turns first until the budget is spent.
-    let budget = n_ctx / 3;
-    let mut used = 0;
-    let mut start = history.len();
-    for (i, (_, c)) in history.iter().enumerate().rev() {
-        let n = eng.count(c) + 8;
-        if used + n > budget {
-            break;
-        }
-        used += n;
-        start = i;
-    }
-    let mut turns: Vec<(String, String)> = history[start..].to_vec();
+    let count = |t: &str| eng.count(t);
+    let mut turns = history_turns(&count, history, n_ctx);
     clean_history(&mut turns);
     // A page pasted into a message is no more to be trusted than one read.
     for t in turns.iter_mut().filter(|t| t.0 == "user") {
@@ -1372,9 +1431,12 @@ fn answer_with(
         };
         if let Some(mut ask) = recall::ask_with_records(text, today, prior.as_ref(), &known) {
             ask.now = Some(clock.now.time());
-            emit(app, sid, "", &tools, Some("기록 찾는 중"));
-            let found = search_records_for(app, sid, &tools, &ask);
-            if let Ok((mut result, note, args)) = found {
+            emit(app, sid, "", tools, Some("기록 찾는 중"));
+            let found = search_records_for(app, sid, tools, &ask, cancel);
+            // Stopped, not "nothing found".
+            go_on(cancel)?;
+            if let Ok((result, note, args)) = found {
+                let result = untrusted(&result);
                 records_in = true;
                 // The days had nothing: every date was searched.
                 let wide =
@@ -1421,15 +1483,22 @@ fn answer_with(
     if disputed {
         mark_disputed(&mut turns);
     }
+    make_room(&mut turns, n_ctx, &|t| {
+        Ok(eng.count(&eng.chat_prompt(&system, &as_refs(t))?))
+    })?;
 
-    let mut run = eng.run()?;
-    emit(app, sid, "", &tools, Some("질문 읽는 중"));
-    run.feed(&eng.chat_prompt(&system, &as_refs(&turns))?, cancel)?;
-    if let Some(l) = lead {
-        run.feed(&format!("{l}\n"), cancel)?;
-    }
-    let mut last_shown = String::new();
-    let mut last_sent = String::new();
+    emit(app, sid, "", tools, Some("질문 읽는 중"));
+    let mut talk = Talk {
+        eng,
+        run: eng.run()?,
+        system,
+        turns,
+        lead,
+        last_shown: String::new(),
+        last_sent: String::new(),
+        cancel,
+    };
+    talk.open()?;
     // The app searched once for a model that only said it did.
     let mut forced = false;
     for round in 0..=MAX_TOOL_ROUNDS {
