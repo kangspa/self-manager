@@ -1,4 +1,4 @@
-import { ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { memo, ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Link } from "react-router-dom";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -113,8 +113,10 @@ const EXAMPLES = ["이번 달 가계부 지출 합계 알려줘", "이번 주 �
  * user's records away. So a [text](url) says where it goes: the site for an
  * address in `known` (urlsIn: found by a search, or given by the user), the
  * whole address for any other.
+ * memo, like Tools and Sources: each key typed and each streamed piece redraws
+ * the page, and must not parse every answer of the conversation again.
  */
-function Answer({ text, known }: { text: string; known: Set<string> }) {
+const Answer = memo(function Answer({ text, known }: { text: string; known: Set<string> }) {
   const out: ReactNode[] = [];
   let list: ReactNode[] = [];
   // Close the list being collected (if any) and add it to the output.
@@ -157,10 +159,10 @@ function Answer({ text, known }: { text: string; known: Set<string> }) {
   });
   flush();
   return <div className="chat-md">{out}</div>;
-}
+});
 
 /** Chips for the tools the model used for an answer (marked when one failed). */
-function Tools({ tools }: { tools: ChatTool[] }) {
+const Tools = memo(function Tools({ tools }: { tools: ChatTool[] }) {
   if (!tools.length) return null;
   return (
     <div className="chat-tools">
@@ -172,10 +174,10 @@ function Tools({ tools }: { tools: ChatTool[] }) {
       ))}
     </div>
   );
-}
+});
 
 /** Pages the answer's web search found or read: links to check it against (first 5, duplicates dropped, labelled by host). */
-function Sources({ tools }: { tools: ChatTool[] }) {
+const Sources = memo(function Sources({ tools }: { tools: ChatTool[] }) {
   const links = tools.flatMap((t) => t.links ?? []).filter((l, i, all) => all.findIndex((x) => x.url === l.url) === i);
   if (!links.length) return null;
   return (
@@ -188,7 +190,7 @@ function Sources({ tools }: { tools: ChatTool[] }) {
       ))}
     </div>
   );
-}
+});
 
 /**
  * One conversation in the side list: click to open, the pencil to rename in
