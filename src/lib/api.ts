@@ -50,7 +50,9 @@ function invoke<T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions): Pro
   // One "row" per command and what it is about. The newest choice replaces an
   // earlier one, except a text: a name or a typed notification only itself.
   const a = (args ?? {}) as Record<string, unknown>;
-  const what = `${cmd}:${a.id ?? a.session ?? a.inboxId ?? ""}`;
+  // Storing a recording, bringing it back and throwing it away settle the same thing.
+  const kind = cmd.startsWith("meeting_rec_") ? "meeting_rec" : cmd;
+  const what = `${kind}:${a.id ?? a.session ?? a.inboxId ?? ""}`;
   // Not the moment it was typed: the same text added again later makes the first try good.
   const row = { id: 0, args: JSON.stringify(a, (k, v) => (k === "posted_at" ? undefined : v)) };
   const text = cmd === "chat_rename" || cmd === "notif_add_typed";
@@ -63,6 +65,11 @@ function invoke<T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions): Pro
     },
     (why, at) => [notStored(what, row, why, at)],
   );
+}
+/** Nothing of note `id`'s recording is left to store (the pieces recorder.ts could not send too). */
+function recordingGone(id: number) {
+  removed("recording", id);
+  removed(`meeting_rec:${id}`, 0);
 }
 async function send<T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions): Promise<T> {
   const plain = args === undefined || (typeof args === "object" && !ArrayBuffer.isView(args) && !(args instanceof ArrayBuffer) && !Array.isArray(args));
@@ -406,6 +413,7 @@ export const api = {
   /** Deletes that recording instead; the note keeps what it has. */
   recDiscard: async (id: number) => {
     await invoke("meeting_rec_discard", { id });
+    recordingGone(id);
     notifyChange("meetings");
   },
   /** Only this device knows: is work on the note going on here, and how long is a recording that was cut off (null: none). */
@@ -415,6 +423,7 @@ export const api = {
   meetingSummarize: (id: number) => invoke<Row>("meeting_summarize", { id }),
   meetingDelete: async (id: number) => {
     await invoke("meeting_delete", { id });
+    recordingGone(id);
     notifyChange("meetings");
   },
   meetingCancel: (id: number) => invoke("meeting_cancel", { id }),

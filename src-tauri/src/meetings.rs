@@ -152,7 +152,7 @@ pub(crate) async fn meeting_rec_stop(
         return set_meeting(
             &app,
             id,
-            json!({ "status": status_without_recording(&app, id, &m, stopped.before.as_deref())?, "audio_path": null }),
+            json!({ "status": status_without_recording(&m, stopped.before.as_deref()), "audio_path": null }),
         );
     }
     store_recording(&app, id, &staged, stopped.seconds, chrono::Local::now())
@@ -236,10 +236,8 @@ pub(crate) async fn meeting_rec_discard(
     }
     // Left so by the app that was killed.
     if m["status"].as_str() == Some("recording") {
-        let back = status_without_recording(&app, id, &m, None)?;
-        if back.as_deref() != Some("recording") {
-            set_meeting(&app, id, json!({ "status": back }))?;
-        }
+        let back = status_without_recording(&m, None);
+        set_meeting(&app, id, json!({ "status": back }))?;
     }
     Ok(())
 }
@@ -312,7 +310,7 @@ pub(crate) async fn meeting_import(
         Err(e) => {
             // This import's own file; nothing else uses it.
             let _ = std::fs::remove_file(&dest);
-            let back = status_without_recording(&app, id, &before, before["status"].as_str())?;
+            let back = status_without_recording(&before, before["status"].as_str());
             set_meeting(&app, id, json!({ "status": back, "error": e.to_string() }))?;
             Err(e)
         }
@@ -323,25 +321,14 @@ pub(crate) async fn meeting_import(
 /// without audio, a failed import or transcription). The status
 /// from before it is used if it describes a finished state; one that says work
 /// is under way (left by a crash, say) is not brought back - the status then
-/// follows what the meeting actually has.
-fn status_without_recording(
-    app: &AppHandle,
-    id: i64,
-    m: &Value,
-    before: Option<&str>,
-) -> Result<Option<String>> {
+/// follows what the meeting actually has, or is that of a new note
+/// ("recorded", see WorkItem.tsx addAiNote).
+fn status_without_recording(m: &Value, before: Option<&str>) -> String {
     if let Some(b) = before.filter(|b| matches!(*b, "recorded" | "transcribed" | "done" | "error"))
     {
-        return Ok(Some(b.to_string()));
+        return b.to_string();
     }
-    Ok(Some(match status_by_content(m) {
-        Some(s) => s.into(),
-        None if attachments::role_file(app, "meetings", id, "audio")?.is_some() => {
-            "recorded".into()
-        }
-        // Nothing yet: the table's default for a new meeting.
-        None => "recording".into(),
-    }))
+    status_by_content(m).unwrap_or("recorded").to_string()
 }
 
 /// How far a meeting is, by what its row holds (`None`: nothing yet).
@@ -420,7 +407,7 @@ pub(crate) async fn meeting_cancel(app: AppHandle, id: i64, profile_token: Strin
     if !is_working(&m) {
         return Ok(());
     }
-    let back = status_without_recording(&app, id, &m, None)?;
+    let back = status_without_recording(&m, None);
     let row = state.db.write(|tx| {
         // A job that ended just now may have stored its result since.
         if !db::get(tx, "meetings", id)?.is_some_and(|m| is_working(&m)) {
@@ -488,7 +475,7 @@ pub(crate) async fn meeting_transcribe(
         ),
         Err(e) => {
             // An earlier transcript or summary is still there.
-            let back = status_without_recording(&app, id, &before, before["status"].as_str())?;
+            let back = status_without_recording(&before, before["status"].as_str());
             set_meeting(&app, id, json!({ "status": back, "error": e.to_string() }))?;
             Err(e)
         }
@@ -553,7 +540,7 @@ pub(crate) async fn meeting_summarize(
     match res.and_then(|r| r) {
         Ok(md) => set_meeting(&app, id, json!({ "status": "done", "summary_md": md })),
         Err(e) => {
-            let back = status_without_recording(&app, id, &m, m["status"].as_str())?;
+            let back = status_without_recording(&m, m["status"].as_str());
             set_meeting(&app, id, json!({ "status": back, "error": e.to_string() }))?;
             Err(e)
         }
@@ -601,6 +588,15 @@ mod tests {
         assert_eq!(at("", " ", 60.0), Some("recorded"));
         assert_eq!(at("", "", 0.0), None);
         assert_eq!(status_by_content(&Value::Null), None);
+        // A first recording cut off and thrown away: a new note again, not one
+        // that goes on recording.
+        let new = json!({ "status": "recording" });
+        assert_eq!(status_without_recording(&new, None), "recorded");
+        assert_eq!(
+            status_without_recording(&new, Some("recording")),
+            "recorded"
+        );
+        assert_eq!(status_without_recording(&new, Some("error")), "error");
     }
 
     #[test]

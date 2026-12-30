@@ -421,7 +421,9 @@ export default function Chat() {
     newFrom.current = sid === null ? v : null;
     const r = await send(sid, t, web);
     if (typed && !r.stored) setDraft((d) => d || text);
-    if (r.session !== null && view.current === v) setSid(r.session);
+    // Not stored: back to where it was sent from, a new conversation (null) too. An
+    // answer still running from before a page reload may have moved the view to its own.
+    if (view.current === v && (r.session !== null || !r.stored)) setSid(r.session);
   };
   // Open a conversation (null = "새 대화") at its end, close the phone list, and
   // with a mouse focus the input (after this render, hence setTimeout 0). Not on
