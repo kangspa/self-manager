@@ -748,21 +748,26 @@ fn resolved_text(r: &Resolved, text: &str, n: usize) -> String {
 }
 
 /// The rows of `src` within the question's days, newest first (at most
-/// `cap`).
+/// `cap`). Each span on its own ("3일하고 10일"), not the days in between.
 fn rows_in(c: &Connection, src: &Source, ask: &RecordAsk, cap: usize) -> Result<Vec<Value>> {
     let mut sql = format!("{} WHERE 1=1", src.select);
     let mut ps: Vec<rusqlite::types::Value> = Vec::new();
-    if let Some(f) = ask.from.filter(|f| !open_start(*f)) {
-        ps.push(rusqlite::types::Value::Text(
-            f.format("%Y-%m-%d").to_string(),
-        ));
-        sql += &format!(" AND {} >= ?{}", src.end, ps.len());
-    }
-    if let Some(t) = ask.to {
+    let mut spans = Vec::new();
+    for (f, t) in &ask.days {
         ps.push(rusqlite::types::Value::Text(
             t.format("%Y-%m-%d").to_string(),
         ));
-        sql += &format!(" AND {} <= ?{}", src.date, ps.len());
+        let mut one = format!("{} <= ?{}", src.date, ps.len());
+        if !open_start(*f) {
+            ps.push(rusqlite::types::Value::Text(
+                f.format("%Y-%m-%d").to_string(),
+            ));
+            one += &format!(" AND {} >= ?{}", src.end, ps.len());
+        }
+        spans.push(format!("({one})"));
+    }
+    if !spans.is_empty() {
+        sql += &format!(" AND ({})", spans.join(" OR "));
     }
     sql += &format!(" ORDER BY {} DESC LIMIT {cap}", src.date);
     db::query_json(c, &sql, &ps)
@@ -816,11 +821,14 @@ fn digest(c: &Connection, ask: &RecordAsk, only: &[&str]) -> Result<(String, usi
         // Over every table, a goal only from the day it was set: one still
         // running is no part of what "오늘 한 일" lists. Asked for by kind,
         // every goal running in those days.
-        if every && src.key == "goals" {
-            if let Some(f) = ask.from {
-                let f = f.format("%Y-%m-%d").to_string();
-                rows.retain(|r| s(r, "d") >= f);
-            }
+        if every && src.key == "goals" && !ask.days.is_empty() {
+            let day = |d: chrono::NaiveDate| d.format("%Y-%m-%d").to_string();
+            let spans: Vec<(String, String)> =
+                ask.days.iter().map(|(f, t)| (day(*f), day(*t))).collect();
+            rows.retain(|r| {
+                let d = s(r, "d");
+                spans.iter().any(|(f, t)| *f <= d && d <= *t)
+            });
         }
         if rows.is_empty() {
             continue;
@@ -876,14 +884,17 @@ fn digest(c: &Connection, ask: &RecordAsk, only: &[&str]) -> Result<(String, usi
             }
             "daily" => {
                 let mut by: Vec<(String, usize)> = Vec::new();
+                // Two notes on one item in a day, or one ticked on two
+                // devices, are one day.
+                let mut counted: HashSet<(String, String)> = HashSet::new();
                 for r in &rows {
                     let done = r["done"].as_i64().unwrap_or(0) != 0
                         || r["done"].as_bool().unwrap_or(false)
                         || !s(r, "value").is_empty();
-                    if !done {
+                    let k = daily_label(r);
+                    if !done || !counted.insert((k.clone(), s(r, "d"))) {
                         continue;
                     }
-                    let k = s(r, "label");
                     match by.iter_mut().find(|b| b.0 == k) {
                         Some(b) => b.1 += 1,
                         None => by.push((k, 1)),
@@ -1014,6 +1025,16 @@ fn event_when(start: &str, end: &str, ask: &RecordAsk) -> When {
     }
 }
 
+/// The name of a daily item; a note written on no item has none.
+fn daily_label(r: &Value) -> String {
+    Some(s(r, "label"))
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| "메모".into())
+}
+
+/// Letters of a daily note a glance keeps.
+const GLANCE_NOTE: usize = 60;
+
 /// Items a glance names per line; the rest are counted.
 const GLANCE_ITEMS: usize = 8;
 
@@ -1100,13 +1121,17 @@ impl Glance {
                         || r["done"].as_bool().unwrap_or(false)
                         || !s(r, "value").is_empty();
                     if done {
-                        let note = s(r, "note");
-                        let note = if note.is_empty() {
-                            note
-                        } else {
-                            format!("({note})")
-                        };
-                        self.done.push(format!("{}{}{note}", on(r), s(r, "label")));
+                        // Stored as the editor's blocks: the words only.
+                        let note = rich_plain(&s(r, "note"));
+                        let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let item = format!("{}{}", on(r), daily_label(r));
+                        if !note.is_empty() {
+                            self.done
+                                .push(format!("{item}({})", clip(&note, GLANCE_NOTE)));
+                        } else if !self.done.contains(&item) {
+                            // Once, though ticked on two devices.
+                            self.done.push(item);
+                        }
                     }
                 }
                 "work" => {
@@ -3326,6 +3351,91 @@ mod tests {
             When::Unknown
         );
         assert_eq!(event_when("2026-12-19T10:00", "", &ask), When::Ahead);
+    }
+
+    #[test]
+    fn a_daily_note_is_read_as_text_and_a_day_counts_once() {
+        let c = db();
+        let note = json!([{ "id": "a", "type": "paragraph", "props": { "textColor": "default" },
+            "content": [{ "type": "text", "text": "러닝  5km" }], "children": [] }])
+        .to_string();
+        c.execute_batch(
+            "INSERT INTO daily_presets(id,label,kind) VALUES (901,'운동','memo'),(902,'약','check');",
+        )
+        .unwrap();
+        for (id, preset, note) in [
+            (901, Some(901), note.as_str()),
+            (902, Some(901), "스트레칭"),
+            (903, None, "비가 왔다"),
+            // One check, ticked on two devices.
+            (904, Some(902), ""),
+            (905, Some(902), ""),
+        ] {
+            c.execute(
+                "INSERT INTO daily_logs(id,date,preset_id,done,note) VALUES (?1,'2026-12-18',?2,1,?3)",
+                rusqlite::params![id, preset, note],
+            )
+            .unwrap();
+        }
+        let today = day("2026-12-18");
+        let ask = ask_with("오늘 뭐 했지?", today, None).unwrap();
+        let (text, _, _) = search_plan(&c, &ask, None).unwrap();
+        assert!(text.contains("운동(러닝 5km)"), "{text}");
+        assert!(text.contains("메모(비가 왔다)"), "{text}");
+        assert!(
+            !text.contains("paragraph") && !text.contains("textColor"),
+            "{text}"
+        );
+        let head = text.lines().find(|l| l.starts_with("- 한 일")).unwrap();
+        assert_eq!(head.matches('약').count(), 1, "{head}");
+        let days = text.lines().find(|l| l.contains("항목별 한 날")).unwrap();
+        for one in ["운동 1일", "약 1일", "메모 1일"] {
+            assert!(days.contains(one), "{days}");
+        }
+    }
+
+    #[test]
+    fn two_days_asked_leave_out_the_days_between() {
+        let c = db();
+        c.execute_batch(
+            "INSERT INTO work_logs(id,date,end_date,title) VALUES
+               (31,'2026-12-09','2026-12-11','매장 공사'),(32,'2026-12-05','2026-12-07','창고 정리');
+             INSERT INTO goals(id,title,start_date) VALUES
+               (31,'물 마시기','2026-12-06'),(32,'일찍 자기','2026-12-10');",
+        )
+        .unwrap();
+        let today = day("2026-12-16");
+        let ask = ask_with("12월 3일하고 10일에 얼마 썼어?", today, None).unwrap();
+        assert_eq!(ask.days.len(), 2, "{:?}", ask.days);
+        let (text, _, _) = search_plan(&c, &ask, None).unwrap();
+        // 콰삭킹 and 서브웨이, not 치킨 (4th) or 바지 (5th).
+        assert!(text.contains("가계부: 2건, 금액 합계 34,000원"), "{text}");
+        assert!(
+            !text.contains("유니클로") && !text.contains("이창혁"),
+            "{text}"
+        );
+        let ask = ask_with("12월 3일하고 10일에 뭐 했지?", today, None).unwrap();
+        assert_eq!(ask.days.len(), 2, "{:?}", ask.days);
+        let (text, _, _) = search_plan(&c, &ask, None).unwrap();
+        // Work that spans one of the days, and a goal set on one.
+        assert!(
+            text.contains("매장 공사") && text.contains("일찍 자기"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("창고 정리") && !text.contains("물 마시기"),
+            "{text}"
+        );
+        // Everything up to a day: no first day.
+        let mut ask = ask_with("오늘 얼마 썼어?", today, None).unwrap();
+        ask.days = vec![(day("1900-01-01"), day("2026-11-30"))];
+        let src = source("expenses").unwrap();
+        let ids: Vec<String> = rows_in(&c, src, &ask, 100)
+            .unwrap()
+            .iter()
+            .map(|r| s(r, "id"))
+            .collect();
+        assert_eq!(ids, ["3", "8", "6", "7"]);
     }
 
     #[test]
