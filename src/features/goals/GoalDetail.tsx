@@ -54,26 +54,32 @@ function periodName(type: PT, key: string) {
 }
 
 /**
- * Every period key from `start` to `end` (no end: to the end of the start's
- * year), oldest first; none without a start date. Keys: "YYYY-Www" (isoWeek),
- * "YYYY-MM" or quarterKey's "YYYY-Qn". Capped at 260 weeks / 120 months so a
- * far-off end date cannot build an endless list.
+ * Every period key from `start` to `end` (no end: to the end of this year),
+ * oldest first; none without a start date. Keys: "YYYY-Www" (isoWeek),
+ * "YYYY-MM" or quarterKey's "YYYY-Qn". Capped at 260 weeks / 120 months or
+ * quarters so a far-off end date cannot build an endless list; in a long goal
+ * the far past is left out, never the present (what was written there still shows).
  */
 function periodKeys(type: PT, start?: string | null, end?: string | null): string[] {
   if (!start) return [];
   const a = start;
-  const b = end && end > a ? end : `${a.slice(0, 4)}-12-31`;
+  const t = today();
+  // An end that does not fit counts as the end of the start's year.
+  const b = end ? (end > a ? end : `${a.slice(0, 4)}-12-31`) : `${(t > a ? t : a).slice(0, 4)}-12-31`;
+  // How far before today (or before the end, if that is earlier) the list may begin.
+  const from = addDays(t < b ? t : b, type === "week" ? -207 * 7 : (type === "month" ? -9 : -27) * 365);
+  const first = a > from ? a : from;
   const out: string[] = [];
   if (type === "week") {
     // Monday-start weeks (the `1`) to match ISO week keys, whatever the user's week start.
-    let d = weekRange(a, 1)[0];
+    let d = weekRange(first, 1)[0];
     while (d <= b && out.length < 260) {
       out.push(isoWeek(d));
       d = addDays(d, 7);
     }
   } else {
     // Step month by month; for quarters three months share a key, kept once.
-    const d = parseYmd(a);
+    const d = parseYmd(first);
     d.setDate(1);
     while (ymd(d) <= b && out.length < 120) {
       const k = type === "month" ? ym(d) : quarterKey(ymd(d));
