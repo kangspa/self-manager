@@ -720,15 +720,7 @@ async fn gcal_sync(app: AppHandle, profile_token: String) -> Result<calendar::Sy
 async fn event_delete(app: AppHandle, id: i64, profile_token: String) -> Result<()> {
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     let state = app.state::<AppState>();
-    let gid: Option<String> = state.db.with(|c| {
-        Ok(db::get(c, "events", id)?.and_then(|e| e["gcal_id"].as_str().map(String::from)))
-    })?;
-    state.db.write(|tx| db::delete(tx, "events", id))?;
-    if let Some(g) = gid {
-        // Deleted remotely on the next calendar sync.
-        calendar::add_tombstone(&app, &g)?;
-    }
-    Ok(())
+    state.db.write(|tx| calendar::delete_event(tx, id))
 }
 
 // ---------------- Device settings (AI / STT) ----------------
@@ -1697,6 +1689,27 @@ fn nav_guard<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
         .build()
 }
 
+/// The data in `dir` could not be opened: says so and ends the app. Without
+/// this the app just would not appear (a release build has no console), and
+/// deleting the folder would look like the way out.
+/// Called in `setup`, before anything else runs (like the box of `reset::finish`).
+#[cfg(desktop)]
+fn quit_unopened(app: &AppHandle, dir: &std::path::Path, why: &str) -> ! {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    app.dialog()
+        .message(format!(
+            "저장된 내용을 열지 못해 앱을 시작할 수 없습니다.\n\n{why}\n\n폴더: {}\n\n이 폴더를 지우지 마세요. 드라이브 백업이나 폴더 안의 live.db.before-load에 이전 내용이 남아 있을 수 있습니다. 다른 프로그램이 파일을 쓰고 있거나 저장 공간이 부족하지 않은지 확인한 뒤 앱을 다시 열어 주세요.",
+            dir.display()
+        ))
+        .title("Self Manager")
+        .kind(MessageDialogKind::Error)
+        .blocking_show();
+    std::process::exit(1)
+}
+
 /// Builds and runs the app (main.rs on desktop; the Android entry point on
 /// mobile). Registers plugins, opens the active profile in `setup`, hooks the
 /// window events, lists every command, then runs until the app exits.
@@ -1738,16 +1751,22 @@ pub fn run() {
             // back to the default one rather than not starting at all.
             let mut registry = profiles::load(&data_dir);
             let mut profile_dir = profiles::dir_of(&data_dir, &registry.active);
-            let db = match std::fs::create_dir_all(&profile_dir)
+            let opened = match std::fs::create_dir_all(&profile_dir)
                 .map_err(error::Error::from)
                 .and_then(|_| db::Db::open(profile_dir.join("live.db")))
             {
-                Ok(db) => db,
                 Err(_) if registry.active != profiles::DEFAULT_ID => {
                     registry.active = profiles::DEFAULT_ID.into();
                     profile_dir = data_dir.clone();
-                    db::Db::open(profile_dir.join("live.db")).map_err(|e| e.to_string())?
+                    db::Db::open(profile_dir.join("live.db"))
                 }
+                opened => opened,
+            };
+            let db = match opened {
+                Ok(db) => db,
+                #[cfg(desktop)]
+                Err(e) => quit_unopened(app.handle(), &profile_dir, &e.to_string()),
+                #[cfg(not(desktop))]
                 Err(e) => return Err(e.to_string().into()),
             };
             let device = device::Device::load(profile_dir.join("device.json"));

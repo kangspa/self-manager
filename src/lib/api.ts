@@ -91,6 +91,7 @@ export type Row = Record<string, any> & { id: number };
  * A list query, turned into SQL by Rust (db_list): `filters` are ANDed
  * WHERE conditions, `search` is a text search, `order` is ORDER BY pairs.
  * Op "null"/"notnull" need no value; "in" takes an array.
+ * `omit`: large columns the rows come without; `has_<column>` (1/0) tells whether one is filled.
  */
 export type Filter = { col: string; op: "=" | "!=" | "<" | "<=" | ">" | ">=" | "like" | "null" | "notnull" | "in"; value?: unknown };
 export type Query = {
@@ -99,6 +100,7 @@ export type Query = {
   order?: [string, "asc" | "desc"][];
   limit?: number;
   offset?: number;
+  omit?: string[];
 };
 
 /** The tables the generic `db.*` calls may touch (Rust checks the same list). */
@@ -379,7 +381,7 @@ export const api = {
   /** Backs up `backedUp` (profile ids), logs out, then deletes this device's data by restarting the app. Throws = nothing deleted. */
   appReset: (backedUp: string[]) => invoke("app_reset", { backedUp }),
   gcalSync: async () => {
-    const r = await invoke<{ pushed: number; pulled: number; deleted: number }>("gcal_sync");
+    const r = await invoke<{ pushed: number; pulled: number; deleted: number; failed: string[] }>("gcal_sync");
     notifyChange("events");
     return r;
   },

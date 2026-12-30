@@ -1,4 +1,4 @@
-//! SQLite access. The live database file *is* the "auto-save": every write is
+//! SQLite access. The live database file *is* the "auto-save": every edit is
 //! committed immediately and stamps `meta.last_modified`, so what the UI shows
 //! always matches what is on disk.
 //!
@@ -30,6 +30,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{params_from_iter, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -87,6 +88,22 @@ fn configure(conn: &Connection) -> Result<()> {
          PRAGMA busy_timeout=3000;",
     )?;
     conn.set_prepared_statement_cache_capacity(64);
+    // For the free-text search (`search_sql`).
+    add_text_function(conn, "rich_text", rich_text)?;
+    add_text_function(conn, "diary_text", diary_text)
+}
+
+/// Lets SQL on this connection call `f` as `name(text)`; NULL stays NULL.
+fn add_text_function(conn: &Connection, name: &str, f: fn(&str) -> String) -> Result<()> {
+    let flags = FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DETERMINISTIC
+        | FunctionFlags::SQLITE_DIRECTONLY;
+    conn.create_scalar_function(name, 1, flags, move |ctx| {
+        Ok(match ctx.get_raw(0) {
+            ValueRef::Text(t) => Some(f(&String::from_utf8_lossy(t))),
+            _ => None,
+        })
+    })?;
     Ok(())
 }
 
@@ -110,6 +127,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         let now = now_ms().to_string();
         set_meta(&tx, "last_modified", &now)?;
         set_meta(&tx, "created_at", &now)?;
+        set_meta(&tx, crate::notif::SORTED, "1")?;
         mark_writer(&tx)?;
         tx.commit()?;
     }
@@ -460,15 +478,19 @@ impl Db {
         f(conn)
     }
 
-    /// Runs `f` in a transaction and stamps the auto-save time on success.
+    /// Runs `f` in a transaction and stamps the auto-save time on success, if
+    /// it changed any row: a stamp alone would have sync upload the whole DB.
     /// If `f` returns an error, `?` leaves before `commit`, and the dropped
     /// transaction rolls back: nothing of it is saved.
     /// Used by: every command and module that edits data.
     pub fn write<T>(&self, f: impl FnOnce(&rusqlite::Transaction) -> Result<T>) -> Result<T> {
         self.with(|conn| {
             let tx = conn.transaction()?;
+            let before = tx.total_changes();
             let out = f(&tx)?;
-            touch(&tx)?;
+            if tx.total_changes() != before {
+                touch(&tx)?;
+            }
             tx.commit()?;
             Ok(out)
         })
@@ -876,6 +898,10 @@ pub struct ListQuery {
     pub order: Vec<(String, String)>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+    /// Large columns the list does not show. Each comes as `has_<column>`
+    /// instead: 1 when it holds something, else 0. Only `db_list` reads it.
+    #[serde(default)]
+    pub omit: Vec<String>,
 }
 
 /// The whitelisted table `name`, or an "unknown table" error.
@@ -895,6 +921,131 @@ fn check_col(t: &TableDef, col: &str) -> Result<()> {
     } else {
         Err(Error::msg(format!("unknown column {}.{col}", t.name)))
     }
+}
+
+/// Everything a reader sees in a rich-text value (the editor's blocks as
+/// JSON), a line per block: its text, table cells, link addresses, and the
+/// name, caption and address of a file. Other text is returned as it is.
+/// (`chat::rich_plain` is for reading aloud: it leaves tables and links out.)
+fn rich_text(v: &str) -> String {
+    /// The runs of one line joined, so a word that is half bold stays one;
+    /// link addresses go to `out`.
+    fn inline(c: &Value, out: &mut Vec<String>) -> String {
+        match c {
+            Value::String(s) => s.clone(),
+            Value::Array(a) => a
+                .iter()
+                .map(|x| match x["text"].as_str() {
+                    Some(t) => t.to_string(),
+                    None => {
+                        out.extend(x["href"].as_str().map(String::from));
+                        inline(&x["content"], out)
+                    }
+                })
+                .collect(),
+            _ => String::new(),
+        }
+    }
+    fn walk(blocks: &[Value], out: &mut Vec<String>) {
+        for b in blocks {
+            let content = &b["content"];
+            let line = inline(content, out);
+            out.push(line);
+            for row in content["rows"].as_array().into_iter().flatten() {
+                for cell in row["cells"].as_array().into_iter().flatten() {
+                    // A cell is its runs, or (newer) an object holding them.
+                    let runs = if cell.is_object() {
+                        &cell["content"]
+                    } else {
+                        cell
+                    };
+                    let line = inline(runs, out);
+                    out.push(line);
+                }
+            }
+            for p in ["name", "caption", "url"] {
+                // "sm-att://<id>" is this app's own address of a stored file.
+                out.extend(
+                    b["props"][p]
+                        .as_str()
+                        .filter(|s| !s.starts_with("sm-att://"))
+                        .map(String::from),
+                );
+            }
+            if let Some(children) = b["children"].as_array() {
+                walk(children, out);
+            }
+        }
+    }
+    let blocks = v
+        .trim_start()
+        .starts_with('[')
+        .then(|| serde_json::from_str::<Vec<Value>>(v).ok())
+        .flatten();
+    match blocks {
+        Some(b) if b.iter().all(|x| x["type"].is_string()) => {
+            let mut out = Vec::new();
+            walk(&b, &mut out);
+            out.join("\n")
+        }
+        _ => v.to_string(),
+    }
+}
+
+/// The same for a diary entry's `values_json` ({field: text, ...}): the texts,
+/// without the field names.
+fn diary_text(v: &str) -> String {
+    fn texts(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => out.push(rich_text(s)),
+            Value::Array(a) => a.iter().for_each(|x| texts(x, out)),
+            Value::Object(o) => o.values().for_each(|x| texts(x, out)),
+            _ => {}
+        }
+    }
+    match serde_json::from_str::<Value>(v) {
+        Ok(j @ Value::Object(_)) => {
+            let mut out = Vec::new();
+            texts(&j, &mut out);
+            out.join("\n")
+        }
+        _ => v.to_string(),
+    }
+}
+
+/// Search columns written with the rich editor (or, by older versions, as plain text).
+const RICH: &[&str] = &["body", "note", "memo", "description", "summary_md"];
+
+/// The condition "some search column of `t` contains `term`", as it reads on
+/// screen. Adds its values to `params`.
+fn search_sql(t: &TableDef, term: &str, params: &mut Vec<SqlValue>) -> String {
+    // What the user types is text: % and _ are no wildcards.
+    let like = |s: &str| {
+        let s = s
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        SqlValue::Text(format!("%{s}%"))
+    };
+    let shown = like(term);
+    // The term as the editor's JSON holds it (a quote is \" there).
+    let json = Value::from(term).to_string();
+    let stored = like(&json[1..json.len() - 1]);
+    let mut ors = Vec::new();
+    for c in t.search {
+        if *c == "values_json" {
+            params.push(shown.clone());
+            ors.push(format!("diary_text({c}) LIKE ? ESCAPE '\\'"));
+        } else if RICH.contains(c) {
+            // Read as blocks only where the stored text has the term at all.
+            params.extend([shown.clone(), stored.clone(), shown.clone()]);
+            ors.push(format!("(({c} LIKE ? ESCAPE '\\' OR {c} LIKE ? ESCAPE '\\') AND rich_text({c}) LIKE ? ESCAPE '\\')"));
+        } else {
+            params.push(shown.clone());
+            ors.push(format!("{c} LIKE ? ESCAPE '\\'"));
+        }
+    }
+    format!("({})", ors.join(" OR "))
 }
 
 /// The WHERE part of a list query (filters and search), shared by [`list`] and [`stats`].
@@ -933,12 +1084,7 @@ fn where_sql(t: &TableDef, q: &ListQuery) -> Result<(String, Vec<SqlValue>)> {
     }
     if let Some(s) = q.search.as_ref().filter(|s| !s.trim().is_empty()) {
         if !t.search.is_empty() {
-            let like = format!("%{}%", s.trim());
-            let ors: Vec<String> = t.search.iter().map(|c| format!("{c} LIKE ?")).collect();
-            for _ in t.search {
-                params.push(SqlValue::Text(like.clone()));
-            }
-            wheres.push(format!("({})", ors.join(" OR ")));
+            wheres.push(search_sql(t, s.trim(), &mut params));
         }
     }
     Ok((
@@ -951,12 +1097,33 @@ fn where_sql(t: &TableDef, q: &ListQuery) -> Result<(String, Vec<SqlValue>)> {
     ))
 }
 
-/// Rows of `table` matching `q`, as JSON objects (all columns).
+/// The columns a list query reads: all, or all but the ones in `q.omit`.
+fn select_sql(t: &TableDef, q: &ListQuery) -> Result<String> {
+    if q.omit.is_empty() {
+        return Ok("*".into());
+    }
+    let mut out = vec!["id".to_string()];
+    for c in &q.omit {
+        check_col(t, c)?;
+        out.push(format!(
+            "({c} IS NOT NULL AND {c} NOT IN ('', '[]')) AS has_{c}"
+        ));
+    }
+    let kept = t.cols.iter().filter(|c| !q.omit.iter().any(|o| o == *c));
+    out.extend(kept.map(|c| c.to_string()));
+    out.push("updated_at".into());
+    if t.has_created {
+        out.push("created_at".into());
+    }
+    Ok(out.join(", "))
+}
+
+/// Rows of `table` matching `q`, as JSON objects (all columns but `q.omit`).
 /// Used by: the `db_list` command (lib.rs).
 pub fn list(conn: &Connection, table: &str, q: &ListQuery) -> Result<Vec<Value>> {
     let t = table_def(table)?;
     let (wh, params) = where_sql(t, q)?;
-    let mut sql = format!("SELECT * FROM {}{wh}", t.name);
+    let mut sql = format!("SELECT {} FROM {}{wh}", select_sql(t, q)?, t.name);
     if !q.order.is_empty() {
         let mut parts = Vec::new();
         for (c, d) in &q.order {
@@ -1154,6 +1321,10 @@ pub fn delete(conn: &Connection, table: &str, id: i64) -> Result<()> {
     // whole-file restores never trip constraint checks).
     match t.name {
         "goals" => {
+            conn.execute(
+                "DELETE FROM attachments WHERE owner_table='goal_notes' AND owner_id IN (SELECT id FROM goal_notes WHERE goal_id=?)",
+                [id],
+            )?;
             conn.execute("DELETE FROM goal_notes WHERE goal_id=?", [id])?;
         }
         "daily_presets" => {
@@ -1327,6 +1498,192 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(db.with(|c| list(c, "expenses", &q)).unwrap().len(), 1);
+    }
+
+    /// Only a write that changed a row counts as an edit (sync uploads after one).
+    #[test]
+    fn a_write_that_changes_nothing_is_no_edit() {
+        let db = Db::open(test_dir("test", "stamp").join("live.db")).unwrap();
+        let at = || db.last_modified().unwrap();
+        let first = at();
+        db.write(|tx| Ok(tx.execute("UPDATE memos SET title='x' WHERE id=1", [])?))
+            .unwrap();
+        assert_eq!(at(), first);
+        db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "a"}))))
+            .unwrap();
+        let second = at();
+        assert!(second > first);
+        // The same value again, a key of `meta`, a deletion: all are writes.
+        db.write(|tx| Ok(tx.execute("UPDATE memos SET title='a'", [])?))
+            .unwrap();
+        let third = at();
+        assert!(third > second);
+        db.write(|tx| Ok(set_meta(tx, "k", "v")?)).unwrap();
+        let fourth = at();
+        assert!(fourth > third);
+        db.write(|tx| Ok(tx.execute("DELETE FROM memos", [])?))
+            .unwrap();
+        assert!(at() > fourth);
+    }
+
+    /// The files of a goal's notes go with the goal, nobody else's.
+    #[test]
+    fn deleting_a_goal_deletes_its_notes_files() {
+        let db = Db::open(test_dir("test", "goal-files").join("live.db")).unwrap();
+        db.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO goals(id, title) VALUES (1, 'a'), (2, 'b');
+                 INSERT INTO goal_notes(id, goal_id, period_type, period_key) VALUES (10, 1, 'month', '2026-12'), (20, 2, 'month', '2026-12');
+                 INSERT INTO attachments(id, owner_table, owner_id, name, sha256) VALUES
+                   (1, 'goals', 1, 'x', 'x'), (2, 'goal_notes', 10, 'x', 'x'), (3, 'goal_notes', 20, 'x', 'x'), (4, 'memos', 10, 'x', 'x');",
+            )?;
+            delete(tx, "goals", 1)
+        })
+        .unwrap();
+        let left = db
+            .with(|c| query_json(c, "SELECT id FROM attachments ORDER BY id", &[]))
+            .unwrap();
+        assert_eq!(
+            left,
+            vec![serde_json::json!({"id": 3}), serde_json::json!({"id": 4})]
+        );
+    }
+
+    /// Search finds what a reader sees, never the format it is stored in.
+    #[test]
+    fn search_reads_the_text_not_the_format() {
+        let db = Db::open(test_dir("test", "search").join("live.db")).unwrap();
+        let doc = serde_json::json!([
+            {"id": "12ab", "type": "paragraph", "props": {"textAlignment": "left"}, "content": [
+                {"type": "text", "text": "회의 \"확인\" ", "styles": {}},
+                {"type": "link", "href": "https://example.com/map", "content": [{"type": "text", "text": "지도", "styles": {}}]}],
+             "children": [{"id": "c", "type": "paragraph", "content": [{"type": "text", "text": "들여쓴 줄", "styles": {}}]}]},
+            {"id": "34cd", "type": "table", "content": {"type": "tableContent", "rows": [
+                {"cells": [[{"type": "text", "text": "옛 칸", "styles": {}}], {"type": "tableCell", "content": [{"type": "text", "text": "예산 50%", "styles": {}}]}]}]}},
+            {"id": "56ef", "type": "image", "props": {"url": "sm-att://789", "name": "photo.png", "caption": "바다"}}
+        ])
+        .to_string();
+        let diary = serde_json::json!({"body": doc, "mood": 4}).to_string();
+        db.write(|tx| {
+            for (table, v) in [
+                ("memos", serde_json::json!({"title": "문서", "body": doc})),
+                ("memos", serde_json::json!({"title": "옛 글", "body": "# 제목\n- \"따옴표\" 500원 a_b C:\\temp"})),
+                ("diary_entries", serde_json::json!({"date": "2026-12-01", "values_json": diary})),
+                ("expenses", serde_json::json!({"name": "가게", "amount": 7, "memo": doc, "url": "https://shop.example/a_b"})),
+            ] {
+                upsert(tx, table, &row(v))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let query = |s: &str| ListQuery {
+            search: Some(s.into()),
+            ..Default::default()
+        };
+        let found = |table: &str, s: &str| {
+            db.with(|c| list(c, table, &query(s)))
+                .unwrap()
+                .iter()
+                .map(|r| r["title"].as_str().unwrap_or("").to_string())
+                .collect::<Vec<_>>()
+        };
+        for s in [
+            "회의",
+            "\"확인\"",
+            "지도",
+            "example.com/MAP",
+            "들여쓴",
+            "옛 칸",
+            "50%",
+            "photo",
+            "바다",
+        ] {
+            assert!(found("memos", s).contains(&"문서".to_string()), "{s}");
+            assert_eq!(found("diary_entries", s).len(), 1, "{s}");
+            assert_eq!(found("expenses", s).len(), 1, "{s}");
+            let st = db
+                .with(|c| stats(c, "expenses", &query(s), "amount", "purchased_at"))
+                .unwrap();
+            assert_eq!((&st["count"], &st["sum"]), (&1.into(), &7.into()), "{s}");
+        }
+        for s in [
+            "paragraph",
+            "text",
+            "left",
+            "12ab",
+            "789",
+            "sm-att",
+            "mood",
+            "body",
+            "4",
+        ] {
+            assert!(found("memos", s).is_empty(), "{s}");
+            assert!(found("diary_entries", s).is_empty(), "{s}");
+            assert!(found("expenses", s).is_empty(), "{s}");
+        }
+        // Plain text as before, with % _ " and \ meaning themselves.
+        for s in ["# 제목", "\"따옴표\"", "500", "a_b", "C:\\temp"] {
+            assert_eq!(found("memos", s), vec!["옛 글"], "{s}");
+        }
+        assert_eq!(found("memos", "50%"), vec!["문서"]);
+        assert!(found("memos", "a%b").is_empty() && found("memos", "제_목").is_empty());
+        assert_eq!(found("expenses", "shop.example/a_b").len(), 1);
+        assert!(found("expenses", "shop_example").is_empty());
+    }
+
+    /// A list may leave a large column out; it then says whether it is filled.
+    #[test]
+    fn a_list_can_leave_a_column_out() {
+        let db = Db::open(test_dir("test", "omit").join("live.db")).unwrap();
+        db.write(|tx| {
+            for t in [None, Some("[]"), Some("[{\"start\":0}]")] {
+                upsert(
+                    tx,
+                    "meetings",
+                    &row(serde_json::json!({"title": "m", "transcript_json": t})),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let read = |omit: &[&str]| {
+            let q = ListQuery {
+                omit: omit.iter().map(|s| s.to_string()).collect(),
+                order: vec![("id".into(), "asc".into())],
+                ..Default::default()
+            };
+            db.with(|c| list(c, "meetings", &q))
+        };
+        let full = read(&[]).unwrap();
+        let short = read(&["transcript_json"]).unwrap();
+        let has: Vec<_> = short
+            .iter()
+            .map(|r| r["has_transcript_json"].as_i64())
+            .collect();
+        assert_eq!(has, vec![Some(0), Some(0), Some(1)]);
+        // Otherwise the same row.
+        for (f, s) in full.iter().zip(&short) {
+            let (mut f, mut s) = (
+                f.as_object().unwrap().clone(),
+                s.as_object().unwrap().clone(),
+            );
+            assert!(
+                f.remove("transcript_json").is_some() && s.remove("has_transcript_json").is_some()
+            );
+            assert_eq!(f, s);
+        }
+        assert!(read(&["1; DROP TABLE memos"]).is_err());
+    }
+
+    /// A damaged live file is an error to show (lib.rs `quit_unopened`), and is
+    /// left as it was.
+    #[test]
+    fn a_damaged_file_is_not_opened_and_not_touched() {
+        let path = test_dir("test", "damaged").join("live.db");
+        let junk = "not a database ".repeat(1000);
+        std::fs::write(&path, &junk).unwrap();
+        assert!(Db::open(path.clone()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), junk);
     }
 
     /// Totals cover every matching row, past the list's 5000-row cap.

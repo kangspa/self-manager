@@ -116,7 +116,8 @@ function RecordControls({ m }: { m: Row }) {
 /**
  * One AI note: a folded line (title, date, state, recording controls) that
  * opens in place into the minutes and the full transcript.
- * `m` is the `meetings` row; the title autosaves as you type.
+ * `m` is the `meetings` row, whole or from a list that leaves the transcript
+ * out (`has_transcript_json` instead); the title autosaves as you type.
  */
 export function AiNote({ m, defaultOpen }: { m: Row; defaultOpen?: boolean }) {
   const [open, setOpen] = useState(!!defaultOpen);
@@ -164,8 +165,12 @@ export function AiNote({ m, defaultOpen }: { m: Row; defaultOpen?: boolean }) {
  */
 function AiNoteBody({ m }: { m: Row }) {
   const mid = m.id;
+  const hasTranscript = !!(m.has_transcript_json ?? (m.transcript_json && m.transcript_json !== "[]"));
+  // Rows of a list come without the text: read it now (null until it is here).
+  const { data: read } = useLoad<string | null>(async () => (m.transcript_json === undefined ? ((await db.get("meetings", mid))?.transcript_json ?? null) : null), [mid, m.transcript_json === undefined], ["meetings"]);
+  const transcript: string | null = m.transcript_json ?? read;
   // Open on the minutes if there are any, else on the transcript if there is one.
-  const [tab, setTab] = useState<"minutes" | "transcript">(m.summary_md ? "minutes" : m.transcript_json ? "transcript" : "minutes");
+  const [tab, setTab] = useState<"minutes" | "transcript">(m.summary_md ? "minutes" : hasTranscript ? "transcript" : "minutes");
   // Transcription progress 0..1, and summary progress (chunks done / total, stage text).
   const [progress, setProgress] = useState<number | null>(null);
   const [llm, setLlm] = useState<{ done: number; total: number; stage: string } | null>(null);
@@ -188,7 +193,7 @@ function AiNoteBody({ m }: { m: Row }) {
 
   let segs: Seg[] = [];
   try {
-    segs = JSON.parse(m.transcript_json ?? "[]");
+    segs = JSON.parse(transcript ?? "[]");
   } catch {
     /* not transcribed */
   }
@@ -231,7 +236,7 @@ function AiNoteBody({ m }: { m: Row }) {
     <div className="ai-note-panel">
       <div className="row ai-note-tools">
         <button className="btn sm" disabled={working || !(m.duration_sec > 0)} onClick={() => run(() => api.meetingTranscribe(mid), "받아쓰기를 마쳤습니다")}>① 받아쓰기</button>
-        <button className="btn sm primary" disabled={working || segs.length === 0} onClick={() => run(() => api.meetingSummarize(mid), "회의록을 정리했습니다")}>② AI 요약·정리</button>
+        <button className="btn sm primary" disabled={working || !hasTranscript} onClick={() => run(() => api.meetingSummarize(mid), "회의록을 정리했습니다")}>② AI 요약·정리</button>
         <button className="btn sm" onClick={importFile} disabled={busy || working}>오디오 파일 가져오기</button>
         <span className="spacer" />
         <DayBox value={m.date ?? ""} onChange={(v) => v && db.upsert("meetings", { id: mid, date: v })} aria-label="날짜" />
@@ -261,7 +266,7 @@ function AiNoteBody({ m }: { m: Row }) {
             <button className="btn sm" onClick={() => toast(String(m.error), "error")}>자세히</button>
           </>
         ) : (
-          <span className="faint small ellipsis">{m.status === "recording" ? "녹음을 종료하면 글로 옮길 수 있습니다" : !(m.duration_sec > 0) && !segs.length ? "녹음하거나 오디오 파일을 가져오세요" : !segs.length ? "①을 누르면 녹음을 글로 옮깁니다" : !summary ? "②를 누르면 요약·결정 사항·할 일을 정리합니다" : "회의록은 직접 고쳐도 됩니다"}</span>
+          <span className="faint small ellipsis">{m.status === "recording" ? "녹음을 종료하면 글로 옮길 수 있습니다" : !(m.duration_sec > 0) && !hasTranscript ? "녹음하거나 오디오 파일을 가져오세요" : !hasTranscript ? "①을 누르면 녹음을 글로 옮깁니다" : !summary ? "②를 누르면 요약·결정 사항·할 일을 정리합니다" : "회의록은 직접 고쳐도 됩니다"}</span>
         )}
       </div>
 
@@ -316,7 +321,8 @@ function AiNoteBody({ m }: { m: Row }) {
             )}
           </div>
           {segs.length === 0 ? (
-            <Empty>아직 받아쓴 내용이 없습니다</Empty>
+            // Nothing for the moment a transcript takes to be read.
+            (!hasTranscript || transcript) && <Empty>아직 받아쓴 내용이 없습니다</Empty>
           ) : (
             <div className="card transcript">
               {segs.map((s, i) => (

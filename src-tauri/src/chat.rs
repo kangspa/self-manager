@@ -73,6 +73,7 @@ use query::*;
 use record_words::*;
 use reply::*;
 use search::*;
+pub use sources::rich_plain;
 use sources::*;
 use terms::*;
 use web::*;

@@ -767,6 +767,9 @@ mod tests {
         assert!(!untouched(&dir));
         chats.execute("DELETE FROM chat_sessions", []).unwrap();
         live.write(|_| Ok(())).unwrap();
+        assert!(untouched(&dir), "nothing was written");
+        live.write(|tx| Ok(tx.execute("INSERT INTO memos(id, title) VALUES (1, 'x')", [])?))
+            .unwrap();
         assert!(!untouched(&dir));
     }
 }
