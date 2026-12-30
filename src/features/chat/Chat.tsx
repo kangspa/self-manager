@@ -1,4 +1,4 @@
-import { ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Link } from "react-router-dom";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -27,6 +27,12 @@ const openLink = (e: { preventDefault: () => void }, url: string) => {
   e.preventDefault();
   openUrl(url).catch(() => {});
 };
+
+// Addresses as compared here: without "#fragment" and trailing slash (as norm_url in Rust).
+const normUrl = (u: string) => u.trim().split("#")[0].replace(/\/+$/, "");
+/** The addresses the tools found and those in what the user wrote (see Answer). */
+const urlsIn = (tools: ChatTool[], said = "") =>
+  [...tools.flatMap((t) => (t.links ?? []).map((l) => l.url)), ...(said.match(/https?:\/\/[^\s<>()]+[^\s<>().,!?]/g) ?? [])].map(normUrl);
 
 // The 챗봇 (chat) page, route /chat: ask questions about your own records,
 // answered by the on-device text model (Rust, src-tauri/src/chat.rs), which can
@@ -103,8 +109,12 @@ const EXAMPLES = ["이번 달 가계부 지출 합계 알려줘", "이번 주 �
  * [text](url) and bare URLs. Links open in the system browser, not the app.
  * Builds React elements directly (no HTML string), so model text can never
  * inject markup.
+ * A page the model read can make it write a link whose address carries the
+ * user's records away. So a [text](url) says where it goes: the site for an
+ * address in `known` (urlsIn: found by a search, or given by the user), the
+ * whole address for any other.
  */
-function Answer({ text }: { text: string }) {
+function Answer({ text, known }: { text: string; known: Set<string> }) {
   const out: ReactNode[] = [];
   let list: ReactNode[] = [];
   // Close the list being collected (if any) and add it to the output.
@@ -124,8 +134,8 @@ function Answer({ text }: { text: string }) {
       const url = md ? md[2] : /^https?:\/\//.test(p) ? p : null;
       if (url)
         return (
-          <a key={k} href={url} onClick={(e) => openLink(e, url)}>
-            {md ? md[1] : p}
+          <a key={k} href={url} title={url} onClick={(e) => openLink(e, url)}>
+            {!md || normUrl(md[1]) === normUrl(url) ? url : known.has(normUrl(url)) ? <>{md[1]} <span className="faint">· {url.split("/")[2]}</span></> : `${md[1]} (${url})`}
           </a>
         );
       return p;
@@ -377,6 +387,10 @@ export default function Chat() {
     };
   }, []);
 
+  // The addresses already seen in this conversation (see Answer).
+  const known = useMemo(() => new Set(msgs.flatMap((m) => urlsIn(m.tools, m.role === "user" ? m.content : ""))), [msgs]);
+  const knownNow = useMemo(() => new Set([...known, ...(shown ? urlsIn(shown.tools, shown.question) : [])]), [known, shown]);
+
   const running = !!cur;
   // Whether that answer belongs to the conversation on screen (for a
   // new conversation: not created yet, and sent from this same view).
@@ -448,7 +462,7 @@ export default function Chat() {
             ) : (
               <div key={m.id} className="chat-msg bot">
                 <Tools tools={m.tools} />
-                <Answer text={m.content} />
+                <Answer text={m.content} known={known} />
                 <Sources tools={m.tools} />
               </div>
             ),
@@ -461,7 +475,7 @@ export default function Chat() {
               )}
               <div className="chat-msg bot live">
                 <Tools tools={shown.tools} />
-                {shown.text ? <Answer text={shown.text} /> : null}
+                {shown.text ? <Answer text={shown.text} known={knownNow} /> : null}
                 {shown.status && <div className="faint small chat-status"><span className="chat-dots" /> {shown.status}</div>}
               </div>
             </>

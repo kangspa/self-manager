@@ -59,6 +59,8 @@ function usePopup(open: boolean, height: number, follow: unknown, fit = false) {
  * filters beside it stay in place. `widthOf` = the label of a filter beside it
  * whose width it takes too, so the two are drawn equally wide. `fit` = the
  * pop-up is as wide as the button; a longer option name takes several lines.
+ * Keys: opening puts the focus on the first check box; Tab past either end, or
+ * Esc, closes it and focus goes back to the button.
  * Used by: features/goals/Goals, features/ledger/Expenses, features/ledger/Lists, home widgets (goals).
  */
 export function MultiFilter({ options, value, onChange, label, widthOf, fit }: { options: OptionItem[]; value: number[]; onChange: (v: number[]) => void; label: string; widthOf?: string; fit?: boolean }) {
@@ -72,6 +74,25 @@ export function MultiFilter({ options, value, onChange, label, widthOf, fit }: {
     btn.current?.focus({ preventScroll: true });
   };
   useEscLayer(open, close);
+  // The pop-up is drawn at the end of <body>: without this, Tab would go
+  // through the whole page behind it first.
+  useEffect(() => {
+    if (open) (pop.current?.querySelector<HTMLElement>("input") ?? pop.current)?.focus({ preventScroll: true });
+  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  const onKey = (e: RKeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== "Tab") return;
+    const list = [...(pop.current?.querySelectorAll<HTMLElement>("input, button:not([disabled])") ?? [])];
+    const at = document.activeElement;
+    if (list.length && at !== (e.shiftKey ? list[0] : list[list.length - 1]) && !(e.shiftKey && at === pop.current)) return;
+    e.preventDefault();
+    close();
+  };
+  // The button turns itself off, which would drop the focus.
+  const clear = () => {
+    const stays = visible.findIndex((o) => !o.archived);
+    (pop.current?.querySelectorAll<HTMLElement>("input")[stays] ?? pop.current)?.focus({ preventScroll: true });
+    onChange([]);
+  };
   const text = picked.length === 0 ? `${label} 전체` : picked.length === 1 ? picked[0].label : `${label} ${picked.length}개`;
 
   return (
@@ -80,6 +101,8 @@ export function MultiFilter({ options, value, onChange, label, widthOf, fit }: {
         ref={btn}
         type="button"
         className={`btn ${picked.length ? "on" : ""}`}
+        aria-haspopup="dialog"
+        aria-expanded={open}
         title={picked.length ? picked.map((o) => o.label).join(", ") : undefined}
         onClick={() => setOpen(!open)}
       >
@@ -90,7 +113,7 @@ export function MultiFilter({ options, value, onChange, label, widthOf, fit }: {
         createPortal(
           <>
             <div className="multi-filter-back" onClick={() => setOpen(false)} />
-            <div ref={pop} className={`add-menu-pop multi-filter-pop ${fit ? "fit" : ""}`} style={pos}>
+            <div ref={pop} className={`add-menu-pop multi-filter-pop ${fit ? "fit" : ""}`} role="dialog" aria-label={label} tabIndex={-1} style={pos} onKeyDown={onKey}>
               {visible.length === 0 && <div className="faint small" style={{ padding: 8 }}>선택값이 없습니다</div>}
               {visible.map((o) => (
                 <label key={o.id} className="multi-filter-item">
@@ -98,7 +121,7 @@ export function MultiFilter({ options, value, onChange, label, widthOf, fit }: {
                   <Chip label={o.label} color={o.color} />
                 </label>
               ))}
-              {visible.length > 0 && <button type="button" disabled={value.length === 0} onClick={() => onChange([])}>모두 해제</button>}
+              {visible.length > 0 && <button type="button" disabled={value.length === 0} onClick={clear}>모두 해제</button>}
             </div>
           </>,
           document.body,

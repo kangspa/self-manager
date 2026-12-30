@@ -1,5 +1,6 @@
 import { CSSProperties, ReactNode, useState } from "react";
 import { monthGrid, parseYmd, periodLabel, periodRange, shiftPeriod, today, ViewMode, VIEW_LABEL, weekHead, WEEKDAYS } from "../lib/date";
+import { useToday } from "../lib/hooks";
 import { useWeekStart } from "../lib/weekStart";
 import { usePref } from "../lib/uiPrefs";
 import { readStore, writeStore } from "../lib/storage";
@@ -53,6 +54,7 @@ export type Period = ReturnType<typeof usePeriod>;
  * `modes`: the views offered (default all three; e.g. ["week", "month"]).
  */
 export function PeriodNav({ p, extra, modes = ["day", "week", "month"] }: { p: Period; extra?: ReactNode; modes?: readonly ViewMode[] }) {
+  const t = useToday();
   return (
     <div className="period-nav">
       {modes.length > 1 && <Seg value={p.mode} title="보기" items={modes.map((m) => [m, VIEW_LABEL[m]] as const)} onChange={p.setMode} />}
@@ -61,7 +63,7 @@ export function PeriodNav({ p, extra, modes = ["day", "week", "month"] }: { p: P
         <b className="period-label">{periodLabel(p.mode, p.anchor)}</b>
         <button className="icon-btn" onClick={() => p.setAnchor(shiftPeriod(p.mode, p.anchor, 1))} aria-label="다음" title="다음"><Icon svg={nextIcon} size={20} /></button>
       </div>
-      <button className="btn period-today" onClick={() => p.setAnchor(today())} disabled={p.anchor === today()}>오늘</button>
+      <button className="btn period-today" onClick={() => p.setAnchor(today())} disabled={p.anchor === t}>오늘</button>
       {extra && (
         <>
           <span className="spacer" />
@@ -88,7 +90,7 @@ const dayClass = (d: string) => {
 export function MonthGrid({ anchor, selected, onPick, onDouble, render }: { anchor: string; selected?: string; onPick: (d: string) => void; onDouble?: (d: string) => void; render: (d: string) => ReactNode }) {
   useWeekStart();
   const month = parseYmd(anchor).getMonth();
-  const t = today();
+  const t = useToday();
   const days = monthGrid(anchor);
   return (
     <div className="cal" style={{ "--weeks": days.length / 7 } as CSSProperties}>
@@ -124,7 +126,7 @@ export function MonthGrid({ anchor, selected, onPick, onDouble, render }: { anch
  * beside the title (e.g. a "+" button).
  */
 export function WeekColumns({ days, onPick, render, action }: { days: string[]; onPick: (d: string) => void; render: (d: string) => ReactNode; action?: (d: string) => ReactNode }) {
-  const t = today();
+  const t = useToday();
   return (
     <div className="week-cols">
       {days.map((d) => {

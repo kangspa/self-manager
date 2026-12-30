@@ -79,17 +79,25 @@ export async function saveAndOpen(a: Attachment) {
 // changes. No record yet (ownerId empty) = no files.
 function useAttachments(ownerTable: Table, ownerId: number | null | undefined) {
   const [items, setItems] = useState<Attachment[]>([]);
+  // Only the newest request's answer counts, and none that comes after the record changed.
+  const newest = useRef(0);
   const load = useCallback(async () => {
+    const mine = ++newest.current;
     if (!ownerId) return setItems([]);
     try {
-      setItems(await api.attList(ownerTable, ownerId));
+      const l = await api.attList(ownerTable, ownerId);
+      if (mine === newest.current) setItems(l);
     } catch (e) {
-      toast(String(e), "error");
+      if (mine === newest.current) toast(String(e), "error");
     }
   }, [ownerTable, ownerId]);
   useEffect(() => {
     load();
-    return onChange((t) => (t === "attachments" || t === "*") && load());
+    const off = onChange((t) => (t === "attachments" || t === "*") && load());
+    return () => {
+      newest.current++;
+      off();
+    };
   }, [load]);
   return { items, reload: load };
 }
@@ -127,19 +135,26 @@ function usePressMenu(open: () => void) {
 /**
  * Dialog for one file: rename, open, delete, and its Drive sync mode
  * (auto = sync only if not bigger than `limitMb`, on, off). The sync mode is
- * saved at once; the name only on 완료 (done).
+ * saved at once; the name only on 완료 (done), and closing asks before dropping it.
  * Used by: this file, components/RichEditor (files inside the text).
  */
 export function AttachmentEditor({ a, limitMb, onClose }: { a: Attachment; limitMb: number; onClose: () => void }) {
   const [name, setName] = useState(a.name);
-  useUnsaved(!!name.trim() && name !== a.name);
+  const box = useRef<HTMLInputElement>(null);
+  const changed = !!name.trim() && name !== a.name;
+  useUnsaved(changed);
+  // Not `form` on the dialog: it would ask after a sync mode change too, which is already saved.
+  const close = async () => {
+    if (!changed || (await confirmDialog("저장하지 않은 이름이 있습니다. 닫으면 사라집니다.", true, "저장 안 하고 닫기"))) onClose();
+    else box.current?.focus({ preventScroll: true });
+  };
   const autoSyncs = a.size <= limitMb * 1024 * 1024;
   const setMode = (sync_mode: Attachment["sync_mode"]) => db.upsert("attachments", { id: a.id, sync_mode });
   const label = syncLabel(a);
   return (
     <Modal
       open
-      onClose={onClose}
+      onClose={() => void close()}
       title="첨부 파일"
       footer={
         <>
@@ -152,7 +167,7 @@ export function AttachmentEditor({ a, limitMb, onClose }: { a: Attachment; limit
     >
       <label className="field">
         <span className="field-label">이름</span>
-        <input value={name} onChange={(e) => setName(e.target.value)} />
+        <input ref={box} value={name} onChange={(e) => setName(e.target.value)} />
       </label>
       <div className="kv" style={{ marginBottom: 14 }}>
         <span>크기</span><span>{fmtSize(a.size)}</span>
@@ -230,7 +245,8 @@ export function LooseFiles({ ownerTable, ownerId, texts, hideRoles = ["audio"] }
   useEffect(() => {
     api.attSummary().then((s) => setLimit(s.limit_mb)).catch(() => {});
   }, [items.length]);
-  const used = new Set(texts.flatMap((t) => richFileIds(t)));
+  // No files: nothing to compare, so the text is not read again on every key.
+  const used = new Set(items.length ? texts.flatMap((t) => richFileIds(t)) : []);
   const loose = items.filter((a) => !used.has(a.id) && !(a.role && hideRoles.includes(a.role)));
   const current = items.find((a) => a.id === edit);
   // Nothing loose: draw nothing, but keep an open editor alive (e.g. the file

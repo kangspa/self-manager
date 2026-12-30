@@ -219,20 +219,6 @@ export const db = {
     await written(invoke("db_delete", { table, id }), () => removed(table, id), (why, at) => [notStored(table, { id, [DELETE]: 1 }, why, at)]);
     notifyChange(table);
   },
-  /** Every row of `table` (a list stops at 5000): read in pages by id. */
-  async listAll<T extends Row = Row>(table: Table): Promise<T[]> {
-    const all: T[] = [];
-    for (;;) {
-      const last = all.length ? all[all.length - 1].id : null;
-      const page = await db.list<T>(table, {
-        filters: last === null ? [] : [{ col: "id", op: ">", value: last }],
-        order: [["id", "asc"]],
-        limit: 5000,
-      });
-      all.push(...page);
-      if (page.length < 5000) return all;
-    }
-  },
   /**
    * Several upserts (`row`) and deletes (`delete: id`) in one transaction; all
    * or nothing. `expect` (column -> value): that step's row must still hold

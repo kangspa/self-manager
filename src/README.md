@@ -51,7 +51,9 @@ src/
   components/           여러 페이지가 함께 쓰는 화면 조각
     ui.tsx              토스트, 모달, 확인 창, 탭, 버튼 묶음(Seg), 선택값 고르기 …
     Period.tsx          일/주/월 보기와 이동, 달력·주간 격자
-    RichText.tsx        서식 있는 글 편집기(처음 열 때 불러옴) / RichEditor.tsx 본체, richMarkdown.ts 마크다운 붙여넣기
+    RichText.tsx        서식 있는 글 편집기(처음 열 때 불러옴) / RichEditor.tsx 본체, richMarkdown.ts 마크다운 붙여넣기,
+                        richMerge.ts 다른 기기의 글과 합치기, richHeld.ts 모르는 블록 보존,
+                        richSchema.tsx 블록 종류, RichToolbar.tsx 고정 도구 모음
     ColorField.tsx      색 고르기: 팔레트 점 + "다른 색"(ColorPicker.tsx: 휠·채도·명도·HEX·RGB)
     DayBox.tsx          날짜 칸: 입력이 끝난 날짜만 넘겨줌
     Attachments.tsx     첨부 파일, MultiFilter.tsx 여러 값 필터, …
