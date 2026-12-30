@@ -36,6 +36,9 @@ const REMIND: [string, string][] = [["", "알림 없음"], ["0", "정시"], ["5"
 /** `t` in the shape of the all-day flag: a date, or a date + time (`time` for one that has none). */
 const shaped = (t: string, allDay: boolean, time: string) => (allDay ? t.slice(0, 10) : t.length === 10 ? `${t}T${time}` : t);
 
+/** The columns that say when an event is: written together or not at all. */
+const TIME = ["all_day", "start_at", "end_at"];
+
 /**
  * Add/edit dialog for one event (`ev` without id = new). A new start takes the end along; an
  * end before the start is not saved (such an event showed on no day at all), nor one without a start. Written on "저장"
@@ -80,7 +83,18 @@ function EventEditor({ ev, onClose }: { ev: Partial<Row>; onClose: () => void })
     if (wrong) return;
     // Leave out the columns this form must not write: timestamps and the Google sync bookkeeping.
     const { id, created_at, updated_at, gcal_id, gcal_etag, gcal_updated, ...rest } = d;
-    const saved = await db.upsert("events", { ...rest, start_at: start, end_at: end || null, ...(id ? { id } : {}) });
+    const next: Record<string, unknown> = { ...rest, start_at: start, end_at: end || null };
+    let saved: Row | null;
+    if (!id) saved = await db.upsert("events", next);
+    else {
+      // Only what was changed here: a sync may have brought other values in since the dialog opened.
+      const differs = (k: string) => (next[k] ?? null) !== (ev[k] ?? null);
+      const cols = Object.keys(next).filter(differs);
+      // The three time columns only make sense together (16:00 from the PC with an end of 15:30 from here).
+      const changed = cols.some((k) => TIME.includes(k)) ? [...new Set([...cols, ...TIME])] : cols;
+      saved = changed.length ? await db.upsert("events", { id, ...Object.fromEntries(changed.map((k) => [k, next[k]])) }) : await db.get("events", id);
+      if (!saved) return toast("일정이 지워져 저장하지 못했습니다", "error");
+    }
     onClose();
     // Not waited for: on Android it can ask for the notification permission. It never throws.
     void scheduleReminder(saved);

@@ -323,7 +323,7 @@ async function clash(date: string, ranges: Slot[], except?: number) {
 /**
  * Add or edit a booking. New: the picked runs are fixed (shown, not editable)
  * and each run is saved as its own row with the same memo, in one db.bulk call.
- * Edit: date, start and end can be changed. Both refuse to save over another
+ * Edit: date, start and end can be changed; only what was changed is written. Both refuse to save over another
  * booking (see clash).
  */
 function BookingModal({ draft, onClose }: { draft: Draft; onClose: () => void }) {
@@ -346,10 +346,18 @@ function BookingModal({ draft, onClose }: { draft: Draft; onClose: () => void })
         if (hit) return toast(bookedMsg(hit), "error");
         await db.bulk(draft.runs.map((r) => ({ table: "bookings" as const, row: { date: draft.date, start_time: toHm(r.start), end_time: toHm(r.end), memo } })));
       } else {
-        if (!date || !start || !end || toMin(start) >= toMin(endN)) return toast("종료 시각은 시작 시각보다 늦어야 합니다", "error");
-        const hit = await free(date, [{ start: toMin(start), end: toMin(endN) }], row!.id);
-        if (hit) return toast(bookedMsg(hit), "error");
-        await db.upsert("bookings", { id: row!.id, date, start_time: start, end_time: endN, memo });
+        // Only what was changed here: a sync may have moved the booking since the dialog opened.
+        // Day, start and end go together, as only the three as a whole were checked.
+        const moved = date !== row!.date || start !== row!.start_time || endN !== row!.end_time;
+        const changed: Record<string, unknown> = memo !== (row!.memo ?? "") ? { memo } : {};
+        if (moved) {
+          if (!date || !start || !end || toMin(start) >= toMin(endN)) return toast("종료 시각은 시작 시각보다 늦어야 합니다", "error");
+          const hit = await free(date, [{ start: toMin(start), end: toMin(endN) }], row!.id);
+          if (hit) return toast(bookedMsg(hit), "error");
+          Object.assign(changed, { date, start_time: start, end_time: endN });
+        }
+        const saved: Row | null = Object.keys(changed).length ? await db.upsert("bookings", { id: row!.id, ...changed }) : await db.get("bookings", row!.id);
+        if (!saved) return toast("예약이 지워져 저장하지 못했습니다", "error");
       }
       onClose();
     } catch (e) {
