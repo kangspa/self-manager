@@ -1624,6 +1624,26 @@ async fn finish_close(window: tauri::Window, round: u64) {
     }
 }
 
+/// Whether the window may show `url`: the app's own page, or the dev server in
+/// `npm run dev` (`dev_url`, whose port and host differ from run to run).
+fn own_page(url: &tauri::Url, dev_url: Option<&tauri::Url>) -> bool {
+    // Windows and Android serve the app from http://tauri.localhost.
+    matches!(url.scheme(), "tauri" | "about")
+        || url.host_str() == Some("tauri.localhost")
+        || dev_url.is_some_and(|d| d.origin() == url.origin())
+}
+
+/// Keeps the window on the app: on Android a link that opens a new window would
+/// replace the app with that site, along with everything not saved yet.
+fn nav_guard<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("nav-guard")
+        .on_navigation(|webview, url| {
+            let dev_url = webview.config().build.dev_url.as_ref();
+            own_page(url, dev_url.filter(|_| tauri::is_dev()))
+        })
+        .build()
+}
+
 /// Builds and runs the app (main.rs on desktop; the Android entry point on
 /// mobile). Registers plugins, opens the active profile in `setup`, hooks the
 /// window events, lists every command, then runs until the app exits.
@@ -1654,6 +1674,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(mobile::init())
+        .plugin(nav_guard())
         // Runs once at start, before the window loads the frontend.
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
@@ -1839,4 +1860,41 @@ pub fn run() {
         return;
     }
     app.run(|_, _| {});
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_stays_on_the_app() {
+        let url = |s: &str| tauri::Url::parse(s).unwrap();
+        let ok = |s: &str| own_page(&url(s), None);
+        // The start page, and a reload after a profile switch.
+        assert!(ok("http://tauri.localhost/"));
+        assert!(ok("http://tauri.localhost/#/settings#sync"));
+        assert!(ok("tauri://localhost/"));
+        assert!(ok("about:blank"));
+        // A site, an attachment's address, a name that only looks like the app's.
+        assert!(!ok("https://example.com/"));
+        assert!(!ok("http://asset.localhost/C%3A%5Ca.png"));
+        assert!(!ok("http://tauri.localhost.example.com/"));
+        assert!(!ok("https://example.com/tauri.localhost"));
+        assert!(!ok("file:///etc/hosts"));
+        assert!(!ok("http://localhost:1420/"));
+    }
+
+    #[test]
+    fn dev_server_is_the_app_in_dev() {
+        let url = |s: &str| tauri::Url::parse(s).unwrap();
+        for (dev, page) in [
+            ("http://localhost:1422", "http://localhost:1422/#/diary"),
+            ("http://192.168.0.5:1420/", "http://192.168.0.5:1420/"),
+        ] {
+            assert!(own_page(&url(page), Some(&url(dev))));
+            assert!(!own_page(&url("https://example.com/"), Some(&url(dev))));
+        }
+        let dev = url("http://localhost:1420");
+        assert!(!own_page(&url("http://localhost:3000/"), Some(&dev)));
+    }
 }

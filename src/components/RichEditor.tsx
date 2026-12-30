@@ -7,7 +7,7 @@ import { SuggestionMenu } from "@blocknote/core/extensions";
 import { BlockNoteView } from "@blocknote/mantine";
 import { Plugin, Selection } from "prosemirror-state";
 import type { Node as PmNode } from "prosemirror-model";
-import { createReactBlockSpec, getDefaultReactSlashMenuItems, SuggestionMenuController, useCreateBlockNote } from "@blocknote/react";
+import { createReactBlockSpec, FormattingToolbar, FormattingToolbarController, FormattingToolbarProps, getDefaultReactSlashMenuItems, getFormattingToolbarItems, SuggestionMenuController, useCreateBlockNote } from "@blocknote/react";
 import { api, Attachment, onChange as onDbChange, Table } from "../lib/api";
 import { userWrite } from "../lib/failedWrites";
 import { ATT_SCHEME, blockIds, fileBlock, inlineText, newBlockId, parseBlocks, registerInserter, RichBlock, richPlain, uniqueIds } from "../lib/rich";
@@ -719,6 +719,10 @@ function EditorBody({ value: given, onChange, owner, ensureOwner, onAiNote, tool
     schema,
     extensions: [multiTapSlash(), codeKeepsLines(), pastedSpaces()],
     _tiptapOptions: { editorProps: scrollRoom },
+    // A click on a link is left to tauri-plugin-opener, whose page script opens
+    // <a target="_blank"> in the browser. BlockNote would call window.open as
+    // well: the link would open twice.
+    links: { onClick: () => true },
     // HTML that is not markdown text keeps its own structure: whether the
     // text beside it is markdown was decided here.
     pasteHandler: ({ event, editor: e, defaultPasteHandler }) => pasteMarkdown(e, event.clipboardData) || defaultPasteHandler({ prioritizeMarkdownOverHTML: false }),
@@ -1084,16 +1088,25 @@ function EditorBody({ value: given, onChange, owner, ensureOwner, onAiNote, tool
 
   return (
     <div ref={root} className={`rich ${toolbar ? "rich-full" : ""}`} onKeyDownCapture={editable ? onKeyDownCapture : undefined} onBlur={onBlur} {...fileHandlers}>
-      {/* Per-file sync notes (see syncStyles) and the colours picked with "다른 색". With the fixed toolbar, BlockNote's floating one is turned off. */}
+      {/* Per-file sync notes (see syncStyles) and the colours picked with "다른 색". */}
       <style>{`${syncStyles(files)}\n${hexRules}`}</style>
       {toolbar && editable && <Toolbar editor={editor} upload={upload} place={placeFile} dialogOpen={dialogOpen} />}
-      <BlockNoteView editor={editor} editable={editable} theme={dark ? "dark" : "light"} onChange={emit} slashMenu={false} formattingToolbar={!toolbar}>
+      <BlockNoteView editor={editor} editable={editable} theme={dark ? "dark" : "light"} onChange={emit} slashMenu={false} formattingToolbar={false}>
         <SuggestionMenuController triggerCharacter="/" getItems={slashItems} />
+        {/* The floating toolbar, unless there is the fixed one. */}
+        {!toolbar && editable && <FormattingToolbarController formattingToolbar={FloatingToolbar} />}
       </BlockNoteView>
       {menuFile && <AttachmentEditor a={menuFile} limitMb={limit.current} onClose={() => setFileMenu(null)} />}
     </div>
   );
 }
+
+// BlockNote's floating toolbar without its download button: it calls
+// window.open with the file's own address, which opens nothing. A file is saved
+// by a click on its name or from its settings (right click, long press).
+const FloatingToolbar = (p: FormattingToolbarProps) => (
+  <FormattingToolbar {...p}>{getFormattingToolbarItems(p.blockTypeSelectItems).filter((i) => i.key !== "fileDownloadButton")}</FormattingToolbar>
+);
 
 type Ed = BlockNoteEditor<any, any, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
