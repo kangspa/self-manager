@@ -44,8 +44,9 @@ export default function Memos() {
       setOpenId(null);
     }
   }, [openId, one.fresh, one.failed, one.rows]);
-  // link.memo(id) ("#/memos?open=<id>", a home widget) opens that memo.
+  // link.memo(id) ("#/memos?open=<id>", a home widget) opens that memo; link.newMemo starts one.
   useLinkQuery("/memos", (q) => {
+    if (q.get("new")) return void addEmpty();
     const id = Number(q.get("open"));
     if (!id) return false;
     setQ("");

@@ -3,10 +3,10 @@ import { richFirstLine } from "../../lib/rich";
 import { api, db, Row } from "../../lib/api";
 import { useMediaQuery, useRows } from "../../lib/hooks";
 import { isDay, isHm, useLinkQuery } from "../../lib/links";
-import { addDays, daysBetween, fmtDate, monthSpan, nowLocal, overlaps, today } from "../../lib/date";
+import { addDays, daysBetween, fmtDate, keepLength, monthSpan, overlaps, today } from "../../lib/date";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
 import { scheduleReminder, cancelReminder } from "./reminders";
-import { confirmDialog, Empty, Field, Modal, PageHeader, pressable, run, toast } from "../../components/ui";
+import { confirmDialog, Empty, Field, FootError, Modal, PageHeader, pressable, run, toast } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { ColorField } from "../../components/ColorField";
 import { Icon } from "../../components/Icon";
@@ -24,7 +24,7 @@ import bellIcon from "@material-symbols/svg-400/rounded/notifications.svg?raw";
  * day's list. Clicking an event (or "+", or double-clicking a month cell)
  * opens EventEditor. "동기화" (header) runs the two-way Google Calendar sync in Rust.
  * A link.newEvent address (a memo that reads like an appointment) moves to
- * that day and opens EventEditor as a new event already filled in.
+ * that day and opens EventEditor as a new event already filled in; link.event opens a stored one.
  *
  * Event times are local strings: "YYYY-MM-DDTHH:MM", or "YYYY-MM-DD" for
  * all-day events.
@@ -33,8 +33,12 @@ import bellIcon from "@material-symbols/svg-400/rounded/notifications.svg?raw";
 /** Reminder choices: minutes before the start ("" = none). */
 const REMIND: [string, string][] = [["", "알림 없음"], ["0", "정시"], ["5", "5분 전"], ["10", "10분 전"], ["30", "30분 전"], ["60", "1시간 전"], ["1440", "하루 전"]];
 
+/** `t` in the shape of the all-day flag: a date, or a date + time (`time` for one that has none). */
+const shaped = (t: string, allDay: boolean, time: string) => (allDay ? t.slice(0, 10) : t.length === 10 ? `${t}T${time}` : t);
+
 /**
- * Add/edit dialog for one event (`ev` without id = new). Written on "저장"
+ * Add/edit dialog for one event (`ev` without id = new). A new start takes the end along; an
+ * end before the start is not saved (such an event showed on no day at all), nor one without a start. Written on "저장"
  * (no autosave); saving also (re)schedules the Android reminder, deleting
  * cancels it. An event linked to Google Calendar is deleted there on the next sync.
  */
@@ -42,18 +46,41 @@ function EventEditor({ ev, onClose }: { ev: Partial<Row>; onClose: () => void })
   const [d, setD] = useState<Partial<Row>>({ all_day: 0, remind_minutes: 10, ...ev });
   const set = (k: string, v: unknown) => setD((x) => ({ ...x, [k]: v }));
   const allDay = !!d.all_day;
+  const start = d.start_at ? shaped(d.start_at, allDay, "09:00") : "";
+  const end = d.end_at ? shaped(d.end_at, allDay, "10:00") : "";
+  const title = useRef<HTMLInputElement>(null);
+  const startBox = useRef<HTMLInputElement>(null);
+  // "저장" was pressed: from then on the message tells what is still missing.
+  const [tried, setTried] = useState(false);
+  // A year still being typed ("0002") is no day either.
+  const noStart = start < "1000";
+  const wrong = end && !noStart && end < start ? "종료가 시작보다 빠릅니다" : tried && !d.title?.trim() ? "제목을 적어 주세요" : tried && noStart ? "시작 날짜를 골라 주세요" : "";
+  // The start and end as they stood when the start box was entered, if they fit together: the end follows
+  // at that length through every step of typing. An end that does not fit was just set by hand: it stays.
+  const pair = useRef<{ start: string; end: string } | null>(null);
+  const inStart = useRef(false);
+  const enterStart = () => {
+    // The browser reports the focus again when the value is set from outside: not a new visit.
+    if (inStart.current) return;
+    inStart.current = true;
+    pair.current = !noStart && end >= start ? { start, end } : null;
+  };
+  const setStart = (v: string) => {
+    const real = v >= "1000"; // a year being typed passes through "0002": the end waits
+    const p = pair.current;
+    setD((x) => ({ ...x, start_at: v, ...(real && p ? { end_at: keepLength(shaped(p.start, allDay, "09:00"), shaped(p.end, allDay, "10:00"), v) } : {}) }));
+  };
   const save = async () => {
-    if (!d.title?.trim()) return;
+    const untitled = !d.title?.trim();
+    if (untitled || noStart) {
+      setTried(true);
+      (untitled ? title : startBox).current?.focus();
+      return;
+    }
+    if (wrong) return;
     // Leave out the columns this form must not write: timestamps and the Google sync bookkeeping.
     const { id, created_at, updated_at, gcal_id, gcal_etag, gcal_updated, ...rest } = d;
-    // Normalize the times to the shape of the all-day flag (date only, or date + time).
-    let start = rest.start_at ?? nowLocal();
-    let end = rest.end_at || null;
-    if (allDay) {
-      start = start.slice(0, 10);
-      end = end ? end.slice(0, 10) : null;
-    } else if (start.length === 10) start = `${start}T09:00`;
-    const saved = await db.upsert("events", { ...rest, start_at: start, end_at: end, ...(id ? { id } : {}) });
+    const saved = await db.upsert("events", { ...rest, start_at: start, end_at: end || null, ...(id ? { id } : {}) });
     await scheduleReminder(saved);
     onClose();
   };
@@ -68,21 +95,21 @@ function EventEditor({ ev, onClose }: { ev: Partial<Row>; onClose: () => void })
           {ev.id && (
             <button className="btn danger" onClick={async () => { if (await confirmDialog("일정을 삭제할까요?" + (ev.gcal_id ? "\n구글 캘린더에서도 다음 동기화 때 삭제됩니다." : ""), true)) { await cancelReminder(ev.id!); await api.eventDelete(ev.id!); onClose(); } }}>삭제</button>
           )}
-          <span className="spacer" />
+          <FootError>{wrong}</FootError>
           <button className="btn" onClick={onClose}>취소</button>
           <button className="btn primary" onClick={save}>저장</button>
         </>
       }
     >
       {/* An event opened to be read must not bring up a phone's keyboard, which would push the sheet up. */}
-      <Field label="제목"><input value={d.title ?? ""} onChange={(e) => set("title", e.target.value)} autoFocus={!ev.id || matchMedia("(pointer: fine)").matches} /></Field>
+      <Field label="제목"><input ref={title} value={d.title ?? ""} onChange={(e) => set("title", e.target.value)} autoFocus={!ev.id || matchMedia("(pointer: fine)").matches} /></Field>
       <label className="row" style={{ marginBottom: 10 }}><input type="checkbox" checked={allDay} onChange={(e) => set("all_day", e.target.checked ? 1 : 0)} /> 종일</label>
       <div className="grid2" style={{ gap: "0 12px" }}>
         <Field label="시작">
-          {allDay ? <input type="date" value={(d.start_at ?? "").slice(0, 10)} onChange={(e) => set("start_at", e.target.value)} /> : <input type="datetime-local" value={(d.start_at ?? "").length === 10 ? `${d.start_at}T09:00` : d.start_at ?? ""} onChange={(e) => set("start_at", e.target.value)} />}
+          <input type={allDay ? "date" : "datetime-local"} ref={startBox} value={start} onFocus={enterStart} onBlur={() => { inStart.current = false; }} aria-invalid={tried && noStart} onChange={(e) => setStart(e.target.value)} />
         </Field>
         <Field label="종료">
-          {allDay ? <input type="date" value={(d.end_at ?? "").slice(0, 10)} onChange={(e) => set("end_at", e.target.value)} /> : <input type="datetime-local" value={(d.end_at ?? "").length === 10 ? `${d.end_at}T10:00` : d.end_at ?? ""} onChange={(e) => set("end_at", e.target.value)} />}
+          <input type={allDay ? "date" : "datetime-local"} value={end} aria-invalid={!!end && end < start} onChange={(e) => set("end_at", e.target.value)} />
         </Field>
         <Field label="알림">
           <select value={d.remind_minutes ?? ""} onChange={(e) => set("remind_minutes", e.target.value === "" ? null : Number(e.target.value))}>
@@ -159,11 +186,22 @@ export default function Calendar() {
   const v = drawn.current;
   const onDay = (d: string) => (v?.rows ?? []).filter((e) => overlaps(e.start_at, e.end_at, d, d));
   const newAt = (d: string) => setEdit({ start_at: `${d}T09:00`, end_at: `${d}T10:00` });
-  // The day "일정" (header) uses: the picked day in month view, else the shown day/week.
+  // The day "일정 추가" (header) uses: the picked day in month view, else the shown day/week.
   const focus = p.mode === "month" ? sel : p.anchor;
-  // link.newEvent: show that day and open a new, unsaved event filled from the link
-  // (closing the editor without 저장 leaves nothing behind).
+  // link.event: show its day and open it. link.newEvent: show that day and open a new, unsaved event
+  // filled from the link (closing the editor without 저장 leaves nothing behind).
   useLinkQuery("/calendar", (q) => {
+    const id = Number(q.get("open"));
+    if (id) {
+      void run(async () => {
+        const e = await db.get("events", id);
+        if (!e) throw new Error("일정을 찾을 수 없습니다 (지워졌을 수 있습니다)");
+        p.setAnchor(e.start_at.slice(0, 10));
+        setSel(e.start_at.slice(0, 10));
+        setEdit(e);
+      });
+      return;
+    }
     if (q.get("new") !== "1") return false;
     const date = q.get("date");
     if (!isDay(date)) return;
@@ -192,7 +230,7 @@ export default function Calendar() {
         actions={
           <>
             <button className="btn" aria-label="구글 캘린더 동기화" title="구글 캘린더 동기화" onClick={async () => { const r = await run(() => api.gcalSync()); if (r) toast(`구글 캘린더 동기화 완료: 보냄 ${r.pushed} · 받음 ${r.pulled} · 삭제 ${r.deleted}`, "ok"); }}><Icon svg={syncIcon} /> <span className="btn-label">동기화</span></button>
-            <button className="btn primary" aria-label="일정 추가" title="일정 추가" onClick={() => newAt(focus)}><Icon svg={addIcon} /> <span className="btn-label">일정</span></button>
+            <button className="btn primary" aria-label="일정 추가" title="일정 추가" onClick={() => newAt(focus)}><Icon svg={addIcon} /> <span className="btn-label">일정 추가</span></button>
           </>
         }
       />

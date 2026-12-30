@@ -124,7 +124,8 @@ export default function Goals() {
   /** Creates an empty goal (in a board column's status, or the first status) and opens it. */
   const add = async (status_id?: number) => {
     const r = await db.upsert("goals", { title: "", status_id: status_id ?? firstLive(stored), start_date: today() });
-    nav(`/goals/${r.id}`);
+    // GoalDetail takes it away again when it is left with nothing in it.
+    nav(`/goals/${r.id}`, { state: { made: r.updated_at } });
   };
 
   // The sections to draw. Board: one per status (only the filtered ones), category:

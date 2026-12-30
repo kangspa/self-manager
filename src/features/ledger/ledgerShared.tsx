@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import type { Row } from "../../lib/api";
-import { useOptionSet, useStats } from "../../lib/hooks";
+import { useOptionSet, useRows, useStats } from "../../lib/hooks";
 import { won } from "../../lib/date";
 import { Basis } from "./ledgerMath";
 import { usePref } from "../../lib/uiPrefs";
@@ -28,6 +28,12 @@ export function useLedgerOptions() {
   const status = useOptionSet("expense.status");
   return { loc: loc.rows, item: item.rows, status: status.rows, ready: loc.ready && item.ready && status.ready };
 }
+
+/**
+ * How many payment notifications wait in 알림함 (counted up to 100). Used by: Ledger (its tab),
+ * app/Sidebar and app/TabBar (the 가계부 menu).
+ */
+export const usePendingCount = () => useRows("notif_inbox", { filters: [{ col: "status", op: "=", value: "pending" }], limit: 100 }).rows.length;
 
 /** The most rows one expense list shows (the backend's cap); totals still count all. Used by: Expenses, Lists, ItemExpenses. */
 export const LIST_CAP = 5000;

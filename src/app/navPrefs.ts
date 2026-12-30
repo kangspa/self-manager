@@ -8,7 +8,7 @@ import { usePrefJson } from "../lib/uiPrefs";
  * Two different storages, both shared by the profile's devices:
  *   hidden menus -> app_settings row "hidden_nav" (a JSON list of paths)
  *   order        -> screen preference "nav.order" (lib/uiPrefs)
- * Used by: app/Sidebar (shows it), features/settings/GeneralSection (edits it).
+ * Used by: app/Sidebar and app/TabBar (show it), features/settings/GeneralSection (edits it).
  */
 
 const KEY = "hidden_nav";
@@ -51,4 +51,12 @@ export function orderNav<T extends [string, ...unknown[]]>(nav: T[], order: stri
     if (!out.includes(n)) out.splice(Math.min(i, out.length), 0, n);
   });
   return out;
+}
+
+/** How many menus stand in the phone's bottom bar beside "전체". */
+const BAR_COUNT = 4;
+
+/** The menus of the phone's bottom bar: the first shown ones of the user's order. Used by: app/TabBar, features/settings/GeneralSection (marks them). */
+export function barNav<T extends [string, ...unknown[]]>(nav: T[], order: string[], hidden: string[]): T[] {
+  return orderNav(nav, order).filter(([to]) => !hidden.includes(to)).slice(0, BAR_COUNT);
 }

@@ -8,19 +8,17 @@ import Home from "../features/home/Home";
 import { setWeekStart } from "../lib/date";
 import { keepScroll, toTop } from "../lib/keepScroll";
 import { preloadable, whenIdle } from "../lib/preload";
+import { useMediaQuery } from "../lib/hooks";
 import { useWeekStartSetting } from "../lib/weekStart";
 import { RecordingPill } from "../features/work/RecordingPill";
 import { pageIcon, pageTitle } from "./nav";
 import { Sidebar } from "./Sidebar";
 import { preloadEditor } from "../components/RichText";
 import { useBackendEvents } from "./backendEvents";
-import { Icon } from "../components/Icon";
-import menuIcon from "@material-symbols/svg-400/rounded/menu.svg?raw";
-
-const MENU_ICON = <Icon svg={menuIcon} size={22} />;
+import { TabBar } from "./TabBar";
 
 /**
- * The app's frame: the sidebar, the phone top bar, and which page shows for
+ * The app's frame: the sidebar (on a phone the bottom menu bar), the header, and which page shows for
  * which address ("#/memos" -> the memo page). Every page lives in
  * src/features/<menu>/; see src/README.md for the map.
  *
@@ -58,8 +56,8 @@ function preloadPages() {
 
 /**
  * Everything inside the router: sidebar, the header and the current page.
- * `drawer` = the sidebar is slid open (phone width only; on a PC the sidebar
- * always shows and the header's menu button is hidden by styles.css).
+ * `drawer` = the sidebar is slid open (phone width only, with "전체" in the bottom
+ * TabBar; on a PC the sidebar always shows and styles.css hides that bar).
  *
  * The header shows the page's title and buttons: a page's PageHeader /
  * HeaderActions (components/ui) draw into its slots. A page without one gets
@@ -68,7 +66,9 @@ function preloadPages() {
 function Shell() {
   const [drawer, setDrawer] = useState(false);
   // Esc closes the phone drawer (as the topmost layer, so a dialog above it closes first).
-  useEscLayer(drawer, () => setDrawer(false));
+  // Wider (a phone on its side) the sidebar always shows: nothing to close.
+  const narrow = useMediaQuery("(max-width: 760px)");
+  useEscLayer(drawer && narrow, () => setDrawer(false));
   const loc = useLocation();
   // Apply the synced week start (changed in 설정 or on another device); week
   // views subscribe to it and re-render in place.
@@ -99,7 +99,6 @@ function Shell() {
       <div className="main">
         <header className="app-header">
           <div className="app-header-inner">
-            <button className="icon-btn menu-btn" onClick={() => setDrawer(true)} aria-label="메뉴" aria-expanded={drawer} aria-controls="app-sidebar">{MENU_ICON}</button>
             <div className="app-head-title">
               {claimed === 0 && (
                 <div className="head-title">
@@ -146,6 +145,7 @@ function Shell() {
           </PageGuard>
           </HeaderSlots.Provider>
         </div>
+        <TabBar drawer={drawer} onAll={() => setDrawer(true)} />
       </div>
       {/* Floating "recording" indicator, visible on every page while an AI note records. */}
       <RecordingPill />

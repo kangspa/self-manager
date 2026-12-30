@@ -4,7 +4,7 @@ import { db, Row } from "../../lib/api";
 import { useAutosave } from "../../lib/hooks";
 import { today } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
-import { confirmDialog, toast, Field, Modal, MoneyInput, OptionSelect } from "../../components/ui";
+import { confirmDialog, toast, Field, FootError, Modal, MoneyInput, OptionSelect } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { Icon } from "../../components/Icon";
 import openIcon from "@material-symbols/svg-400/rounded/open_in_new.svg?raw";
@@ -19,7 +19,8 @@ import { DayBox } from "../../components/DayBox";
  * Two modes:
  * - Existing expense: every edit autosaves (useAutosave); closing flushes the
  *   pending save. The footer can delete it.
- * - New expense (no id): nothing is written until "추가"; closing discards it.
+ * - New expense (no id): nothing is written until "추가" (it needs a name or an amount);
+ *   closing discards it.
  *
  * Used by: Ledger (row clicks in 지출 내역 and 리스트, the header's "지출 추가",
  * link.expense and "?edit=" links) and Inbox (turn a payment notification into
@@ -57,10 +58,18 @@ export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onC
   // A second press while the first add is still saving must not add it again.
   const saving = useRef(false);
   const [busy, setBusy] = useState(false);
+  const blank = !(d.name ?? "").trim() && !Number(d.amount);
+  const [refused, setRefused] = useState(false);
+  const name = useRef<HTMLInputElement>(null);
   /** "추가"/"완료" (and closing an existing one): insert the new row, or flush the autosave; then close. */
   const save = async () => {
     if (isNew) {
       if (saving.current) return;
+      if (blank) {
+        setRefused(true);
+        name.current?.focus();
+        return;
+      }
       saving.current = true;
       setBusy(true);
       try {
@@ -88,7 +97,7 @@ export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onC
       footer={
         <>
           {!isNew && <button className="btn danger" onClick={async () => (await confirmDialog("이 지출을 삭제할까요?", true)) && (await db.remove("expenses", row.id!), onClose())}>삭제</button>}
-          <span className="spacer" />
+          <FootError>{isNew && refused && blank && "지출명이나 금액을 적어 주세요"}</FootError>
           {isNew && <button className="btn" onClick={onClose}>취소</button>}
           <button className="btn primary" onClick={save} disabled={busy}>{isNew ? "추가" : "완료"}</button>
         </>
@@ -96,7 +105,7 @@ export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onC
     >
       <div className="grid2" style={{ gap: "0 14px" }}>
         <Field label="지출명">
-          <input value={d.name ?? ""} onChange={(e) => set("name", e.target.value)} autoFocus={isNew} />
+          <input ref={name} value={d.name ?? ""} onChange={(e) => set("name", e.target.value)} autoFocus={isNew} />
         </Field>
         <Field label="구매 금액 (원)">
           <MoneyInput value={d.amount} onChange={(v) => set("amount", v)} />

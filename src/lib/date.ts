@@ -201,6 +201,13 @@ export function monthGrid(anchor: string) {
 /** Whether the date range [s, e] (e optional = single day) touches [a, b]. */
 export const overlaps = (s: string, e: string | null | undefined, a: string, b: string) => s.slice(0, 10) <= b && (e || s).slice(0, 10) >= a;
 
+/** `end` moved with its start: as long after `to` as it was after `from` (all date-times, or all dates). */
+export function keepLength(from: string, end: string, to: string) {
+  if (to.length === 10) return addDays(to, dayDiff(from, end));
+  const d = new Date(new Date(to).getTime() + (new Date(end).getTime() - new Date(from).getTime()));
+  return `${ymd(d)}T${hm(d)}`;
+}
+
 /** Whole days from `a` to `b` ('YYYY-MM-DD'; negative when b is earlier). */
 export const dayDiff = (a: string, b: string) => Math.round((parseYmd(b).getTime() - parseYmd(a).getTime()) / 86400000);
 

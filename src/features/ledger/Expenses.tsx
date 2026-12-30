@@ -3,16 +3,16 @@ import { isDay } from "../../lib/links";
 import { readStore, writeStore } from "../../lib/storage";
 import { liveIds } from "../../lib/filters";
 import { Filter, Row } from "../../lib/api";
-import { useRows, useStats } from "../../lib/hooks";
+import { useMediaQuery, useRows, useStats } from "../../lib/hooks";
 import { basisCol, monthsAgo } from "./ledgerMath";
 import { useIdList, usePref, usePrefJson } from "../../lib/uiPrefs";
 import { monthRange, today, ym } from "../../lib/date";
-import { MultiFilter } from "../../components/MultiFilter";
+import { ChoiceMenu, MultiFilter } from "../../components/MultiFilter";
 import { Empty, SearchBox, Seg, useDebounced } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import prevIcon from "@material-symbols/svg-400/rounded/chevron_left.svg?raw";
 import nextIcon from "@material-symbols/svg-400/rounded/chevron_right.svg?raw";
-import { BasisToggle, CapNotice, LedgerTotal, LIST_CAP, useBasis, useLedgerOptions } from "./ledgerShared";
+import { BASIS_LABEL, BasisToggle, CapNotice, LedgerTotal, LIST_CAP, useBasis, useLedgerOptions } from "./ledgerShared";
 import { RangeBoxes } from "../../components/DayBox";
 import { ExpenseTable } from "./ExpenseTable";
 
@@ -33,10 +33,13 @@ import { ExpenseTable } from "./ExpenseTable";
  *
  * The toolbar above the list keeps its lines whatever is chosen: every range
  * mode has one line of controls and the days it covers, "필터 해제" is always
- * there (invisible without a filter), and the total has its own room.
+ * there (invisible without a filter), and the total has its own room. On a
+ * phone the filters, the basis and the order are six equal cells in two lines.
  */
 
 type Order = "desc" | "asc";
+const ORDERS = [["desc", "최신순"], ["asc", "오래된순"]] as const;
+const BASES = (["purchase", "paid", "delivery"] as const).map((b) => [b, `${BASIS_LABEL[b]} 기준`] as const);
 /** Sort direction by the basis day, a synced preference; anything unknown reads as newest first. */
 function useOrder() {
   const [v, setV] = usePref("ledger.order");
@@ -82,6 +85,7 @@ export default function Expenses({ onEdit }: { onEdit: (r: Row) => void }) {
   const o = useLedgerOptions();
   const [basis, setBasis] = useBasis(true);
   const [order, setOrder] = useOrder();
+  const narrow = useMediaQuery("(max-width: 760px)");
   const col = basisCol(basis);
   const search = useDebounced(q);
   // null = open on that side.
@@ -125,6 +129,18 @@ export default function Expenses({ onEdit }: { onEdit: (r: Row) => void }) {
     setMonth(ym(d));
   };
 
+  const picks = (
+    <>
+      {/* The short name fits a phone's cell without being cut. */}
+      <MultiFilter label={narrow ? "위치" : "결제 위치"} options={o.loc} value={fLoc} onChange={setFLoc} />
+      <MultiFilter label="품목" options={o.item} value={fItem} onChange={setFItem} />
+      <MultiFilter label="상태" options={o.status} value={fStatus} onChange={setFStatus} />
+    </>
+  );
+  const clear = (
+    <button className="link-btn small" style={{ visibility: filtered ? undefined : "hidden" }} onClick={() => (setFLoc([]), setFItem([]), setFStatus([]))}>필터 해제</button>
+  );
+
   return (
     <div>
       <div className="row" style={{ marginBottom: 12 }}>
@@ -166,20 +182,30 @@ export default function Expenses({ onEdit }: { onEdit: (r: Row) => void }) {
         )}
         <span className="range-text muted small">{shown}</span>
       </div>
-      <div className="row" style={{ marginBottom: 12 }}>
-        <MultiFilter label="결제 위치" options={o.loc} value={fLoc} onChange={setFLoc} />
-        <MultiFilter label="품목" options={o.item} value={fItem} onChange={setFItem} />
-        <MultiFilter label="상태" options={o.status} value={fStatus} onChange={setFStatus} />
-      </div>
-      <div className="row" style={{ marginBottom: 12 }}>
-        <BasisToggle value={basis} onChange={setBasis} withDelivery />
-        <Seg title="날짜 정렬" value={order} items={[["desc", "최신순"], ["asc", "오래된순"]]} onChange={setOrder} />
-        {/* Here, not beside the filters: it would add a line there whenever a filter is chosen. */}
-        <span className="ledger-sum">
-          <button className="link-btn small" style={{ visibility: filtered ? undefined : "hidden" }} onClick={() => (setFLoc([]), setFItem([]), setFStatus([]))}>필터 해제</button>
-          <LedgerTotal st={cur} />
-        </span>
-      </div>
+      {narrow ? (
+        <>
+          <div className="exp-picks">
+            {picks}
+            <ChoiceMenu wide label="날짜 기준" value={basis} items={BASES} onChange={setBasis} />
+            <ChoiceMenu wide label="날짜 정렬" value={order} items={ORDERS} onChange={setOrder} />
+            {clear}
+          </div>
+          <div className="ledger-sum" style={{ marginBottom: 12 }}><LedgerTotal st={cur} /></div>
+        </>
+      ) : (
+        <>
+          <div className="row" style={{ marginBottom: 12 }}>{picks}</div>
+          <div className="row" style={{ marginBottom: 12 }}>
+            <BasisToggle value={basis} onChange={setBasis} withDelivery />
+            <Seg title="날짜 정렬" value={order} items={ORDERS} onChange={setOrder} />
+            {/* Here, not beside the filters: it would add a line there whenever a filter is chosen. */}
+            <span className="ledger-sum">
+              {clear}
+              <LedgerTotal st={cur} />
+            </span>
+          </div>
+        </>
+      )}
       <CapNotice rows={drawn ? rows : []} st={cur} which="정렬 순서대로 앞의"> 기간이나 필터를 좁히면 모두 볼 수 있습니다.</CapNotice>
       {!drawn ? null : rows.length === 0 ? (
         <Empty>{basis === "delivery" && !search ? "이 기간에 도착 예정인 지출이 없습니다 (예상 배송일을 넣은 지출만 보입니다)" : "지출 내역이 없습니다"}</Empty>

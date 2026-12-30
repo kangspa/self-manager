@@ -23,10 +23,11 @@ src/
   main.tsx              시작점: 테마·화면 설정 동기화를 켜고 App을 그림
   styles.css            모든 화면의 스타일 (섹션별 주석으로 구분)
   app/                  앱의 틀
-    App.tsx             주소 → 페이지 연결(라우팅), 사이드바, 휴대폰 상단바
+    App.tsx             주소 → 페이지 연결(라우팅), 사이드바, 휴대폰 하단 메뉴
     nav.tsx             사이드바 메뉴 목록과 기본 순서
     navPrefs.ts         메뉴 숨기기·순서 (동기화)
     Sidebar.tsx         왼쪽 메뉴
+    TabBar.tsx          휴대폰 하단 메뉴 (메뉴 순서의 맨 위 4개와 "전체")
     ProfileSwitcher.tsx 아래쪽 계정(프로필) 전환
     SyncConflict.tsx    동기화 충돌 때 어느 쪽을 쓸지 묻는 창
     backendEvents.ts    Rust가 먼저 보내는 알림(동기화 완료 등) 처리, 창을 닫기 전에 저장
@@ -39,6 +40,7 @@ src/
     preload.tsx         화면 코드를 앱이 쉴 때 미리 받아 두기
     uiPrefs.ts          화면 설정(탭, 정렬, 보기 방식) 저장과 기기 간 동기화
     links.ts            항목 하나로 바로 가는 주소(#/memos?open=5)와 그 처리
+    backButton.ts       안드로이드 뒤로 가기: 열린 창·메뉴부터 닫기
     storage.ts          브라우저 저장소를 안전하게 읽고 쓰기
     date.ts             날짜 계산·표시 ('YYYY-MM-DD' 문자열 기준)
     filters.ts          지워진 선택값을 필터에서 빼기

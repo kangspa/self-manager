@@ -30,14 +30,16 @@
   --line: #e1e4ee;
   --text: #252a3c;
   --text-soft: #5f667c;
-  --text-faint: #878ea5;
+  /* 4.5:1 or more on every layer it is used on, down to --bg-soft (--warn, --danger, --ok too). */
+  --text-faint: #656c84;
   --accent: #4c58d6;
   --accent-soft: #e7e9fc;
   --accent-text: #3640b0;
   --on-accent: #ffffff;
-  --danger: #d0453c;
+  --danger: #c23b33;
   --danger-solid: #c9443c;
-  --ok: #2b8a5a;
+  --warn: #9e5710;
+  --ok: #247a4e;
   --ok-solid: #267f53;
   --chip-ink: 50%;
   --toast-bg: #2a2f46;
@@ -75,13 +77,14 @@
   --line: #2f3449;
   --text: #e5e7f1;
   --text-soft: #a3a9c0;
-  --text-faint: #6f7592;
+  --text-faint: #8f95b1;
   --accent: #8592ff;
   --accent-soft: #2a3160;
   --accent-text: #b4bcff;
   --on-accent: #10132a;
   --danger: #f0675e;
   --danger-solid: #c9443c;
+  --warn: #f0a35e;
   --ok: #4cc38a;
   --ok-solid: #23845a;
   --chip-ink: 75%;
@@ -102,10 +105,22 @@ html, body, #root { height: 100%; margin: 0; }
    and flex rows squeeze a column below its longest word. */
 body { background: var(--app-bg); color: var(--text); font: 14.5px/1.55 var(--font); -webkit-font-smoothing: antialiased; word-break: keep-all; overflow-wrap: break-word; }
 button, input, select, textarea { font: inherit; color: inherit; }
+::placeholder { color: var(--text-faint); opacity: 1; }
+.rich .bn-block-content .bn-inline-content::before { color: var(--text-faint) !important; }
 a { color: var(--accent); }
 h1, h2, h3, h4 { margin: 0; font-weight: 650; }
 
 /* ---------- shell ---------- */
+/* What the bottom of the window gives up. --bar: the phone's menu bar with the system's navigation bar
+   under it (on a PC only the latter: 0). --bar-now: the same, for what floats over the page; the menu
+   bar goes while the on-screen keyboard is open (data-keyboard, lib/safeArea). --sab: what the page
+   itself must keep clear at its end: nothing while the menu bar stands below it. */
+:root { --sab: env(safe-area-inset-bottom, 0px); --bar: env(safe-area-inset-bottom, 0px); --bar-now: var(--bar); }
+.tab-bar { display: none; }
+/* position: its read-out text (.sr-only) stays inside it, so a sideways tab bar cuts it off with the rest. */
+.count-badge { position: relative; display: inline-block; min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--danger-solid); color: #fff; font-size: 11.5px; line-height: 18px; font-weight: 600; text-align: center; font-variant-numeric: tabular-nums; }
+.nav-item .count-badge { margin-left: auto; }
+.tab .count-badge { margin-left: 5px; }
 .app { display: flex; height: 100%; }
 .sidebar { width: 232px; flex-shrink: 0; background: var(--side); border-right: 1px solid var(--line); display: flex; flex-direction: column; padding: 14px 8px; overflow-y: auto; }
 .brand { font-weight: 700; padding: 4px 10px 14px; font-size: 15px; }
@@ -128,8 +143,6 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; }
    slot (PageHeader also claims the header in a layout effect; this covers any
    frame between the portal and that state update). */
 .app-head-title:has(> .head-slot:not(:empty)) > .head-title { display: none; }
-/* .app-header .menu-btn: more specific than .icon-btn's display (defined later). */
-.app-header .menu-btn { display: none; }
 /* Header buttons share one height: a .btn.sm drawn in the header gets the full size. */
 .app-header .btn.sm { padding: 6px 12px; font-size: inherit; }
 /* One height for every header control. A labelled .btn and the search box are
@@ -149,7 +162,7 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; }
   .app-header { padding-right: 55px; }
 }
 @media (max-width: 760px) and (hover: hover) and (pointer: fine) {
-  .app-header { padding-right: 25px !important; }
+  .app-header { padding-right: 31px !important; }
 }
 
 @media (max-width: 760px) {
@@ -163,7 +176,7 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; }
   .sidebar { width: min(288px, 84vw); }
   .nav-item { padding: 10px 12px; }
   /* The phone header is ONE row of a fixed height on every page (switching
-     pages or tabs never moves the content): menu button, title (+ one-line sub,
+     pages or tabs never moves the content): title (+ one-line sub,
      cut with "..."), then the page's controls on the right.
      - Every header .btn that has an icon shows only its icon: a .btn-label
        hides, and bare text beside the icon ("<Icon /> 추가") is shrunk to
@@ -175,9 +188,8 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; }
        fills the space up to the buttons (min 72px), so its right edge lines
        up with the buttons on every page.
      - When space runs out the title is cut first, never the buttons. */
-  .app-header { height: calc(60px + env(safe-area-inset-top)); min-height: 0; padding: calc(10px + env(safe-area-inset-top)) 10px 10px; }
+  .app-header { height: calc(60px + env(safe-area-inset-top)); min-height: 0; padding: calc(10px + env(safe-area-inset-top)) 16px 10px; }
   .app-header-inner { gap: 6px; flex-wrap: nowrap; }
-  .app-header .menu-btn { display: inline-flex; margin-left: -4px; }
   .app-head-title { flex: 0 1 auto; min-width: 0; }
   .head-title h1 { font-size: 18px; gap: 8px; line-height: 1.3; }
   .head-title .page-sub { font-size: 12px; line-height: 1.3; margin-top: 0; }
@@ -188,7 +200,18 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; }
   .app-header .btn:has(svg.icon) { font-size: 0; gap: 0; min-width: 36.5px; padding-left: 8px; padding-right: 8px; justify-content: center; }
   .app-header .btn:has(svg.icon) .btn-label { display: none; }
   .app-header .btn svg.icon { width: 20px; height: 20px; }
-  .content { padding: 16px 16px calc(60px + env(safe-area-inset-bottom)); }
+  .content { padding: 16px 16px calc(60px + var(--sab)); }
+  /* The menu bar (app/TabBar) stands under the page, not over it: the page's last line is never behind it. */
+  :root { --sab: 0px; --bar: calc(56px + env(safe-area-inset-bottom, 0px)); }
+  .tab-bar { display: flex; flex-shrink: 0; height: var(--bar); padding: 0 4px env(safe-area-inset-bottom, 0px); background: var(--header); border-top: 1px solid var(--line); }
+  .tab-bar-item { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; padding: 0; border: 0; background: none; color: var(--text-soft); text-decoration: none; font-weight: 500; cursor: pointer; }
+  .tab-bar-icon { position: relative; display: flex; align-items: center; justify-content: center; width: 52px; height: 26px; border-radius: 13px; }
+  .tab-bar-label { max-width: 100%; font-size: 12px; line-height: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tab-bar-item.on { color: var(--accent-text); }
+  .tab-bar-item.on .tab-bar-icon { background: var(--nav-on); }
+  .tab-bar .count-badge { position: absolute; left: 31px; top: -3px; }
+  :root[data-keyboard] { --sab: env(safe-area-inset-bottom, 0px); --bar-now: env(safe-area-inset-bottom, 0px); }
+  :root[data-keyboard] .tab-bar { display: none; }
 }
 
 /* ---------- page ---------- */
@@ -210,6 +233,8 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; }
 .row.nowrap { flex-wrap: nowrap; }
 .grow { flex: 1; min-width: 0; }
 .spacer { flex: 1; }
+/* FootError (components/ui): two lines at most beside the buttons, no taller than they are. */
+.foot-error { flex: 1 1 0; min-width: 0; align-self: center; text-align: right; font-size: 12.5px; line-height: 1.35; color: var(--danger); }
 /* min(..., 100%): one column inside anything narrower than a column (a dialog on a 320px phone). */
 .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 14px; }
 .grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 12px; }
@@ -383,7 +408,7 @@ input[type="radio"] { margin: 0; flex-shrink: 0; }
 
 .chip { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 4px; font-size: 12.5px; white-space: nowrap; background: color-mix(in srgb, var(--c) 18%, transparent); color: color-mix(in srgb, var(--c) var(--chip-ink), var(--text)); font-weight: 550; }
 /* An outline, not a border: switching the chip on or off keeps its size. */
-.chip.faded { opacity: 0.45; outline: 1px dashed color-mix(in srgb, var(--c) 60%, transparent); outline-offset: -1px; background: transparent; }
+.chip.faded { opacity: 0.75; outline: 1px dashed color-mix(in srgb, var(--c) 60%, transparent); outline-offset: -1px; background: transparent; }
 .chip.clickable { cursor: pointer; }
 .chip.clickable:hover { filter: brightness(0.95); }
 .opt-select { display: inline-flex; align-items: center; gap: 7px; min-width: 120px; border: 1px solid var(--line); background: var(--input); border-radius: 6px; padding: 6px 9px; cursor: pointer; text-align: left; outline: none; }
@@ -460,7 +485,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
   .modal.steady .modal-body { flex: 1; }
 }
 
-.toasts { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 60; display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; padding-bottom: env(safe-area-inset-bottom); }
+.toasts { position: fixed; bottom: calc(20px + var(--bar-now)); left: 50%; transform: translateX(-50%); z-index: 60; display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; }
 .toast { background: var(--toast-bg); color: var(--toast-text); padding: 9px 16px; border-radius: 8px; box-shadow: var(--shadow); max-width: 90vw; pointer-events: auto; cursor: pointer; white-space: pre-wrap; }
 .toast.error { background: var(--danger-solid); color: #fff; }
 .toast.ok { background: var(--ok-solid); color: #fff; }
@@ -507,7 +532,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .cal-d.other { background: var(--bg-soft); }
 .cal-d.other .cal-n { color: var(--text-faint); }
 /* .sun/.sat colours are !important, so fade neighbouring-month weekends by opacity (never today's marker). */
-.cal-d.other:not(.today) .cal-n.sun, .cal-d.other:not(.today) .cal-n.sat { opacity: 0.5; }
+.cal-d.other:not(.today) .cal-n.sun, .cal-d.other:not(.today) .cal-n.sat { opacity: 0.75; }
 .cal-d.sel { box-shadow: inset 0 0 0 2px var(--accent); }
 .cal-n { font-size: 12.5px; font-weight: 600; padding: 1px 4px; align-self: flex-start; border-radius: 10px; }
 .cal-d.today .cal-n { background: var(--danger-solid); color: #fff !important; }
@@ -552,7 +577,9 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .preset-pick { display: flex; flex-wrap: wrap; gap: 8px; }
 .preset-btn { border: 1px solid var(--btn-line); background: var(--btn); border-radius: 18px; padding: 6px 14px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; font-weight: 500; }
 .preset-btn:hover { background: var(--btn-hover); }
-.preset-btn.planned { border-style: dashed; opacity: 0.65; }
+.preset-btn.planned { border-style: dashed; border-color: var(--text-faint); color: var(--text-soft); }
+/* Today's items above the week (Daily): ticked in one press. */
+.daily-today { margin-bottom: 14px; }
 .preset-btn.done { background: color-mix(in srgb, var(--c) 20%, var(--surface)); border-color: var(--c); }
 /* DayModal on a PC: one height, so its 완료 button stays put while checks and notes are added
    (on a phone Modal `steady` does this). */
@@ -585,6 +612,8 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .bar-tip-head { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 6px; margin-bottom: 4px; border-bottom: 1px solid var(--line); }
 .bar-tip-row { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto 36px; gap: 8px; align-items: center; padding: 3px 0; }
 .bar-tip-row .pct { text-align: right; }
+.dash-top { display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 4px 6px; margin: 0 -6px; width: calc(100% + 12px); border-radius: 6px; }
+.dash-top:hover { background: var(--hover); }
 .hbar-row { display: grid; grid-template-columns: 100px 1fr 112px; gap: 10px; align-items: center; padding: 5px 0; font-size: 13px; }
 /* A bar that opens its details (대시보드 > 품목별): the hover band reaches a little past the text. */
 .hbar-row.pick { width: calc(100% + 12px); margin: 0 -6px; padding: 5px 6px; border-radius: 6px; }
@@ -631,6 +660,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .sync-table td, .sync-table th { padding: 8px 6px; border-bottom: 1px solid var(--line); text-align: left; font-size: 13.5px; vertical-align: top; }
 .sync-table th { color: var(--text-soft); font-weight: 600; font-size: 12.5px; }
 .badge { display: inline-block; font-size: 11.5px; padding: 0 6px; border-radius: 4px; background: var(--bg-hover); color: var(--text-soft); margin-left: 6px; }
+.badge.nav-mark { flex-shrink: 0; white-space: nowrap; margin-left: 0; }
 .badge.warn { background: #fbecdd; color: #b5651d; }
 .badge.ok { background: #ddf3e4; color: #2b7a4b; }
 :root[data-theme="dark"] .badge.warn { background: #3d2c1b; color: #f0a35e; }
@@ -665,7 +695,7 @@ a.btn { text-decoration: none; color: inherit; }
 .att-open:hover .att-name, .rich .bn-file-name-with-icon:hover .bn-file-name { text-decoration: underline; }
 .rich .bn-file-name-with-icon { cursor: pointer; }
 .sync-ok { color: var(--ok); }
-.sync-warn { color: #c77700; }
+.sync-warn { color: var(--warn); }
 .sync-muted { color: var(--text-faint); }
 
 /* ---------- brand ---------- */
@@ -684,6 +714,13 @@ a.btn { text-decoration: none; color: inherit; }
 .week-day-h { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; }
 .week-day-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .click { cursor: pointer; }
+.diary-tpl > [role="group"] { flex: none; flex-wrap: nowrap; }
+.diary-tpl .multi-filter { min-width: 0; max-width: 220px; }
+.diary-tpl .multi-filter .btn { min-width: 0; max-width: 100%; }
+.diary-tpl .icon-btn.danger { margin-left: auto; }
+@media (max-width: 350px) { .diary-tpl .star-btn.star-btn { width: 30px; } }
+/* The recent entries beside the day's text scroll by themselves: 60 of them made the page many windows long. */
+@media (min-width: 761px) { .diary-recent { max-height: max(300px, calc(100dvh - 240px)); overflow-y: auto; scrollbar-gutter: stable; } }
 .diary-stars { color: #f5a623; font-size: 12px; letter-spacing: -1px; }
 .diary-preview { color: var(--text-soft); display: -webkit-box; -webkit-line-clamp: 6; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-wrap; }
 @media (max-width: 760px) {
@@ -826,6 +863,8 @@ a.btn { text-decoration: none; color: inherit; }
 .goals-bar > .seg { display: inline-grid; grid-auto-flow: column; grid-auto-columns: 1fr; }
 /* Status and category names are the user's own: a long one takes several lines, instead of
    leaving its card, row or section title. */
+/* auto-fill: a lone card keeps the width it has in a full row. */
+.goal-cards { grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); }
 .goals-page .chip { white-space: normal; overflow-wrap: anywhere; min-width: 0; max-width: 100%; }
 .goals-page .section-title > .row { flex-wrap: nowrap; min-width: 0; }
 .goals-page .section-title > .btn, .goals-page .section-title .faint { flex-shrink: 0; }
@@ -1029,12 +1068,12 @@ a.profile-item { text-decoration: none; }
 .chat-input textarea { flex: 1; resize: none; min-height: 0; max-height: 50vh; max-height: 50dvh; overflow-y: auto; field-sizing: content; padding: 9px 12px; border-radius: 10px; }
 @media (max-width: 760px) {
   .chat { position: relative; }
-  .chat-side { position: absolute; inset: 0; z-index: 5; width: auto; border-right: 0; display: none; padding-bottom: calc(14px + env(safe-area-inset-bottom)); }
+  .chat-side { position: absolute; inset: 0; z-index: 5; width: auto; border-right: 0; display: none; padding-bottom: calc(14px + var(--sab)); }
   .chat.list-open .chat-side { display: flex; }
   .chat-list-btn { display: inline-flex; }
   /* 16px sides, like .content on other pages, so the left edge stays put between menus. */
   .chat-log { padding: 14px 16px; }
-  .chat-input { padding: 8px 16px calc(10px + env(safe-area-inset-bottom)); }
+  .chat-input { padding: 8px 16px calc(10px + var(--sab)); }
   .chat-session .icon-btn { visibility: visible; }
 }
 
@@ -1053,7 +1092,14 @@ a.profile-item { text-decoration: none; }
 .rich-ai-note { width: 100%; }
 .rich-ai-note .ai-note { margin: 0; }
 
-.rich-toolbar { position: sticky; top: 0; z-index: 4; display: flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 6px 8px; margin-bottom: 8px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow-sm); }
+/* Sticky counts from inside the scroller's padding: --stick takes that back, or the text would show in a
+   strip above the toolbar. */
+.content { --stick: -24px; }
+.modal-body { --stick: -8px; }
+.modal:has(.memo-edit) .modal-body { --stick: -12px; }
+.fullpage-body { --stick: -18px; }
+@media (max-width: 760px) { .content { --stick: -16px; } .fullpage-body { --stick: -12px; } }
+.rich-toolbar { position: sticky; top: var(--stick, 0); z-index: 4; display: flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 6px 8px; margin-bottom: 8px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow-sm); }
 .rich-toolbar select { height: 30px; padding: 0 6px; width: auto; }
 .rich-toolbar-sep { width: 1px; height: 20px; background: var(--line); margin: 0 4px; }
 .tb-btn { position: relative; min-width: 30px; height: 30px; padding: 0 7px; border: 0; border-radius: 6px; background: transparent; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 4px; color: var(--text); }
@@ -1073,10 +1119,14 @@ a.profile-item { text-decoration: none; }
 .tb-swatch { height: 32px; border: 1px solid transparent; border-radius: 6px; background: transparent; cursor: pointer; display: flex; align-items: center; justify-content: center; }
 .tb-swatch:hover { background: var(--hover); }
 .tb-swatch.on { border-color: var(--accent); }
-/* A phone wraps the toolbar, which left a lone divider at a line's end; the gap separates groups instead. */
+/* A phone keeps the toolbar on one line that slides sideways (wrapped, it took three lines over the text).
+   Its colour list hangs from the screen instead of the sliding row, which would cut it off: `fixed`
+   without a top stays at its own place, 42px down = under the buttons. */
 @media (max-width: 760px) {
-  .rich-toolbar { gap: 4px; }
+  .rich-toolbar { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; gap: 4px; }
+  .rich-toolbar > * { flex-shrink: 0; }
   .rich-toolbar-sep { display: none; }
+  .tb-pop { position: fixed; top: auto; left: 16px; right: 16px; width: auto; } /* top: RichEditor */
 }
 
 .fullpage { position: fixed; inset: 0; z-index: 45; background: var(--surface); display: flex; flex-direction: column; padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); }
@@ -1103,7 +1153,7 @@ a.profile-item { text-decoration: none; }
 /* Text wrapping over lines: every line gets its own corners. */
 .rich [data-style-type="backgroundColor"], .radius-sample span { box-decoration-break: clone; -webkit-box-decoration-break: clone; padding: 1px 3px; }
 /* The bar reaches under the phone's navigation bar, so no text shows below it; its button stays above. */
-@media (max-width: 760px) { .save-bar { bottom: calc(-60px - env(safe-area-inset-bottom)); padding-bottom: calc(10px + env(safe-area-inset-bottom)); } }
+@media (max-width: 760px) { .save-bar { bottom: calc(-60px - var(--sab)); padding-bottom: calc(10px + var(--sab)); } }
 .radius-slider { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-soft); }
 .radius-slider input { flex: 1; min-width: 0; max-width: 260px; }
 .radius-slider .tabnum { min-width: 32px; text-align: right; }
@@ -1133,7 +1183,7 @@ a.profile-item { text-decoration: none; }
 .rec-controls .steady-now { text-align: center; }
 .rec-start { color: var(--danger); }
 .tabnum { font-variant-numeric: tabular-nums; }
-.rec-pill { position: fixed; right: 16px; bottom: calc(16px + env(safe-area-inset-bottom)); z-index: 40; display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface-2); color: var(--text); box-shadow: var(--shadow); cursor: pointer; }
+.rec-pill { position: fixed; right: 16px; bottom: calc(16px + var(--bar-now)); z-index: 40; display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface-2); color: var(--text); box-shadow: var(--shadow); cursor: pointer; }
 @media (max-width: 1200px) {
   /* The whole first line beside the toggle and the icon (68px with the gaps), at any width. */
   .ai-note-title { flex: 1 1 calc(100% - 76px); }
@@ -1209,6 +1259,8 @@ a.profile-item { text-decoration: none; }
 .multi-filter-item:hover { background: var(--hover); }
 /* As wide as its button: tighter entries, and a long option name wraps. */
 .multi-filter-pop.fit button { padding: 8px; gap: 4px; }
+.multi-filter-pop.wide { max-width: 220px; }
+.multi-filter-pop.wide button { white-space: normal; overflow-wrap: anywhere; }
 .multi-filter-pop.fit .chip { white-space: normal; overflow-wrap: anywhere; min-width: 0; }
 .inbox-guess { margin-top: 4px; font-size: 13px; }
 /* The ledger's toolbars (Expenses, Dashboard): every choice takes the same lines, so what stands below never moves. */
@@ -1239,6 +1291,10 @@ a.profile-item { text-decoration: none; }
   /* A finger-sized press without a taller line. */
   .range-open .link-btn { padding: 8px 4px; margin: -8px -4px; }
   .ledger-sum, .ledger-total { flex: 1 1 100%; }
+  /* 지출 내역: filters, day basis, order and "필터 해제" in six equal cells. */
+  .exp-picks { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 6px; margin-bottom: 10px; }
+  .exp-picks .btn { width: 100%; justify-content: space-between; padding: 8px 3px 8px 8px; gap: 0; }
+  .exp-picks .steady-now { text-align: left; }
 }
 /* 정기 결제 dialog: the day controls of any cycle, one line of one height. */
 .sub-day { display: flex; align-items: center; gap: 8px; }
@@ -1313,7 +1369,7 @@ a.profile-item { text-decoration: none; }
   .tb-btn { min-width: 36px; height: 36px; }
   .rich-toolbar select { height: 36px; }
   /* Diary template row: the select matches the 36.5px Seg / "오늘" controls above it. */
-  .diary-tpl select { min-height: 36.5px; }
+  .diary-tpl .btn { min-height: 36.5px; }
   /* Checkboxes and radios: a larger box, and the label around them is a finger-high row. */
   input[type="checkbox"], input[type="radio"] { width: 20px; height: 20px; }
   label.row:has(> input[type="checkbox"]), label.row:has(> input[type="radio"]) { min-height: 36px; }
@@ -1364,7 +1420,7 @@ a.profile-item { text-decoration: none; }
 .ctx-menu button { display: block; width: 100%; text-align: left; padding: 9px 12px; border: 0; border-radius: 6px; background: transparent; cursor: pointer; }
 .ctx-menu button:hover { background: var(--hover); }
 .ctx-menu button.danger { color: var(--danger); }
-.home-editbar { position: fixed; z-index: 40; left: 50%; transform: translateX(-50%); bottom: calc(16px + env(safe-area-inset-bottom)); display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; width: min(720px, calc(100vw - 24px)); padding: 10px 14px; background: var(--surface-2); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); }
+.home-editbar { position: fixed; z-index: 40; left: 50%; transform: translateX(-50%); bottom: calc(16px + var(--bar-now)); display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; width: min(720px, calc(100vw - 24px)); padding: 10px 14px; background: var(--surface-2); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); }
 /* A fixed width and always the same parts, so the bar (anchored at the bottom) never grows and 완료
    stays put. PC: title, sizes and 완료 on one line, the hint below. Phone: see the media block below. */
 .home-editbar-title { flex: 1 1 0; min-width: 0; }
@@ -1377,12 +1433,12 @@ a.profile-item { text-decoration: none; }
 .stack-tight { display: flex; flex-direction: column; gap: 1px; }
 @media (max-width: 760px) {
   /* 16px sides like .content on other pages: the left edge stays put between menus. */
-  .content.home-content { padding: 16px 16px calc(16px + env(safe-area-inset-bottom)); }
-  /* The screen under the 60px header, less this padding, without the keyboard (--full-h: lib/safeArea):
+  .content.home-content { padding: 16px 16px calc(16px + var(--sab)); }
+  /* The screen between the 60px header and the menu bar, less this padding, without the keyboard (--full-h: lib/safeArea):
      the widgets keep their size while the quick memo is typed. */
-  .home { min-height: calc(var(--full-h, 0px) - 92px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); }
+  .home { min-height: calc(var(--full-h, 0px) - 92px - env(safe-area-inset-top) - var(--bar)); }
   .home-grid { --gap: 8px; }
-  .home.arranging::after { height: calc(200px + env(safe-area-inset-bottom)); }
+  .home.arranging::after { height: calc(200px + var(--sab)); }
   /* Title and 완료, then the hint, then both sizes on one line. */
   .home-editbar > .btn { order: 1; }
   .home-editbar-hint { order: 2; }

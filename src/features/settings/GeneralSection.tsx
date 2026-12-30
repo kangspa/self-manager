@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { getVersion } from "@tauri-apps/api/app";
 import { getWeekStart, WeekStart } from "../../lib/date";
 import { useWeekStartSetting } from "../../lib/weekStart";
-import { orderNav, useHiddenNav, useNavOrder } from "../../app/navPrefs";
+import { barNav, orderNav, useHiddenNav, useNavOrder } from "../../app/navPrefs";
 import { NAV } from "../../app/nav";
 import { setTheme, Theme, useThemeSetting } from "../../lib/theme";
 import { swapped } from "./listEdit";
@@ -11,6 +11,7 @@ import { ColorDialog } from "../../components/ColorField";
 import { DEFAULT_PALETTE, PALETTE_MAX, usePalette } from "../../lib/colors";
 import { MoveButtons, run } from "../../components/ui";
 import { api, ResetPreview } from "../../lib/api";
+import { useMediaQuery } from "../../lib/hooks";
 import { isAndroid } from "../../lib/platform";
 import ResetDialog from "./ResetDialog";
 import { RadiusSlider } from "../../components/RadiusSlider";
@@ -31,6 +32,8 @@ export default function GeneralSection() {
   const [order, setOrder] = useNavOrder();
   // The menu in its current order (`order` = saved paths; empty = default order).
   const nav = orderNav(NAV, order);
+  const narrow = useMediaQuery("(max-width: 760px)");
+  const inBar = barNav(NAV, order, hidden).map(([to]) => to);
   // Swap entry i with its neighbour (d = -1 up, +1 down) and save the full order.
   const move = (i: number, d: number) => {
     const next = swapped(nav.map(([to]) => to), i, d);
@@ -80,15 +83,16 @@ export default function GeneralSection() {
     </div>
     </div>
     <div className="card section">
-      <div className="section-title">사이드바 메뉴</div>
-      <div className="section-hint">쓰지 않는 메뉴는 끄면 사이드바에서 숨겨집니다. 기록은 그대로 남고, 다시 켜면 보입니다. 오른쪽의 위·아래 화살표로 순서를 바꿉니다.</div>
+      <div className="section-title">메뉴 순서와 표시</div>
+      <div className="section-hint">오른쪽의 위·아래 화살표로 순서를 바꿉니다. 켜 둔 메뉴 중 맨 위 4개("하단" 표시)가 휴대폰 화면 아래에 자동으로 들어갑니다. 쓰지 않는 메뉴는 끄면 숨겨지고, 기록은 그대로 남습니다.</div>
       <div className="list">
         {nav.map(([to, icon, label], i) => (
           <div key={to} className="list-row">
-            <label className="row grow click" style={{ minWidth: 0 }}>
+            <label className="row nowrap grow click" style={{ minWidth: 0 }}>
               <input type="checkbox" checked={!hidden.includes(to)} onChange={(e) => void hide(to, !e.target.checked)} />
               <span className="nav-icon">{icon}</span>
-              {label}
+              <span className="ellipsis">{label}</span>
+              {inBar.includes(to) && <span className="badge nav-mark">{narrow ? "하단" : "휴대폰 하단"}</span>}
             </label>
             <MoveButtons index={i} count={nav.length} label={label} onMove={(d) => move(i, d)} />
           </div>

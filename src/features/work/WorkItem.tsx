@@ -1,11 +1,12 @@
-import { KeyboardEvent, ReactNode, useEffect, useRef, useState } from "react";
+import { ReactNode, useEffect, useRef, useState } from "react";
 import { richNoteIds } from "../../lib/rich";
 import { api, db, Row } from "../../lib/api";
 import { userWrite } from "../../lib/failedWrites";
 import { useAutosave } from "../../lib/hooks";
 import { fmtDate, today } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
-import { confirmDialog, useEscLayer } from "../../components/ui";
+import { confirmDialog } from "../../components/ui";
+import { MenuButton } from "../../components/MenuButton";
 import { DayBox } from "../../components/DayBox";
 import { RichText } from "../../components/RichText";
 import { Icon } from "../../components/Icon";
@@ -99,63 +100,14 @@ const changeKind = (item: Row, kind: Kind) => userWrite("kind" + item.id, async 
 
 /**
  * The "추가" button: with one kind it adds that kind directly; with several
- * it opens a small pop-up list (a transparent backdrop closes it on outside
- * click). `onPick` gets the chosen kind, or "ai" for an AI note.
+ * it opens a small pop-up list (components/MenuButton). `onPick` gets the
+ * chosen kind, or "ai" for an AI note.
  * `className` is the button's classes: small inside a card (default), the
  * primary "btn primary" when placed in the app header (ByDate, ByProject).
- * The list opens upwards when there is no room under the button: opened below
- * the window's edge, focusing its first choice would scroll the page.
  */
 export function AddMenu({ label = <><Icon svg={addIcon} /> 추가</>, kinds, onPick, className = "btn sm" }: { label?: ReactNode; kinds: (Kind | "ai")[]; onPick: (k: Kind | "ai") => void; className?: string }) {
-  const [open, setOpen] = useState(false);
-  const [up, setUp] = useState(false);
-  const btn = useRef<HTMLButtonElement>(null);
-  const pop = useRef<HTMLSpanElement>(null);
-  // Close and give focus back to the button (Esc, outside click).
-  const close = () => {
-    setOpen(false);
-    btn.current?.focus({ preventScroll: true });
-  };
-  const toggle = () => {
-    const r = btn.current?.getBoundingClientRect();
-    if (r) {
-      const need = kinds.length * 42 + 16; // about the list's height with its gap
-      setUp(window.innerHeight - r.bottom < need && r.top > need);
-    }
-    setOpen(!open);
-  };
-  // Esc closes only this list, not a dialog underneath it.
-  useEscLayer(open, close);
-  // Focus the first choice when the list opens, so arrows / Tab start there.
-  useEffect(() => {
-    if (open) pop.current?.querySelector("button")?.focus({ preventScroll: true });
-  }, [open]);
   if (kinds.length === 1) return <button className={className} onClick={() => onPick(kinds[0])}>{label}</button>;
-  // ↑ / ↓ move between the choices.
-  const arrows = (e: KeyboardEvent<HTMLSpanElement>) => {
-    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
-    e.preventDefault();
-    const items = [...(pop.current?.querySelectorAll("button") ?? [])];
-    const i = items.indexOf(document.activeElement as HTMLButtonElement);
-    items[(i + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length]?.focus();
-  };
-  return (
-    <span className="add-menu">
-      <button ref={btn} className={className} onClick={toggle} aria-expanded={open} aria-haspopup="true">{label}</button>
-      {open && (
-        <>
-          <span className="add-menu-back" onClick={close} />
-          <span className={`add-menu-pop ${up ? "up" : ""}`} ref={pop} onKeyDown={arrows}>
-            {kinds.map((k) => (
-              <button key={k} onClick={() => { setOpen(false); onPick(k); }}>
-                {k === "ai" ? <><Icon svg={micIcon} /> AI 노트 (회의 녹음·요약)</> : <><Icon svg={KIND[k].icon} /> {KIND[k].label}</>}
-              </button>
-            ))}
-          </span>
-        </>
-      )}
-    </span>
-  );
+  return <MenuButton label={label} className={className} items={kinds.map((k) => ({ ...(k === "ai" ? { icon: micIcon, label: "AI 노트 (회의 녹음·요약)" } : { icon: KIND[k].icon, label: KIND[k].label }), onPick: () => onPick(k) }))} />;
 }
 
 /** Start (and, unless `single`, end) date inputs, saved straight to the item. The start date cannot be cleared. */

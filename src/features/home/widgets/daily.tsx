@@ -1,7 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { api } from "../../../lib/api";
-import { useLoad, useRows } from "../../../lib/hooks";
-import { daysBetween, fmtDate, parseYmd, today, weekRange, WEEKDAYS } from "../../../lib/date";
+import { useLoad, useRows, useToday } from "../../../lib/hooks";
+import { daysBetween, fmtDate, parseYmd, weekRange, WEEKDAYS } from "../../../lib/date";
 import { setPref } from "../../../lib/uiPrefs";
 import { useWeekStart } from "../../../lib/weekStart";
 import { run } from "../../../components/ui";
@@ -20,19 +20,20 @@ import weekIcon from "@material-symbols/svg-400/rounded/date_range.svg?raw";
 // ---------- 일일 관리 (이번 주) ----------
 // A day opens the same record dialog as the 일일 관리 page (check, memo, free
 // memo); when the widget is large enough, a check item's chip checks it at once.
-function DailyWeekView({ w, h }: ViewProps) {
+function DailyWeekView(_: ViewProps) {
   useWeekStart(); // follows the week start setting
-  const t = today();
+  const t = useToday();
   const [from, to] = weekRange(t);
   // The items (presets) and, per day, which are planned and what was logged:
   // the same data the 일일 관리 page loads (api.dailyView is computed in Rust).
   const presets = useRows("daily_presets", { filters: [{ col: "archived", op: "=", value: 0 }], order: [["sort", "asc"], ["id", "asc"]] }).rows;
   const { data } = useLoad(() => api.dailyView(from, to), [from, to], ["daily_logs", "daily_rules", "daily_presets"]);
   const [open, setOpen] = useState<string | null>(null);
-  // One day column's width in px, measured (a grid unit is ~40px on a phone
+  // One day column's width and height in px, measured (a grid unit is ~40px on a phone
   // and much wider on a PC, so the widget's size in units says too little).
   const box = useRef<HTMLDivElement>(null);
   const [colW, setColW] = useState(0);
+  const [colH, setColH] = useState(0);
   // Items unticked here, per day: an item that was not planned would vanish at
   // once and the next chip slide under the pointer, so it stays (faded, can be
   // ticked again) until the page is left.
@@ -47,6 +48,7 @@ function DailyWeekView({ w, h }: ViewProps) {
       const body = el.parentElement ?? el;
       const cs = getComputedStyle(body);
       setColW((body.offsetWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight)) / 7);
+      setColH(body.offsetHeight);
     };
     read();
     if (typeof ResizeObserver === "undefined") return;
@@ -54,10 +56,10 @@ function DailyWeekView({ w, h }: ViewProps) {
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
-  // Labelled, clickable chips when the widget is big enough (8+ cells) and a
-  // day column can hold a short label; otherwise colour dots (a chip cut to
+  // Labelled, clickable chips when a day column can hold a short label and is
+  // tall enough for a few of them; otherwise colour dots (a chip cut to
   // "스트레" reads worse than a dot with the name as its tooltip).
-  const roomy = w * h >= 8 && colW >= 72;
+  const roomy = colW >= 72 && colH >= 84;
   return (
     <div ref={box} className="w-week">
       {daysBetween(from, to).map((d) => {

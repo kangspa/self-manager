@@ -1,5 +1,5 @@
 import "@blocknote/mantine/style.css";
-import { Component, lazy, ReactNode, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { Component, lazy, ReactNode, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { ko } from "@blocknote/core/locales";
 import { BlockNoteEditor, BlockNoteSchema, createExtension, defaultBlockSpecs, defaultStyleSpecs, filterSuggestionItems, insertOrUpdateBlockForSlashMenu } from "@blocknote/core";
@@ -16,7 +16,7 @@ import { safeInsets } from "../lib/safeArea";
 import { useDarkTheme } from "../lib/theme";
 import { RadiusSlider } from "./RadiusSlider";
 import { AttachmentEditor, fmtSize, saveAndOpen } from "./Attachments";
-import { toast } from "./ui";
+import { toast, useEscLayer } from "./ui";
 import { ColorDialog } from "./ColorField";
 import { isHex, usePalette } from "../lib/colors";
 import { Icon } from "./Icon";
@@ -1104,6 +1104,32 @@ function Toolbar({ editor, upload, place, dialogOpen }: { editor: Ed; upload: (f
   const [, force] = useState(0);
   // Which colour pop-up is open (text / background), and the file being uploaded.
   const [pop, setPop] = useState<"text" | "bg" | null>(null);
+  useEscLayer(!!pop, () => setPop(null));
+  // On a phone it lies over the page (styles.css: fixed), since the toolbar cuts off what leaves it:
+  // under the toolbar, but always whole above the menu bar, and it goes along when the page scrolls.
+  const popBox = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const place = () => {
+      const el = popBox.current;
+      const bar = el?.closest(".rich-toolbar")?.getBoundingClientRect();
+      if (!el || !bar) return;
+      el.style.top = "";
+      if (getComputedStyle(el).position !== "fixed") return;
+      const ins = safeInsets();
+      const menu = document.querySelector(".tab-bar")?.getBoundingClientRect();
+      const floor = menu?.height ? menu.top : window.innerHeight - ins.bottom;
+      const top = Math.max(ins.top + 8, Math.min(bar.bottom + 4, floor - el.offsetHeight - 8));
+      el.style.top = `${top}px`;
+    };
+    place();
+    if (!pop) return;
+    window.addEventListener("scroll", place, true);
+    window.addEventListener("resize", place);
+    return () => {
+      window.removeEventListener("scroll", place, true);
+      window.removeEventListener("resize", place);
+    };
+  }, [pop]);
   // "다른 색" open for the text or background colour.
   const [custom, setCustom] = useState<"textColor" | "backgroundColor" | null>(null);
   // Told to the editor: changes from outside wait while it is open (see inOwnUi).
@@ -1183,7 +1209,7 @@ function Toolbar({ editor, upload, place, dialogOpen }: { editor: Ed; upload: (f
           <span className={`tb-bg ${bgInk(shown(BG_COLORS, cur("backgroundColor")))}`} style={{ background: shown(BG_COLORS, cur("backgroundColor")) }}>A</span>
         </button>
         {pop && (
-          <span className="tb-pop">
+          <span className="tb-pop" ref={popBox}>
             <span className="faint small">{pop === "text" ? "글자 색" : "배경 색"}</span>
             <span className="tb-swatches">
               {(pop === "text" ? TEXT_COLORS : BG_COLORS).map(([k, label, css]) => (

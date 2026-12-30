@@ -1,12 +1,14 @@
 import { useEffect, useRef } from "react";
 import { NavLink } from "react-router-dom";
 import { AppLogo } from "../components/icons";
+import { CountBadge } from "../components/ui";
+import { usePendingCount } from "../features/ledger/ledgerShared";
 import ProfileSwitcher from "./ProfileSwitcher";
 import { NAV } from "./nav";
 import { orderNav, useHiddenNav, useNavOrder } from "./navPrefs";
 
 /**
- * The menu column on the left (on phones: a drawer opened with the header's menu button).
+ * The menu column on the left (on phones: a drawer opened with "전체" in the bottom bar, app/TabBar).
  * `onNavigate` closes the drawer after a menu is picked.
  * `open`: the drawer is slid in (adds the "open" CSS class; phone width only).
  * NavLink is a link that knows whether its address is the current one
@@ -18,9 +20,10 @@ export function Sidebar({ open, onNavigate }: { open: boolean; onNavigate: () =>
   // Menus hidden or reordered in 설정 › 일반 (hidden pages stay reachable by link).
   const { hidden } = useHiddenNav();
   const [order] = useNavOrder();
+  const pending = usePendingCount();
   const box = useRef<HTMLElement>(null);
   // Phone drawer: focus moves into it when it opens (the current menu), and
-  // back to the header's menu button when it closes with focus inside.
+  // back to the bottom bar's "전체" when it closes with focus inside.
   const wasOpen = useRef(open);
   useEffect(() => {
     const el = box.current;
@@ -37,6 +40,7 @@ export function Sidebar({ open, onNavigate }: { open: boolean; onNavigate: () =>
           <NavLink key={to} to={to} end={to === "/"} className={({ isActive }) => `nav-item ${isActive ? "on" : ""}`} onClick={onNavigate}>
             <span className="nav-icon">{icon}</span>
             {label}
+            {to === "/ledger" && <CountBadge n={pending} what="확인할 알림" />}
           </NavLink>
         ))}
       </nav>

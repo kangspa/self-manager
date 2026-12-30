@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { db, onChange, Query, Row, Table } from "./api";
 import { notStored, stored, WriteError, writeOwner, writeStarted } from "./failedWrites";
 import { toast } from "../components/ui";
+import { today } from "./date";
 
 /*
  * Data hooks shared by all pages: reading rows that stay fresh by themselves,
@@ -494,6 +495,23 @@ export function useAutosave<T>(value: T, save: (v: T) => Promise<unknown> | void
     };
   }, [flush]);
   return [draft, update, flush] as const;
+}
+
+/** Today's date, which changes at midnight or when the app comes back to the front on another day. Used by: features (daily, home widgets). */
+export function useToday() {
+  const [t, setT] = useState(today);
+  useEffect(() => {
+    const check = () => setT(today());
+    const timer = window.setInterval(check, 20000);
+    document.addEventListener("visibilitychange", check);
+    window.addEventListener("focus", check);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", check);
+      window.removeEventListener("focus", check);
+    };
+  }, []);
+  return t;
 }
 
 /** Whether CSS media query `q` matches now (e.g. "(max-width: 720px)"); re-renders when it flips. */

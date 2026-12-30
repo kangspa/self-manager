@@ -5,8 +5,9 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, ChatMessage, ChatSession, ChatStream, ChatTool } from "../../lib/api";
 import { getPref, onPref, setPref } from "../../lib/uiPrefs";
 import { useTauriEvent } from "../../lib/events";
+import { useMediaQuery } from "../../lib/hooks";
 import { useUnsaved } from "../../lib/unsaved";
-import { confirmDialog, PageHeader, SteadyText, toast } from "../../components/ui";
+import { confirmDialog, PageHeader, SteadyText, toast, useEscLayer } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 // The same icon as the sidebar's 챗봇 menu (app/nav).
 import chatIcon from "@material-symbols/svg-400/rounded/forum.svg?raw";
@@ -187,6 +188,7 @@ function Sources({ tools }: { tools: ChatTool[] }) {
  */
 function SessionItem({ s, on, onPick, onChanged }: { s: ChatSession; on: boolean; onPick: () => void; onChanged: () => void }) {
   const [edit, setEdit] = useState<string | null>(null);
+  useEscLayer(edit !== null, () => setEdit(null));
   const save = async () => {
     if (edit !== null && edit.trim() !== s.title) await api.chatRename(s.id, edit).catch((e) => toast(String(e), "error"));
     setEdit(null);
@@ -199,7 +201,7 @@ function SessionItem({ s, on, onPick, onChanged }: { s: ChatSession; on: boolean
   if (edit !== null)
     return (
       <div className="chat-session on">
-        <input autoFocus value={edit} onChange={(e) => setEdit(e.target.value)} onBlur={save} onKeyDown={(e) => { if (e.key === "Enter") save(); if (e.key === "Escape") setEdit(null); }} />
+        <input autoFocus value={edit} onChange={(e) => setEdit(e.target.value)} onBlur={save} onKeyDown={(e) => { if (e.key === "Enter") save(); }} />
       </div>
     );
   return (
@@ -229,6 +231,9 @@ export default function Chat() {
   useUnsaved(!!draft.trim());
   // Phone layout: whether the conversation list is slid open.
   const [listOpen, setListOpen] = useState(false);
+  // Wider (a phone on its side) the list always stands there: nothing to close.
+  const narrow = useMediaQuery("(max-width: 760px)");
+  useEscLayer(listOpen && narrow, () => setListOpen(false));
   // Whether the chosen text model is installed ("none" shows a notice; null = unknown).
   const [model, setModel] = useState<"ok" | "none" | null>(null);
   const [web, setWebState] = useState(loadWeb);
@@ -477,6 +482,7 @@ export default function Chat() {
           {/* Enter sends only with a mouse/trackpad (desktop); on a touch screen it adds a line. `isComposing` skips the Enter that finishes a Korean IME syllable. */}
           <textarea
             ref={inputRef}
+            aria-label="메시지"
             rows={1}
             value={draft}
             placeholder={running ? "답변을 만드는 중…" : finePointer() ? "메시지 입력 (Enter 보내기, Shift+Enter 줄바꿈)" : "메시지 입력"}

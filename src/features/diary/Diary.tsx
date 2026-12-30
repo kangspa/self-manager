@@ -4,19 +4,21 @@ import { diaryPreview as previewOf, moodStars as stars } from "./preview";
 import { entryStars, entryValues, otherValues, textValues, splitEntry, starsSlotTaken, switchedValues, bodyHolds, isArchived, templateText, valueText, withStarsCopy } from "./template";
 import { flushSync } from "react-dom";
 import { useTemplateRepair } from "./repair";
-import { Link } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import { db, Row } from "../../lib/api";
 import { userWrite } from "../../lib/failedWrites";
 import { flushAllSaves, useAutosave, useKeyedLoad, useMediaQuery, useRows } from "../../lib/hooks";
-import { daysBetween, fmtDate, monthSpan } from "../../lib/date";
+import { daysBetween, fmtDate, monthSpan, relTs } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
+import { ChoiceMenu } from "../../components/MultiFilter";
 import { confirmDialog, Empty, PageHeader, pressable, SearchBox, toast, useDebounced } from "../../components/ui";
 import { RichText, type RichHandle } from "../../components/RichText";
 import { appendRich, richPlain } from "../../lib/rich";
 import { Icon } from "../../components/Icon";
 import diaryIcon from "@material-symbols/svg-400/rounded/auto_stories.svg?raw";
 import editIcon from "@material-symbols/svg-400/rounded/edit.svg?raw";
+import deleteIcon from "@material-symbols/svg-400/rounded/delete.svg?raw";
 import starIcon from "@material-symbols/svg-400/rounded/star.svg?raw";
 import starFillIcon from "@material-symbols/svg-400/rounded/star-fill.svg?raw";
 
@@ -160,6 +162,8 @@ function Entry({ date, entry, templates, pick, onPick, onDeleted }: { date: stri
   // Whether the last save failed (useAutosave only shows the error and does
   // not try again): the template switch saves the draft again first.
   const failed = useRef(false);
+  const [savedAt, setSavedAt] = useState<number | undefined>(entry?.updated_at);
+  const nav = useNavigate();
   const saveDraft = async (v: Draft) => {
     try {
       // Which values the text holds, as of this save (본문에 붙이기 may add some meanwhile).
@@ -172,6 +176,7 @@ function Entry({ date, entry, templates, pick, onPick, onDeleted }: { date: stri
       const saved = await db.upsert("diary_entries", stored ? { id: stored.id, ...row(v, keep, stored.template_id) } : row(v));
       if (saved) {
         remember(saved.id);
+        setSavedAt(saved.updated_at);
         for (const k of Object.keys(had)) if (!keep || !(k in keep)) dropped.current.set(k, order.current.n);
       }
       failed.current = false;
@@ -276,19 +281,22 @@ function Entry({ date, entry, templates, pick, onPick, onDeleted }: { date: stri
 
   return (
     <div>
-      {/* .diary-tpl: on touch the select matches the 36.5px controls above it. One line always:
-          a long template name shortens the select. */}
+      {/* One line on every width: the text starts right under it. A long template name is cut in the button. */}
       <div className="row nowrap diary-tpl" style={{ marginBottom: 10 }}>
-        <span className="muted small">템플릿</span>
-        <select value={offered.some((t) => t.id === tid) ? String(tid) : ""} onChange={(e) => choose(e.target.value ? Number(e.target.value) : null)} aria-label="템플릿">
-          <option value="">빈 페이지</option>
-          {offered.map((t) => <option key={t.id} value={t.id}>{t.name || "이름 없는 템플릿"}</option>)}
-        </select>
-        <Link to="/settings#diary" className="btn sm">템플릿 편집</Link>
-        <span className="spacer" />
+        <Stars value={d.mood} onChange={(mood) => edit({ mood })} />
+        {/* Not a <select>: there an arrow key alone would already pick "템플릿 편집…" and leave the page. */}
+        <ChoiceMenu
+          wide
+          label="템플릿"
+          value={offered.some((t) => t.id === tid) ? String(tid) : ""}
+          items={[["", "빈 페이지"], ...offered.map((t) => [String(t.id), t.name || "이름 없는 템플릿"] as const), ["edit", "템플릿 편집…"]]}
+          onChange={(v) => (v === "edit" ? nav("/settings#diary") : choose(v ? Number(v) : null))}
+        />
         {/* Its place is kept before the entry exists: the first save happens while typing. */}
         <button
-          className="btn sm danger"
+          className="icon-btn danger"
+          aria-label="일기 삭제"
+          title="일기 삭제"
           style={{ visibility: entryId ? undefined : "hidden" }}
           disabled={!entryId}
           onClick={async () => {
@@ -297,12 +305,8 @@ function Entry({ date, entry, templates, pick, onPick, onDeleted }: { date: stri
             onDeleted();
           }}
         >
-          삭제
+          <Icon svg={deleteIcon} size={20} />
         </button>
-      </div>
-      <div className="row" style={{ marginBottom: 10 }}>
-        <span className="muted small">별점</span>
-        <Stars value={d.mood} onChange={(mood) => edit({ mood })} />
       </div>
       <RichText
         handle={setEditor}
@@ -313,6 +317,8 @@ function Entry({ date, entry, templates, pick, onPick, onDeleted }: { date: stri
         ensureOwner={async () => ({ table: "diary_entries", id: await ensureEntry() })}
         toolbar
       />
+      {/* Always a line, so nothing moves at the first save. */}
+      <div className="faint small" style={{ marginTop: 6 }}>{entryId && savedAt ? `자동 저장됨 · ${relTs(savedAt)}` : "적으면 자동으로 저장됩니다"}</div>
       {/* Under the text: it comes with a sync and goes with 본문에 붙이기, and must not move the text being written. */}
       {split?.pending && (
         <div className="card" style={{ marginTop: 10, padding: 10 }}>
@@ -431,7 +437,7 @@ export default function Diary() {
           <div>
             <div className="section-title">최근 일기</div>
             {/* On a phone openDay also goes to the top, where the pressed day opens. */}
-            <div className="list">
+            <div className="list diary-recent">
               {recent.rows.map((r) => <DiaryRow key={r.id} r={r} active={r.date === p.anchor} onClick={() => (narrow ? p.openDay : p.setAnchor)(r.date)} />)}
               {!recent.loading && recent.rows.length === 0 && <Empty>아직 일기가 없습니다</Empty>}
             </div>

@@ -3,6 +3,7 @@ import { useRows } from "../../../lib/hooks";
 import { addDays, daysUntil, today } from "../../../lib/date";
 import { run } from "../../../components/ui";
 import { useHeldRows } from "../../../lib/heldRows";
+import { link } from "../../../lib/links";
 import { F, labelOf, Note, pick, Seg } from "./shared";
 import type { ConfigProps, ViewProps, WidgetDef } from "./types";
 import checklistIcon from "@material-symbols/svg-400/rounded/checklist.svg?raw";
@@ -11,8 +12,8 @@ import checklistIcon from "@material-symbols/svg-400/rounded/checklist.svg?raw";
  * 할 일: 마감이 가까운(또는 남은 전체) 할 일, 체크하면 완료.
  * Checklist widget: open tasks due within 3 days (overdue included), or all
  * open tasks (setting `mode`). Ticking a box marks the task done right here and
- * the row stays, struck through, until the page is left; a tap elsewhere opens
- * the checklist page.
+ * the row stays, struck through, until the page is left; a tap on the title
+ * opens that task, elsewhere the checklist page.
  * Used by: widgets/index.ts.
  */
 
@@ -44,7 +45,7 @@ function TasksView({ cfg }: ViewProps) {
         const n = x.due_at ? daysUntil(x.due_at) : null;
         const done = !!x.done_at;
         return (
-          <div key={x.id} className="w-row">
+          <div key={x.id} className="w-row" tabIndex={0} data-go={link.task(x.id)}>
             {/* The label widens the tap area: a near miss ticks instead of opening the page. */}
             <label className="w-tick"><input type="checkbox" checked={done} onChange={() => void tick(x)} aria-label={`${x.title} 완료`} /></label>
             <span className={`ellipsis grow ${done ? "done-text" : ""}`}>{x.title || "제목 없음"}</span>

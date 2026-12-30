@@ -1,9 +1,9 @@
 import { useChoice, usePrefJson } from "../../lib/uiPrefs";
-import { api, onChange, type Row, type Table } from "../../lib/api";
+import { api, db, onChange, type Row, type Table } from "../../lib/api";
 import { ItemExpenses, type PickedItem } from "./ItemExpenses";
 import { useLoad } from "../../lib/hooks";
 import { addDays, dayDiff, fmtDate, today, won } from "../../lib/date";
-import { Empty, Seg } from "../../components/ui";
+import { Empty, run, Seg, useEscLayer } from "../../components/ui";
 import { BasisToggle, useBasis } from "./ledgerShared";
 import { RangeBoxes } from "../../components/DayBox";
 import { dashRange, DASH_PERIODS, DashPeriod } from "./ledgerMath";
@@ -160,13 +160,8 @@ function Bars({ data }: { data: BarDatum[] }) {
     (vv ?? window).addEventListener("resize", place);
     return () => (vv ?? window).removeEventListener("resize", place);
   }, [tip]);
-  // Escape closes a held box.
-  useEffect(() => {
-    if (!tip?.held) return;
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setTip(null);
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [tip?.held]);
+  // Escape (a phone's back button) closes a held box.
+  useEscLayer(!!tip?.held, () => setTip(null));
 
   const hold = (key: string, x: number, y: number) => {
     stopHold();
@@ -314,7 +309,7 @@ function HBars({ rows, total, onPick, pickHint }: { rows: HBarRow[]; total: numb
   );
 }
 
-/** The ledger dashboard screen. `onEdit` opens an expense (from the 품목별 detail dialog). */
+/** The ledger dashboard screen. `onEdit` opens an expense (from 큰 지출 TOP 5 and the 품목별 detail dialog). */
 export default function Dashboard({ onEdit }: { onEdit: (r: Row) => void }) {
   const [picked, setPicked] = useState<PickedItem | null>(null);
   // The period (and a custom range) is remembered, like the list's.
@@ -357,7 +352,7 @@ export default function Dashboard({ onEdit }: { onEdit: (r: Row) => void }) {
       {/* Another choice's figures are dimmed; the delay keeps a quick answer from flickering. */}
       {shown ? (
         <div aria-busy={shown.key !== key} style={shown.key !== key ? { opacity: 0.5, transition: "opacity .15s .15s" } : undefined}>
-          <Figures v={shown} onPick={setPicked} />
+          <Figures v={shown} onPick={setPicked} onEdit={onEdit} />
         </div>
       ) : <Empty>불러오는 중…</Empty>}
       {picked && <ItemExpenses item={picked} from={from} to={to} basis={basis} onClose={() => setPicked(null)} onEdit={onEdit} />}
@@ -365,8 +360,8 @@ export default function Dashboard({ onEdit }: { onEdit: (r: Row) => void }) {
   );
 }
 
-/** The cards and charts of a loaded dashboard. `onPick`: an item bar was pressed. */
-function Figures({ v, onPick }: { v: Loaded; onPick: (item: PickedItem) => void }) {
+/** The cards and charts of a loaded dashboard. `onPick`: an item bar was pressed; `onEdit`: a TOP 5 expense. */
+function Figures({ v, onPick, onEdit }: { v: Loaded; onPick: (item: PickedItem) => void; onEdit: (r: Row) => void }) {
   const { from, to, byPaid, daily, d: data } = v;
   // Average over days that have actually passed (this month so far, not all 30).
   const end = to < today() ? to : today();
@@ -403,14 +398,14 @@ function Figures({ v, onPick }: { v: Loaded; onPick: (item: PickedItem) => void 
         <div className="card"><div className="section-title">결제 위치별</div><HBars rows={data.by_location} total={data.total} /></div>
         <div className="card"><div className="section-title">상태별</div><HBars rows={data.by_status} total={data.total} /></div>
         <div className="card">
-          <div className="section-title">큰 지출 TOP 5</div>
+          <div className="section-title">큰 지출 TOP 5 <span className="faint small">눌러서 열기</span></div>
           {data.top.length === 0 && <Empty>이 기간에 지출이 없습니다</Empty>}
           {data.top.map((t: any) => (
-            <div key={t.id} className="row nowrap" style={{ padding: "4px 0" }}>
+            <button key={t.id} type="button" className="row-btn dash-top" onClick={() => void run(async () => { const r = await db.get("expenses", t.id); if (r) onEdit(r); })}>
               <span className="meta" style={{ width: 70 }}>{fmtDate(t.day)}</span>
               <span className="ellipsis grow">{t.name}</span>
               <b className="small">{won(t.amount)}</b>
-            </div>
+            </button>
           ))}
         </div>
       </div>

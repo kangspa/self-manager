@@ -35,16 +35,46 @@ export function PresetChip({ p, size = 16, hideLabel, faded }: { p: Row; size?: 
   return <Chip label={hideLabel && p.emoji ? "" : p.label} color={p.color} faded={faded} icon={p.emoji ? <PresetIcon emoji={p.emoji} color={p.color} size={size} /> : undefined} />;
 }
 
+/** A daily item as a button: dashed = planned, filled with its colour = done. Used by: the day dialog below and Daily (today's row). */
+export function PresetButton({ p, done, planned, onClick }: { p: Row; done: boolean; planned: boolean; onClick: () => void }) {
+  return (
+    <button className={`preset-btn ${done ? "done" : planned ? "planned" : ""}`} style={{ ["--c" as any]: p.color || "var(--accent)" }} aria-pressed={p.kind === "memo" ? undefined : done} onClick={onClick}>
+      <PresetIcon emoji={p.emoji} color={p.color} />
+      {p.label}
+      {/* Marks: a memo item opens a note box; a done check item shows a check
+          (its place is kept, so checking never pushes the buttons after it). */}
+      {p.kind === "memo" && <Icon svg={noteIcon} size={18} label="메모 항목" />}
+      {p.kind !== "memo" && <Icon svg={checkIcon} size={18} label="완료" style={{ visibility: done ? undefined : "hidden" }} />}
+    </button>
+  );
+}
+
 /**
  * Checks (or unchecks) a check item on a day: deletes its log if there is one,
- * otherwise adds one.
- * Used by: the day dialog below and features/home/widgets/daily.tsx.
+ * otherwise adds one. `logs` = what the screen shows, so what the press meant; the rows are
+ * read again, and a second press while the first is being written is ignored (a quick double
+ * tap would record the item twice). Two devices can each have ticked it: unticking takes both.
+ * Used by: the day dialog below, Daily (today's items) and features/home/widgets/daily.tsx.
  */
 export async function toggleCheck(date: string, presetId: number, logs: Row[]) {
-  const ex = logs.filter((l) => l.preset_id === presetId);
-  if (ex.length) await db.remove("daily_logs", ex[0].id);
-  else await db.upsert("daily_logs", { date, preset_id: presetId, done: 1 });
+  const key = `${date}|${presetId}`;
+  if (ticking.has(key)) return;
+  ticking.add(key);
+  try {
+    const untick = logs.some((l) => l.preset_id === presetId);
+    const now = await db.list("daily_logs", { filters: [{ col: "date", op: "=", value: date }, { col: "preset_id", op: "=", value: presetId }] });
+    if (!untick) {
+      if (!now.length) await db.upsert("daily_logs", { date, preset_id: presetId, done: 1 });
+      return;
+    }
+    // A written note is only taken when nothing else is left to take.
+    const plain = now.filter((l) => !l.note);
+    for (const l of plain.length ? plain : now.slice(0, 1)) await db.remove("daily_logs", l.id);
+  } finally {
+    ticking.delete(key);
+  }
 }
+const ticking = new Set<string>();
 
 /**
  * One day's record: check items, memo items and free memos. Also opened from the home widget.
@@ -80,20 +110,13 @@ export function DayModal({ date, day, presets, onClose }: { date: string; day: D
   return (
     // steady (and .day-log on a PC): checks and notes change the content's height, not the dialog's.
     <Modal open steady onClose={onClose} title={`${fmtDate(date)} 기록`} footer={<button className="btn primary" onClick={onClose}>완료</button>}>
-      <p className="muted small" style={{ marginTop: 0 }}>눌러서 오늘 한 일로 기록합니다. 점선 항목은 이 날 하기로 정해 둔 일입니다.</p>
+      <p className="muted small" style={{ marginTop: 0 }}>눌러서 이 날 한 일로 기록합니다. 점선 항목은 이 날 하기로 정해 둔 일입니다.</p>
       <div className="preset-pick">
         {presets.map((p) => {
           const done = logsOf(p.id).length > 0;
           const planned = day.planned.includes(p.id);
           return (
-            <button key={p.id} className={`preset-btn ${done ? "done" : planned ? "planned" : ""}`} style={{ ["--c" as any]: p.color || "var(--accent)" }} aria-pressed={p.kind === "memo" ? undefined : done} onClick={() => toggle(p)}>
-              <PresetIcon emoji={p.emoji} color={p.color} />
-              {p.label}
-              {/* Marks: a memo item opens a note box; a done check item shows a check
-                  (its place is kept, so checking never pushes the buttons after it). */}
-              {p.kind === "memo" && <Icon svg={noteIcon} size={18} label="메모 항목" />}
-              {p.kind !== "memo" && <Icon svg={checkIcon} size={18} label="완료" style={{ visibility: done ? undefined : "hidden" }} />}
-            </button>
+            <PresetButton key={p.id} p={p} done={done} planned={planned} onClick={() => toggle(p)} />
           );
         })}
         <button className="preset-btn" onClick={() => { setMemoFor(null); setNote(""); }}><Icon svg={addIcon} size={18} /> 자유 메모</button>

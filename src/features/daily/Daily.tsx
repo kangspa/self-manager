@@ -1,15 +1,15 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useChoice } from "../../lib/uiPrefs";
 import { richPlain } from "../../lib/rich";
 import { Link } from "react-router-dom";
 import { api, Row } from "../../lib/api";
-import { useLoad, useMediaQuery, useRows } from "../../lib/hooks";
-import { daysBetween, monthRange, parseYmd, today, ViewMode, WEEKDAYS, weekHead, weekRange } from "../../lib/date";
+import { useLoad, useMediaQuery, useRows, useToday } from "../../lib/hooks";
+import { daysBetween, fmtDate, monthRange, parseYmd, today, ViewMode, WEEKDAYS, weekHead, weekRange } from "../../lib/date";
 import { useWeekStart } from "../../lib/weekStart";
-import { Empty, PageHeader, pressable } from "../../components/ui";
+import { Empty, PageHeader, pressable, run } from "../../components/ui";
 import { Period, PeriodNav } from "../../components/Period";
 import { DailyIcon } from "../../components/icons";
-import { DayModal, EMPTY_DAY, PresetChip } from "./DayModal";
+import { DayModal, EMPTY_DAY, PresetButton, PresetChip, toggleCheck } from "./DayModal";
 import { Icon } from "../../components/Icon";
 import noteIcon from "@material-symbols/svg-400/rounded/edit_note.svg?raw";
 import tuneIcon from "@material-symbols/svg-400/rounded/tune.svg?raw";
@@ -18,11 +18,46 @@ import tuneIcon from "@material-symbols/svg-400/rounded/tune.svg?raw";
  * The daily-routine page (일일 관리, route "/daily"): a week or month calendar
  * of the items set up in 설정 (presets such as 운동, 독서). Each day shows the
  * items done (logged), the items planned for it by the repeat rules but not
- * done yet (faded), and memos. Clicking a day opens DayModal to record it.
+ * done yet (faded), and memos. Clicking a day opens DayModal to record it;
+ * today's items stand above the calendar as buttons, ticked in one press.
  * Which items are planned on which day is computed in Rust (api.dailyView).
  *
  * Used by: app/App.tsx (route). The home "일일 관리" widget shows the same data.
  */
+
+/**
+ * Today's items (planned, or already done) as buttons: a check item is ticked in one press, a memo
+ * item and "더 기록" open the day's dialog (`onOpen`). Whatever period is shown below, this is today (`t`).
+ */
+function Today({ t, presets, onOpen }: { t: string; presets: Row[]; onOpen: () => void }) {
+  const { data } = useLoad(() => api.dailyView(t, t), [t], ["daily_logs", "daily_rules", "daily_presets"]);
+  // Items unticked here stay (an unplanned one would vanish and pull the next button under the pointer).
+  const kept = useRef(new Set<number>());
+  if (!data) return null;
+  const day = data[t] ?? EMPTY_DAY;
+  const done = new Set(day.logs.map((l) => l.preset_id));
+  const shown = presets.filter((p) => day.planned.includes(p.id) || done.has(p.id) || kept.current.has(p.id));
+  const press = (p: Row) => {
+    if (p.kind === "memo") return onOpen();
+    kept.current.add(p.id);
+    void run(() => toggleCheck(t, p.id, day.logs));
+  };
+  return (
+    <section className="card daily-today" aria-label="오늘 할 일">
+      <div className="section-title">
+        <span>오늘 <span className="muted small">{fmtDate(t)}</span></span>
+        <button className="btn sm" onClick={onOpen}>더 기록</button>
+      </div>
+      {shown.length === 0 ? (
+        <span className="faint small">오늘 하기로 정한 항목이 없습니다. "더 기록"에서 다른 항목을 고를 수 있습니다.</span>
+      ) : (
+        <div className="preset-pick">
+          {shown.map((p) => <PresetButton key={p.id} p={p} done={done.has(p.id)} planned={day.planned.includes(p.id)} onClick={() => press(p)} />)}
+        </div>
+      )}
+    </section>
+  );
+}
 
 /** The page. `anchor` is any day of the shown week/month; `open` = the day whose dialog is open. */
 export default function Daily() {
@@ -43,7 +78,7 @@ export default function Daily() {
   const v = presets.loading ? null : data;
   const days = v ? daysBetween(v.from, v.to) : [];
   const pmap = new Map(presets.rows.map((p) => [p.id, p]));
-  const t = today();
+  const t = useToday();
   // The shared period bar (as in 일정, 타임테이블, 업무). The mode stays in the
   // "daily.mode" preference this page has always used (the home widget sets it too).
   const period: Period = {
@@ -108,6 +143,7 @@ export default function Daily() {
   return (
     <div>
       <PageHeader title="일일 관리" icon={<DailyIcon size="1.25em" />} sub="매일 할 일과 한 일을 한눈에" actions={<Link to="/settings#daily" className="btn" aria-label="항목·반복 설정" title="항목·반복 설정"><Icon svg={tuneIcon} /> <span className="btn-label">항목·반복 설정</span></Link>} />
+      {presets.rows.length > 0 && <Today key={t} t={t} presets={presets.rows} onOpen={() => { setAnchor(t); setOpen(t); }} />}
       <PeriodNav p={period} modes={["week", "month"]} />
       {!presets.loading && presets.rows.length === 0 && (
         <Empty action={<Link to="/settings#daily" className="btn primary"><Icon svg={tuneIcon} /> 항목 만들기</Link>}>매일 체크할 항목(운동, 독서 등)을 먼저 만들어 주세요</Empty>

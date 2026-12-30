@@ -55,6 +55,8 @@ export function placePopup(el: HTMLElement, x: number, y: number) {
  * keyboard, in px (system bars included, like 100dvh). The keyboard makes the WebView (and 100dvh)
  * shorter; boxes sized to the screen (the home grid, an empty diary page) use
  * this height instead, so they do not shrink under the finger that tapped them.
+ * And the attribute data-keyboard on <html> while that keyboard is open: the
+ * bottom menu bar makes room then (styles.css).
  * Used by: main.tsx (Android only; a PC window has no such keyboard).
  */
 export function trackFullHeight() {
@@ -64,12 +66,17 @@ export function trackFullHeight() {
     // (rotation, split screen) counts.
     const typing = document.activeElement?.matches("input:not([type='checkbox'], [type='radio'], [type='range'], [type='date']), textarea, [contenteditable='true']");
     if (typing && window.innerWidth === width && window.innerHeight <= full) return;
+    // Turned with the keyboard open: the height without it is the width from before.
+    const turned = typing && width > 0 && Math.abs(window.innerWidth - full) < 2;
+    full = turned ? Math.max(window.innerHeight, width) : window.innerHeight;
     width = window.innerWidth;
-    full = window.innerHeight;
     document.documentElement.style.setProperty("--full-h", `${full}px`);
   };
   set();
-  window.addEventListener("resize", set);
+  window.addEventListener("resize", () => {
+    set();
+    document.documentElement.toggleAttribute("data-keyboard", keyboardHeight() > 120);
+  });
   // The keyboard can be closed while the box keeps the focus: a change made then is read once it loses it.
   window.addEventListener("focusout", () => setTimeout(set, 500));
 }

@@ -4,8 +4,10 @@ import { useNavigate } from "react-router-dom";
 import { usePrefJson } from "../../lib/uiPrefs";
 import { isAndroid } from "../../lib/platform";
 import { placePopup, POPUP_GRACE_MS } from "../../lib/safeArea";
-import { WEEKDAYS } from "../../lib/date";
-import { confirmDialog, Modal, PageHeader, toast } from "../../components/ui";
+import { today, WEEKDAYS } from "../../lib/date";
+import { confirmDialog, Modal, PageHeader, toast, useEscLayer } from "../../components/ui";
+import { MenuButton } from "../../components/MenuButton";
+import { link } from "../../lib/links";
 import { Icon } from "../../components/Icon";
 import { pageIcon } from "../../app/nav";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
@@ -13,6 +15,13 @@ import removeIcon from "@material-symbols/svg-400/rounded/remove.svg?raw";
 import gridIcon from "@material-symbols/svg-400/rounded/grid_view.svg?raw";
 import arrangeIcon from "@material-symbols/svg-400/rounded/open_with.svg?raw";
 import checkIcon from "@material-symbols/svg-400/rounded/check.svg?raw";
+import editIcon from "@material-symbols/svg-400/rounded/edit.svg?raw";
+import widgetIcon from "@material-symbols/svg-400/rounded/widgets.svg?raw";
+import walletIcon from "@material-symbols/svg-400/rounded/account_balance_wallet.svg?raw";
+import checklistIcon from "@material-symbols/svg-400/rounded/checklist.svg?raw";
+import calendarIcon from "@material-symbols/svg-400/rounded/calendar_month.svg?raw";
+import memoIcon from "@material-symbols/svg-400/rounded/sticky_note_2.svg?raw";
+import diaryIcon from "@material-symbols/svg-400/rounded/auto_stories.svg?raw";
 import { defOf, DEFS, WidgetDef } from "./widgets";
 import { defaultLayout, dropPlan, Edge, findFree, fits, HOME_KEY, Layout, minGrid, newWidgetId, readLayout, resizeBy, Widget } from "./layout";
 import { DragStart, Frame, WidgetIcon } from "./WidgetFrame";
@@ -27,7 +36,7 @@ import { ConfigModal, GridModal } from "./HomeDialogs";
  * back here:
  *   tap            -> open the widget's page (or the clicked row's own link)
  *   long press / right click -> small menu: 설정값 변경 / 크기·위치 변경 / 위젯 삭제
- *   크기·위치 변경 or the header's "배치" -> arrange mode (`arranging`): the
+ *   크기·위치 변경 or the header's 편집 > 위젯 배치 -> arrange mode (`arranging`): the
  *                     grid shows its cells and every widget can be dragged by
  *                     its body to move it (onto another one of the same size
  *                     = the two swap; by touch only after a short hold, so a
@@ -36,7 +45,9 @@ import { ConfigModal, GridModal } from "./HomeDialogs";
  *                     −/+ and "완료", the arrow keys work too. The grid keeps
  *                     its size: the room the bar covers is added below it
  *                     (.home.arranging::after in styles.css).
- * "위젯 추가" (header) puts a new widget in the first free spot; "격자" opens GridModal.
+ * The header: "추가" records something (an expense, a task, ...) in its own page; "편집" holds what
+ * changes this screen: arrange mode, 위젯 추가 (puts a new widget in the first free spot) and 격자 크기
+ * (GridModal). While arranging, "편집" is "완료".
  *
  * Used by: app/App.tsx (the home route).
  */
@@ -194,6 +205,9 @@ export default function Home() {
     setArranging(false);
     setSelId(null);
   };
+  // Esc and the phone's back button end arrange mode (and close the widget menu first).
+  useEscLayer(arranging, stopArranging);
+  useEscLayer(!!menu, () => closeMenu(true));
   // Leaving the page mid-drag drops the drag's window listeners too.
   useEffect(() => () => dragAbort.current?.(), []);
 
@@ -381,11 +395,32 @@ export default function Home() {
         sub={isAndroid ? undefined : HOW}
         actions={
           <>
-            <button className={`btn ${arranging ? "primary" : ""}`} onClick={() => (arranging ? stopArranging() : arrange(null))} aria-pressed={arranging} aria-label={arranging ? "배치 완료" : "위젯 배치"} title="위젯 크기·위치 바꾸기">
-              <Icon svg={arranging ? checkIcon : arrangeIcon} /> <span className="btn-label">{arranging ? "완료" : "배치"}</span>
-            </button>
-            <button className="btn" onClick={() => setGridOpen(true)} aria-label={`홈 격자 크기 ${layout.cols}×${layout.rows}`} title="홈 격자 크기"><Icon svg={gridIcon} /> <span className="btn-label">격자 <span className="tabnum" style={{ display: "inline-block", minWidth: "5ch", textAlign: "center" }}>{layout.cols}×{layout.rows}</span></span></button>
-            <button className="btn primary" onClick={() => setAdding(true)} aria-label="위젯 추가" title="위젯 추가"><Icon svg={addIcon} /> <span className="btn-label">위젯 추가</span></button>
+            {arranging ? (
+              <button className="btn" onClick={stopArranging} aria-label="배치 완료" title="배치 완료"><Icon svg={checkIcon} /> <span className="btn-label">완료</span></button>
+            ) : (
+              <MenuButton
+                className="btn"
+                name="홈 화면 편집"
+                label={<><Icon svg={editIcon} /> <span className="btn-label">편집</span></>}
+                items={[
+                  { icon: arrangeIcon, label: "위젯 배치", onPick: () => arrange(null) },
+                  { icon: widgetIcon, label: "위젯 추가", onPick: () => setAdding(true) },
+                  { icon: gridIcon, label: `격자 크기 (${layout.cols}×${layout.rows})`, onPick: () => setGridOpen(true) },
+                ]}
+              />
+            )}
+            <MenuButton
+              className="btn primary"
+              name="새로 기록하기"
+              label={<><Icon svg={addIcon} /> <span className="btn-label">추가</span></>}
+              items={[
+                { icon: walletIcon, label: "지출", onPick: () => nav(link.newExpense) },
+                { icon: checklistIcon, label: "할 일", onPick: () => nav(link.newTask) },
+                { icon: calendarIcon, label: "일정", onPick: () => nav(link.newEvent({ title: "", date: today(), start: "09:00", end: "10:00", allDay: false })) },
+                { icon: memoIcon, label: "메모", onPick: () => nav(link.newMemo) },
+                { icon: diaryIcon, label: "오늘 일기", onPick: () => nav(link.diaryDay(today())) },
+              ]}
+            />
           </>
         }
       />

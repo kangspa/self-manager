@@ -5,13 +5,13 @@ import { useChoice } from "../../lib/uiPrefs";
 import { useLinkQuery } from "../../lib/links";
 import { firstLive } from "../../lib/filters";
 import { today } from "../../lib/date";
-import { PageHeader, Tabs, toast } from "../../components/ui";
+import { CountBadge, PageHeader, Tabs, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import walletIcon from "@material-symbols/svg-400/rounded/account_balance_wallet.svg?raw";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 import { OptionSetsButton } from "../settings/OptionsSection";
 import { RuleLinksButton } from "./RuleLinks";
-import { useLedgerOptions } from "./ledgerShared";
+import { useLedgerOptions, usePendingCount } from "./ledgerShared";
 import { ExpenseEditor } from "./ExpenseEditor";
 import Expenses from "./Expenses";
 import Lists from "./Lists";
@@ -71,8 +71,18 @@ export default function Ledger() {
 
   const o = useLedgerOptions();
   const [edit, setEdit] = useState<Partial<Row> | null>(null);
+  const pending = usePendingCount();
+  const blank = () => setEdit({ purchased_at: today(), status_id: firstLive(o.status) });
+  // link.newExpense waits for the option sets: the new expense starts with the first status.
+  const [wantNew, setWantNew] = useState(false);
+  useEffect(() => {
+    if (!wantNew || !o.ready) return;
+    setWantNew(false);
+    blank();
+  }, [wantNew, o.ready]); // eslint-disable-line react-hooks/exhaustive-deps
   // link.expense(id) ("#/ledger/list?edit=<id>", a home widget row) opens that expense on any tab.
   useLinkQuery(valid ? loc.pathname : `/ledger/${last}`, (q) => {
+    if (q.get("new")) return setWantNew(true);
     const id = Number(q.get("edit"));
     if (!id) return false;
     db.get("expenses", id).then(
@@ -92,13 +102,13 @@ export default function Ledger() {
           <>
             <OptionSetsButton prefix="expense." />
             <RuleLinksButton />
-            <button className="btn primary" aria-label="지출 추가" title="지출 추가" onClick={() => setEdit({ purchased_at: today(), status_id: firstLive(o.status) })}>
+            <button className="btn primary" aria-label="지출 추가" title="지출 추가" onClick={blank}>
               <Icon svg={addIcon} /> <span className="btn-label">지출 추가</span>
             </button>
           </>
         }
       />
-      <Tabs<T> value={tab} onChange={(t) => nav(`/ledger/${t}`)} items={TABS} />
+      <Tabs<T> value={tab} onChange={(t) => nav(`/ledger/${t}`)} items={TABS.map(([k, label]) => [k, k === "inbox" ? <>{label}<CountBadge n={pending} what="확인할 알림" /></> : label] as const)} />
       {tab === "dashboard" && <Dashboard onEdit={setEdit} />}
       {tab === "lists" && <Lists tid={segment(parts[3])} onEdit={setEdit} />}
       {tab === "list" && <Expenses onEdit={setEdit} />}

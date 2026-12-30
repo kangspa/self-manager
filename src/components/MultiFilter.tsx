@@ -67,6 +67,11 @@ export function MultiFilter({ options, value, onChange, label, widthOf, fit }: {
   const visible = options.filter((o) => !o.archived || value.includes(o.id));
   const toggle = (id: number) => onChange(value.includes(id) ? value.filter((x) => x !== id) : [...value, id]);
   const { btn, pop, pos } = usePopup(open, visible.length * 36 + 50, value.join(), fit);
+  const close = () => {
+    setOpen(false);
+    btn.current?.focus({ preventScroll: true });
+  };
+  useEscLayer(open, close);
   const text = picked.length === 0 ? `${label} 전체` : picked.length === 1 ? picked[0].label : `${label} ${picked.length}개`;
 
   return (
@@ -107,14 +112,15 @@ export function MultiFilter({ options, value, onChange, label, widthOf, fit }: {
  * with the same look and pop-up as MultiFilter beside it (a native <select>
  * looks different on every system). `items` = [key, label] pairs; `short` = a
  * shorter text drawn for some of them (e.g. with an arrow), while the tooltip
- * and screen readers keep the full label. The pop-up is as wide as the button.
+ * and screen readers keep the full label. The pop-up is as wide as the button; `wide` = 220px
+ * for a narrow button or long names, which then take several lines.
  * Keys: Enter/Space/↓ open it on the chosen entry; ↓/↑/Home/End move;
  * Enter/Space choose; Esc or Tab close it and focus goes back to the button.
- * Used by: features/goals/Goals.
+ * Used by: features/goals/Goals, features/ledger/Expenses (phone), features/diary/Diary (template).
  */
-export function ChoiceMenu<T extends string>({ value, items, short, onChange, label }: { value: T; items: readonly (readonly [T, string])[]; short?: Partial<Record<T, string>>; onChange: (v: T) => void; label: string }) {
+export function ChoiceMenu<T extends string>({ value, items, short, wide, onChange, label }: { value: T; items: readonly (readonly [T, string])[]; short?: Partial<Record<T, string>>; wide?: boolean; onChange: (v: T) => void; label: string }) {
   const [open, setOpen] = useState(false);
-  const { btn, pop, pos } = usePopup(open, items.length * 38 + 10, null, true);
+  const { btn, pop, pos } = usePopup(open, items.length * 38 + 10, null, !wide);
   const close = () => {
     setOpen(false);
     btn.current?.focus();
@@ -165,7 +171,7 @@ export function ChoiceMenu<T extends string>({ value, items, short, onChange, la
         createPortal(
           <>
             <div className="multi-filter-back" onClick={() => setOpen(false)} />
-            <div ref={pop} className="add-menu-pop multi-filter-pop fit" role="menu" aria-label={label} style={pos} onKeyDown={onKey}>
+            <div ref={pop} className={`add-menu-pop multi-filter-pop fit ${wide ? "wide" : ""}`} role="menu" aria-label={label} style={pos} onKeyDown={onKey}>
               {items.map(([k, l]) => (
                 <button
                   key={k}

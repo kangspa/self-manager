@@ -1,8 +1,9 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useChoice } from "../../lib/uiPrefs";
 import { db, Row } from "../../lib/api";
 import { useAutosave, useMediaQuery, useRows } from "../../lib/hooks";
-import { daysUntil } from "../../lib/date";
+import { daysUntil, relTs } from "../../lib/date";
+import { useLinkQuery } from "../../lib/links";
 import { isAndroid } from "../../lib/platform";
 import { DayBox } from "../../components/DayBox";
 import { useHeldRows } from "../../lib/heldRows";
@@ -44,7 +45,7 @@ function Due({ due, done, keepRoom }: { due?: string | null; done: boolean; keep
   const n = daysUntil(due);
   const date = `${Number(due.slice(5, 7))}/${Number(due.slice(8, 10))}`;
   const tail = n < 0 ? ` · ${-n}일 지남` : n === 0 ? " · 오늘" : n === 1 ? " · 내일" : "";
-  return <span style={{ color: done ? undefined : n < 0 ? "var(--danger)" : n <= 1 ? "#d9822b" : undefined }}>{date}{(!done || keepRoom) && <span style={done ? { visibility: "hidden" } : undefined}>{tail}</span>}</span>;
+  return <span style={{ color: done ? undefined : n < 0 ? "var(--danger)" : n <= 1 ? "var(--warn)" : undefined }}>{date}{(!done || keepRoom) && <span style={done ? { visibility: "hidden" } : undefined}>{tail}</span>}</span>;
 }
 
 /**
@@ -70,6 +71,7 @@ function TaskMemo({ task, focus }: { task: Row; focus?: "title" | "note" }) {
         <button className="btn sm danger" onClick={async () => (await confirmDialog("이 할 일을 삭제할까요?", true)) && db.remove("tasks", task.id)}>삭제</button>
       </div>
       <LooseFiles ownerTable="tasks" ownerId={task.id} texts={[d.note]} />
+      <div className="faint small">자동 저장됨 · {relTs(task.updated_at)}</div>
     </div>
   );
 }
@@ -201,6 +203,29 @@ export default function Tasks() {
     });
   };
 
+  // link.task(id) (a home widget) unfolds that task and brings it into view; link.newTask opens the add dialog.
+  const [target, setTarget] = useState<number | null>(null);
+  useLinkQuery("/tasks", (query) => {
+    if (query.get("new")) return setAdding(true);
+    const id = Number(query.get("open"));
+    if (!id) return false;
+    void run(async () => {
+      const t = await db.get("tasks", id);
+      if (!t) throw new Error("할 일을 찾을 수 없습니다 (지워졌을 수 있습니다)");
+      setTab(t.done_at ? "done" : "open");
+      setQ("");
+      setOpenIds(new Set([id]));
+      setFocus(null);
+      setTarget(id);
+    });
+  });
+  const shown = target !== null && list.some((t) => t.id === target);
+  useEffect(() => {
+    if (!shown) return;
+    document.getElementById(`task-${target}`)?.scrollIntoView({ block: "center" });
+    setTarget(null);
+  }, [shown, target]);
+
   // Make sure a new task is on screen: not filtered out by the 완료 tab or a search.
   const added = (row: Row, untitled: boolean) => {
     if (tab === "done") setTab("open");
@@ -220,7 +245,7 @@ export default function Tasks() {
         actions={
           <>
             <SearchBox value={q} onChange={(v) => { setFocus(null); setQ(v); }} />
-            <button className="btn primary" aria-label="할 일 추가" title="할 일 추가" onClick={() => setAdding(true)}><Icon svg={addIcon} /> <span className="btn-label">추가</span></button>
+            <button className="btn primary" aria-label="할 일 추가" title="할 일 추가" onClick={() => setAdding(true)}><Icon svg={addIcon} /> <span className="btn-label">할 일 추가</span></button>
           </>
         }
       />
@@ -243,7 +268,7 @@ export default function Tasks() {
             const done = !!t.done_at;
             const opened = openIds.has(t.id);
             return (
-              <div key={t.id} className={`task-item ${opened ? "open" : ""}`}>
+              <div key={t.id} id={`task-${t.id}`} className={`task-item ${opened ? "open" : ""}`}>
                 <div className="task-row click" onClick={() => toggleOpen(t)}>
                   {/* A 36px tap area around the box (a near miss must not unfold the row);
                       ticking it must not also unfold the row (stopPropagation). On a phone

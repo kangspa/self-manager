@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 
 /**
@@ -15,9 +15,17 @@ import { useLocation, useNavigate } from "react-router-dom";
  *   link.goal(id)       features/goals/GoalDetail   (a normal route, no query)
  *   link.newEvent(e)    features/calendar/Calendar  (goes to e.date and opens a NEW event
  *                                                     filled with `e`; nothing is saved until 저장)
+ *   link.event(id)      features/calendar/Calendar  (goes to its day and opens it)
+ *   link.task(id)       features/tasks/Tasks        (unfolds it in the list)
+ *   link.newMemo, link.newTask, link.newExpense     (the page's own "add" button, pressed on arrival)
  */
 export const link = {
   memo: (id: number) => `/memos?open=${id}`,
+  event: (id: number) => `/calendar?open=${id}`,
+  task: (id: number) => `/tasks?open=${id}`,
+  newMemo: "/memos?new=1",
+  newTask: "/tasks?new=1",
+  newExpense: "/ledger/list?new=1",
   /**
    * Query: new=1, date, title, start/end ('HH:MM', timed only), until (all-day: the last day;
    * timed: the day `end` is on, when after `date`: "23:00~01:00" ends the next day).
@@ -58,15 +66,18 @@ export const isHm = (v: string | null): v is string => !!v && /^([01]\d|2[0-3]):
  * query is removed from the address (`page` = the address without it), so
  * going back or re-rendering does not open the item again.
  *
- * Used by: Memos, Diary, Work, Expenses, Calendar.
+ * Used by: Memos, Tasks, Diary, Work, Ledger, Calendar.
  *
  * Example: `useLinkQuery("/memos", (q) => { const id = Number(q.get("open")); if (!id) return false; open(id); })`.
  */
 export function useLinkQuery(page: string, handle: (q: URLSearchParams) => boolean | void) {
   const loc = useLocation();
   const go = useNavigate();
+  // The address already handled: an effect that runs again for it must not add a second memo ("new=1").
+  const done = useRef<string | null>(null);
   useEffect(() => {
-    if (handle(new URLSearchParams(loc.search)) === false) return;
+    if (done.current === loc.key || handle(new URLSearchParams(loc.search)) === false) return;
+    done.current = loc.key;
     go(page, { replace: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loc.search]);

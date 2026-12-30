@@ -1,8 +1,9 @@
 import { richPlain } from "../../lib/rich";
-import { useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
-import { db, Row } from "../../lib/api";
-import { useAutosave, useLoad, useOptions, useRows } from "../../lib/hooks";
+import { useEffect, useRef, useState } from "react";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
+import { api, db, Row, settleDb } from "../../lib/api";
+import { missingWrite } from "../../lib/failedWrites";
+import { flushAllSaves, savesFailed, useAutosave, useLoad, useOptions, useRows } from "../../lib/hooks";
 import { usePref } from "../../lib/uiPrefs";
 import { addDays, isoWeek, mmdd, parseYmd, quarterKey, today, weekRange, ym, ymd } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
@@ -128,6 +129,21 @@ function PeriodNote({ goalId, type, pkey, label, note, isCurrent }: { goalId: nu
   );
 }
 
+/**
+ * Removes a goal just made with "새 목표" and left untouched (as an empty new memo is): `made` = its change time
+ * when it was made. Any edit since, a status or a day too, keeps it, and so does a note or a file. While an edit
+ * could not be stored (the row then looks untouched) nothing is removed.
+ */
+async function dropIfUntouched(gid: number, made: number) {
+  await flushAllSaves();
+  await settleDb();
+  if (savesFailed() || missingWrite() !== null) return;
+  const g = await db.get("goals", gid);
+  if (g?.updated_at !== made) return;
+  const notes = await db.list("goal_notes", { filters: [{ col: "goal_id", op: "=", value: gid }], limit: 1 });
+  if (notes.length === 0 && (await api.attList("goals", gid)).length === 0) await db.remove("goals", gid);
+}
+
 /** The goal page; the goal id comes from the address (/goals/:id). */
 export default function GoalDetail() {
   const { id } = useParams();
@@ -147,6 +163,17 @@ export default function GoalDetail() {
   // Title, summary and body autosave as one set; the buffer picks up the loaded
   // goal once it arrives (useAutosave follows its outside value).
   const [d, setD] = useAutosave({ title: goal?.title ?? "", summary: goal?.summary ?? "", body: goal?.body ?? "" }, (v) => db.upsert("goals", { id: gid, ...v }));
+
+  // Checked a moment after leaving: React's development mode also leaves and comes back at once.
+  const made = (useLocation().state as { made?: number } | null)?.made;
+  const here = useRef(false);
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+      if (made) setTimeout(() => { if (!here.current) dropIfUntouched(gid, made).catch(() => {}); }, 0);
+    };
+  }, [made, gid]);
 
   // (These returns come after every hook call, as React requires.)
   if (data === null) return <Empty>불러오는 중…</Empty>;

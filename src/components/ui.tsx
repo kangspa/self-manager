@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import type { OptionItem } from "../lib/hooks";
 import { safeInsets } from "../lib/safeArea";
 import { addUnsaved } from "../lib/unsaved";
+import { followBackButton } from "../lib/backButton";
 import { Icon } from "./Icon";
 import closeIcon from "@material-symbols/svg-400/rounded/close.svg?raw";
 import caretDownIcon from "@material-symbols/svg-400/rounded/keyboard_arrow_down.svg?raw";
@@ -77,7 +78,9 @@ export async function run<T>(fn: () => Promise<T>, ok?: string): Promise<T | und
 // The open layers (dialogs, drop-down lists), oldest first. Esc closes only
 // the last one: a dialog opened from another (e.g. "값 추가·수정…" over the
 // expense editor) must not take the one below, with its unsaved edits, down with it.
-const openLayers: object[] = [];
+// The phone's back button does the same (lib/backButton).
+const openLayers: { close: () => void }[] = [];
+const layersChanged = () => followBackButton(openLayers.length > 0, () => openLayers.at(-1)?.close());
 // What Tab can land on inside a dialog.
 const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
 
@@ -93,8 +96,8 @@ const editorMenuOpen = (e: KeyboardEvent) =>
   (e.target instanceof Element && !!e.target.closest(".bn-root [role='menu'], .bn-root [role='listbox'], .bn-side-menu"));
 
 /**
- * Esc for a layer over the page while `active`: calls `onEsc` when this layer
- * is the topmost one. A held key repeats: only a fresh press counts, or one
+ * Esc (and Android's back button) for a layer over the page while `active`: calls `onEsc`
+ * when this layer is the topmost one. A held key repeats: only a fresh press counts, or one
  * long press would close the layer below as soon as the top one is gone.
  * Use it for every pop-up (menus, drop-downs) so Esc closes only the top one.
  * Used by: Modal, OptionSelect, and pop-ups in features.
@@ -106,8 +109,9 @@ export function useEscLayer(active: boolean, onEsc: () => void) {
   cb.current = onEsc;
   useEffect(() => {
     if (!active) return;
-    const me = {};
+    const me = { close: () => cb.current() };
     openLayers.push(me);
+    layersChanged();
     // Read in the capture phase, before any handler runs: by the time the
     // press bubbles up to `h`, the editor's menu has already closed itself.
     let forMenu = false;
@@ -124,6 +128,7 @@ export function useEscLayer(active: boolean, onEsc: () => void) {
       window.removeEventListener("keydown", pre, true);
       window.removeEventListener("keydown", h);
       openLayers.splice(openLayers.indexOf(me), 1);
+      layersChanged();
     };
   }, [active]);
 }
@@ -139,19 +144,28 @@ export const FormTouch = createContext<() => void>(() => {});
  * only), on the close button, or on a press on the dark backdrop outside it. `wide` = a wider
  * box; `steady` = the content changes size while it is used (tabs, options that
  * open more fields, a list that loads): on a phone the sheet is then full height
- * from the start; `form` = what is typed in it is stored only by its save button (closing the
- * window asks first, see lib/unsaved); `footer` = a button row at the bottom; `tint` = a colour the box takes on (see .tinted). createPortal draws it directly
+ * from the start; `form` = what is typed in it is stored only by its save button (Esc, the
+ * backdrop and the close button ask before dropping it, and so does closing the window, see lib/unsaved); `footer` = a button row at the bottom; `tint` = a colour the box takes on (see .tinted). createPortal draws it directly
  * under <body>, so no parent's layout or overflow can clip it. Used by: most pages.
  */
 export function Modal({ open, onClose, title, children, wide, steady, form, footer, tint }: { open: boolean; onClose: () => void; title?: ReactNode; children: ReactNode; wide?: boolean; steady?: boolean; form?: boolean; footer?: ReactNode; tint?: string | null }) {
   const box = useRef<HTMLDivElement>(null);
   // Esc and the backdrop do not move the focus, and a box that goes away while it has the focus
   // gets no blur: one that saves on leaving (a value's name) would lose its text. So it is left first.
-  const dismiss = () => {
+  const dismiss = async () => {
+    if (form && touched.current) {
+      if (asking.current) return;
+      asking.current = true;
+      const drop = await confirmDialog("저장하지 않은 내용이 있습니다. 닫으면 사라집니다.", true, "저장 안 하고 닫기");
+      asking.current = false;
+      if (!drop) return;
+    }
     const at = document.activeElement;
     if (at instanceof HTMLElement && at !== box.current && box.current?.contains(at)) at.blur();
     onClose();
   };
+  // The question above is on screen: a second Esc answers it, it does not ask again.
+  const asking = useRef(false);
   useEscLayer(open, dismiss);
   const tid = useId();
   // Something was typed or picked in this form since it opened. Buttons (a colour, a segment, a
@@ -211,11 +225,11 @@ export function Modal({ open, onClose, title, children, wide, steady, form, foot
     }
   };
   return createPortal(
-    <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && dismiss()}>
+    <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && void dismiss()}>
       <div ref={box} className={`modal ${wide ? "wide" : ""} ${steady ? "steady" : ""} ${tint ? "tinted" : ""}`} style={tintVar(tint)} role="dialog" aria-modal="true" aria-labelledby={title ? tid : undefined} tabIndex={-1} onKeyDown={trap}>
         <div className="modal-head">
           <div className="modal-title" id={tid}>{title}</div>
-          <button className="icon-btn" onClick={onClose} aria-label="닫기" title="닫기"><Icon svg={closeIcon} size={20} /></button>
+          <button className="icon-btn" onClick={form ? dismiss : onClose} aria-label="닫기" title="닫기"><Icon svg={closeIcon} size={20} /></button>
         </div>
         <div className="modal-body" onInput={touch} onPaste={touch} onClick={touchByControl} onKeyDown={touchByKey}><FormTouch.Provider value={touch}>{children}</FormTouch.Provider></div>
         {footer && <div className="modal-foot">{footer}</div>}
@@ -226,13 +240,14 @@ export function Modal({ open, onClose, title, children, wide, steady, form, foot
 }
 
 // Replaced by <ConfirmHost> when it mounts; the browser's own confirm until then.
-let confirmImpl: (msg: string, danger?: boolean) => Promise<boolean> = async (m) => window.confirm(m);
+let confirmImpl: (msg: string, danger?: boolean, ok?: string) => Promise<boolean> = async (m) => window.confirm(m);
 /**
  * Asks a yes/no question; resolves true for 확인 (OK), false for 취소/close.
- * `danger` paints the OK button red (deleting). Usage: `if (await confirmDialog("지울까요?", true)) ...`.
+ * `danger` paints the OK button red (deleting) and puts the focus on 취소, so an Enter that comes
+ * too early deletes nothing; `ok` = the OK button's own words. Usage: `if (await confirmDialog("지울까요?", true)) ...`.
  * Used by: most pages.
  */
-export const confirmDialog = (msg: string, danger = false) => confirmImpl(msg, danger);
+export const confirmDialog = (msg: string, danger = false, ok?: string) => confirmImpl(msg, danger, ok);
 /**
  * The confirm dialog host (mounted once by app/App). It keeps each question and
  * its Promise's `resolve` function in state; a button press calls resolve,
@@ -242,15 +257,15 @@ export const confirmDialog = (msg: string, danger = false) => confirmImpl(msg, d
  * the user (a "no" can throw text away), never left without an answer (its caller waits).
  */
 export function ConfirmHost() {
-  const [asked, setAsked] = useState<{ msg: string; danger: boolean; resolve: (b: boolean) => void }[]>([]);
+  const [asked, setAsked] = useState<{ msg: string; danger: boolean; ok?: string; resolve: (b: boolean) => void }[]>([]);
   const st = asked.at(-1);
   // When the question changed under the pointer: a press meant for the one before (a double
   // click) must not answer this one. (A held Enter: see `trap` in Modal.)
   const changedAt = useRef(0);
   useEffect(() => {
-    confirmImpl = (msg, danger = false) => new Promise((resolve) => setAsked((l) => {
+    confirmImpl = (msg, danger = false, ok) => new Promise((resolve) => setAsked((l) => {
       if (l.length) changedAt.current = Date.now();
-      return [...l, { msg, danger, resolve }];
+      return [...l, { msg, danger, ok, resolve }];
     }));
   }, []);
   const close = (b: boolean) => {
@@ -266,8 +281,8 @@ export function ConfirmHost() {
       title="확인"
       footer={
         <>
-          <button className="btn" onClick={() => close(false)}>취소</button>
-          <button className={`btn ${st?.danger ? "danger" : "primary"}`} onClick={() => close(true)} autoFocus>확인</button>
+          <button className="btn" onClick={() => close(false)} autoFocus={st?.danger}>취소</button>
+          <button className={`btn ${st?.danger ? "danger" : "primary"}`} onClick={() => close(true)} autoFocus={!st?.danger}>{st?.ok ?? "확인"}</button>
         </>
       }
     >
@@ -443,6 +458,17 @@ export function Field({ label, children, hint }: { label: string; children: Reac
     </label>
   );
 }
+
+/** A small count beside a name ("알림함 3"); nothing for 0, "99+" above 99. `what` is read out before it. Used by: app, features/ledger. */
+export function CountBadge({ n, what }: { n: number; what: string }) {
+  return n > 0 ? <span className="count-badge"><span className="sr-only">{what} </span>{n > 99 ? "99+" : n}</span> : null;
+}
+
+/**
+ * Why a dialog's save button did nothing, in its footer between the buttons: that room is
+ * always there, so the message moves nothing when it comes and goes. Used by: features (calendar, ledger).
+ */
+export const FootError = ({ children }: { children: ReactNode }) => <span className="spacer foot-error" role="alert">{children}</span>;
 
 /**
  * The grey "nothing here" message of an empty list. `action`: a real button
