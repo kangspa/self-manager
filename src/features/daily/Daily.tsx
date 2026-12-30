@@ -98,12 +98,14 @@ export default function Daily() {
 
   // One day box. `compact` (month view): just the date, icon-only chips and a
   // memo count; days of the neighbouring months are faded.
-  // Logs with a note are memos; logs without one are checks.
+  // Logs with a note are memos; logs without one are checks. An item ticked on
+  // two devices before they synced has two logs that day: it shows once.
   const cell = (d: string, compact: boolean) => {
     const day = v?.days[d] ?? EMPTY_DAY;
     const loggedIds = new Set(day.logs.map((l) => l.preset_id));
     const pending = day.planned.filter((id) => !loggedIds.has(id));
-    const checks = day.logs.filter((l) => !l.note);
+    const ticks = day.logs.filter((l) => !l.note);
+    const checks = ticks.filter((l, i) => ticks.findIndex((x) => x.preset_id === l.preset_id) === i);
     const notes = day.logs.filter((l) => l.note);
     const dd = parseYmd(d);
     // In a phone's month cell an item without an emoji is a colour dot (its
