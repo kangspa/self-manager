@@ -16,12 +16,10 @@ import { readStore, writeStore } from "./storage";
 const pad = (n: number) => String(n).padStart(2, "0");
 
 // Format a Date (local time): ymd 'YYYY-MM-DD', ym 'YYYY-MM', hm 'HH:MM'.
-// nowLocal is the <input type="datetime-local"> shape ('YYYY-MM-DDTHH:MM').
 export const ymd = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 export const ym = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
 export const hm = (d: Date) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 export const today = () => ymd(new Date());
-export const nowLocal = () => `${ymd(new Date())}T${hm(new Date())}`;
 
 /**
  * This device's local time with its UTC offset, RFC 3339

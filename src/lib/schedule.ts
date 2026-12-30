@@ -2181,11 +2181,6 @@ export function findSchedules(text: string, now: Date, opts: ScheduleOpts = {}):
   return out;
 }
 
-/** The first schedule-like expression in `text`, or null. */
-export function findSchedule(text: string, now: Date, opts: ScheduleOpts = {}): ScheduleGuess | null {
-  return findSchedules(text, now, opts)[0] ?? null;
-}
-
 /**
  * The key two guesses share when they are the same schedule: the date/time words
  * and the title, spaces ignored ("내일 오후 3시 치과" = "내일 오후3시 치과", but

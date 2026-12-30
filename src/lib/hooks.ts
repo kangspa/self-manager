@@ -236,6 +236,11 @@ export function useOptions(setKey: string) {
 const autosaves = new Set<{ flush: () => Promise<unknown> | void; dirty: () => boolean; failed: () => boolean }>();
 const autosaveWrites = new Set<Promise<unknown>>();
 
+/** Something is still unsaved or being saved (see flushAllSaves). Used by: lib/profiles. */
+export const savesPending = () => autosaveWrites.size > 0 || settingSaves.size > 0 || [...autosaves].some((a) => a.dirty());
+/** An edit is still unsaved because its save failed (flushAllSaves tried it again once). Used by: lib/profiles. */
+export const savesFailed = () => [...autosaves].some((a) => a.failed());
+
 /**
  * Writes every pending autosave now, and waits until nothing is left to save:
  * no autosave edit unwritten, no autosave write running, no settings save
@@ -244,11 +249,6 @@ const autosaveWrites = new Set<Promise<unknown>>();
  * changed again) is waited for too.
  * Used by: lib/profiles (before switching or adding a profile, and before the window closes).
  */
-/** Something is still unsaved or being saved (see flushAllSaves). Used by: lib/profiles. */
-export const savesPending = () => autosaveWrites.size > 0 || settingSaves.size > 0 || [...autosaves].some((a) => a.dirty());
-/** An edit is still unsaved because its save failed (flushAllSaves tried it again once). Used by: lib/profiles. */
-export const savesFailed = () => [...autosaves].some((a) => a.failed());
-
 export async function flushAllSaves() {
   // An edit whose save failed is tried again once per call (on the first pass), not until it works.
   for (let first = true; ; first = false) {
