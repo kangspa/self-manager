@@ -662,6 +662,10 @@ pub(super) fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
     let said = crate::literal_regex(r"기억이?\s*안\s*(나|남|난다|나네|나요)")
         .replace_all(text, " ")
         .into_owned();
+    // "안 끝낸 할 일", "아직 못끝낸 거": still to be done ("끝낸 할 일" is done).
+    let said = crate::literal_regex(r"(^|\s)(안|못)\s*끝[낸내]\S*")
+        .replace_all(&said, " ")
+        .into_owned();
     // "지난 한 주를 정리해줘", "두 달새", "다음 주는 뭐 있어?": a length or a
     // week, not a word in a row. "한주를", "세주가" with nothing before may be a
     // person, "부담 주는" is no week.
@@ -809,6 +813,15 @@ pub(super) fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
             || [
                 "알려", "찾아", "말해", "보여", "확인해", "기억나", "알아", "아는지", "알고있",
                 "하지마", "하지말",
+            ]
+            .iter()
+            .any(|r| w.starts_with(r))
+            // "오늘 뭐 해야 돼?", "내일 바빠?": what is still to be done, not a
+            // word in a row. Looked for, the rows closest to "해야" would hide
+            // the to-dos due that day.
+            || [
+                "해야", "챙겨야", "바빠", "바쁘", "바쁜", "바빴", "마감인", "미완료", "남은",
+                "끝내야",
             ]
             .iter()
             .any(|r| w.starts_with(r))

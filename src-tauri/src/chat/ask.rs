@@ -1175,5 +1175,18 @@ mod tests {
         assert!(record_words("이번 한주를 정리해줘").0.is_empty());
         assert!(record_words("다음 주는 뭐 있어?").0.is_empty());
         assert!(record_words("작년 초가 어땠지?").0.is_empty());
+        // What is to be done is no word to look for.
+        for q in [
+            "오늘 뭐 해야 돼?",
+            "해야 할 일 뭐 있어?",
+            "내일 바빠?",
+            "오늘 마감인 거 뭐야?",
+            "안 끝낸 할 일 알려줘",
+            "이번 주 남은 할 일 보여줘",
+        ] {
+            let words = record_words(q).0;
+            assert!(words.is_empty(), "{q}: {words:?}");
+        }
+        assert_eq!(record_words("끝낸 할 일 뭐 있어?").0, ["끝낸"]);
     }
 }
