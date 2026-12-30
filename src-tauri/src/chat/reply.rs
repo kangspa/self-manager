@@ -340,25 +340,19 @@ pub(super) const INTERNAL: &[&str] = &[
 /// Used by: `answer_with` (the final answer, and what was kept on a stop),
 /// `stream_view` (the answer as it streams).
 pub(super) fn scrub(answer: &str) -> String {
-    static RESULT_MARK: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static NOW_MARK: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static TOOL_NAME: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static TOOL_CLAIM: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let mut s = answer.to_string();
     for m in [WEB_OFF_MARK, NOT_SEARCHED, STALE, CLOCK_STALE, DISPUTED] {
         s = s.replace(m, "");
     }
     // A copied heading of the search results ("[새 인터넷 검색 결과]") goes;
     // a copied `now_note` keeps its words, without the brackets.
-    let result_mark = RESULT_MARK.get_or_init(|| {
-        crate::literal_regex(
-            r"\[\s*(새 인터넷 검색 결과|방금 검색한 결과|기록에서 찾은 결과)[^\]\n]*\]",
-        )
-    });
+    let result_mark = crate::literal_regex(
+        r"\[\s*(새 인터넷 검색 결과|방금 검색한 결과|기록에서 찾은 결과)[^\]\n]*\]",
+    );
     if result_mark.is_match(&s) {
         s = result_mark.replace_all(&s, "").into_owned();
     }
-    let now_mark = NOW_MARK.get_or_init(|| crate::literal_regex(r"\[지금: ([^\]\n]*)\]"));
+    let now_mark = crate::literal_regex(r"\[지금: ([^\]\n]*)\]");
     if now_mark.is_match(&s) {
         s = now_mark.replace_all(&s, "$1").into_owned();
     }
@@ -383,19 +377,15 @@ pub(super) fn scrub(answer: &str) -> String {
     // 오늘 한 일을 검색했습니다."): out whole. Elsewhere a tool's name, with
     // what ties it to the sentence ("search_records 결과", "`web_search`
     // 도구를 사용해"), goes and the rest of the sentence stays.
-    let claim = TOOL_CLAIM.get_or_init(|| {
-        crate::literal_regex(
-            r"(?m)[^.!?\n]*(search_records|web_search|fetch_page)[^.!?\n]*(검색|찾아|찾았|조회)[가-힣]*(?:[.!?]+[ \t]*|[ \t]*$)",
-        )
-    });
+    let claim = crate::literal_regex(
+        r"(?m)[^.!?\n]*(search_records|web_search|fetch_page)[^.!?\n]*(검색|찾아|찾았|조회)[가-힣]*(?:[.!?]+[ \t]*|[ \t]*$)",
+    );
     if claim.is_match(&s) {
         s = claim.replace_all(&s, "").into_owned();
     }
-    let tool_name = TOOL_NAME.get_or_init(|| {
-        crate::literal_regex(
-            r"`?(search_records|web_search|fetch_page)`?(\s*도구)?\s*(으로|로|를|을|의|에서|결과|에)?\s*(이용해서|이용해|사용해서|사용해|통해서|통해|써서)?\s*",
-        )
-    });
+    let tool_name = crate::literal_regex(
+        r"`?(search_records|web_search|fetch_page)`?(\s*도구)?\s*(으로|로|를|을|의|에서|결과|에)?\s*(이용해서|이용해|사용해서|사용해|통해서|통해|써서)?\s*",
+    );
     if tool_name.is_match(&s) {
         s = tool_name.replace_all(&s, "").into_owned();
     }

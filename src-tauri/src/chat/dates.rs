@@ -93,9 +93,7 @@ pub(super) fn date_text(text: &str) -> (String, Vec<usize>) {
         ),
         (r"\d{1,2}\s*박\s*\d{1,2}\s*일", " "),
     ] {
-        if let Ok(re) = regex::Regex::new(re) {
-            s = re.replace_all(&s, to).into_owned();
-        }
+        s = crate::literal_regex(re).replace_all(&s, to).into_owned();
     }
     let mut out = String::with_capacity(s.len());
     let mut ends = Vec::new();
@@ -180,7 +178,9 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
 
     // An amount of time: "3일", "2주", "한 달", "석 달", "이틀", "일주일".
     // Korean numbers only before 주/달/개월/해: "세일" is a sale.
-    const AMOUNT: &str = r"(?:(\d{1,3})(일|주일|주|달|개월|년|해)|(한|두|세|석|네|넉|다섯|여섯|일곱|여덟|아홉|열)(주일|주|달|개월|해)|(하루|이틀|사흘|나흘|열흘|보름|일주일|반년))";
+    macro_rules! amount_re {
+        () => { r"(?:(\d{1,3})(일|주일|주|달|개월|년|해)|(한|두|세|석|네|넉|다섯|여섯|일곱|여덟|아홉|열)(주일|주|달|개월|해)|(하루|이틀|사흘|나흘|열흘|보름|일주일|반년))" };
+    }
     let amount = |c: &regex::Captures, g: usize| -> Option<(i64, String)> {
         if let (Some(n), Some(u)) = (c.get(g), c.get(g + 1)) {
             return Some((n.as_str().parse().ok()?, u.as_str().to_string()));
@@ -389,10 +389,12 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
     // "지난 3일간", "3일 동안", "한 달 사이": up to today, today included.
     // "지난 3일" alone is the 3rd ("지난 3일에 만났다"); with no lead word
     // only 동안/간/사이 make it a length; "요즘 하루에" is a rate.
-    let lately_re = regex::Regex::new(&format!(
-        r"(최근|요즘|요새|요근래|근래|지난|요)?{AMOUNT}(간|동안|내내|사이)?"
+    let lately_re = crate::literal_regex(concat!(
+        r"(최근|요즘|요새|요근래|근래|지난|요)?",
+        amount_re!(),
+        r"(간|동안|내내|사이)?"
     ));
-    for c in lately_re.iter().flat_map(|re| re.captures_iter(&compact)) {
+    for c in lately_re.captures_iter(&compact) {
         let (Some(m), Some((n, unit))) = (c.get(0), amount(&c, 2)) else {
             continue;
         };
@@ -424,8 +426,8 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
     }
     // "3일 전", "2주 전", "한 달 전", "이틀 전": that day, week, month or
     // year. "1년 전 오늘", "일주일 전부터": the very day.
-    let ago_re = regex::Regex::new(&format!(r"{AMOUNT}전(오늘)?"));
-    for c in ago_re.iter().flat_map(|re| re.captures_iter(&compact)) {
+    let ago_re = crate::literal_regex(concat!(amount_re!(), r"전(오늘)?"));
+    for c in ago_re.captures_iter(&compact) {
         let (Some(m), Some((n, unit))) = (c.get(0), amount(&c, 1)) else {
             continue;
         };

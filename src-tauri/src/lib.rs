@@ -69,13 +69,25 @@ impl<T> LockExt<T> for Mutex<T> {
     }
 }
 
-/// Compiles a regex written as a string literal in this crate.
+/// The regex written as `pattern`, a string literal in this crate; compiled
+/// at its first use and kept, so it may be asked for in a loop.
 // A literal pattern compiles on every run or on none, so a broken one fails
 // the first time its code path runs (in tests or in development), never
 // depending on user data. Only `&'static str` is accepted to keep it that way.
 #[allow(clippy::expect_used)] // reason: see above
-pub(crate) fn literal_regex(pattern: &'static str) -> regex::Regex {
-    regex::Regex::new(pattern).expect("built-in regex pattern")
+pub(crate) fn literal_regex(pattern: &'static str) -> &'static regex::Regex {
+    type Made = Mutex<HashMap<&'static str, &'static regex::Regex>>;
+    static MADE: std::sync::OnceLock<Made> = std::sync::OnceLock::new();
+    let made = MADE.get_or_init(Default::default);
+    if let Some(re) = made.locked().get(pattern).copied() {
+        return re;
+    }
+    // Compiled outside the lock; if two threads do it, the first one stays.
+    let re = regex::Regex::new(pattern).expect("built-in regex pattern");
+    // Leaked on purpose: one per literal in the program.
+    made.locked()
+        .entry(pattern)
+        .or_insert_with(|| Box::leak(Box::new(re)))
 }
 
 /// Everything the commands share, created once in `run` (`app.manage`). The
