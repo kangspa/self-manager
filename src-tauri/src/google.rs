@@ -1601,21 +1601,19 @@ pub async fn download_revision(
     .await
 }
 
-/// Whether the same call may well succeed later: the connection, the session,
-/// this device's disk or a moment at Google (overloaded, too many requests) was
-/// the problem, not what was asked for.
+/// Whether the same call may well succeed later. Only Google's own "no" to what
+/// was asked for says it won't; the connection, the login, this device's disk or
+/// a moment at Google (overloaded, too many requests) pass. A reply cut off
+/// midway counts as passing too: reqwest calls it a "decode" error, like one
+/// that is no JSON.
 /// Used by: sync.rs (`put_back_overwritten`).
 pub fn is_passing(e: &Error) -> bool {
-    match e {
-        Error::Http(h) => !h.is_decode(),
-        Error::Google { status, body } => {
-            status.is_server_error()
-                || matches!(status.as_u16(), 408 | 429)
-                || (status.as_u16() == 403 && body.contains("ateLimitExceeded"))
-        }
-        Error::Session(_) | Error::Io(_) => true,
-        _ => false,
-    }
+    let Error::Google { status, body } = e else {
+        return true;
+    };
+    status.is_server_error()
+        || matches!(status.as_u16(), 401 | 408 | 429)
+        || (status.as_u16() == 403 && body.contains("ateLimitExceeded"))
 }
 
 /// Uploads the conversations snapshot at `path` as a new
@@ -2316,7 +2314,46 @@ mod tests {
         for e in [api(403, "forbidden"), api(404, ""), api(400, "")] {
             assert!(!is_passing(&e), "{e}");
         }
-        assert!(!is_passing(&Error::msg("DB 파일이 아닙니다")));
+        // The login, which has no part in what was asked for.
+        for e in [
+            refused(),
+            Error::msg(AUTH_TIMEOUT),
+            Error::msg(REFUSED_AGAIN),
+        ] {
+            assert!(is_passing(&e), "{e}");
+        }
+    }
+
+    /// A connection that ends in the middle of a reply, read each way the check
+    /// for an overwritten upload reads one.
+    #[test]
+    fn a_reply_cut_off_midway_is_waited_for() {
+        use futures_util::StreamExt;
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for conn in server.incoming().take(2) {
+                let mut conn = conn.unwrap();
+                let _ = conn.read(&mut [0u8; 2048]);
+                conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"id\":")
+                    .unwrap();
+            }
+        });
+        tauri::async_runtime::block_on(async {
+            let http = reqwest::Client::new();
+            let whole = http.get(&url).send().await.unwrap();
+            let e = whole.json::<Value>().await.unwrap_err();
+            assert!(e.is_decode() && is_passing(&e.into()));
+            let mut parts = http.get(&url).send().await.unwrap().bytes_stream();
+            let e = loop {
+                match parts.next().await.expect("ends with an error") {
+                    Ok(_) => {}
+                    Err(e) => break e,
+                }
+            };
+            assert!(is_passing(&e.into()));
+        });
     }
 
     /// The text the user sees, and which errors count as a refused token.

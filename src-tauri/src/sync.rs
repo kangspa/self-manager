@@ -302,7 +302,14 @@ async fn put_back_overwritten(app: &AppHandle, f: &DriveFile, seen: SeenBackup) 
             eprintln!("sync: this upload replaced another device's, putting that one back");
             let tmp = TempDb::new(app.state::<AppState>().cache_dir.join(OVERWRITTEN));
             google::download_revision(app, epoch, &head.id, &lost, &tmp.0).await?;
-            let lm = validate_db_file(&tmp.0)?;
+            let lm = match validate_db_file(&tmp.0) {
+                Ok(lm) => lm,
+                // Received whole and still no DB of ours: nothing to put back.
+                Err(e) => {
+                    eprintln!("sync: the overwritten upload can't be used: {e}");
+                    return Ok(None);
+                }
+            };
             google::upload_backup(app, &tmp.0, lm, Some(&head.id))
                 .await
                 .map(Some)
@@ -318,8 +325,8 @@ async fn put_back_overwritten(app: &AppHandle, f: &DriveFile, seen: SeenBackup) 
             Ok(None) => break,
             // Not finished: the next pass finds the snapshot and asks again.
             Err(e) if google::is_passing(&e) => return Err(e),
-            // Never possible (Drive won't list or give the revision, or it is no
-            // DB): the upload counts, or no sync would ever finish.
+            // Never possible (Drive won't list or give the revision): the upload
+            // counts, or no sync would ever finish.
             Err(e) => {
                 eprintln!("sync: check for an overwritten upload: {e}");
                 break;
