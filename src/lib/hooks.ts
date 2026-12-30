@@ -497,7 +497,7 @@ export function useAutosave<T>(value: T, save: (v: T) => Promise<unknown> | void
   return [draft, update, flush] as const;
 }
 
-/** Today's date, which changes at midnight or when the app comes back to the front on another day. Used by: features (daily, home widgets). */
+/** Today's date, which changes at midnight or when the app comes back to the front on another day. Used by: components/Period, features (daily, home widgets). */
 export function useToday() {
   const [t, setT] = useState(today);
   useEffect(() => {
