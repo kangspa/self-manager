@@ -24,6 +24,7 @@
 //! 2. Smooth over copies from older app versions (expense days, withdrawal
 //!    days, timetable bookings) so what they can't hold never reads as an edit.
 //! 3. [`merge_table`] decides each row, then `dedupe` enforces unique keys.
+//!    Which events are in step with Google is worked out anew (`mark_synced`).
 //! 4. If there are conflicts and the user has not picked a side yet, stop and
 //!    report them (nothing written); sync.rs then asks the user.
 //! 5. Otherwise write the result into `out` (a copy of `local`), repair it,
@@ -431,6 +432,55 @@ fn repoint(cols: &[String], rows: &mut [Merged], moved: &HashMap<String, HashMap
     }
 }
 
+/// Takes the "in step with Google" mark (`gcal_updated`, see calendar.rs) off
+/// loaded `events` rows and returns the ids of those that had it. The mark is a
+/// time of its device, not content: compared like a column, the same event
+/// fetched on two devices would be a conflict.
+fn take_synced(t: &mut Table) -> BTreeSet<i64> {
+    let mut synced = BTreeSet::new();
+    let (Some(g), Some(u)) = (
+        t.cols.iter().position(|c| c == "gcal_updated"),
+        t.cols.iter().position(|c| c == "updated_at"),
+    ) else {
+        return synced;
+    };
+    for (id, row) in t.rows.iter_mut() {
+        let mark = match &row[g] {
+            Value::Text(s) => s.parse::<i64>().ok(),
+            _ => None,
+        };
+        if mark.is_some_and(|m| row[u] == Value::Integer(m)) {
+            synced.insert(*id);
+        }
+        row[g] = Value::Null;
+    }
+    synced
+}
+
+/// Puts the mark back on merged `events` rows that are, as a whole, a row that
+/// was in step with Google on one side (`sides`: each table and its
+/// `take_synced`). Any other row - an edit, or a mix of both sides - stays
+/// without, and so goes to Google with the next calendar sync.
+fn mark_synced(cols: &[String], rows: &mut [Merged], sides: [(&Table, &BTreeSet<i64>); 2]) {
+    let pos = |name: &str| cols.iter().position(|c| c == name);
+    let (Some(i), Some(g), Some(u)) = (pos("id"), pos("gcal_updated"), pos("updated_at")) else {
+        return;
+    };
+    for m in rows {
+        let (Value::Integer(id), Value::Integer(at)) = (&m.row[i], &m.row[u]) else {
+            continue;
+        };
+        let whole = |t: &Table| {
+            t.rows
+                .get(id)
+                .is_some_and(|x| (0..cols.len()).all(|c| c == u || c == g || x[c] == m.row[c]))
+        };
+        if sides.iter().any(|(t, s)| s.contains(id) && whole(t)) {
+            m.row[g] = Value::Text(at.to_string());
+        }
+    }
+}
+
 /// Merges `local` and `remote` (given `base`) into `out`.
 /// All inputs are throwaway copies; they are migrated to the current schema in place.
 /// With conflicts and `prefer == None`, nothing is written and `applied == false`.
@@ -504,12 +554,19 @@ pub fn merge_files(
                 rows: b.rows.clone(),
             };
         }
+        let synced = (t.name == "events").then(|| {
+            take_synced(&mut b);
+            (take_synced(&mut l), take_synced(&mut r))
+        });
         let minor = pref_rows(t.name, &l.cols);
         let (mut rows, c) = merge_table(&l.cols, &b, &l, &r, side, &minor, &mut rep);
         let mut gone = HashMap::new();
         conflicts += c + dedupe(t.name, &l.cols, &mut rows, side, &minor, &mut gone);
         if !gone.is_empty() {
             moved.insert(t.name.to_string(), gone);
+        }
+        if let Some((sl, sr)) = &synced {
+            mark_synced(&l.cols, &mut rows, [(&l, sl), (&r, sr)]);
         }
         merged.push((t.name, l.cols, rows));
     }
@@ -1293,6 +1350,113 @@ mod tests {
             .collect();
         assert_eq!(ids, vec![rid], "Drive's row stays");
         assert_eq!(settings(&d.join("out.db")).len(), 1);
+    }
+
+    /// Writes event "g1" in step with Google at time `at`, as a calendar sync does.
+    fn synced(d: &Path, side: &str, id: i64, title: &str, start: &str, at: i64) {
+        let db = Db::open(d.join(side)).unwrap();
+        db.write(|tx| {
+            Ok(tx.execute(
+                "INSERT OR REPLACE INTO events(id, title, start_at, all_day, gcal_id, gcal_etag, created_at, updated_at, gcal_updated) VALUES(?1, ?2, ?3, 0, 'g1', ?2 || ?3, 1, ?4, CAST(?4 AS TEXT))",
+                rusqlite::params![id, title, start, at],
+            )?)
+        })
+        .unwrap();
+    }
+    fn retitled(d: &Path, side: &str, title: &str) {
+        let db = Db::open(d.join(side)).unwrap();
+        up(&db, "events", json!({"id": 1, "title": title}));
+    }
+    /// Merges; the conflicts, and each event as (title, start, still to be sent).
+    fn merged_events(d: &Path) -> (usize, Vec<(String, String, bool)>) {
+        let rep = merge_files(
+            Some(&d.join("b.db")),
+            &d.join("l.db"),
+            &d.join("r.db"),
+            &d.join("out.db"),
+            Some(Prefer::Local),
+        )
+        .unwrap();
+        let c = Connection::open(d.join("out.db")).unwrap();
+        let mut s = c
+            .prepare("SELECT title, start_at, gcal_updated IS NULL OR CAST(gcal_updated AS INTEGER) != updated_at FROM events")
+            .unwrap();
+        let rows = s
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(|x| x.unwrap())
+            .collect();
+        (rep.conflicts, rows)
+    }
+    fn event(title: &str, start: &str, unsent: bool) -> Vec<(String, String, bool)> {
+        vec![(title.to_string(), start.to_string(), unsent)]
+    }
+
+    /// The same Google event fetched on two devices, each at its own time (as
+    /// 0.6.1 stores it): nothing to ask, and nothing to send again.
+    #[test]
+    fn an_event_fetched_on_both_sides_is_no_conflict() {
+        let d = test_dir("merge", "gcal-same");
+        three(&d, |_| {});
+        synced(&d, "l.db", 1, "E", "10", 100);
+        synced(&d, "r.db", 2, "E", "10", 200);
+        assert_eq!(merged_events(&d), (0, event("E", "10", false)));
+
+        // The same change of an event both had.
+        let d = test_dir("merge", "gcal-same-change");
+        three(&d, |_| {});
+        synced(&d, "b.db", 1, "E", "10", 100);
+        synced(&d, "l.db", 1, "E", "11", 300);
+        synced(&d, "r.db", 1, "E", "11", 200);
+        assert_eq!(merged_events(&d), (0, event("E", "11", false)));
+
+        // Different titles are still a question.
+        let d = test_dir("merge", "gcal-differs");
+        three(&d, |_| {});
+        synced(&d, "b.db", 1, "E", "10", 100);
+        synced(&d, "l.db", 1, "L", "10", 300);
+        synced(&d, "r.db", 1, "R", "10", 200);
+        assert_eq!(merged_events(&d), (1, event("L", "10", false)));
+    }
+
+    /// An edit Google has not got yet stays "to be sent" when the other device
+    /// sent or fetched the same event meanwhile.
+    #[test]
+    fn an_unsent_event_edit_stays_unsent_after_a_merge() {
+        // Edited here, moved on Google and fetched there (and the other way round).
+        for (edited, fetched) in [("l.db", "r.db"), ("r.db", "l.db")] {
+            let d = test_dir("merge", "gcal-edit");
+            three(&d, |_| {});
+            for f in ["b.db", "l.db", "r.db"] {
+                synced(&d, f, 1, "E", "10", 100);
+            }
+            retitled(&d, edited, "mine");
+            synced(&d, fetched, 1, "E", "11", db::now_ms() + 60_000);
+            assert_eq!(merged_events(&d), (0, event("mine", "11", true)));
+        }
+        // An edit made before the last sync: sent here, edited again there.
+        let d = test_dir("merge", "gcal-sent");
+        three(&d, |_| {});
+        for f in ["b.db", "l.db", "r.db"] {
+            synced(&d, f, 1, "E", "10", 100);
+        }
+        for f in ["b.db", "l.db", "r.db"] {
+            let c = Connection::open(d.join(f)).unwrap();
+            c.execute("UPDATE events SET title='one', updated_at=150", [])
+                .unwrap();
+        }
+        synced(&d, "l.db", 1, "one", "10", db::now_ms() + 60_000);
+        let sent_only = d.join("sent");
+        std::fs::create_dir_all(&sent_only).unwrap();
+        for f in ["b.db", "l.db", "r.db"] {
+            Db::open(d.join(f))
+                .unwrap()
+                .snapshot_to(&sent_only.join(f))
+                .unwrap();
+        }
+        assert_eq!(merged_events(&sent_only), (0, event("one", "10", false)));
+        retitled(&d, "r.db", "two");
+        assert_eq!(merged_events(&d), (0, event("two", "10", true)));
     }
 
     /// The same key made on both sides with different values is still a conflict
