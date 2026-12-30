@@ -14,7 +14,8 @@
 //! they hold the same content (both devices made the same row). Files attached
 //! to a row given up that way move to the row kept in its place.
 //! Screen preferences (app_settings "ui:*") never conflict: the later pick wins
-//! (not user content stored there, such as the ledger list templates).
+//! (not user content stored there, such as the ledger list templates). Nor do
+//! the rows every device starts with, as long as nobody edited them.
 //!
 //! Flow of [`merge_files`] (called by sync.rs `reconcile_once` when both this
 //! device and Drive changed since the last sync):
@@ -172,15 +173,111 @@ fn pref_rows(table: &str, cols: &[String]) -> impl Fn(&Row) -> bool {
 /// 가계부 > 리스트 templates (src/features/ledger/ledgerTemplates.ts).
 const CONTENT_PREFS: &[&str] = &["ui:ledger.templates"];
 
+/// Whether a row is one every device starts with (`schema::SEED_IDS`) that nobody
+/// has edited since.
+fn as_seeded(table: &str, cols: &[String]) -> impl Fn(&Row) -> bool {
+    let pos = |name: &str| cols.iter().position(|c| c == name);
+    let at = pos("id").zip(pos("updated_at"));
+    let ids = crate::schema::SEED_IDS.iter().find(|(t, _)| *t == table);
+    move |row| match (at, ids) {
+        (Some((id, upd)), Some((_, ids))) => {
+            as_ms(&row[upd]) == 0 && ids.contains(&as_ms(&row[id]))
+        }
+        _ => false,
+    }
+}
+
+/// Without a base (`merge_files`), a row both sides have looks like one made on
+/// each. An untouched default (`seeded`) says nothing against the other side's
+/// row: it is taken as the base. Untouched on both and still different (the
+/// defaults of an older app version): this device's is the base, so Drive's
+/// stays as the other devices have it.
+fn assumed_base(l: &Table, r: &Table, seeded: &dyn Fn(&Row) -> bool) -> HashMap<i64, Row> {
+    l.rows
+        .iter()
+        .filter_map(|(id, a)| {
+            let c = r.rows.get(id)?;
+            let row = [a, c].into_iter().find(|x| seeded(x))?;
+            Some((*id, row.clone()))
+        })
+        .collect()
+}
+
+/// Where rows of `schema::SEED` are used: (their table, by table, column). A
+/// column with JSON holds the ids as values (see `ids_used`).
+const SEED_USES: &[(&str, &str, &str)] = &[
+    ("option_items", "expenses", "location_id"),
+    ("option_items", "expenses", "item_id"),
+    ("option_items", "expenses", "status_id"),
+    ("option_items", "subscriptions", "location_id"),
+    ("option_items", "subscriptions", "item_id"),
+    ("option_items", "notif_apps", "location_id"),
+    ("option_items", "notif_apps", "rule_json"),
+    ("option_items", "goals", "status_id"),
+    ("option_items", "goals", "category_id"),
+    ("daily_presets", "daily_logs", "preset_id"),
+    ("daily_presets", "daily_rules", "preset_id"),
+    ("diary_templates", "diary_entries", "template_id"),
+];
+
+/// The ids in a column of `SEED_USES`.
+fn ids_used(v: &Value) -> Vec<i64> {
+    match v {
+        Value::Integer(id) => vec![*id],
+        Value::Text(s) => serde_json::from_str::<serde_json::Map<_, _>>(s)
+            .map(|m| m.values().filter_map(|x| x.as_i64()).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Without a base, an untouched default that one side lacks was deleted there:
+/// it goes, unless a row of the other side uses it (one that both have alike is
+/// from before it was deleted). Otherwise each new device would bring the
+/// deleted defaults back.
+fn drop_deleted_defaults(merged: &mut [(&str, Vec<String>, Vec<Merged>)]) {
+    for (table, _) in crate::schema::SEED_IDS {
+        // On this device, on Drive.
+        let mut used = [BTreeSet::new(), BTreeSet::new()];
+        for (_, by, col) in SEED_USES.iter().filter(|(t, _, _)| t == table) {
+            for (_, cols, rows) in merged.iter().filter(|(n, _, _)| n == by) {
+                let Some(i) = cols.iter().position(|c| c == col) else {
+                    continue;
+                };
+                for m in rows.iter().filter(|m| !m.alike) {
+                    for (side, on) in used.iter_mut().zip([m.in_local, m.in_remote]) {
+                        if on {
+                            side.extend(ids_used(&m.row[i]));
+                        }
+                    }
+                }
+            }
+        }
+        for (_, cols, rows) in merged.iter_mut().filter(|(n, _, _)| n == table) {
+            let Some(i) = cols.iter().position(|c| c == "id") else {
+                continue;
+            };
+            let seeded = as_seeded(table, cols);
+            rows.retain(|m| {
+                (m.in_local && m.in_remote)
+                    || !seeded(&m.row)
+                    || used[usize::from(m.in_remote)].contains(&as_ms(&m.row[i]))
+            });
+        }
+    }
+}
+
 /// A merged row, with where it came from (`dedupe` uses that to keep the
 /// preferred side's row).
 struct Merged {
     row: Row,
     in_local: bool,
     in_remote: bool,
+    /// Both sides have it with the same content.
+    alike: bool,
 }
 
-/// An `updated_at` value as a number (0 when NULL or not an integer).
+/// An `updated_at` (or id) value as a number (0 when NULL or not an integer).
 fn as_ms(v: &Value) -> i64 {
     match v {
         Value::Integer(i) => *i,
@@ -319,6 +416,7 @@ fn merge_table(
                 row,
                 in_local: lo.is_some(),
                 in_remote: ro.is_some(),
+                alike: lo.is_some() && eq(lo, ro),
             });
         }
     }
@@ -333,7 +431,9 @@ fn merge_table(
 /// Not a conflict, though one row still stays:
 /// - rows equal in everything but id and timestamps (both devices made the
 ///   same thing, e.g. imported the same Google Calendar event or saved the
-///   same setting): Drive's row stays, so the other devices keep theirs;
+///   same setting): Drive's row stays, so the other devices keep theirs. A
+///   colour is only in this app, so an event just fetched here has none and is
+///   the same as Drive's with one;
 /// - screen preferences (`minor`, see `pref_rows`): the newest stays.
 ///
 /// Each dropped row's id is added to `moved` with the id of the row kept in
@@ -359,6 +459,7 @@ fn dedupe(
     let content: Vec<usize> = (0..cols.len())
         .filter(|&i| !matches!(cols[i].as_str(), "id" | "created_at" | "updated_at"))
         .collect();
+    let color = cols.iter().position(|c| table == "events" && c == "color");
     let mut groups: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
     for (i, m) in rows.iter().enumerate() {
         let key: Vec<String> = kidx.iter().map(|&k| format!("{:?}", m.row[k])).collect();
@@ -370,10 +471,15 @@ fn dedupe(
     let mut drop = BTreeSet::new();
     let mut collisions = 0;
     for (_, idxs) in groups.into_iter().filter(|(_, v)| v.len() > 1) {
-        let first = &rows[idxs[0]].row;
-        let identical = idxs
-            .iter()
-            .all(|&i| content.iter().all(|&c| rows[i].row[c] == first[c]));
+        let first = idxs.iter().find(|&&i| rows[i].in_remote);
+        let first = &rows[*first.unwrap_or(&idxs[0])].row;
+        let no_color =
+            |m: &Merged, c: usize| color == Some(c) && !m.in_remote && m.row[c] == Value::Null;
+        let identical = idxs.iter().map(|&i| &rows[i]).all(|m| {
+            content
+                .iter()
+                .all(|&c| m.row[c] == first[c] || no_color(m, c))
+        });
         let quiet = identical || idxs.iter().all(|&i| minor(&rows[i].row));
         if !quiet {
             collisions += 1;
@@ -614,7 +720,8 @@ fn mark_synced(cols: &[String], rows: &mut [Merged], sides: [(&Table, &BTreeSet<
 /// All inputs are throwaway copies; they are migrated to the current schema in place.
 /// With conflicts and `prefer == None`, nothing is written and `applied == false`.
 /// `base` is None when this device has never synced (no `base.db`): every row
-/// then counts as added on its side, and differing rows are conflicts.
+/// then counts as added on its side, and differing rows are conflicts, except
+/// for an untouched default (`assumed_base`).
 /// Used by: sync.rs (`reconcile_once`).
 pub fn merge_files(
     base: Option<&Path>,
@@ -688,6 +795,9 @@ pub fn merge_files(
             take_synced(&mut b);
             (take_synced(&mut l), take_synced(&mut r))
         });
+        if bc.is_none() {
+            b.rows = assumed_base(&l, &r, &as_seeded(t.name, &l.cols));
+        }
         let minor = pref_rows(t.name, &l.cols);
         let (mut rows, c) = merge_table(&l.cols, &b, &l, &r, side, &minor, &mut rep);
         let mut gone = HashMap::new();
@@ -699,6 +809,9 @@ pub fn merge_files(
             mark_synced(&l.cols, &mut rows, [(&l, sl), (&r, sr)]);
         }
         merged.push((t.name, l.cols, rows));
+    }
+    if bc.is_none() {
+        drop_deleted_defaults(&mut merged);
     }
     // After all tables, whatever order they come in.
     if let Some((_, cols, rows)) = merged.iter_mut().find(|(n, _, _)| *n == "attachments") {
@@ -1549,6 +1662,129 @@ mod tests {
         assert_eq!(merged_events(&d), (1, event("L", "10", false)));
     }
 
+    /// A device that fetched the calendar before its first Drive sync: a colour
+    /// the event has in the account is no question and stays. Anything else that
+    /// differs still is one.
+    #[test]
+    fn a_fetched_event_does_not_ask_about_its_colour() {
+        for (title, conflicts) in [("E", 0), ("other", 1)] {
+            let d = test_dir("merge", &format!("gcal-colour-{title}"));
+            three(&d, |_| {});
+            synced(&d, "l.db", 2, title, "10", 300);
+            synced(&d, "r.db", 1, "E", "10", 100);
+            let c = Connection::open(d.join("r.db")).unwrap();
+            c.execute("UPDATE events SET color='#f00'", []).unwrap();
+            drop(c);
+            let p = |f: &str| d.join(f);
+            let rep = merge_files(None, &p("l.db"), &p("r.db"), &p("out.db"), None).unwrap();
+            assert_eq!((rep.applied, rep.conflicts), (conflicts == 0, conflicts));
+            if conflicts == 0 {
+                let c = Connection::open(p("out.db")).unwrap();
+                let got: (i64, i64, String, bool) = c
+                    .query_row(
+                        "SELECT COUNT(*), id, color, CAST(gcal_updated AS INTEGER) = updated_at FROM events",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .unwrap();
+                assert_eq!(got, (1, 1, "#f00".into(), true));
+            }
+        }
+    }
+
+    /// Defaults deleted in the account do not come back with a new device, nor
+    /// from Drive to a device that deleted them, also where older rows still use
+    /// them. One the new device uses stays (also in a rule), and so do
+    /// the examples older versions started with, which new devices lack.
+    #[test]
+    fn deleted_defaults_stay_deleted() {
+        for (deleted, new) in [("r.db", "l.db"), ("l.db", "r.db")] {
+            let d = test_dir("merge", &format!("deleted-defaults-{deleted}"));
+            three(&d, |_| {});
+            let db = Db::open(d.join(deleted)).unwrap();
+            db.write(|tx| {
+                tx.execute_batch(
+                    "DELETE FROM daily_presets WHERE id IN (2, 3, 4);
+                     DELETE FROM option_items WHERE id IN (1, 11, 20);
+                     DELETE FROM diary_templates;
+                     INSERT INTO option_items(id, set_key, label) VALUES (5, 'expense.item', 'old example');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            up(&db, "diary_templates", json!({"name": "own"}));
+            up(&db, "expenses", json!({"name": "old", "status_id": 20}));
+            up(
+                &db,
+                "daily_logs",
+                json!({"date": "2026-01-01", "preset_id": 2}),
+            );
+            drop(db);
+            let db = Db::open(d.join(new)).unwrap();
+            up(&db, "memos", json!({"title": "m"}));
+            up(&db, "expenses", json!({"name": "e", "status_id": 1}));
+            let rule = json!({"item_id": 11, "status_id": null}).to_string();
+            up(
+                &db,
+                "notif_apps",
+                json!({"package": "bank", "rule_json": rule}),
+            );
+            up(&db, "daily_presets", json!({"id": 4, "label": "edited"}));
+            drop(db);
+            let p = |f: &str| d.join(f);
+            let rep = merge_files(None, &p("l.db"), &p("r.db"), &p("out.db"), None).unwrap();
+            assert!(rep.applied && rep.conflicts == 0, "{rep:?}");
+            let c = Connection::open(p("out.db")).unwrap();
+            let ids = |table: &str| -> String {
+                c.query_row(
+                    &format!("SELECT group_concat(id) FROM (SELECT id FROM {table} WHERE id < 100 ORDER BY id)"),
+                    [],
+                    |r| Ok(r.get::<_, Option<String>>(0)?.unwrap_or_default()),
+                )
+                .unwrap()
+            };
+            assert_eq!(ids("daily_presets"), "1,4", "{deleted}");
+            assert_eq!(
+                ids("option_items"),
+                "1,2,3,4,5,10,11,12,13,14,15,16,17,18,19"
+            );
+            assert_eq!(ids("diary_templates"), "");
+        }
+    }
+
+    /// A row both have uses a default deleted on Drive since it was edited here:
+    /// when this device's version is chosen, the default stays with it.
+    #[test]
+    fn a_default_picked_after_it_was_deleted_elsewhere_stays() {
+        let d = test_dir("merge", "deleted-default-picked");
+        three(&d, |_| {});
+        for (f, category) in [("l.db", 20), ("r.db", 19)] {
+            let db = Db::open(d.join(f)).unwrap();
+            db.write(|tx| {
+                tx.execute(
+                    "INSERT INTO goals(id, title, category_id, updated_at) VALUES (900, 'g', ?1, 5)",
+                    [category],
+                )?;
+                tx.execute("DELETE FROM option_items WHERE id = 20 AND ?1 = 19", [category])?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        for (prefer, options) in [(Prefer::Local, 1), (Prefer::Remote, 0)] {
+            let p = |f: &str| d.join(f);
+            let rep =
+                merge_files(None, &p("l.db"), &p("r.db"), &p("out.db"), Some(prefer)).unwrap();
+            assert_eq!(rep.conflicts, 1);
+            let c = Connection::open(p("out.db")).unwrap();
+            let left: i64 = c
+                .query_row("SELECT COUNT(*) FROM option_items WHERE id = 20", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(left, options);
+        }
+    }
+
     /// An edit Google has not got yet stays "to be sent" when the other device
     /// sent or fetched the same event meanwhile.
     #[test]
@@ -1754,6 +1990,56 @@ mod tests {
         .unwrap();
         assert_eq!(rep.conflicts, 1);
         assert!(!rep.applied);
+    }
+
+    /// A device used a little before its first login, against an account whose
+    /// defaults were edited (or come from an older app): the untouched default
+    /// gives way without a question, whichever side it is on.
+    #[test]
+    fn rows_every_device_starts_with_do_not_conflict() {
+        let d = test_dir("merge", "defaults");
+        three(&d, |_| {});
+        let r = Db::open(d.join("r.db")).unwrap();
+        up(&r, "diary_templates", json!({"id": 1, "name": "theirs"}));
+        up(&r, "option_items", json!({"id": 12, "label": "theirs"}));
+        r.write(|tx| Ok(tx.execute("UPDATE option_items SET sort = 5 WHERE id = 10", [])?))
+            .unwrap();
+        drop(r);
+        let l = Db::open(d.join("l.db")).unwrap();
+        up(&l, "daily_presets", json!({"id": 1, "label": "mine"}));
+        up(&l, "memos", json!({"title": "m"}));
+        drop(l);
+        let limit = |f: &str, sql: &str| {
+            let c = Connection::open(d.join(f)).unwrap();
+            c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap()
+        };
+        let set = "UPDATE app_settings SET value = '50', updated_at = 9 WHERE key = 'sync_max_mb' RETURNING value";
+        limit("r.db", set);
+        let merge = |prefer| {
+            let p = |f: &str| d.join(f);
+            merge_files(None, &p("l.db"), &p("r.db"), &p("out.db"), prefer).unwrap()
+        };
+        let rep = merge(None);
+        assert!(rep.applied && rep.conflicts == 0, "{rep:?}");
+        let c = Connection::open(d.join("out.db")).unwrap();
+        let one = |sql: &str| -> String { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(one("SELECT name FROM diary_templates"), "theirs");
+        assert_eq!(
+            one("SELECT label || sort FROM option_items WHERE id = 10"),
+            "기타5"
+        );
+        assert_eq!(one("SELECT label FROM daily_presets WHERE id = 1"), "mine");
+        assert_eq!(one("SELECT title FROM memos"), "m");
+        drop(c);
+        let get = "SELECT value FROM app_settings WHERE key = 'sync_max_mb'";
+        assert_eq!(limit("out.db", get), "50");
+
+        // Edited on both: that is a real question.
+        let l = Db::open(d.join("l.db")).unwrap();
+        up(&l, "option_items", json!({"id": 12, "label": "mine"}));
+        drop(l);
+        let rep = merge(None);
+        assert!(!rep.applied && rep.conflicts == 1, "{rep:?}");
     }
 
     /// Screen preferences picked differently on both devices: the later pick

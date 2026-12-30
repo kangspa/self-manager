@@ -477,9 +477,41 @@ INSERT INTO daily_presets(label,kind,color,sort) VALUES
  ('운동','check','#3bb273',0),('독서','check','#b06cf5',1),('물 2L','check','#4b8bf5',2),('한 줄 메모','memo','#f5a623',3);
 "#;
 
+/// The ids of the rows a new DB starts with (`SEED` and the file size limit of
+/// migration 2), per table; every version so far started with all of them. A DB
+/// without one had it deleted. Used by: merge.rs.
+pub const SEED_IDS: &[(&str, &[i64])] = &[
+    (
+        "option_items",
+        &[1, 2, 3, 4, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20],
+    ),
+    ("diary_templates", &[1]),
+    ("daily_presets", &[1, 2, 3, 4]),
+    ("app_settings", &[1]),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seed_ids_are_those_of_a_new_db() {
+        let d = crate::db::test_dir("schema", "seed-ids");
+        let db = crate::db::Db::open(d.join("new.db")).unwrap();
+        db.with(|c| {
+            for (table, ids) in SEED_IDS {
+                let mut s = c.prepare(&format!("SELECT id FROM {table} ORDER BY id"))?;
+                let got = s.query_map([], |r| r.get(0))?;
+                assert_eq!(
+                    got.collect::<rusqlite::Result<Vec<i64>>>()?,
+                    *ids,
+                    "{table}"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
 
     /// Conversations sync as a file of their own (chat_sync.rs), so the main
     /// DB keeps the format 0.4.4 reads: no new migration, no chat table in
