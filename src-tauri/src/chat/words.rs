@@ -7,6 +7,15 @@ pub(super) fn words_of(s: &str) -> Vec<String> {
     words_cased(s).iter().map(|w| w.to_lowercase()).collect()
 }
 
+/// `text` lowercased, letters and digits only, for matching phrases however
+/// they are spaced ("안 됩니다", "안됩니다").
+pub(super) fn squeezed(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
 /// `words_of` with the case kept.
 pub(super) fn words_cased(s: &str) -> Vec<String> {
     let chars: Vec<char> = s.chars().collect();
@@ -120,10 +129,7 @@ pub(super) fn jong(c: char) -> Option<u32> {
 /// The last letter of `w` is a Hangul syllable with a final consonant
 /// (None: not Hangul, either particle form may follow).
 pub(super) fn batchim(w: &str) -> Option<bool> {
-    let c = w.chars().last()? as u32;
-    (0xAC00..=0xD7A3)
-        .contains(&c)
-        .then(|| !(c - 0xAC00).is_multiple_of(28))
+    Some(jong(w.chars().last()?)? != 0)
 }
 
 /// A word the whitelist does not know, with its particle off where that is
@@ -173,10 +179,7 @@ pub(super) fn bare(w: &str) -> String {
                 None => true,
                 Some(has) => {
                     has == after_consonant
-                        || (p == "로"
-                            && b.chars()
-                                .last()
-                                .is_some_and(|c| (c as u32 - 0xAC00) % 28 == 8))
+                        || (p == "로" && b.chars().last().and_then(jong) == Some(8))
                 }
             };
             if fits && !(p == "로" && b.ends_with('도')) {
@@ -250,15 +253,20 @@ pub(super) fn stems(w: &str) -> Vec<String> {
     out
 }
 
+/// A first-person "will" (ㄹ + 게: "기다릴게", "물어볼게요").
+pub(super) fn will_form(w: &str) -> bool {
+    ["게요", "께요", "게", "께"]
+        .iter()
+        .find_map(|e| w.strip_suffix(e))
+        .and_then(|s| s.chars().last())
+        .and_then(jong)
+        == Some(8)
+}
+
 /// A word that is grammar, not a subject: a verb or adjective form, or a
 /// one-letter stem left after a particle ("먹는" -> "먹").
 pub(super) fn verbish(w: &str) -> bool {
     let b = bare(w);
-    let jong = |c: char| {
-        (0xAC00..=0xD7A3)
-            .contains(&(c as u32))
-            .then(|| (c as u32 - 0xAC00) % 28)
-    };
     let last_two: Vec<char> = w.chars().rev().take(2).collect();
     // "맞는", "먹는": 는 after a final consonant is a verb ending, not a particle.
     let verb_neun =
@@ -269,17 +277,10 @@ pub(super) fn verbish(w: &str) -> bool {
             .next()
             .and_then(jong)
             .is_some_and(|j| j == 4 || j == 8);
-    // "기다릴게", "물어볼게요": a first-person "will" (ㄹ + 게).
-    let will = ["게요", "께요", "게", "께"]
-        .iter()
-        .find_map(|e| w.strip_suffix(e))
-        .and_then(|s| s.chars().last())
-        .and_then(jong)
-        .is_some_and(|j| j == 8);
     (b != w && b.chars().count() < 2)
         || verb_neun
         || short_verb
-        || will
+        || will_form(w)
         || VERBISH.iter().any(|e| w.ends_with(e))
         || VERB_ENDINGS.iter().any(|e| w.ends_with(e))
 }
@@ -418,11 +419,7 @@ pub(super) fn asking_word(w: &str) -> bool {
 /// "좋은") followed by a guess ("추울 것 같아", "더울 거야", "좋을 듯") -
 /// not a noun before 거 ("애플 거 주가": Apple's).
 pub(super) fn guess_form(w: &str, next: Option<&String>, then: Option<&String>) -> bool {
-    let jong = w
-        .chars()
-        .last()
-        .filter(|c| (0xAC00..=0xD7A3).contains(&(*c as u32)))
-        .map(|c| (c as u32 - 0xAC00) % 28);
+    let last = w.chars().last().and_then(jong);
     let guess = next.is_some_and(|n| {
         n.starts_with('듯')
             || ((n.starts_with('것') || n.starts_with('거'))
@@ -431,7 +428,7 @@ pub(super) fn guess_form(w: &str, next: Option<&String>, then: Option<&String>) 
                     || (["것", "거"].contains(&n.as_str())
                         && then.is_some_and(|t| t.starts_with('같')))))
     });
-    jong.is_some_and(|j| j == 4 || j == 8) && guess
+    last.is_some_and(|j| j == 4 || j == 8) && guess
 }
 
 /// `w` read as known pieces written together: whitelisted words (with

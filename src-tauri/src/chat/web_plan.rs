@@ -120,11 +120,7 @@ pub(super) fn fresh_question(text: &str) -> Option<WebPlan> {
 /// Asks what a word means or why ("환율이 뭐야?", "주가는 왜 떨어져?"):
 /// general knowledge, not today's figures.
 pub(super) fn defines(text: &str) -> bool {
-    let t: String = text
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect();
+    let t = squeezed(text);
     crate::literal_regex(
         "뭐야|뭐예요|뭐에요|뭔가요|뭔데|뜻|의미|이란|란뭐|왜|이유|원리|어떻게정해|계산",
     )
@@ -225,11 +221,7 @@ pub(super) fn asks_web(text: &str) -> bool {
 
 /// Asks plainly to search again ("다시 검색해", "새로 찾아 줘", "재검색").
 pub(super) fn asks_search_again(text: &str) -> bool {
-    let t: String = text
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect();
+    let t = squeezed(text);
     // "다시 제대로 검색해", "다시 한번 찾아봐": a word or two of how between.
     crate::literal_regex(concat!(
         "(다시|새로|한번더)(한번|좀|제대로|정확히|정확하게|똑바로|꼼꼼히|자세히|잘){0,2}",
@@ -285,11 +277,7 @@ pub(super) const NOT_RECORD: &[&str] =
 /// The message is about the user's own records (search_records, not the web).
 /// Matched by word, not inside other words: "내일기온" is not "일기".
 pub(super) fn about_records(text: &str) -> bool {
-    let t: String = text
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect();
+    let t = squeezed(text);
     let record = |w: &str| {
         !NOT_RECORD.iter().any(|x| w.contains(x))
             && RECORD_WORDS
@@ -307,11 +295,7 @@ pub(super) fn about_records(text: &str) -> bool {
 /// ("어제 산 우유 얼마", "지난주에 뭐 했"). The web knows nothing of it,
 /// and its words are private.
 pub(super) fn about_own_past(text: &str) -> bool {
-    let t: String = text
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect();
+    let t = squeezed(text);
     let words = words_of(text);
     let past_verb =
         crate::literal_regex("(였|었|았|했|땠)(지|어|나|니|냐|던|더라|는지|을까|는데|고|다|음)|샀");

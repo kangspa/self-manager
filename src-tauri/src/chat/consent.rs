@@ -6,11 +6,7 @@ use super::*;
 /// Errs toward no: a wrong "no" only skips the web for one answer.
 pub(super) fn refuses(text: &str) -> bool {
     // Spaces dropped: "안 됩니다" and "안됩니다" read the same.
-    let t: String = text
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect();
+    let t = squeezed(text);
     // Korean says no with a few endings rather than fixed words: 안 + verb
     // (안 돼/됩니다/써/해/찾아), ~면 안, ~지 마/말/않, plus words that mean no.
     let grammar = crate::literal_regex(concat!(
@@ -426,12 +422,7 @@ pub(super) enum Reply {
 /// "날씨 안 궁금해", "서울 날씨는 아는데", "이미 봤어").
 pub(super) fn stops_search(text: &str) -> bool {
     // "대충 하지 말고 다시 검색해": how to search, not a no.
-    let t: String = text
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect::<String>()
-        .replace("대충하지", "대충");
+    let t = squeezed(text).replace("대충하지", "대충");
     refuses_web(text)
         || crate::literal_regex(concat!(
             "(하지|찾지|알려주지|검색하지)(마|말)|필요(없|가없|는없)|안해도|하면안|그만|취소(해|하자|하고|할래|할게|요|좀|부탁|시켜|ㄱ|$)|안돼",
@@ -443,11 +434,7 @@ pub(super) fn stops_search(text: &str) -> bool {
 /// A firm no ("됐어", "싫어", "괜찮아", "ㄴㄴ", "패스"): unlike a bare "아니",
 /// it turns the offer down whatever follows ("됐어 내일", "싫어 그냥 뉴스").
 pub(super) fn firm_no(text: &str) -> bool {
-    let t: String = text
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect();
+    let t = squeezed(text);
     crate::literal_regex("됐|괜찮|싫|ㄴㄴ|패스|필요(없|가없|는없)|노땡큐|스킵").is_match(&t)
         || words_of(text)
             .iter()
@@ -456,11 +443,7 @@ pub(super) fn firm_no(text: &str) -> bool {
 
 /// Says yes by giving leave ("검색해도 돼", "해도 돼", "그렇게 해도 괜찮아").
 pub(super) fn permits(text: &str) -> bool {
-    let t: String = text
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect();
+    let t = squeezed(text);
     crate::literal_regex(
         "^(응|네|어|예|그래)?(검색|찾아|찾아봐|조회|그렇게|그대로)?(해|해봐)?도(돼|되|됩|좋|괜찮)",
     )
@@ -684,17 +667,8 @@ pub(super) fn defers(text: &str) -> bool {
     let words = words_of(&tidy_text);
     let t = terms_of(text, false);
     let will = |w: &str| {
-        let stem = w
-            .strip_suffix("게요")
-            .or_else(|| w.strip_suffix("께요"))
-            .or_else(|| w.strip_suffix('게'))
-            .or_else(|| w.strip_suffix('께'));
         // "부탁할게" is a yes; "기다릴게" waits for the answer.
-        !is_yes_word(w)
-            && !w.starts_with("기다릴")
-            && stem.and_then(|s| s.chars().last()).is_some_and(|c| {
-                (0xAC00..=0xD7A3).contains(&(c as u32)) && (c as u32 - 0xAC00) % 28 == 8
-            })
+        !is_yes_word(w) && !w.starts_with("기다릴") && will_form(w)
     };
     // Nothing but a time (no place, topic or subject): the time says when to
     // do it, not what to search.
