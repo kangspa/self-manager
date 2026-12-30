@@ -753,7 +753,7 @@ fn resolved_text(r: &Resolved, text: &str, n: usize) -> String {
     }
     let heads: Vec<&str> = text
         .lines()
-        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .filter(|l| !l.starts_with("- ") && !l.trim().is_empty())
         .filter(|l| l.contains("검색"))
         .collect();
     format!(
@@ -811,17 +811,19 @@ fn lists_overdue(src: &Source, ask: &RecordAsk) -> bool {
 /// tells. None when no day is asked for.
 fn days_by_total(rows: &[Value], ask: &RecordAsk) -> Option<String> {
     let said: String = ask.said.chars().filter(|c| !c.is_whitespace()).collect();
+    let day = crate::literal_regex(
+        "날(은|이|엔|에|의|을)?($|[^가-힣]|언제|며칠|몇|뭐|얼마|알려|보여|찾)|며칠|몇일",
+    )
+    .is_match(&said);
     // One payment is asked for, not a day: "제일 비싼 거 언제 샀어?", "제일 크게
-    // 쓴 거 언제였지".
-    if crate::literal_regex("비싼|비쌌|(쓴|큰)(거|건|것|게)").is_match(&said) {
+    // 쓴 거 언제였지", but not "제일 많이 쓴 건 며칠이야?".
+    if crate::literal_regex("비싼|비쌌|큰(거|건|것|게)").is_match(&said)
+        || (!day && crate::literal_regex("쓴(거|건|것|게)").is_match(&said))
+    {
         return None;
     }
     let least = crate::literal_regex("적게|덜|조금").is_match(&said);
-    let asked = crate::literal_regex(
-        "날(은|이|엔|에|의|을)?($|[^가-힣]|언제|며칠|몇|뭐|얼마|알려|보여|찾)|며칠|몇일|언제",
-    )
-    .is_match(&said);
-    if !asked || !(least || ask.by_amount) {
+    if !(day || said.contains("언제")) || !(least || ask.by_amount) {
         return None;
     }
     let mut by: std::collections::BTreeMap<String, (i64, usize)> = Default::default();
@@ -926,7 +928,7 @@ fn digest(c: &Connection, ask: &RecordAsk, only: &[&str]) -> Result<(String, usi
         let n = rows.len();
         all += n;
         let mut head = if lists_overdue(src, ask) {
-            format!("기한이 지났는데 끝내지 않은 할 일: {n}건")
+            format!("기한 지난 할 일: {n}건")
         } else if partial {
             format!("{}: 최근 {n}건 기준", src.label)
         } else {
@@ -994,7 +996,7 @@ fn digest(c: &Connection, ask: &RecordAsk, only: &[&str]) -> Result<(String, usi
             head += &format!(" ({per}건만 표시)");
         }
         lines.extend(rows.iter().take(per).map(|r| {
-            let line = describe(src, r);
+            let line = tidy_row(&describe(src, r));
             if every {
                 clip(&line, DIGEST_LINE)
             } else {
@@ -1400,7 +1402,7 @@ fn digest_result(
     };
     let mut head = if ask.wants_overdue() {
         // "~ 2026-12-30의 기록" reads as the day the to-dos were due.
-        "아래는 기한이 지났는데 끝내지 않은 할 일을 모은 것입니다. 이 안내 문장은 답에 옮기지 않습니다.".to_string()
+        "아래는 기한 지난 할 일을 모은 것입니다. 이 안내 문장은 답에 옮기지 않습니다.".to_string()
     } else {
         digest_head(lead, &when)
     };
@@ -1484,7 +1486,7 @@ fn semantic(
         if src.key == "expenses" {
             head += &format!(", 금액 합계 {}", won(mine.iter().map(|l| l.2).sum()));
         }
-        let body: Vec<&str> = mine.iter().map(|l| l.1.as_str()).collect();
+        let body: Vec<String> = mine.iter().map(|l| tidy_row(&l.1)).collect();
         parts.push(format!("{head}\n{}", body.join("\n")));
     }
     Ok(Some((
@@ -2388,6 +2390,31 @@ fn weekend_of(t: &str, prior: &[Days], today: chrono::NaiveDate) -> Option<Days>
     Some((sat, (sat + Duration::days(1)).min(to)))
 }
 
+/// Bare weekdays ("금요일은?", "월요일이랑 수요일엔 뭐 있어?") after a question
+/// about one whole week ("다음 주 일정"): those of that week. `days`: what
+/// `record_spans` reads in `t`.
+fn weekdays_of(t: &str, days: &[Days], prior: &[Days]) -> Option<Vec<Days>> {
+    use chrono::{Datelike, Duration, Weekday};
+    let &[(from, to)] = prior else {
+        return None;
+    };
+    let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    let bare = !days.is_empty()
+        && compact.matches("요일").count() == days.len()
+        && days.iter().all(|d| d.0 == d.1)
+        && !crate::literal_regex("주|지난|이번|다음|저번|요번|담|[0-9]|마다").is_match(&compact);
+    if !bare || from.weekday() != Weekday::Mon || (to - from).num_days() != 6 {
+        return None;
+    }
+    let mut out: Vec<Days> = days
+        .iter()
+        .map(|d| from + Duration::days(i64::from(d.0.weekday().num_days_from_monday())))
+        .map(|d| (d, d))
+        .collect();
+    out.sort();
+    Some(out)
+}
+
 fn ask_routed(
     text: &str,
     today: chrono::NaiveDate,
@@ -2450,6 +2477,18 @@ fn ask_routed(
         }
         if let Some(p) = prior {
             carry(&mut a, p);
+            // "다음 주 일정" then "주말엔 뭐 있어?", "금요일엔 뭐 있어?": those of
+            // that week.
+            if whats_on(text) && a.asked.is_empty() && a.topic.is_none() {
+                let there = weekend_of(text, &p.days, today)
+                    .map(|w| vec![w])
+                    .or_else(|| weekdays_of(text, &a.days, &p.days));
+                if let Some(days) = there {
+                    a.from = days.first().map(|d| d.0);
+                    a.to = days.last().map(|d| d.1);
+                    a.days = days;
+                }
+            }
             // "어디에 젤 많이 썼어" after "요즘 돈 너무 많이 쓰는 거 같은데":
             // with the days carried and no kind of its own, the kind before.
             if a.carried && signal_of(text, a.topic).is_none() {
@@ -2561,6 +2600,8 @@ fn ask_routed(
     } else if let Some(w) = weekend_of(t, &p.days, today) {
         // "다음주 일정" then "주말은": that week's weekend.
         days = vec![w];
+    } else if let Some(d) = weekdays_of(t, &days, &p.days) {
+        days = d;
     }
     // "평소에 비하면", "보통 얼마 썼는데": set against the usual, so the past
     // month, not only the days asked about.
@@ -3160,6 +3201,14 @@ mod tests {
         for (q, first) in [
             (
                 "이번 달에 가장 많이 쓴 날은 언제야?",
+                "2026-12-04 (금) 41,500원 (2건)",
+            ),
+            (
+                "이번 달 제일 많이 쓴 날이 언제고 뭐에 쓴 거야?",
+                "2026-12-04 (금) 41,500원 (2건)",
+            ),
+            (
+                "이번 달에 돈 제일 많이 쓴 건 며칠이야?",
                 "2026-12-04 (금) 41,500원 (2건)",
             ),
             (
@@ -4003,6 +4052,17 @@ mod tests {
         // coming one, unless asked what was done.
         let a = next("다음주 일정", "주말은");
         assert_eq!(a.days, span("2026-12-26", "2026-12-27"));
+        let a = next("다음 주 일정 알려줘", "주말엔 뭐 있어?");
+        assert_eq!(a.days, span("2026-12-26", "2026-12-27"));
+        assert_eq!(a.domain, Some(Domain::Plan));
+        for then in ["금요일엔 뭐 있어?", "금요일은?"] {
+            let a = next("다음 주 일정 알려줘", then);
+            assert_eq!(a.days, span("2026-12-25", "2026-12-25"), "{then}");
+        }
+        let a = next("지지난주 뭐 했어?", "금요일은?");
+        assert_eq!(a.days, span("2026-12-04", "2026-12-04"));
+        let a = next("다음 주 일정 알려줘", "이번 주 금요일은?");
+        assert_eq!(a.days, span("2026-12-18", "2026-12-18"));
         let a = next("내일 일정 있나", "주말은");
         assert_eq!(a.days, span("2026-12-19", "2026-12-20"));
         for then in ["주말에 산 거 있나", "주말 결제 있어?"] {

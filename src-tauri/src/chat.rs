@@ -1308,7 +1308,7 @@ fn search_records_for(
         Some(c) => recall::search_plan(&c, ask, meaning),
         None => state.db.with(|c| recall::search_plan(c, ask, meaning)),
     }?;
-    Ok((tidy_rows(&found), note, args))
+    Ok((found, note, args))
 }
 
 /// The profile's records, opened read-only beside the app's own connection.
@@ -2108,13 +2108,13 @@ mod tests {
             NoCall::Point(POINT_RECORDS)
         );
         assert!(
-            rows_answer("가계부: 1건\n#3 2026-12-18 (금) | 점심 | 9,000원", false)
+            rows_answer("가계부: 1건\n- 2026-12-18 (금) | 점심 | 9,000원", false)
                 .contains("2026-12-18 (금) | 점심")
         );
         // The notes to the model never reach the user.
         // The head as the app writes it (`recall::digest_head`).
         let rows =
-            "가계부: 9건, 금액 합계 97,700원 (4건만 표시)\n#7 2026-12-17 (목) | 점심 | 12,000원";
+            "가계부: 9건, 금액 합계 97,700원 (4건만 표시)\n- 2026-12-17 (목) | 점심 | 12,000원";
         let head = recall::digest_head(
             "질문의 말('결정')이 그대로 들어간 기록은 없습니다. 참고로 ",
             "2026-12-17",
@@ -2125,7 +2125,7 @@ mod tests {
             "{a}"
         );
         assert!(
-            a.contains("가계부: 9건, 금액 합계 97,700원 (4건만 표시)\n2026-12-17"),
+            a.contains("가계부: 9건, 금액 합계 97,700원 (4건만 표시)\n- 2026-12-17"),
             "{a}"
         );
         for n in [
@@ -2157,7 +2157,7 @@ mod tests {
         );
         // A result found another way says how, as it is; a row that reads
         // like a note is still a row.
-        let r = "질문의 말('택시비')이 그대로 들어간 기록이 없어 '택시'(으)로 가계부를 찾은 결과입니다. 물은 것과 맞는 기록만 골라 답하세요.\n\n가계부 검색 '택시': 2건, 금액 합계 23,000원\n#4 2026-12-17 (목) | 택시 | 11,000원\n#5 2026-12-16 (수) | 메모: 엄마한테 답하고 택시 | 12,000원";
+        let r = "질문의 말('택시비')이 그대로 들어간 기록이 없어 '택시'(으)로 가계부를 찾은 결과입니다. 물은 것과 맞는 기록만 골라 답하세요.\n\n가계부 검색 '택시': 2건, 금액 합계 23,000원\n- 2026-12-17 (목) | 택시 | 11,000원\n- 2026-12-16 (수) | 메모: 엄마한테 답하고 택시 | 12,000원";
         let a = rows_answer(r, false);
         assert!(
             a.starts_with("질문의 말('택시비')이 그대로 들어간 기록이 없어 '택시'(으)로 가계부를 찾은 결과입니다.\n"),
@@ -2174,7 +2174,7 @@ mod tests {
         // Cut to fit under the question: said, so the list is not taken
         // for all there is.
         assert!(
-            rows_answer("가계부: 1건\n#3 2026-12-18 (금) | 점심 | 9,0", true)
+            rows_answer("가계부: 1건\n- 2026-12-18 (금) | 점심 | 9,0", true)
                 .ends_with("(기록이 길어 일부만 보였습니다.)")
         );
         // What the user typed, not the model's own filler.

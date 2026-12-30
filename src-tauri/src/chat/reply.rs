@@ -162,10 +162,8 @@ pub(super) fn rows_answer(result: &str, cut: bool) -> String {
     let mut body = result;
     let mut said: Vec<String> = Vec::new();
     while let Some((first, rest)) = body.split_once("\n\n") {
-        let lead = !first
-            .lines()
-            .any(|l| l.trim_start().starts_with('#') || l.starts_with("- "))
-            && LEAD.iter().any(|n| first.contains(n));
+        let lead =
+            !first.lines().any(|l| l.starts_with("- ")) && LEAD.iter().any(|n| first.contains(n));
         if !lead {
             break;
         }
@@ -186,10 +184,9 @@ pub(super) fn rows_answer(result: &str, cut: bool) -> String {
     };
     // A head's "(4건만 표시)" stays: the count says how many there are, the
     // note that only some are listed.
-    let id = crate::literal_regex(r"^#\d+\s+");
-    let lines: Vec<String> = body
+    let lines: Vec<&str> = body
         .lines()
-        .map(|l| id.replace(l.trim(), "").into_owned())
+        .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
     let tail = if cut {
@@ -226,34 +223,36 @@ pub(super) fn no_call(
     }
 }
 
-/// Found rows as a person would list them: "#1798643660376015 2026-12-31 (목) |
-/// 치과 검진 | 시간: 2026-12-31T13:00 ~ 2026-12-31T14:00" becomes "- 2026-12-31
-/// (목) | 치과 검진 | 시간: 13:00 ~ 14:00". A small model copies the row's number
-/// into its answer, and each takes as long to read as the row itself. A time on
-/// another day than the row's keeps its date.
-/// Used by: `search_records_for`, `search_records`.
-pub(super) fn tidy_rows(result: &str) -> String {
-    let id = crate::literal_regex(r"^#\d+\s+");
-    let at = crate::literal_regex(r"(\d{4}-\d\d-\d\d)T(\d\d:\d\d)(:\d\d)?");
-    let lines: Vec<String> = result
-        .lines()
-        .map(|l| {
-            let row = id.replace(l, "");
-            if row.len() == l.len() {
-                return l.to_string();
-            }
-            let day = row.get(..10).unwrap_or("").to_string();
-            let row = at.replace_all(&row, |c: &regex::Captures| {
-                if c[1] == day {
-                    c[2].to_string()
-                } else {
-                    format!("{} {}", &c[1], &c[2])
-                }
-            });
-            format!("- {row}")
-        })
-        .collect();
-    lines.join("\n")
+/// A found row (`describe`) as a person would list it: "#1798643660376015
+/// 2026-12-31 (목) | 치과 검진 | 시간: 2026-12-31T13:00 ~ 2026-12-31T14:00"
+/// becomes "- 2026-12-31 (목) | 치과 검진 | 시간: 13:00 ~ 14:00". A small model
+/// copies the row's number into its answer, and each takes as long to read as
+/// the row itself. A time on another day than the row's keeps its date. Only
+/// what the app wrote changes, never the user's text: a memo's own "#482 오류"
+/// line, a time within a link.
+/// Used by: search.rs (`rows_text`), recall.rs (`digest`, `semantic`).
+pub(super) fn tidy_row(line: &str) -> String {
+    let row = crate::literal_regex(r"^#\d+\s+").replace(line, "");
+    let day = row.get(..10).unwrap_or("").to_string();
+    let at = |date: &str, time: &str| {
+        if date == day {
+            time.to_string()
+        } else {
+            format!("{date} {time}")
+        }
+    };
+    let field = crate::literal_regex(concat!(
+        r" \| (시간|마감): (\d{4}-\d\d-\d\d)T(\d\d:\d\d)(?::\d\d)?",
+        r"(?: ~ (\d{4}-\d\d-\d\d)T(\d\d:\d\d)(?::\d\d)?)?",
+    ));
+    let row = field.replace(&row, |c: &regex::Captures| {
+        let end = match (c.get(4), c.get(5)) {
+            (Some(d), Some(t)) => format!(" ~ {}", at(d.as_str(), t.as_str())),
+            _ => String::new(),
+        };
+        format!(" | {}: {}{end}", &c[1], at(&c[2], &c[3]))
+    });
+    format!("- {row}")
 }
 
 /// The app's record search as it goes under the question: fenced like the
@@ -519,22 +518,43 @@ mod tests {
 
     #[test]
     fn found_rows_are_listed_without_numbers_and_long_times() {
-        let found = "캘린더: 2건\n#1798643660376015 2026-12-31 (목) | 치과 검진 | 시간: 2026-12-31T13:00 ~ 2026-12-31T14:00\n#5 2026-12-31 (목) | 여행 | 시간: 2026-12-31T22:00 ~ 2027-01-02T09:30 | 설명: #3 게이트";
-        assert_eq!(
-            tidy_rows(found),
-            "캘린더: 2건\n- 2026-12-31 (목) | 치과 검진 | 시간: 13:00 ~ 14:00\n- 2026-12-31 (목) | 여행 | 시간: 22:00 ~ 2027-01-02 09:30 | 설명: #3 게이트"
-        );
-        // A heading, a note and a row's own second line stay as they are.
-        let other = "한눈에 보기:\n- 한 일: 없음\n2026-12-31T13:00 메모";
-        assert_eq!(tidy_rows(other), other);
+        let rows = [
+            (
+                "#1798643660376015 2026-12-31 (목) | 치과 검진 | 시간: 2026-12-31T13:00 ~ 2026-12-31T14:00:00",
+                "- 2026-12-31 (목) | 치과 검진 | 시간: 13:00 ~ 14:00",
+            ),
+            (
+                "#5 2026-12-31 (목) | 여행 | 시간: 2026-12-31T22:00 ~ 2027-01-02T09:30",
+                "- 2026-12-31 (목) | 여행 | 시간: 22:00 ~ 2027-01-02 09:30",
+            ),
+            (
+                "#6 2026-12-27 (일) | 여권 갱신 | 미완료 | 마감: 2026-12-27T09:00",
+                "- 2026-12-27 (일) | 여권 갱신 | 미완료 | 마감: 09:00",
+            ),
+            // What the user wrote stays: a link with a time, a number that
+            // starts a line of its own.
+            (
+                "#7 2026-12-31 (목) | 진료 | 시간: 2026-12-31T13:00 ~ 2026-12-31T14:00 | 설명: https://a.example/r?at=2026-12-31T13:00:00&id=7",
+                "- 2026-12-31 (목) | 진료 | 시간: 13:00 ~ 14:00 | 설명: https://a.example/r?at=2026-12-31T13:00:00&id=7",
+            ),
+            (
+                "#8 2026-12-30 (수) | [업무 기록] 이슈 처리 | 내용: 오늘 닫은 이슈\n#482 로그인 오류 수정",
+                "- 2026-12-30 (수) | [업무 기록] 이슈 처리 | 내용: 오늘 닫은 이슈\n#482 로그인 오류 수정",
+            ),
+        ];
+        for (row, tidy) in rows {
+            assert_eq!(tidy_row(row), tidy);
+        }
         // Shown as the answer itself when the model only says it searched.
-        let rows = format!(
-            "아래는 2026-12-31의 기록을 종류별로 모은 것입니다. 골라 답하세요.\n\n{}",
-            tidy_rows(found)
+        let found = rows.map(|(row, _)| tidy_row(row)).join("\n");
+        let shown = rows_answer(
+            &format!("아래는 2026-12-31의 기록을 종류별로 모은 것입니다. 골라 답하세요.\n\n업무: 5건\n{found}"),
+            false,
         );
-        let shown = rows_answer(&rows, false);
         assert!(
-            shown.contains("- 2026-12-31 (목) | 치과 검진") && !shown.contains("골라 답하세요"),
+            shown.contains("\n- 2026-12-31 (목) | 치과 검진")
+                && shown.contains("\n#482 로그인 오류 수정")
+                && !shown.contains("골라 답하세요"),
             "{shown}"
         );
     }

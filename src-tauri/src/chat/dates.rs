@@ -164,8 +164,15 @@ pub(super) fn record_spans(text: &str, today: chrono::NaiveDate) -> Vec<Days> {
 pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Vec<Days> {
     use chrono::{Datelike, Duration, Months, NaiveDate};
     let (compact, ends) = date_text(text);
-    // A date word ending at `e` ends there or goes on as a date.
-    let ends_ok = |e: usize| ends.contains(&e) || date_end(&compact[e..]);
+    // A date word ending at `e` ends there or goes on as a date. 가 and 이 only
+    // at a word's end: "이번 주가 어땠지", not "작년 초가을".
+    let ends_ok = |e: usize| {
+        ends.contains(&e)
+            || date_end(&compact[e..])
+            || ["가", "이"]
+                .iter()
+                .any(|p| compact[e..].starts_with(p) && ends.contains(&(e + p.len())))
+    };
     // The rest of the typed word `e` falls in.
     let rest_of_word = |e: usize| {
         let end = ends.iter().find(|&&x| x >= e).copied();
@@ -465,46 +472,58 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
     }
 
     // "최근 3일", "요즘 2주", "최근 한 달", "지난 일주일", "요 일주일",
-    // "지난 3일간", "3일 동안", "한 달 사이": up to today, today included.
-    // "지난 3일" alone is the 3rd ("지난 3일에 만났다"); with no lead word
-    // only 동안/간/사이 make it a length; "요즘 하루에" is a rate.
+    // "지난 3일간", "3일 동안", "한 달 사이", "두 달새": up to today, today
+    // included. "지난 3일" alone is the 3rd ("지난 3일에 만났다"); with no lead
+    // word only 동안/간/사이/새 make it a length; "요즘 하루에" is a rate.
     let lately_re = crate::literal_regex(concat!(
         r"(최근|요즘|요새|요근래|근래|지난|요)?",
         amount_re!(),
-        r"(간|동안|내내|사이)?"
+        r"(간|동안|내내|사이|새에|새)?"
     ));
     for c in lately_re.captures_iter(&compact) {
-        let (Some(m), Some((n, unit))) = (c.get(0), amount(&c, 2)) else {
+        let (Some(m), Some((n, mut unit))) = (c.get(0), amount(&c, 2)) else {
             continue;
         };
+        let mut end = m.end();
+        // "한 달 새 신발": 새 there is no length.
+        let tail = c
+            .get(7)
+            .filter(|t| !t.as_str().starts_with('새') || ends.contains(&t.end()));
+        if let (None, Some(t)) = (tail, c.get(7)) {
+            end = t.start();
+        }
+        // "지난 한 주 일정": 주, then a word that begins with 일.
+        if unit == "주일" && !ends_ok(end) && ends.contains(&(end - "일".len())) {
+            unit = "주".to_string();
+            end -= "일".len();
+        }
         // "중요한 주제", "했어요 한 달 동안": 요 there ends another word.
         let lead = c
             .get(1)
             .map(|l| l.as_str())
             .filter(|l| *l != "요" || m.start() == 0 || ends.contains(&m.start()));
-        let lasting = c.get(7).is_some();
+        let lasting = tail.is_some();
         // "최근 한 주문", "최근 한 해외여행": the unit starts another word.
         let split = c
             .get(2)
             .or_else(|| c.get(4))
             .is_some_and(|n| ends.contains(&n.end()));
-        let rest = rest_of_word(m.end());
+        let rest = rest_of_word(end);
         if !lasting
             && split
-            && !ends_ok(m.end())
+            && !ends_ok(end)
             && !["치", "정도", "째", "꺼", "거", "것", "인"]
                 .iter()
                 .any(|k| rest.starts_with(k))
-            // "지난 한 주를", "지난 한 달새", "지난 두 달여간": all that is left of
-            // the word.
-            && !["을", "를", "가", "새", "새에", "여", "여간", "여동안"]
+            // "지난 한 주를", "지난 두 달여간": all that is left of the word.
+            && !["을", "를", "여", "여간", "여동안"]
                 .contains(&rest.trim_end_matches(|c: char| !c.is_alphanumeric()))
         {
             continue;
         }
-        let rate = !lasting && compact[m.end()..].starts_with('에');
+        let rate = !lasting && compact[end..].starts_with('에');
         // "1일과 10일 사이": two dates, not a length.
-        let pair = c.get(7).is_some_and(|s| s.as_str() == "사이")
+        let pair = tail.is_some_and(|s| s.as_str() == "사이")
             && ["과", "와", "하고", "랑"]
                 .iter()
                 .any(|p| compact[..m.start()].ends_with(p));
@@ -512,7 +531,7 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
             || (lead == Some("지난") && !lasting && c.get(2).is_some() && unit == "일")
             || rate
             || pair
-            || !free(&items, m.start(), m.end())
+            || !free(&items, m.start(), end)
         {
             continue;
         }
@@ -523,7 +542,7 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
             } else {
                 Shift::None
             };
-            items.push((m.start(), m.end(), (f, today), shift));
+            items.push((m.start(), end, (f, today), shift));
         }
     }
     // "3일 전", "2주 전", "한 달 전", "이틀 전": that day, week, month or
@@ -1242,6 +1261,11 @@ mod tests {
                 ("다음 주 월요일이랑 금요일 약속", "2026-12-21 2026-12-25"),
                 ("금요일까지 할 일 뭐야?", "1900-01-01~2026-12-18"),
                 ("25일에 약속 있어?", "2026-12-25"),
+                ("금요일에 뭐 있어?", "2026-12-18"),
+                ("25일에 뭐 있나", "2026-12-25"),
+                ("이번 주에 뭐 있어?", "2026-12-14~2026-12-20"),
+                ("이번 달에 뭐 있어?", "2026-12-01~2026-12-31"),
+                ("금요일에 뭐 있었지", "2026-12-11"),
                 ("12월 28일부터 1월 3일까지 일정", "2026-12-28~2027-01-03"),
                 ("28일부터 3일까지 일정", "2026-12-28~2027-01-03"),
                 ("12월 25일 전후로 일정 있어?", "2026-12-22~2026-12-28"),
@@ -1364,7 +1388,12 @@ mod tests {
                 ("지난 한 주를 정리해줘", "2026-12-10~2026-12-16"),
                 ("지난 한 주가 어땠지", "2026-12-10~2026-12-16"),
                 ("지난 한 달을 통틀어 얼마 썼어?", "2026-11-17~2026-12-16"),
+                ("지난 한 주 일정 알려줘", "2026-12-10~2026-12-16"),
                 ("지난 한 달새 얼마 썼어?", "2026-11-17~2026-12-16"),
+                ("두 달새 얼마 썼어?", "2026-10-17~2026-12-16"),
+                ("최근 한 달 새 신발 산 거", "2026-11-17~2026-12-16"),
+                ("이번 주가 어땠지", "2026-12-14~2026-12-16"),
+                ("오늘이 마감인 거 뭐야", "2026-12-16"),
                 ("지난 한 달새우 먹은 날", ""),
                 // Typed apart, together or with an ending: as before.
                 ("3일 전에 뭐 샀지", "2026-12-13"),

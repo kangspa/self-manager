@@ -313,13 +313,8 @@ pub(super) fn record_score(text: &str) -> i32 {
     ]) {
         score += 2;
     }
-    // "내일 뭐 있어?", "주말에 뭐 있지": what the days hold ("오늘 뭐 있는
-    // 날이야" asks what day it is).
-    if crate::literal_regex(
-        "(오늘|내일|모레|글피|주말|요일|이번주|다음주|담주|이번달|다음달|담달|[0-9]일)(은|는|엔|에|에는|에도|도)?(뭐|뭔가|무슨일|뭔일)(가|이|라도)?(있(어|나|냐|니|지|었|을까|는지|습|음)|없(어|나|냐|니|지|었|을까|는지))",
-    )
-    .is_match(&compact)
-    {
+    // "내일 뭐 있어?", but not "코엑스 전시 이번 주말에 뭐 있어?".
+    if whats_on(text) && record_words(text).0.is_empty() {
         score += 2;
     }
     // "요즘 옷 너무 사는듯", "택시 습관적으로 타는거 같음": a habit of the
@@ -348,7 +343,11 @@ pub(super) fn record_score(text: &str) -> i32 {
         };
         match w.find("주가") {
             Some(0) => !words[..i].last().is_some_and(|p| week(p)),
-            Some(at) => w[..at].chars().count() > 1 && !week(&w[..at]),
+            // "젤자주가던 카페": 자주, but "삼성전자주가".
+            Some(at) => {
+                let p = &w[..at];
+                p.chars().count() > 1 && !week(p) && (!p.ends_with('자') || p.ends_with("전자"))
+            }
             None => false,
         }
     });
@@ -431,6 +430,16 @@ pub(super) fn record_score(text: &str) -> i32 {
         score -= 3;
     }
     score
+}
+
+/// "내일 뭐 있어?", "주말에 뭐 있지": what the days hold ("오늘 뭐 있는 날이야"
+/// asks what day it is).
+pub(super) fn whats_on(text: &str) -> bool {
+    let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    crate::literal_regex(
+        "(오늘|내일|모레|글피|주말|요일|이번주|다음주|담주|이번달|다음달|담달|[0-9]일)(은|는|엔|에|에는|에도|도)?(뭐|뭔가|무슨일|뭔일)(가|이|라도)?(있(어|나|냐|니|지|었|을까|는지|습|음)|없(어|나|냐|니|지|었|을까|는지))",
+    )
+    .is_match(&t)
 }
 
 /// A question for general knowledge or a word of comfort, not about the
@@ -906,37 +915,39 @@ pub(super) fn record_ask_scored(
 }
 
 /// The message asks about what is still to come ("이번 주 일정", "할 일 뭐
-/// 남았어", "다음 주 바쁘냐", "내일 뭐 있어").
+/// 남았어", "다음 주 바쁘냐", "금요일에 뭐 있어", not "금요일에 뭐 있었지").
 pub(super) fn about_plans(text: &str) -> bool {
     let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let on = whats_on(text) && !says_past(text);
     !NOT_RECORD.iter().any(|x| t.contains(x))
-        && [
-            "일정",
-            "할일",
-            "할거",
-            "할것",
-            "해야",
-            "예정",
-            "약속",
-            "예약",
-            "계획",
-            "잡혀",
-            "잡힌",
-            "마감",
-            "남은",
-            "남았",
-            "바쁘",
-            "바빠",
-            "스케줄",
-            "내일",
-            "모레",
-            "다음주",
-            "담주",
-            "다음달",
-            "담달",
-        ]
-        .iter()
-        .any(|k| t.contains(k))
+        && (on
+            || [
+                "일정",
+                "할일",
+                "할거",
+                "할것",
+                "해야",
+                "예정",
+                "약속",
+                "예약",
+                "계획",
+                "잡혀",
+                "잡힌",
+                "마감",
+                "남은",
+                "남았",
+                "바쁘",
+                "바빠",
+                "스케줄",
+                "내일",
+                "모레",
+                "다음주",
+                "담주",
+                "다음달",
+                "담달",
+            ]
+            .iter()
+            .any(|k| t.contains(k)))
 }
 
 /// The message asks for to-dos past their due date ("기한 지난 거 있어?",
@@ -1098,6 +1109,7 @@ mod tests {
             "다음 주는 뭐 있어?",
             "지난 주가 어땠지",
             "지난 한 주가 어땠지",
+            "지난달에 젤자주가던 카페 어디였지?",
         ] {
             assert!(asks_records(q), "{q}: {}", record_score(q));
         }
@@ -1105,7 +1117,9 @@ mod tests {
             "오늘 뭐 있는 날이야?",
             "내일 뉴스 뭐 있어?",
             "넷플릭스에 뭐 있어?",
+            "코엑스 전시 이번 주말에 뭐 있어?",
             "오늘 삼성전자 주가 알려줘",
+            "오늘 삼성전자주가 어때?",
             "오늘 애플주가 어때?",
         ] {
             assert!(!asks_records(q), "{q}: {}", record_score(q));
@@ -1156,5 +1170,10 @@ mod tests {
             assert!(record_words(q).0.is_empty(), "{q}: {:?}", record_words(q));
         }
         assert_eq!(record_words("맥주를 언제 마셨지?").0, ["맥주"]);
+        // A person of that name.
+        assert_eq!(record_words("한주를 언제 만났지?").0, ["한주"]);
+        assert!(record_words("이번 한주를 정리해줘").0.is_empty());
+        assert!(record_words("다음 주는 뭐 있어?").0.is_empty());
+        assert!(record_words("작년 초가 어땠지?").0.is_empty());
     }
 }

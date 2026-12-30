@@ -662,11 +662,16 @@ pub(super) fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
     let said = crate::literal_regex(r"기억이?\s*안\s*(나|남|난다|나네|나요)")
         .replace_all(text, " ")
         .into_owned();
-    // "지난 한 주를 정리해줘", "두 달새": a length, not a word in a row.
-    let said = crate::literal_regex(
-        r"(^|\s|지난|최근)(한|두|세|네|몇)\s*(주|달|해)(를|을|가|이|새|새에|여|여간)($|[\s?？.!,])",
-    )
-    .replace_all(&said, "$1 $5")
+    // "지난 한 주를 정리해줘", "두 달새", "다음 주는 뭐 있어?": a length or a
+    // week, not a word in a row. "한주를", "세주가" with nothing before may be a
+    // person, "부담 주는" is no week.
+    let said = crate::literal_regex(concat!(
+        r"(?:(지난|최근|이번|저번)\s*(?:한|두|세|네|몇)\s*(?:주|달|해)",
+        r"|(지지난|저저번|지난|저번|이번|요번|다음)\s+(?:주|달|해)",
+        r"|(^|\s)(?:(?:한|두|세|네|몇)\s+주|(?:두|네|몇)주|(?:한|두|세|네|몇)\s*(?:달|해)))",
+        r"(?:를|을|가|이|는|은|도|새|새에|여|여간)($|[\s?？.!,])",
+    ))
+    .replace_all(&said, "$1$2$3 $4")
     .into_owned();
     // "search_records 이런거 말고": a complaint about the answer, and the
     // tool's name is in no row.
@@ -763,7 +768,8 @@ pub(super) fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
         if year_before
             && SEASONS
                 .iter()
-                .any(|s| w.starts_with(s) && date_end(&w[s.len()..]))
+                .filter_map(|s| w.strip_prefix(s))
+                .any(|r| date_end(r) || r == "가" || r == "이")
         {
             continue;
         }

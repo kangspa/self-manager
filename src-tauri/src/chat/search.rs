@@ -41,7 +41,7 @@ pub(super) fn search_records(app: &AppHandle, args: &Value) -> Result<(String, S
             .db
             .with(|c| search_records_in(c, args, true)),
     }?;
-    Ok((tidy_rows(&found), note))
+    Ok((found, note))
 }
 
 /// `search_records` on a given connection (tests pass a copy). `narrow`
@@ -435,7 +435,7 @@ fn rows_text(
     let mut body = head.clone();
     for f in rows.iter().take(limit) {
         body.push('\n');
-        body += &f.line;
+        body += &tidy_row(&f.line);
     }
     (body, total)
 }
