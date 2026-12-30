@@ -307,13 +307,13 @@ function SetupModal({ config, onSave, onClose }: { config: TtConfig; onSave: (c:
   );
 }
 
+/** The message when a save would overlap booking `hit`. */
+const bookedMsg = (hit: Row) => `${hit.start_time}~${endLabel(hit.end_time)}에 이미 예약이 있습니다`;
+
 /**
  * Overlap with another booking of that day (the list is read fresh, so other devices' bookings count).
  * Returns the first clashing booking, or undefined. `except` = the booking being edited.
  */
-/** The message when a save would overlap booking `hit`. */
-const bookedMsg = (hit: Row) => `${hit.start_time}~${endLabel(hit.end_time)}에 이미 예약이 있습니다`;
-
 async function clash(date: string, ranges: Slot[], except?: number) {
   const others = (await db.list("bookings", { filters: [{ col: "date", op: "=", value: date }], limit: 1000 })).filter((b) => b.id !== except);
   return others.find((b) => ranges.some((r) => overlapsSlot(b, r)));

@@ -1538,7 +1538,13 @@ const bareSecretWord = (line: string) =>
 
 /**
  * Whether `line` holds a secret, `dates` and `others` being its date and time words (their
- * digits are no secret, but a date written after a sensitive word may be one: see below).
+ * digits are no secret, but a date written after a sensitive word may be one: see below):
+ * a sensitive word (see hasSensitive) with other digits ("비번 1234", "계좌 110-123-456789",
+ * "OTP 123456", "zoom 암호 778899"; not 1-3 digit counts: "계좌 확인 2건", "8자리"), or followed by
+ * a written date ("비밀번호는 내 생일 12월 15일"), or a resident or card number. Such a line gives no
+ * event. "계좌 개설하러 내일 3시 은행" and "비밀번호는 생일" hold none (findSchedules also drops a dated
+ * line whose sensitive word names no errand, see bareSecretWord, and one with a secret by its
+ * shape, see secretShape). Used by: findSchedules.
  */
 function secretIn(line: string, dates: Span[], others: Span[]): boolean {
   if (SECRET_NUMBER.test(line)) return true;
@@ -1556,21 +1562,6 @@ function secretIn(line: string, dates: Span[], others: Span[]): boolean {
     const gap = /^\s*(?:[:：=\-]|은|는|이|가|도)?\s*/.exec(line.slice(at))![0].length;
     return spans.some((sp) => sp.s === at + gap && /^\d/.test(line.slice(sp.s)));
   });
-}
-
-/**
- * Whether a memo line holds a secret number: a sensitive word (see hasSensitive) with digits other
- * than its date/time ("비번 1234", "계좌 110-123-456789", "OTP 123456", "zoom 암호 778899"; not 1-3
- * digit counts: "계좌 확인 2건", "8자리"), or followed by a written date ("비밀번호는 내 생일 12월
- * 15일"), or a resident or card number. Such a line gives no event. "계좌 개설하러 내일 3시 은행" and
- * "비밀번호는 생일" hold none (findSchedules also drops a dated line whose sensitive word names no
- * errand, see bareSecretWord, and one with a secret by its shape, see secretShape).
- * Used by: findSchedules (through secretIn); exported for checks.
- */
-export function secretLine(line: string, now: Date = new Date()): boolean {
-  const used: boolean[] = new Array(line.length).fill(false);
-  const dates = findDates(line, used, ymd(now));
-  return secretIn(line, dates, findTimes(line, used));
 }
 
 /**

@@ -40,8 +40,7 @@ function valid(c: Partial<TtConfig> | null): c is TtConfig {
 /**
  * Reads the config row from app_settings (live: a change on another device
  * shows up after sync). Returns `config` (TT_DEFAULT when missing or invalid),
- * `save(c)` which writes the row (creating it the first time), `loading`, and
- * the `isValid` check.
+ * `save(c)` which writes the row (creating it the first time), and `loading`.
  */
 export function useTimetableConfig() {
   const { value, loading, save: write } = useSettingRow(KEY);
@@ -49,7 +48,7 @@ export function useTimetableConfig() {
   const v = parseJson<Partial<TtConfig> | null>(value, null);
   const config = valid(v) ? { unit: v.unit, start: v.start, end: v.end } : TT_DEFAULT;
   const save = (c: TtConfig) => write(JSON.stringify(c));
-  return { config, save, loading, isValid: valid };
+  return { config, save, loading };
 }
 
 /** A time range in minutes of the day, end exclusive (a slot, or a run of slots). */
