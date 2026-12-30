@@ -356,6 +356,7 @@ function PresetRow({ p, rules, i, list }: { p: Row; rules: Row[]; i: number; lis
   /** Adds `x` to the rule's list or takes it out (`on` left out: the other way round). */
   const setPart = (t: RuleType, x: string, on?: boolean) =>
     setRule((stored, v) => {
+      if (on === false && stored !== t) return [stored, v]; // another type by now: nothing to take out
       const s = new Set(stored === t ? parts(v) : []);
       if (on ?? !s.has(x)) s.add(x);
       else s.delete(x);
