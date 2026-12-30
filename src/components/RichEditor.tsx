@@ -342,8 +342,15 @@ function mergeDocs(base: string, baseHere: string, theirs: string, mine: string)
   for (const [p, hl] of H.kids) {
     const ml = M.kids.get(p);
     if (!ml) continue;
-    const a = hl.filter((id) => M.own.has(id) && (M.parent.get(id) ?? null) === p);
-    const b = ml.filter((id) => H.own.has(id) && (H.parent.get(id) ?? null) === p);
+    const a0 = hl.filter((id) => M.own.has(id) && (M.parent.get(id) ?? null) === p);
+    const b0 = ml.filter((id) => H.own.has(id) && (H.parent.get(id) ?? null) === p);
+    // Only the stretch that differs goes in the table below (n x n cells: a
+    // text of 3,000 lines would freeze typing). Both hold the same ids, so the
+    // equal ends are in every longest run and the result is the same.
+    let s = 0, e = 0;
+    while (s < a0.length && a0[s] === b0[s]) s++;
+    while (e < a0.length - s && a0[a0.length - 1 - e] === b0[b0.length - 1 - e]) e++;
+    const a = a0.slice(s, a0.length - e), b = b0.slice(s, b0.length - e);
     // Longest common subsequence of a and b (table of suffix lengths).
     const L = Array.from({ length: a.length + 1 }, () => new Array<number>(b.length + 1).fill(0));
     for (let i = a.length - 1; i >= 0; i--)
