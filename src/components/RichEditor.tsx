@@ -662,13 +662,47 @@ function EditorBody({ value: given, onChange, owner, ensureOwner, onAiNote, tool
 
   // The record's files: where each one is on this device, and whether it syncs.
   const ownerKey = owner ? `${owner.table}:${owner.id}` : "";
+  // The list request under way: resolveFileUrl waits for it, or a text with 30
+  // pictures would ask for the same list 31 times while it is drawn.
+  const listing = useRef<{ key: string; answer: Promise<Attachment[]> } | null>(null);
+  const list = (o: RichOwner) => {
+    const mine = { key: `${o.table}:${o.id}`, answer: api.attList(o.table, o.id) };
+    listing.current = mine;
+    const done = () => {
+      if (listing.current === mine) listing.current = null;
+    };
+    mine.answer.then(done, done);
+    return mine.answer;
+  };
   useEffect(() => {
     if (!owner) return setFiles([]);
-    const load = () => api.attList(owner.table, owner.id).then(setFiles).catch(() => {});
+    // Only the newest answer counts, and none that comes after the record changed.
+    let newest = 0;
+    const load = () => {
+      const mine = ++newest;
+      list(owner).then((l) => mine === newest && setFiles(l)).catch(() => {});
+    };
     load();
     api.attSummary().then((s) => (limit.current = s.limit_mb)).catch(() => {});
-    return onDbChange((t) => (t === "attachments" || t === "*") && load());
+    const off = onDbChange((t) => (t === "attachments" || t === "*") && load());
+    return () => {
+      newest = -1;
+      off();
+    };
   }, [ownerKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  // A file that reached this device after its block was drawn: BlockNote asks
+  // for the address once and got "" then, so it is put in here. Not an edit
+  // (only the drawn element changes), and an address already there stays: a
+  // player would start over. No src at all = BlockNote's own answer is coming.
+  useEffect(() => {
+    for (const f of files) {
+      if (!f.local || !f.path) continue;
+      const src = convertFileSrc(f.path);
+      root.current
+        ?.querySelectorAll(`[data-url="${ATT_SCHEME}${f.id}"] :is(.bn-visual-media, .bn-audio)`)
+        .forEach((el) => el.getAttribute("src") === "" && el.setAttribute("src", src));
+    }
+  }, [files]);
 
   // Uploads one file as an attachment of the owner (creating the owner first
   // if needed). Errors are shown and re-thrown, so BlockNote drops the block.
@@ -735,9 +769,15 @@ function EditorBody({ value: given, onChange, owner, ensureOwner, onAiNote, tool
     resolveFileUrl: async (url: string) => {
       if (!url.startsWith(ATT_SCHEME)) return url;
       const id = Number(url.slice(ATT_SCHEME.length));
-      let a = filesRef.current.find((f) => f.id === id);
+      const find = (l: Attachment[]) => l.find((f) => f.id === id);
       const o = ownerRef.current;
-      if (!a && o) a = (await api.attList(o.table, o.id).catch(() => [] as Attachment[])).find((f) => f.id === id);
+      let a = find(filesRef.current);
+      const running = listing.current;
+      if (!a && o && running?.key === `${o.table}:${o.id}`) a = find(await running.answer.catch(() => []));
+      // A file added after that request was sent is not in its answer.
+      if (!a && o) a = find(await list(o).catch(() => []));
+      // It may have arrived while this waited.
+      if (!a?.local) a = find(filesRef.current) ?? a;
       return a?.local && a.path ? convertFileSrc(a.path) : "";
     },
   });

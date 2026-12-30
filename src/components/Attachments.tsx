@@ -79,17 +79,25 @@ export async function saveAndOpen(a: Attachment) {
 // changes. No record yet (ownerId empty) = no files.
 function useAttachments(ownerTable: Table, ownerId: number | null | undefined) {
   const [items, setItems] = useState<Attachment[]>([]);
+  // Only the newest request's answer counts, and none that comes after the record changed.
+  const newest = useRef(0);
   const load = useCallback(async () => {
+    const mine = ++newest.current;
     if (!ownerId) return setItems([]);
     try {
-      setItems(await api.attList(ownerTable, ownerId));
+      const l = await api.attList(ownerTable, ownerId);
+      if (mine === newest.current) setItems(l);
     } catch (e) {
-      toast(String(e), "error");
+      if (mine === newest.current) toast(String(e), "error");
     }
   }, [ownerTable, ownerId]);
   useEffect(() => {
     load();
-    return onChange((t) => (t === "attachments" || t === "*") && load());
+    const off = onChange((t) => (t === "attachments" || t === "*") && load());
+    return () => {
+      newest.current++;
+      off();
+    };
   }, [load]);
   return { items, reload: load };
 }
