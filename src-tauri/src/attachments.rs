@@ -295,7 +295,7 @@ fn store(src: &Path, dest: &Path) -> Result<bool> {
 const COPYING: &str = "copy";
 
 /// (sha256 hex, size in bytes) of a file, read in 1 MB blocks.
-/// Used by: this file, models.rs (a downloaded model).
+/// Used by: this file, models.rs (a downloaded model), sync.rs, opened.rs.
 pub(crate) fn hash_file(path: &Path) -> Result<(String, u64)> {
     let mut f = std::fs::File::open(path)?;
     let mut h = Sha256::new();

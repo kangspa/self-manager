@@ -245,12 +245,11 @@ fn mark_pushed(conn: &Connection, sent: &Value, res: &Value) -> Result<()> {
 /// another account, a text too long, ...). Everything else - the login, too
 /// many requests, the network - concerns the whole sync.
 fn refused(e: &Error) -> bool {
-    let Error::Msg(m) = e else {
+    let Error::Google { status, body } = e else {
         return false;
     };
-    let is = |code: &str| m.starts_with(&format!("Google API {code}"));
-    if is("403") {
-        let m: String = m.split_whitespace().collect();
+    if status.as_u16() == 403 {
+        let m: String = body.split_whitespace().collect();
         return [
             "forbiddenForNonOrganizer",
             "eventTypeRestriction",
@@ -259,7 +258,7 @@ fn refused(e: &Error) -> bool {
         .iter()
         .any(|r| m.contains(r));
     }
-    is("400") || is("404") || is("410")
+    matches!(status.as_u16(), 400 | 404 | 410)
 }
 
 /// What an event is called in a message.
@@ -667,7 +666,13 @@ mod tests {
     /// Only a reply about the one event lets the sync go on with the others.
     #[test]
     fn only_a_refused_event_is_passed_over() {
-        let e = |m: &str| Error::msg(format!("Google API {m}"));
+        let e = |m: &str| {
+            let (status, body) = m.split_once(": ").unwrap();
+            Error::Google {
+                status: status[..3].parse().unwrap(),
+                body: body.into(),
+            }
+        };
         for m in [
             "400 Bad Request: {}",
             "404 Not Found: {}",

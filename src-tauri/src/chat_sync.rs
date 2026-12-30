@@ -775,23 +775,11 @@ fn plan(
     (download, upload)
 }
 
-/// Fails (as a passing network error, not as a damaged copy) when the file
-/// at `path` is not `expected` bytes long, as Drive listed it: a download cut
-/// short must not block the sync until Drive's copy changes.
-fn check_size(path: &Path, expected: Option<&str>) -> Result<()> {
-    let Some(want) = expected.and_then(|s| s.parse::<u64>().ok()) else {
-        return Ok(());
-    };
-    if std::fs::metadata(path)?.len() != want {
-        return Err(Error::msg("대화 파일을 끝까지 받지 못했습니다"));
-    }
-    Ok(())
-}
-
 /// Removes a temp DB file with its side files (`-wal`, `-shm`): a side file
 /// left behind could be read as part of the next file of the same name.
 /// Also the `.part` file a cut-off download leaves (google.rs `download_to`).
-fn remove_temp_db(path: &Path) {
+/// Used by: `TempDb`, sync.rs.
+pub(crate) fn remove_temp_db(path: &Path) {
     for suffix in ["", "-wal", "-shm"] {
         let mut p = path.as_os_str().to_owned();
         p.push(suffix);
@@ -802,10 +790,11 @@ fn remove_temp_db(path: &Path) {
 
 /// A temp DB file, cleared when made and removed when this goes out of
 /// scope - also when a caller's timeout drops the sync half way.
-struct TempDb(PathBuf);
+/// Used by: this module, sync.rs (downloads, the merge's working copies).
+pub(crate) struct TempDb(pub(crate) PathBuf);
 
 impl TempDb {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn new(path: PathBuf) -> Self {
         remove_temp_db(&path);
         Self(path)
     }
@@ -929,7 +918,7 @@ pub async fn run(app: &AppHandle, mode: Mode) -> Result<()> {
             let tmp = TempDb::new(state.cache_dir.join(format!("chat-download-{i}.db")));
             let got = google::download_to(app, epoch, &f.id, &tmp.0, None)
                 .await
-                .and_then(|_| check_size(&tmp.0, f.size.as_deref()));
+                .and_then(|_| google::check_size(&tmp.0, f.size.as_deref()));
             let merged = got.and_then(|_| {
                 if !is_newest {
                     return merge_with(&mut c, &tmp.0, |_, _| Ok(()));
@@ -1727,6 +1716,8 @@ mod tests {
             size: None,
             local_modified: lm,
             device: None,
+            sha256: None,
+            head_revision: None,
             merged_as: mark.map(String::from),
             retired_at: Some(100),
         };
@@ -1755,6 +1746,7 @@ mod tests {
         let root = db::test_dir("chatsync", "size");
         let p = root.join("got.db");
         std::fs::write(&p, b"12345").unwrap();
+        use google::check_size;
         assert!(check_size(&p, Some("5")).is_ok());
         assert!(check_size(&p, None).is_ok());
         assert!(check_size(&p, Some("not a number")).is_ok());

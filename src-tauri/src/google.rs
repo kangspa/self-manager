@@ -13,7 +13,7 @@
 //!   REST call below runs through `authed`: a token Google refuses (401) is
 //!   dropped - on Android from Play services' cache too - and the call made
 //!   once more with a fresh one.
-//! - Drive backup (sync.rs): `find_backup`, `upload_backup`, `download_backup`.
+//! - Drive backup (sync.rs): `find_backup`, `upload_backup`, `download_to`.
 //! - Conversations (chat_sync.rs): `find_chat`, `find_chat_trashed`,
 //!   `upload_chat`, `download_to`, `retire_chat_copy`, `delete_file`, for
 //!   `SelfManager/selfmanager-chat.db` (in the folder
@@ -46,6 +46,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager};
 
+use crate::device::SeenBackup;
 use crate::error::{Error, Result};
 use crate::AppState;
 
@@ -64,13 +65,31 @@ const DRIVE_FILES: &str = "https://www.googleapis.com/drive/v3/files";
 const EVENTS_URL: &str = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
 
 /// The token endpoint's JSON reply. `expires_in` is in seconds;
-/// `refresh_token` comes only with the first (authorization-code) exchange.
+/// `refresh_token` comes only with the first (authorization-code) exchange;
+/// `scope` lists what the user allowed.
 #[derive(Deserialize)]
 struct TokenResp {
     access_token: String,
     expires_in: Option<i64>,
     refresh_token: Option<String>,
+    scope: Option<String>,
 }
+
+/// Whether the user left the Drive box on Google's consent screen unticked:
+/// the login would look fine, but no backup could ever work. Google's list
+/// `scope` is separated by spaces; without one nothing is known, and the login
+/// goes on. Used by: `login_desktop`, `login_mobile`.
+fn lacks_drive(scope: Option<&str>) -> bool {
+    let granted = scope.unwrap_or_default();
+    !granted.trim().is_empty() && !granted.split_whitespace().any(|s| s == DRIVE_SCOPE)
+}
+
+const DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
+
+/// Shown for `lacks_drive`. The token is not revoked: that would end the access
+/// of the user's other devices as well.
+const TICK_DRIVE: &str =
+    "구글 로그인 화면에서 Google 드라이브 항목에 체크한 뒤 다시 로그인해 주세요.";
 
 /// `g` with the OAuth client baked in from .env at build time (users never enter one).
 fn built_in(g: &crate::device::GoogleConfig) -> crate::device::GoogleConfig {
@@ -162,6 +181,8 @@ struct TokenInfo {
     email: Option<String>,
     /// Seconds it stays valid.
     expires_in: Option<i64>,
+    /// What it may be used for (see `lacks_drive`).
+    scope: Option<String>,
 }
 
 /// tokeninfo JSON -> `TokenInfo` (it sends numbers as strings).
@@ -175,7 +196,11 @@ fn parse_token_info(v: &Value) -> TokenInfo {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
-    TokenInfo { email, expires_in }
+    TokenInfo {
+        email,
+        expires_in,
+        scope: v["scope"].as_str().map(String::from),
+    }
 }
 
 /// Asks Google about `token` (who it belongs to, how long it lasts). A token
@@ -206,14 +231,21 @@ fn stale_token(info: &Result<TokenInfo>) -> bool {
 }
 
 /// The error for a failed Google call: the status and the first 400
-/// characters of the body. Callers match on the text "Google API 4..." to
-/// detect 4xx errors. Used by: `check`, `access_token` (desktop refresh,
+/// characters of the body. Used by: `check`, `access_token` (desktop refresh,
 /// which reads the body itself first).
 fn api_error(status: reqwest::StatusCode, body: &str) -> Error {
-    Error::msg(format!(
-        "Google API {status}: {}",
-        body.chars().take(400).collect::<String>()
-    ))
+    Error::Google {
+        status,
+        body: body.chars().take(400).collect(),
+    }
+}
+
+/// The status of a Google reply that was an error; None for any other error.
+fn status_of(e: &Error) -> Option<u16> {
+    match e {
+        Error::Google { status, .. } => Some(status.as_u16()),
+        _ => None,
+    }
 }
 
 /// Passes a successful response through; otherwise `api_error`.
@@ -229,14 +261,24 @@ async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
 /// Google refused the access token itself (HTTP 401): it expired early, was
 /// revoked, or is a stale copy handed back from a cache.
 fn is_unauthorized(e: &Error) -> bool {
-    matches!(e, Error::Msg(m) if m.starts_with("Google API 401"))
+    status_of(e) == Some(401)
 }
 
 /// Google refused the token: tokeninfo answers 400 (`invalid_token`) for a
 /// dead one, userinfo 401. Other replies (429, 5xx) say nothing about it.
 fn is_refused(e: &Error) -> bool {
-    matches!(e, Error::Msg(m) if m.starts_with("Google API 400") || m.starts_with("Google API 401"))
+    matches!(status_of(e), Some(400 | 401))
 }
+
+/// The account did not allow this app what the call needs (a box left unticked
+/// at the login): Google's reply says so in English only.
+fn lacks_permission(e: &Error) -> bool {
+    matches!(e, Error::Google { status, body } if status.as_u16() == 403
+        && body.contains("insufficient authentication scopes"))
+}
+
+/// Shown for `lacks_permission`.
+const TICK_ALL: &str = "구글 로그인에서 이 기능의 권한이 빠져 있습니다. 설정 › 백업·동기화에서 로그아웃한 뒤 다시 로그인하면서 권한 항목에 모두 체크해 주세요.";
 
 /// Google refused even a freshly fetched token: shown instead of its raw 401
 /// reply, which says nothing to the user.
@@ -315,7 +357,15 @@ where
         (d.google.session, d.google.email.clone(), d.drive_epoch)
     };
     let started = key(app);
-    retry_unauthorized(get, call, |t| reject_token(app, t), || key(app) == started).await
+    retry_unauthorized(get, call, |t| reject_token(app, t), || key(app) == started)
+        .await
+        .map_err(|e| {
+            if lacks_permission(&e) {
+                Error::msg(TICK_ALL)
+            } else {
+                e
+            }
+        })
 }
 
 /// Forgets an access token Google refused: the stored copy (only while it is
@@ -438,42 +488,25 @@ pub async fn login_desktop(app: &AppHandle) -> Result<String> {
         loop {
             let (mut sock, _) = listener.accept().await?;
             let mut buf = vec![0u8; 8192];
-            let n = sock.read(&mut buf).await?;
+            // Browsers open spare connections they send nothing on: the real
+            // answer waits behind them.
+            let read = tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut buf));
+            let n = match read.await {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => continue,
+            };
             let req = String::from_utf8_lossy(&buf[..n]).to_string();
             let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
-            let query = path.split_once('?').map(|x| x.1).unwrap_or("");
-            let mut code = None;
-            let mut st = None;
-            let mut err = None;
-            for kv in query.split('&') {
-                if let Some((k, v)) = kv.split_once('=') {
-                    let v = urlencoding::decode(v).map(|c| c.into_owned()).unwrap_or_default();
-                    match k {
-                        "code" => code = Some(v),
-                        "state" => st = Some(v),
-                        "error" => err = Some(v),
-                        _ => {}
-                    }
-                }
-            }
-            if code.is_none() && err.is_none() {
-                // favicon or similar; ignore
+            let Some(answer) = redirect_answer(&path, &csrf) else {
+                // favicon or similar, or not from this login; ignore
                 let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
                 continue;
-            }
-            let ok = err.is_none() && st.as_deref() == Some(csrf.as_str());
-            let html = if ok { "로그인 완료. 이 창을 닫고 앱으로 돌아가세요." } else { "로그인 실패. 앱에서 다시 시도하세요." };
+            };
+            let html = if answer.is_ok() { "로그인 완료. 이 창을 닫고 앱으로 돌아가세요." } else { "로그인 실패. 앱에서 다시 시도하세요." };
             let body = format!("<html><meta charset='utf-8'><body style='font-family:sans-serif;padding:40px'>{html}</body></html>");
             let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             let _ = sock.write_all(resp.as_bytes()).await;
-            if let Some(e) = err {
-                return Err(Error::msg(format!("구글 로그인 거부: {e}")));
-            }
-            if !ok {
-                return Err(Error::msg("OAuth state 불일치"));
-            }
-            // Reached only with `code` set: no code and no error was skipped above.
-            return code.ok_or_else(|| Error::msg("구글 로그인 응답에 code가 없습니다"));
+            return answer;
         }
     })
     .await
@@ -499,6 +532,9 @@ pub async fn login_desktop(app: &AppHandle) -> Result<String> {
     .await?
     .json()
     .await?;
+    if lacks_drive(tok.scope.as_deref()) {
+        return Err(Error::msg(TICK_DRIVE));
+    }
     let user = fetch_user(&state.http, &tok.access_token).await.ok();
     let email = known_email(user.as_ref().map(|u| u.0.clone()))?;
     let picture = user.and_then(|u| u.1);
@@ -515,6 +551,30 @@ pub async fn login_desktop(app: &AppHandle) -> Result<String> {
     })
     .await?;
     Ok(email)
+}
+
+/// Google's answer in the address `path` the browser was sent to: the code, or
+/// the user's refusal. None unless it carries this login's `state` (Google sends
+/// it back with a refusal too): any program or web page can call the local port,
+/// and must not be able to end the login. Used by: `login_desktop`.
+#[cfg(desktop)]
+fn redirect_answer(path: &str, state: &str) -> Option<Result<String>> {
+    let query = path.split_once('?')?.1;
+    let get = |key: &str| {
+        query
+            .split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| urlencoding::decode(v).ok())
+            .map(|v| v.into_owned())
+    };
+    if get("state")? != state {
+        return None;
+    }
+    match get("error") {
+        Some(e) => Some(Err(Error::msg(format!("구글 로그인 거부: {e}")))),
+        None => get("code").map(Ok),
+    }
 }
 
 /// A login whose account address could not be read is refused.
@@ -536,7 +596,18 @@ const NO_EMAIL: &str = "구글 계정 주소를 확인하지 못해 로그인을
 /// belongs to. Only a known, identical address counts: if either side is
 /// unknown (never fetched, logged out, lookup failed) it may be another account.
 fn same_account(d: &crate::device::DeviceConfig, email: Option<&str>) -> bool {
-    matches!((d.google.email.as_deref(), email), (Some(a), Some(b)) if a == b)
+    matches!((d.google.email.as_deref(), email), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
+}
+
+/// The account whose data this profile holds, when a login as `email` would mix
+/// it with another one's: the next sync would merge everything here into that
+/// account's Drive. The address is kept when a login expires and cleared by a
+/// logout, which therefore stays the way to change the account on purpose.
+fn belongs_to_other<'a>(d: &'a crate::device::DeviceConfig, email: &str) -> Option<&'a str> {
+    d.google
+        .email
+        .as_deref()
+        .filter(|a| !a.trim().is_empty() && !a.eq_ignore_ascii_case(email))
 }
 
 /// Drops the Drive state of the previous account (in device.json): its file
@@ -556,18 +627,19 @@ fn forget_drive_ids(d: &mut crate::device::DeviceConfig) {
     d.drive_file_id = None;
     d.drive_folder_id = None;
     d.drive_files_folder_id = None;
+    d.upload_over = None;
 }
 
-/// Forgets where the backup and the folders are on Drive, for the same account
-/// (so without a new `drive_epoch`): the next use looks them up by name, which
-/// leaves out what is in the trash. Used by: sync.rs (`backup_everything`).
-pub fn forget_places(app: &AppHandle) -> Result<()> {
-    app.state::<AppState>().device.update(|d| {
-        d.drive_file_id = None;
+/// Remembers `id` as the backup this device is now in step with. Set together
+/// with the sync point and nowhere else (sync.rs): the two say something about
+/// Drive only for one and the same file. The folders remembered with another
+/// backup may be gone with it, so they are looked up again.
+pub fn remember_backup(d: &mut crate::device::DeviceConfig, id: &str) {
+    if d.drive_file_id.as_deref() != Some(id) {
         d.drive_folder_id = None;
         d.drive_files_folder_id = None;
-    })?;
-    Ok(())
+        d.drive_file_id = Some(id.to_string());
+    }
 }
 
 /// Ends the stored session: no token, not signed in, and a new `session`
@@ -628,15 +700,23 @@ async fn start_session(
                 "{e} 계정은 이미 다른 프로필에 있습니다. 계정 목록에서 그 프로필을 고르세요."
             )));
         }
+        if let Some(a) = belongs_to_other(&state.device.get(), e) {
+            return Err(Error::msg(format!(
+                "여기에는 {a} 계정의 내용이 들어 있어 {e} 계정으로 로그인하지 않았습니다. {a} 계정으로 로그인하거나, 계정 목록의 '다른 계정 추가'로 {e} 계정을 따로 추가해 주세요. 이 내용을 {e} 계정으로 옮기려면 먼저 로그아웃해 주세요."
+            )));
+        }
     }
     let _no_sync = state.sync_lock.lock().await;
     let switched = !same_account(&state.device.get(), email);
     if switched {
-        remove_if_present(&state.profile_dir().join("base.db")).map_err(|e| {
-            Error::msg(format!(
-                "이전 계정의 동기화 기준 파일(base.db)을 지우지 못해 로그인을 중단했습니다: {e}"
-            ))
-        })?;
+        // Also the one an upload was about to make (sync.rs `finish_upload`).
+        for name in ["base.db", crate::sync::NEXT_BASE] {
+            remove_if_present(&state.profile_dir().join(name)).map_err(|e| {
+                Error::msg(format!(
+                    "이전 계정의 동기화 기준 파일({name})을 지우지 못해 로그인을 중단했습니다: {e}"
+                ))
+            })?;
+        }
     }
     let cache = crate::attachments::remote_cache_path(app);
     state.device.update(|d| {
@@ -1059,6 +1139,9 @@ pub async fn login_mobile(app: &AppHandle) -> Result<String> {
         info = token_info(&state.http, &r.access_token).await;
     }
     let info = info.ok();
+    if lacks_drive(info.as_ref().and_then(|i| i.scope.as_deref())) {
+        return Err(Error::msg(TICK_DRIVE));
+    }
     let user = fetch_user(&state.http, &r.access_token).await.ok();
     let email = known_email(
         r.email
@@ -1093,14 +1176,15 @@ pub async fn revoke(http: &reqwest::Client, g: crate::device::GoogleConfig) {
     }
 }
 
-/// Revokes the token at Google (best effort, errors ignored) and clears the
-/// session (email included), the Drive file ids and auto backup/load.
+/// Clears the session (email included), the Drive file ids and auto backup/load,
+/// then revokes the token at Google in the background (best effort, errors
+/// ignored): signed out at once, also when Google does not answer.
 /// Because the email is cleared, the next login counts as a new account in
 /// `same_account`, and `start_session` then resets the sync point and
 /// `base.db` too.
 pub async fn logout(app: &AppHandle) -> Result<()> {
     let state = app.state::<AppState>();
-    revoke(&state.http, state.device.get().google).await;
+    let old = state.device.get().google;
     state.device.update(|d| {
         // Work still running for the old session must not bring it back
         // (new `session`), nor record Drive ids found with the old account
@@ -1112,6 +1196,10 @@ pub async fn logout(app: &AppHandle) -> Result<()> {
         d.auto_backup = false;
         d.auto_load = false;
     })?;
+    let http = state.http.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), revoke(&http, old)).await;
+    });
     Ok(())
 }
 
@@ -1128,6 +1216,12 @@ pub struct DriveFile {
     /// `last_modified` of the uploaded DB contents (ms), stored as appProperty.
     pub local_modified: Option<i64>,
     pub device: Option<String>,
+    /// Drive's hash of the content (hex): tells whether it is a certain file here.
+    #[serde(skip_serializing)]
+    pub sha256: Option<String>,
+    /// The revision that is its content now (see `overwritten`).
+    #[serde(skip_serializing)]
+    pub head_revision: Option<String>,
     /// Conversations copies only (chat_sync.rs): `appProperties.mergedAs`,
     /// the stamp a device had merged when it moved the copy to the trash.
     #[serde(skip_serializing)]
@@ -1137,6 +1231,27 @@ pub struct DriveFile {
     /// filled in on shared drives.)
     #[serde(skip_serializing)]
     pub retired_at: Option<i64>,
+}
+
+impl DriveFile {
+    /// When the file was last modified (Drive's own clock), in ms.
+    pub fn modified_ms(&self) -> Option<i64> {
+        rfc3339_ms(self.modified_time.as_deref()?)
+    }
+
+    /// Its present state, to recognise later what came after it.
+    pub fn seen(&self) -> Option<SeenBackup> {
+        Some(SeenBackup {
+            revision: self.head_revision.clone()?,
+            at: self.modified_ms()?,
+        })
+    }
+}
+
+fn rfc3339_ms(t: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(t)
+        .ok()
+        .map(|d| d.timestamp_millis())
 }
 
 /// Drive API file JSON -> `DriveFile` (missing fields become None / "").
@@ -1149,6 +1264,8 @@ fn parse_drive_file(v: &Value) -> DriveFile {
             .as_str()
             .and_then(|s| s.parse().ok()),
         device: v["appProperties"]["device"].as_str().map(String::from),
+        sha256: v["sha256Checksum"].as_str().map(String::from),
+        head_revision: v["headRevisionId"].as_str().map(String::from),
         merged_as: v["appProperties"]["mergedAs"].as_str().map(String::from),
         retired_at: v["appProperties"]["retiredAt"]
             .as_str()
@@ -1156,21 +1273,63 @@ fn parse_drive_file(v: &Value) -> DriveFile {
     }
 }
 
+/// What the app asks Drive to tell about a file (`parse_drive_file`).
+const FILE_FIELDS: &str = "id,name,modifiedTime,size,appProperties,sha256Checksum,headRevisionId";
+
+/// File or folder `id` as it is on Drive now; None when it is deleted or in
+/// the trash (also with the folder it is in). Drive goes on taking uploads
+/// into the trash as if nothing had happened, and empties it after 30 days.
+/// Used by: `find_backup`, `find_app_folder`, `find_files_folder`.
+async fn file_by_id(app: &AppHandle, token: &str, id: &str) -> Result<Option<DriveFile>> {
+    let fields = format!("trashed,{FILE_FIELDS}");
+    let resp = app
+        .state::<AppState>()
+        .http
+        .get(format!("{DRIVE_FILES}/{id}"))
+        .bearer_auth(token)
+        .query(&[("fields", fields.as_str())])
+        .send()
+        .await?;
+    let v: Value = match check(resp).await {
+        Err(e) if status_of(&e) == Some(404) => return Ok(None),
+        r => r?.json().await?,
+    };
+    Ok(not_trashed(&v))
+}
+
+/// The file in a Drive reply that also asked for `trashed`, unless it is there.
+fn not_trashed(v: &Value) -> Option<DriveFile> {
+    (v["trashed"] != json!(true)).then(|| parse_drive_file(v))
+}
+
 /// drive.file scope only sees files this OAuth project created, so a name
 /// query finds exactly our backup (shared by the desktop and Android clients
 /// as long as both belong to the same Google Cloud project).
-/// Returns the newest match (None if there is no backup yet) and remembers
-/// its id. Used by: sync.rs, attachments.rs.
+/// Returns the newest match, else the remembered backup if it is still there
+/// (Drive's search may not show a new file yet), else None. Remembers nothing:
+/// a remembered id other than the one found tells sync.rs that its sync point
+/// is about another file. Used by: sync.rs, attachments.rs.
 pub async fn find_backup(app: &AppHandle) -> Result<Option<DriveFile>> {
-    let epoch = app.state::<AppState>().device.get().drive_epoch;
-    let file = find_named(app, epoch, BACKUP_NAME, false)
-        .await?
-        .into_iter()
-        .next();
-    if let Some(f) = &file {
-        record_drive(app, epoch, |d| d.drive_file_id = Some(f.id.clone()))?;
+    let d = app.state::<AppState>().device.get();
+    let epoch = d.drive_epoch;
+    let named = find_named(app, epoch, BACKUP_NAME, false).await?;
+    if let Some(f) = named.into_iter().next() {
+        return Ok(Some(f));
     }
-    Ok(file)
+    match d.drive_file_id {
+        Some(id) => backup_by_id(app, epoch, &id).await,
+        None => Ok(None),
+    }
+}
+
+/// `file_by_id` for the backup. Used by: `find_backup`, `upload_backup`.
+async fn backup_by_id(app: &AppHandle, epoch: u64, id: &str) -> Result<Option<DriveFile>> {
+    authed(
+        app,
+        || session_at(app, epoch),
+        |token| async move { file_by_id(app, &token, id).await },
+    )
+    .await
 }
 
 /// Every copy of the conversations file, newest first (normally one; two
@@ -1195,11 +1354,12 @@ async fn find_named(
     trashed: bool,
 ) -> Result<Vec<DriveFile>> {
     let q = format!("name='{name}' and trashed={trashed}");
+    let fields = format!("files({FILE_FIELDS})");
     let v: Value = authed(
         app,
         || session_at(app, epoch),
         |token| {
-            let q = q.clone();
+            let (q, fields) = (q.clone(), fields.clone());
             async move {
                 let req = app
                     .state::<AppState>()
@@ -1209,7 +1369,7 @@ async fn find_named(
                     .query(&[
                         ("q", q.as_str()),
                         ("spaces", "drive"),
-                        ("fields", "files(id,name,modifiedTime,size,appProperties)"),
+                        ("fields", fields.as_str()),
                         ("orderBy", "modifiedTime desc"),
                         ("pageSize", "1000"),
                     ]);
@@ -1224,28 +1384,41 @@ async fn find_named(
         .unwrap_or_default())
 }
 
-/// Id of the `SelfManager` folder on Drive: the remembered id, else found
-/// by name, else created. The id is remembered for next time.
-async fn ensure_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<String> {
+/// Id of the `SelfManager` folder on Drive: the remembered one if it is still
+/// there, else found by name (and remembered). Creates nothing.
+/// Used by: `ensure_folder`, `find_files_folder`.
+async fn find_app_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<Option<String>> {
     if let Some(id) = drive_state(app, epoch)?.drive_folder_id {
+        if file_by_id(app, token, &id).await?.is_some() {
+            return Ok(Some(id));
+        }
+    }
+    let id = find_folder(app, token, FOLDER_NAME, None).await?;
+    record_drive(app, epoch, |d| d.drive_folder_id = id.clone())?;
+    Ok(id)
+}
+
+/// `find_app_folder`, creating the folder when there is none.
+async fn ensure_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<String> {
+    if let Some(id) = find_app_folder(app, token, epoch).await? {
         return Ok(id);
     }
-    let id = find_or_create_folder(app, token, FOLDER_NAME, None).await?;
+    let id = create_folder(app, token, FOLDER_NAME, None).await?;
     record_drive(app, epoch, |d| d.drive_folder_id = Some(id.clone()))?;
     Ok(id)
 }
 
+const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+
 /// Id of the Drive folder `name` (inside `parent` if given, else anywhere
-/// the app can see): the first one found, else a newly created one.
-/// Remembering the id is left to the caller.
-/// Used by: `ensure_folder`, `ensure_files_folder`.
-async fn find_or_create_folder(
+/// the app can see): the first one found. Remembering it is left to the caller.
+/// Used by: `find_app_folder`, `find_files_folder`.
+async fn find_folder(
     app: &AppHandle,
     token: &str,
     name: &str,
     parent: Option<&str>,
-) -> Result<String> {
-    const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+) -> Result<Option<String>> {
     let state = app.state::<AppState>();
     let in_parent = parent
         .map(|p| format!("'{p}' in parents and "))
@@ -1263,19 +1436,27 @@ async fn find_or_create_folder(
     .await?
     .json()
     .await?;
-    if let Some(id) = v["files"]
+    Ok(v["files"]
         .as_array()
         .and_then(|a| a.first())
         .and_then(|f| f["id"].as_str())
-    {
-        return Ok(id.to_string());
-    }
+        .map(String::from))
+}
+
+/// Creates the Drive folder `name` (inside `parent` if given); returns its id.
+/// Used by: `ensure_folder`, `ensure_files_folder`.
+async fn create_folder(
+    app: &AppHandle,
+    token: &str,
+    name: &str,
+    parent: Option<&str>,
+) -> Result<String> {
     let mut meta = json!({"name": name, "mimeType": FOLDER_MIME});
     if let Some(p) = parent {
         meta["parents"] = json!([p]);
     }
     let created: Value = check(
-        state
+        app.state::<AppState>()
             .http
             .post(DRIVE_FILES)
             .bearer_auth(token)
@@ -1290,21 +1471,19 @@ async fn find_or_create_folder(
 }
 
 /// Uploads the DB snapshot at `path` (streamed, resumable: no 5MB multipart limit).
-/// Overwrites the existing backup file if there is one (keeping its Drive
-/// id), else creates it in the `SelfManager` folder. `local_modified` is
-/// stored with it as an appProperty so other devices can compare versions
-/// without downloading.
+/// Overwrites the backup `existing` (keeping its Drive id), which the caller has
+/// just looked at (`find_backup`); None, or gone since: creates it in the
+/// `SelfManager` folder. `local_modified` is stored with it as an appProperty so
+/// other devices can compare versions without downloading.
+/// Remembering the file is left to the caller. Used by: sync.rs.
 pub async fn upload_backup(
     app: &AppHandle,
     path: &std::path::Path,
     local_modified: i64,
+    existing: Option<&str>,
 ) -> Result<DriveFile> {
     let epoch = app.state::<AppState>().device.get().drive_epoch;
     let size = tokio::fs::metadata(path).await?.len();
-    let existing = match drive_state(app, epoch)?.drive_file_id {
-        Some(id) => Some(id),
-        None => find_backup(app).await?.map(|f| f.id),
-    };
     let device = if cfg!(target_os = "android") {
         "android"
     } else {
@@ -1315,30 +1494,122 @@ pub async fn upload_backup(
         app,
         || session_at(app, epoch),
         |token| {
-            let (mut meta, existing) = (meta.clone(), existing.clone());
+            let mut meta = meta.clone();
             async move {
                 if existing.is_none() {
                     let folder = ensure_folder(app, &token, epoch).await?;
                     meta["name"] = json!(BACKUP_NAME);
                     meta["parents"] = json!([folder]);
                 }
-                resumable_upload(app, &token, path, size, meta, existing.as_deref()).await
+                resumable_upload(app, &token, path, size, meta, existing).await
             }
         },
     );
     let v = match upload.await {
-        Err(Error::Msg(m)) if m == "drive-file-missing" => {
-            // The file was deleted from Drive; forget the id and create a new one.
-            record_drive(app, epoch, |d| d.drive_file_id = None)?;
+        // Only for a file to overwrite: a new one gets a 404 when its folder
+        // is gone, and trying again would end the same way.
+        Err(e) if existing.is_some() && status_of(&e) == Some(404) => {
+            // An upload session that ran out answers 404 as well: a second
+            // backup next to one that is still there would split the devices.
+            if let Some(id) = existing {
+                if backup_by_id(app, epoch, id).await?.is_some() {
+                    return Err(e);
+                }
+            }
+            // The file was deleted from Drive just now: create a new one.
             // An async fn calling itself must box the future (its size would
             // otherwise be infinite); `Box::pin` does that.
-            return Box::pin(upload_backup(app, path, local_modified)).await;
+            return Box::pin(upload_backup(app, path, local_modified, None)).await;
         }
         r => r?,
     };
-    let f = parse_drive_file(&v);
-    record_drive(app, epoch, |d| d.drive_file_id = Some(f.id.clone()))?;
-    Ok(f)
+    Ok(parse_drive_file(&v))
+}
+
+/// The revision of another device's upload that `ours` was written over, if any:
+/// Drive has no conditional update, so two devices that compared with the same
+/// state (`seen`) both upload onto it and only the later one stays. Asked after
+/// the upload; Drive keeps the overwritten content as a revision.
+/// Used by: sync.rs (`put_back_overwritten`).
+pub async fn overwritten(
+    app: &AppHandle,
+    epoch: u64,
+    ours: &DriveFile,
+    seen: &SeenBackup,
+) -> Result<Option<String>> {
+    let Some(head) = &ours.head_revision else {
+        return Ok(None);
+    };
+    let url = format!("{DRIVE_FILES}/{}/revisions", ours.id);
+    let q: Vec<(&str, String)> = vec![
+        (
+            "fields",
+            "nextPageToken,revisions(id,modifiedTime)".to_string(),
+        ),
+        ("pageSize", "1000".to_string()),
+    ];
+    let all = authed(
+        app,
+        || session_at(app, epoch),
+        |token| {
+            let (url, q) = (url.clone(), q.clone());
+            async move {
+                let mut all = Vec::new();
+                each_page(&app.state::<AppState>().http, &url, &token, q, |v| {
+                    for r in v["revisions"].as_array().into_iter().flatten() {
+                        let at = r["modifiedTime"].as_str().and_then(rfc3339_ms);
+                        if let (Some(id), Some(at)) = (r["id"].as_str(), at) {
+                            all.push((id.to_string(), at));
+                        }
+                    }
+                })
+                .await?;
+                Ok(all)
+            }
+        },
+    )
+    .await?;
+    Ok(revision_between(all, head, seen))
+}
+
+/// The last revision before `ours`, if it came after `seen`. Its time decides
+/// as well as its id: Drive drops old revisions, and what then comes before
+/// ours may be one from long ago that the user told Drive to keep.
+fn revision_between(mut all: Vec<(String, i64)>, ours: &str, seen: &SeenBackup) -> Option<String> {
+    all.sort_by_key(|(_, at)| *at);
+    let i = all.iter().position(|(id, _)| id == ours)?;
+    let (id, at) = all.get(i.checked_sub(1)?)?;
+    (ours != seen.revision && *id != seen.revision && *at > seen.at).then(|| id.clone())
+}
+
+/// Downloads revision `revision` of Drive file `id` (see `download_to`).
+/// Used by: sync.rs (`put_back_overwritten`).
+pub async fn download_revision(
+    app: &AppHandle,
+    epoch: u64,
+    id: &str,
+    revision: &str,
+    dest: &std::path::Path,
+) -> Result<()> {
+    download_to(
+        app,
+        epoch,
+        &format!("{id}/revisions/{revision}"),
+        dest,
+        None,
+    )
+    .await
+}
+
+/// Whether the same call may well succeed later: the connection, the session or
+/// this device's disk was the problem, not what was asked for.
+/// Used by: sync.rs (`put_back_overwritten`).
+pub fn is_passing(e: &Error) -> bool {
+    match e {
+        Error::Http(h) => !h.is_decode(),
+        Error::Session(_) | Error::Io(_) => true,
+        _ => false,
+    }
 }
 
 /// Uploads the conversations snapshot at `path` as a new
@@ -1431,28 +1702,6 @@ pub fn chat_mark(stamp: Option<i64>) -> String {
     stamp.map_or_else(|| "-".to_string(), |s| s.to_string())
 }
 
-/// The whole backup file's bytes, in memory (the DB is small; attachments
-/// use the streaming `download_file`).
-pub async fn download_backup(app: &AppHandle, id: &str) -> Result<Vec<u8>> {
-    authed(
-        app,
-        || access_token(app),
-        |token| async move {
-            let resp = check(
-                app.state::<AppState>()
-                    .http
-                    .get(format!("{DRIVE_FILES}/{id}?alt=media"))
-                    .bearer_auth(&token)
-                    .send()
-                    .await?,
-            )
-            .await?;
-            Ok(resp.bytes().await?.to_vec())
-        },
-    )
-    .await
-}
-
 // ---------------- Calendar ----------------
 
 /// All primary-calendar events between the two RFC 3339 times, following
@@ -1542,19 +1791,41 @@ pub async fn calendar_delete(app: &AppHandle, gcal_id: &str) -> Result<()> {
 
 // ---------------- Attachment files (SelfManager/files/<sha256>) ----------------
 
-/// Id of `SelfManager/files` (remembered, found, or created), like
-/// `ensure_folder` one level down.
+/// Id of `SelfManager/files`: the remembered one if it is still there, else
+/// found by name (and remembered). Creates nothing: listing must not put a
+/// folder the user deleted back. Used by: `list_files`, `ensure_files_folder`.
+async fn find_files_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<Option<String>> {
+    if let Some(id) = drive_state(app, epoch)?.drive_files_folder_id {
+        if file_by_id(app, token, &id).await?.is_some() {
+            return Ok(Some(id));
+        }
+    }
+    let id = match find_app_folder(app, token, epoch).await? {
+        Some(parent) => find_folder(app, token, "files", Some(&parent)).await?,
+        None => None,
+    };
+    record_drive(app, epoch, |d| d.drive_files_folder_id = id.clone())?;
+    Ok(id)
+}
+
+/// `find_files_folder`, creating the folder when there is none. A remembered
+/// one is taken as it is: this runs for every file, and `list_files` has
+/// checked it at the start of the pass.
 async fn ensure_files_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<String> {
     if let Some(id) = drive_state(app, epoch)?.drive_files_folder_id {
         return Ok(id);
     }
+    if let Some(id) = find_files_folder(app, token, epoch).await? {
+        return Ok(id);
+    }
     let parent = ensure_folder(app, token, epoch).await?;
-    let id = find_or_create_folder(app, token, "files", Some(&parent)).await?;
+    let id = create_folder(app, token, "files", Some(&parent)).await?;
     record_drive(app, epoch, |d| d.drive_files_folder_id = Some(id.clone()))?;
     Ok(id)
 }
 
-/// sha256 -> Drive file id of every stored attachment.
+/// sha256 -> Drive file id of every stored attachment (none when there is no
+/// folder for them, yet or any more).
 pub async fn list_files(
     app: &AppHandle,
     epoch: u64,
@@ -1563,13 +1834,15 @@ pub async fn list_files(
         app,
         || session_at(app, epoch),
         |token| async move {
-            let folder = ensure_files_folder(app, &token, epoch).await?;
+            let mut out = std::collections::HashMap::new();
+            let Some(folder) = find_files_folder(app, &token, epoch).await? else {
+                return Ok(out);
+            };
             let q: Vec<(&str, String)> = vec![
                 ("q", format!("'{folder}' in parents and trashed=false")),
                 ("fields", "nextPageToken,files(id,name)".into()),
                 ("pageSize", "1000".into()),
             ];
-            let mut out = std::collections::HashMap::new();
             each_page(&app.state::<AppState>().http, DRIVE_FILES, &token, q, |v| {
                 for f in v["files"].as_array().into_iter().flatten() {
                     if let (Some(name), Some(id)) = (f["name"].as_str(), f["id"].as_str()) {
@@ -1588,9 +1861,8 @@ pub async fn list_files(
 /// held in memory). `existing` = Drive id to overwrite, else a new file.
 /// Two requests: the first sends the metadata and gets an upload URL (the
 /// `location` header); the second streams the bytes there in 1 MB pieces.
-/// Returns the Drive file JSON. Fails with the special message
-/// "drive-file-missing" when `existing` no longer exists (handled by
-/// `upload_backup`).
+/// Returns the Drive file JSON. Fails with a 404 when `existing` no longer
+/// exists (handled by `upload_backup`).
 pub async fn resumable_upload(
     app: &AppHandle,
     token: &str,
@@ -1602,7 +1874,7 @@ pub async fn resumable_upload(
     use futures_util::stream;
     use tokio::io::AsyncReadExt;
     let state = app.state::<AppState>();
-    let fields = "fields=id,modifiedTime,size,appProperties";
+    let fields = format!("fields={FILE_FIELDS}");
     let url = match existing {
         Some(id) => format!(
             "https://www.googleapis.com/upload/drive/v3/files/{id}?uploadType=resumable&{fields}"
@@ -1622,9 +1894,6 @@ pub async fn resumable_upload(
         .json(&meta)
         .send()
         .await?;
-    if init.status().as_u16() == 404 && existing.is_some() {
-        return Err(Error::msg("drive-file-missing"));
-    }
     let init = check(init).await?;
     let session = init
         .headers()
@@ -1701,7 +1970,8 @@ pub async fn download_file(
 /// Streams Drive file `id` to `<dest>.part` (never whole in memory), checks
 /// its sha256 when `sha` is given, then moves it into place. Refused if the
 /// account changed since `epoch`.
-/// Used by: `download_file`, chat_sync.rs (no hash: the file has no fixed content).
+/// Used by: `download_file`, sync.rs and chat_sync.rs (no hash: their files
+/// have no fixed content).
 pub async fn download_to(
     app: &AppHandle,
     epoch: u64,
@@ -1721,8 +1991,8 @@ pub async fn download_to(
                 .http
                 .get(format!("{DRIVE_FILES}/{id}?alt=media"))
                 .bearer_auth(&token);
-            // Large attachments get hours; the conversations file (run under
-            // the sync lock) keeps the client's default limit.
+            // Large attachments get hours; the DB and the conversations file
+            // (run under the sync lock) keep the client's default limit.
             if sha.is_some() {
                 req = req.timeout(std::time::Duration::from_secs(6 * 3600));
             }
@@ -1749,6 +2019,20 @@ pub async fn download_to(
         return Err(Error::msg("받은 파일이 손상됐습니다 (해시 불일치)"));
     }
     tokio::fs::rename(&part, dest).await?;
+    Ok(())
+}
+
+/// Fails (as a passing network error, not as a damaged copy) when the file
+/// at `path` is not `expected` bytes long, as Drive listed it: a download cut
+/// short must not count as a bad file on Drive.
+/// Used by: sync.rs, chat_sync.rs.
+pub(crate) fn check_size(path: &std::path::Path, expected: Option<&str>) -> Result<()> {
+    let Some(want) = expected.and_then(|s| s.parse::<u64>().ok()) else {
+        return Ok(());
+    };
+    if std::fs::metadata(path)?.len() != want {
+        return Err(Error::msg("파일을 끝까지 받지 못했습니다"));
+    }
     Ok(())
 }
 
@@ -1874,6 +2158,7 @@ mod tests {
         d.google.email = Some("a@example.com".into());
         // Same account again (e.g. after the login expired): keep it.
         assert!(same_account(&d, Some("a@example.com")));
+        assert!(same_account(&d, Some("A@Example.com")));
         // Another account, or one whose address is unknown on either side: drop it.
         assert!(!same_account(&d, Some("b@example.com")));
         assert!(!same_account(&d, None));
@@ -1900,7 +2185,135 @@ mod tests {
         );
     }
 
-    const REFUSED: &str = r#"Google API 401 Unauthorized: { "error": { "code": 401, "message": "Request had invalid authentication credentials." } }"#;
+    /// After an expired login another account must not get this profile's data.
+    #[test]
+    fn a_profile_takes_another_account_only_after_a_logout() {
+        let mut d = crate::device::DeviceConfig::default();
+        assert_eq!(belongs_to_other(&d, "b@example.com"), None, "new profile");
+        d.google.email = Some("a@example.com".into());
+        clear_session(&mut d.google);
+        assert_eq!(belongs_to_other(&d, "A@example.com"), None);
+        assert_eq!(belongs_to_other(&d, "b@example.com"), Some("a@example.com"));
+        d.google.email = Some("".into());
+        assert_eq!(belongs_to_other(&d, "b@example.com"), None, "never known");
+    }
+
+    #[test]
+    fn a_login_without_drive_is_noticed() {
+        assert!(!lacks_drive(Some(SCOPES)));
+        assert!(!lacks_drive(None) && !lacks_drive(Some(" ")), "unknown");
+        assert!(lacks_drive(Some("openid email")));
+        let similar = format!("email {DRIVE_SCOPE}.readonly");
+        assert!(lacks_drive(Some(&similar)), "a longer name is another one");
+        let i = parse_token_info(&json!({ "scope": SCOPES }));
+        assert!(!lacks_drive(i.scope.as_deref()));
+        let e = r#"{ "error": { "code": 403, "message": "Request had insufficient authentication scopes." } }"#;
+        assert!(lacks_permission(&api(403, e)));
+        assert!(!lacks_permission(&api(403, "rateLimitExceeded")));
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn only_the_answer_to_this_login_counts() {
+        let a = |path: &str| redirect_answer(path, "s1");
+        assert_eq!(
+            a("/?state=s1&code=4%2Fab&scope=x").unwrap().unwrap(),
+            "4/ab"
+        );
+        let refused = a("/?error=access_denied&state=s1").unwrap().unwrap_err();
+        assert_eq!(refused.to_string(), "구글 로그인 거부: access_denied");
+        for other in [
+            "/?error=x",
+            "/?error=x&state=s2",
+            "/?code=c&state=s2",
+            "/?code=c",
+            "/?state=s1",
+            "/favicon.ico",
+            "",
+        ] {
+            assert!(a(other).is_none(), "{other}");
+        }
+    }
+
+    /// Two devices uploaded over the same state: the later one has to notice.
+    #[test]
+    fn an_upload_that_overwrote_another_one_is_noticed() {
+        let seen = SeenBackup {
+            revision: "x".into(),
+            at: 100,
+        };
+        let revs = |l: &[(&str, i64)]| l.iter().map(|(id, at)| (id.to_string(), *at)).collect();
+        let lost = |l: &[(&str, i64)], ours| revision_between(revs(l), ours, &seen);
+        assert_eq!(lost(&[("w", 50), ("x", 100), ("a", 200)], "a"), None);
+        let both = [("b", 210), ("x", 100), ("a", 200)];
+        assert_eq!(lost(&both, "b").as_deref(), Some("a"));
+        assert_eq!(
+            lost(&both, "a"),
+            None,
+            "the one that came first lost nothing"
+        );
+        assert_eq!(
+            lost(&[("x", 100), ("a", 200), ("a2", 205), ("b", 210)], "b").as_deref(),
+            Some("a2"),
+            "the other device's latest"
+        );
+        // Drive has dropped the state we saw.
+        assert_eq!(lost(&[("a", 200), ("b", 210)], "b").as_deref(), Some("a"));
+        assert_eq!(lost(&[("kept", 10), ("b", 210)], "b"), None, "years old");
+        assert_eq!(lost(&[("b", 210)], "b"), None, "a new file");
+        assert_eq!(lost(&[("x", 100)], "b"), None, "not listed yet");
+        assert_eq!(lost(&[("w", 50), ("x", 100)], "x"), None, "nothing new");
+    }
+
+    /// Drive answers for a file in the trash as if it were in place.
+    #[test]
+    fn a_file_in_the_trash_counts_as_gone() {
+        let v = |trashed| json!({ "id": "f", "trashed": trashed });
+        assert!(not_trashed(&v(true)).is_none());
+        assert_eq!(not_trashed(&v(false)).unwrap().id, "f");
+    }
+
+    #[test]
+    fn another_backup_means_other_folders() {
+        let mut d = crate::device::DeviceConfig::default();
+        let folders = |d: &mut crate::device::DeviceConfig| {
+            d.drive_folder_id = Some("a".into());
+            d.drive_files_folder_id = Some("b".into());
+        };
+        remember_backup(&mut d, "f1");
+        folders(&mut d);
+        remember_backup(&mut d, "f1");
+        assert!(d.drive_folder_id.is_some() && d.drive_files_folder_id.is_some());
+        remember_backup(&mut d, "f2");
+        assert!(d.drive_folder_id.is_none() && d.drive_files_folder_id.is_none());
+        assert_eq!(d.drive_file_id.as_deref(), Some("f2"));
+    }
+
+    fn api(status: u16, body: &str) -> Error {
+        api_error(reqwest::StatusCode::from_u16(status).unwrap(), body)
+    }
+
+    fn refused() -> Error {
+        api(
+            401,
+            r#"{ "error": { "code": 401, "message": "Request had invalid authentication credentials." } }"#,
+        )
+    }
+
+    /// The text the user sees, and which errors count as a refused token.
+    #[test]
+    fn a_google_error_keeps_its_status_and_text() {
+        let e = api(404, &"x".repeat(500));
+        assert_eq!(
+            e.to_string(),
+            format!("Google API 404 Not Found: {}", "x".repeat(400))
+        );
+        assert_eq!(status_of(&e), Some(404));
+        assert!(is_unauthorized(&refused()) && is_refused(&refused()));
+        assert!(!is_unauthorized(&api(400, "")) && is_refused(&api(400, "")));
+        assert!(!is_refused(&api(500, "Google API 401")));
+        assert!(!is_refused(&Error::msg("Google API 401 Unauthorized")));
+    }
 
     /// A token Google refuses is dropped and the call made once more with a
     /// fresh one, instead of failing every call until the stored expiry.
@@ -1919,7 +2332,7 @@ mod tests {
                 calls.borrow_mut().push(t.clone());
                 async move {
                     if t == "stale" {
-                        Err(Error::msg(REFUSED))
+                        Err(refused())
                     } else {
                         Ok("done")
                     }
@@ -1951,7 +2364,7 @@ mod tests {
             },
             |_| {
                 calls.set(calls.get() + 1);
-                async { Err(Error::msg(REFUSED)) }
+                async { Err(refused()) }
             },
             |_| {
                 rejects.set(rejects.get() + 1);
@@ -1977,7 +2390,7 @@ mod tests {
             || async { Ok("t".to_string()) },
             |_| {
                 calls.set(calls.get() + 1);
-                async { Err(Error::msg("Google API 403 Forbidden: quota")) }
+                async { Err(api(403, "quota")) }
             },
             |_| {
                 if true {
@@ -1990,7 +2403,7 @@ mod tests {
         assert!(forbidden.is_err());
         assert_eq!(calls.get(), 1);
         assert!(
-            !is_unauthorized(&Error::session(REFUSED)),
+            !is_unauthorized(&Error::session(refused().to_string())),
             "only a Google API reply counts"
         );
     }
@@ -2005,7 +2418,7 @@ mod tests {
             || async { Ok("t".to_string()) },
             |_| {
                 calls.set(calls.get() + 1);
-                async { Err(Error::msg(REFUSED)) }
+                async { Err(refused()) }
             },
             // The switch happens while the first (refused) call is out.
             |_| {
@@ -2087,28 +2500,24 @@ mod tests {
     #[test]
     fn a_refused_or_nearly_expired_token_is_swapped() {
         assert!(stale_token(&Ok(TokenInfo {
-            email: None,
-            expires_in: Some(MIN_TOKEN_LEFT - 1)
+            expires_in: Some(MIN_TOKEN_LEFT - 1),
+            ..Default::default()
         })));
         assert!(!stale_token(&Ok(TokenInfo {
-            email: None,
-            expires_in: Some(3000)
+            expires_in: Some(3000),
+            ..Default::default()
         })));
         assert!(
             !stale_token(&Ok(TokenInfo::default())),
             "unknown time: kept, with a short expiry"
         );
-        assert!(stale_token(&Err(Error::msg(
-            r#"Google API 400 Bad Request: {"error": "invalid_token"}"#
-        ))));
+        assert!(stale_token(&Err(api(400, r#"{"error": "invalid_token"}"#))));
         assert!(
             !stale_token(&Err(Error::msg("http: connection refused"))),
             "offline: not the token's fault"
         );
         assert!(
-            !stale_token(&Err(Error::msg(
-                "Google API 429 Too Many Requests: slow down"
-            ))),
+            !stale_token(&Err(api(429, "slow down"))),
             "busy: not the token's fault"
         );
     }

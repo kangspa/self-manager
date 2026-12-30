@@ -1402,6 +1402,25 @@ fn quit_unopened(app: &AppHandle, dir: &std::path::Path, why: &str) -> ! {
     std::process::exit(1)
 }
 
+/// What was opened at start, or the end of the app (`quit_unopened`; on Android
+/// the error ends the start by itself).
+fn opened_or_quit<T>(
+    app: &AppHandle,
+    dir: &std::path::Path,
+    opened: Result<T>,
+) -> std::result::Result<T, Box<dyn std::error::Error>> {
+    match opened {
+        Ok(t) => Ok(t),
+        #[cfg(desktop)]
+        Err(e) => quit_unopened(app, dir, &e.to_string()),
+        #[cfg(not(desktop))]
+        Err(e) => {
+            let _ = (app, dir);
+            Err(e.to_string().into())
+        }
+    }
+}
+
 /// Builds and runs the app (main.rs on desktop; the Android entry point on
 /// mobile). Registers plugins, opens the active profile in `setup`, hooks the
 /// window events, lists every command, then runs until the app exits.
@@ -1441,7 +1460,11 @@ pub fn run() {
             std::fs::create_dir_all(&cache_dir)?;
             // The profile used last; a profile folder that can't be opened falls
             // back to the default one rather than not starting at all.
-            let mut registry = profiles::load(&data_dir);
+            let mut registry = opened_or_quit(
+                app.handle(),
+                &data_dir,
+                device::patiently(|| profiles::load(&data_dir)),
+            )?;
             let mut profile_dir = profiles::dir_of(&data_dir, &registry.active);
             let opened = match std::fs::create_dir_all(&profile_dir)
                 .map_err(error::Error::from)
@@ -1454,14 +1477,12 @@ pub fn run() {
                 }
                 opened => opened,
             };
-            let db = match opened {
-                Ok(db) => db,
-                #[cfg(desktop)]
-                Err(e) => quit_unopened(app.handle(), &profile_dir, &e.to_string()),
-                #[cfg(not(desktop))]
-                Err(e) => return Err(e.to_string().into()),
-            };
-            let device = device::Device::load(profile_dir.join("device.json"));
+            let db = opened_or_quit(app.handle(), &profile_dir, opened)?;
+            let device = opened_or_quit(
+                app.handle(),
+                &profile_dir,
+                device::patiently(|| device::Device::load(profile_dir.join("device.json"))),
+            )?;
             // Long overall timeout for big downloads (models, files); short connect timeout.
             let http = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(600))
@@ -1497,6 +1518,8 @@ pub fn run() {
             models::clear_stale_copies(app.handle());
             mobile::clear_picked(app.handle());
             opened::clear(&app.state::<AppState>().cache_dir);
+            profiles::clear_removed(&app.state::<AppState>().data_dir);
+            sync::clear_stale_copies(&app.state::<AppState>().cache_dir);
             let _ = attachments::gc_local(app.handle());
             spawn_auto_load(app.handle());
             Ok(())

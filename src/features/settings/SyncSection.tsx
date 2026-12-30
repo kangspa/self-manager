@@ -237,12 +237,15 @@ export default function SyncSection() {
         )}
         <p className="muted small" style={{ marginTop: 0 }}>구글 계정으로 로그인하면 드라이브 백업·동기화와 구글 캘린더 연동을 쓸 수 있습니다. {android ? "PC와" : "폰과"} 같은 계정으로 로그인해야 같은 백업을 봅니다.</p>
         <div className="row" style={{ marginTop: 10 }}>
-          {st.logged_in ? (
-            <button className="btn" onClick={async () => (await confirmDialog("구글 로그아웃할까요? 자동 백업·로드도 꺼집니다.")) && act("logout", () => api.googleLogout(), "로그아웃했습니다")}>로그아웃</button>
-          ) : (
+          {!st.logged_in && (
             <button className="btn primary" disabled={!!busy || (!android && !dev.google.env_client)} onClick={() => act("login", () => api.googleLogin(), "구글 로그인 완료")}>구글 로그인</button>
           )}
-          {busy === "login" && <span className="small muted">브라우저에서 로그인하세요…</span>}
+          {/* Also after the login expired: the way to change to another account. */}
+          {(st.logged_in || st.email) && (
+            <button className="btn" disabled={busy === "login"} onClick={async () => (await confirmDialog("구글 로그아웃할까요? 자동 백업·로드도 꺼집니다.")) && act("logout", () => api.googleLogout(), "로그아웃했습니다")}>로그아웃</button>
+          )}
+          {/* Takes only the room left in the line, so it never moves what is below. */}
+          {busy === "login" && <span className="small muted ellipsis" style={{ flex: "1 1 0", minWidth: 0 }}>브라우저에서 로그인하세요…</span>}
         </div>
       </div>
       <div className="faint small section">데이터 폴더: <code>{dev.data_dir}</code></div>
