@@ -17,6 +17,8 @@
 
 use super::*;
 use crate::embed::{self, Embed};
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 /// What kind of record a question is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -571,7 +573,9 @@ fn resolve(
     let mut words: Vec<String> = Vec::new();
     let mut said = Vec::new();
     let mut specific = false;
-    for w in &own {
+    // The search looks for no more words, and each may cost a run of the
+    // embedding model.
+    for w in own.iter().take(MAX_WORDS) {
         let found = labels_for(c, w, &labels, domain, meaning)?;
         if found.is_empty() {
             words.push(w.to_string());
@@ -1967,15 +1971,32 @@ pub(super) fn ask_with(
     ask_with_records(text, today, prior, &|_| Seen::InText)
 }
 
+/// Different words of one message looked up in the records. A lookup reads
+/// every table, and a pasted article has hundreds of words.
+const MAX_LOOKUPS: usize = 40;
+
 /// `ask_with`, where `known` says where a word is in the user's records
 /// (`seen_in_records`): "치과 언제갔더라" names a thing written down, so it
-/// asks about the records though it says little else.
+/// asks about the records though it says little else. Each word is looked
+/// up once; past `MAX_LOOKUPS` words the rest count as in some text.
 pub(super) fn ask_with_records(
     text: &str,
     today: chrono::NaiveDate,
     prior: Option<&Prior>,
     known: &dyn Fn(&str) -> Seen,
 ) -> Option<RecordAsk> {
+    let memo: RefCell<HashMap<String, Seen>> = RefCell::new(HashMap::new());
+    let known = &|w: &str| {
+        if let Some(seen) = memo.borrow().get(w) {
+            return *seen;
+        }
+        if memo.borrow().len() >= MAX_LOOKUPS {
+            return Seen::InText;
+        }
+        let seen = known(w);
+        memo.borrow_mut().insert(w.to_string(), seen);
+        seen
+    };
     let mut a = ask_routed(text, today, prior, known)?;
     // "아 근데 꽃 샀나" after a question on tomorrow: what was done is in no
     // day still to come; the days lent by the question before go.
@@ -2659,8 +2680,11 @@ pub(super) fn seen_in_records(c: &Connection, word: &str) -> Seen {
 /// titles and labels of a row (`named`), or in its longer text.
 fn in_columns(c: &Connection, word: &str, named: bool) -> bool {
     let n = word.chars().count();
-    let like = format!("%{word}%");
-    let alt = format!("%{}%", long_name(word).unwrap_or(word));
+    // The word, and its full name when it is a short one.
+    let likes: Vec<String> = std::iter::once(word)
+        .chain(long_name(word))
+        .map(|w| format!("%{w}%"))
+        .collect();
     // Names, titles and labels: long text ("좋아" in a diary) says nothing.
     const LONG: &[&str] = &[
         "memo",
@@ -2692,7 +2716,10 @@ fn in_columns(c: &Connection, word: &str, named: bool) -> bool {
         let cond = cols
             .iter()
             .map(|col| {
-                let mut any = format!("{col} LIKE ?1 OR {col} LIKE ?2");
+                let mut any = format!("{col} LIKE ?1");
+                if likes.len() > 1 {
+                    any += &format!(" OR {col} LIKE ?2");
+                }
                 if n >= LOOSE_LETTERS {
                     any += &format!(" OR replace({col}, ' ', '') LIKE ?1");
                 }
@@ -2701,8 +2728,10 @@ fn in_columns(c: &Connection, word: &str, named: bool) -> bool {
             .collect::<Vec<_>>()
             .join(" OR ");
         let sql = format!("SELECT 1 FROM ({} WHERE ({cond})) LIMIT 1", s.select);
-        // No row (or a table missing in an older file): not found.
-        c.query_row(&sql, [&like, &alt], |_| Ok(())).is_ok()
+        // No row (or a table missing in an older file): not found. As many
+        // values as the SQL has places for, or every word is "not found".
+        c.query_row(&sql, rusqlite::params_from_iter(&likes), |_| Ok(()))
+            .is_ok()
     })
 }
 
@@ -3297,6 +3326,44 @@ mod tests {
             When::Unknown
         );
         assert_eq!(event_when("2026-12-19T10:00", "", &ask), When::Ahead);
+    }
+
+    #[test]
+    fn each_word_is_looked_up_once_and_a_long_text_not_without_end() {
+        let today = day("2026-12-16");
+        let asked = RefCell::new(Vec::<String>::new());
+        let known = |w: &str| {
+            asked.borrow_mut().push(w.to_string());
+            if w == "치과" {
+                Seen::Named
+            } else {
+                Seen::No
+            }
+        };
+        assert!(
+            ask_with_records("지난달 치과 가물가물 언제 갔더라", today, None, &known).is_some()
+        );
+        let mut words = asked.take();
+        let n = words.len();
+        words.sort();
+        words.dedup();
+        assert_eq!(words.len(), n, "{words:?}");
+        let long: String = (0..500)
+            .map(|i| {
+                let c = |k: u32| char::from_u32(0xAC00 + (i * 37 + k * 991) % 11172).unwrap();
+                format!("{}{}{} ", c(1), c(2), c(3))
+            })
+            .collect();
+        ask_with_records(&format!("어제 {long} 뭐 샀지?"), today, None, &known);
+        let n = asked.borrow().len();
+        assert!((1..=MAX_LOOKUPS).contains(&n), "{n}");
+        // The lookup itself: a plain word, and a short name by its full one.
+        let c = db();
+        c.execute_batch("INSERT INTO expenses(id,name,amount,purchased_at) VALUES (31,'스타벅스 강남',5000,'2026-12-01')")
+            .unwrap();
+        assert_eq!(seen_in_records(&c, "콰삭킹"), Seen::Named);
+        assert_eq!(seen_in_records(&c, "스벅"), Seen::Named);
+        assert_eq!(seen_in_records(&c, "다이소"), Seen::No);
     }
 
     #[test]
