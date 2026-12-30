@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useLinkQuery } from "../../lib/links";
 import { addTextMemo, memoPreview, memoTitle } from "./memoText";
-import { useRows } from "../../lib/hooks";
+import { useOnce, useRows } from "../../lib/hooks";
 import { relTs } from "../../lib/date";
 import { Empty, PageHeader, pressable, SearchBox, toast, useDebounced } from "../../components/ui";
 import { Icon } from "../../components/Icon";
@@ -56,11 +56,11 @@ export default function Memos() {
   // The memo "새 메모" just made (MemoEditor deletes it if closed still empty).
   const [freshId, setFreshId] = useState<number | null>(null);
   // "새 메모" (header): always a new, empty memo opened for writing.
-  const addEmpty = async () => {
+  const addEmpty = useOnce(async () => {
     const r = await addTextMemo("");
     setFreshId(r.id);
     setOpenId(r.id);
-  };
+  });
 
   return (
     <div>

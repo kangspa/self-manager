@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { richPlain } from "../../lib/rich";
 import { db, Row } from "../../lib/api";
+import { useOnce } from "../../lib/hooks";
 import { useUnsaved } from "../../lib/unsaved";
 import { fmtDate } from "../../lib/date";
 import { Chip, confirmDialog, Empty, Modal } from "../../components/ui";
@@ -103,12 +104,12 @@ export function DayModal({ date, day, presets, onClose }: { date: string; day: D
     await toggleCheck(date, p.id, day.logs);
   };
   // A note is a log with `note` set (preset_id null for a free memo).
-  const saveNote = async () => {
+  const saveNote = useOnce(async () => {
     if (!note.trim()) return;
     await db.upsert("daily_logs", { date, preset_id: memoFor ?? null, done: 1, note: note.trim() });
     setMemoFor(undefined);
     setNote("");
-  };
+  });
 
   return (
     // steady (and .day-log on a PC): checks and notes change the content's height, not the dialog's.

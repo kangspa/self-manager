@@ -516,19 +516,15 @@ export function useToday() {
 
 /**
  * `fn` as a button's handler that runs once at a time: a double tap or a held
- * Enter while it is still running does nothing. Released when it ends, failed or not.
+ * Enter while it is still running starts nothing and gets the promise of the run
+ * under way (so a caller can wait for it). Released when it ends, failed or not.
  */
-export function useOnce(fn: () => Promise<unknown>) {
-  const running = useRef(false);
-  return async () => {
-    if (running.current) return;
-    running.current = true;
-    try {
-      await fn();
-    } finally {
-      running.current = false;
-    }
-  };
+export function useOnce<T>(fn: () => Promise<T>) {
+  const running = useRef<Promise<T> | null>(null);
+  return (): Promise<T> =>
+    (running.current ??= fn().finally(() => {
+      running.current = null;
+    }));
 }
 
 /** Whether CSS media query `q` matches now (e.g. "(max-width: 720px)"); re-renders when it flips. */

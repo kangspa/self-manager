@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { richFirstLine } from "../../lib/rich";
 import { api, db, Row } from "../../lib/api";
-import { useMediaQuery, useRows } from "../../lib/hooks";
+import { useMediaQuery, useOnce, useRows } from "../../lib/hooks";
 import { isDay, isHm, useLinkQuery } from "../../lib/links";
 import { addDays, daysBetween, fmtDate, keepLength, monthSpan, overlaps, today } from "../../lib/date";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
@@ -70,7 +70,7 @@ function EventEditor({ ev, onClose }: { ev: Partial<Row>; onClose: () => void })
     const p = pair.current;
     setD((x) => ({ ...x, start_at: v, ...(real && p ? { end_at: keepLength(shaped(p.start, allDay, "09:00"), shaped(p.end, allDay, "10:00"), v) } : {}) }));
   };
-  const save = async () => {
+  const save = useOnce(async () => {
     const untitled = !d.title?.trim();
     if (untitled || noStart) {
       setTried(true);
@@ -81,9 +81,10 @@ function EventEditor({ ev, onClose }: { ev: Partial<Row>; onClose: () => void })
     // Leave out the columns this form must not write: timestamps and the Google sync bookkeeping.
     const { id, created_at, updated_at, gcal_id, gcal_etag, gcal_updated, ...rest } = d;
     const saved = await db.upsert("events", { ...rest, start_at: start, end_at: end || null, ...(id ? { id } : {}) });
-    await scheduleReminder(saved);
     onClose();
-  };
+    // Not waited for: on Android it can ask for the notification permission. It never throws.
+    void scheduleReminder(saved);
+  });
   return (
     <Modal
       open
