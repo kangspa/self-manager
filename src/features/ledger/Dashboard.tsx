@@ -6,7 +6,7 @@ import { addDays, dayDiff, fmtDate, today, won } from "../../lib/date";
 import { Empty, run, Seg, useEscLayer } from "../../components/ui";
 import { BasisToggle, useBasis } from "./ledgerShared";
 import { RangeBoxes } from "../../components/DayBox";
-import { dashRange, DASH_PERIODS, DashPeriod } from "./ledgerMath";
+import { dashRange, DASH_PERIODS, DashPeriod, unnamed } from "./ledgerMath";
 import { isDay } from "../../lib/links";
 import { placePopup, POPUP_GRACE_MS } from "../../lib/safeArea";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -259,13 +259,10 @@ function Bars({ data }: { data: BarDatum[] }) {
 
 /**
  * Horizontal bars, one per category (item, location or status), each as a
- * share of `total`; a null label reads as `unnamed` below. The bar color comes from
+ * share of `total`; a null label reads as `unnamed` (ledgerMath). The bar color comes from
  * the option's color through the CSS variable --c.
  */
 type HBarRow = { id?: number | null; label: string | null; color: string | null; total: number; count: number };
-// No label: either no option at all (id null), or an option that was deleted
-// since (its rows keep the old id and group apart, so it must not also read "미지정").
-const unnamed =(r: { id?: number | null }) => (r.id == null ? "미지정" : "삭제된 항목");
 /**
  * With `onPick` each bar is a button (a click, or Enter/Space from the
  * keyboard) that hands its row up; 품목별 uses it to open that item's expenses.

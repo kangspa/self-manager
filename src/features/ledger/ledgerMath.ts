@@ -1,4 +1,4 @@
-import { monthRange, parseYmd, today, ymd } from "../../lib/date";
+import { monthRange, shiftPeriod, today } from "../../lib/date";
 
 /**
  * Plain date math for the ledger (no React), so the home widget can import it
@@ -13,12 +13,15 @@ export type Basis = "purchase" | "paid" | "delivery";
 /** `paid_day` = the withdrawal day, or the purchase day when none is set apart. */
 export const basisCol = (b: Basis) => (b === "paid" ? "paid_day" : b === "delivery" ? "expected_delivery" : "purchased_at");
 
-/** The day `n` months before today. */
-export function monthsAgo(n: number) {
-  const d = parseYmd(today());
-  d.setMonth(d.getMonth() - n);
-  return ymd(d);
-}
+/** The day `n` months before today; the month's last day when it has no such day (3/31 - 1 = 2/28). */
+export const monthsAgo = (n: number) => shiftPeriod("month", today(), -n);
+
+/**
+ * What a group of expenses without an option label is called: either no option
+ * at all (id null), or an option that was deleted since (its rows keep the old
+ * id and group apart, so it must not also read "미지정").
+ */
+export const unnamed = (r: { id?: number | null }) => (r.id == null ? "미지정" : "삭제된 항목");
 
 /** Dashboard periods (all end on a day, so they also fit a widget). */
 export type DashPeriod = "month" | "last" | "3m" | "year";
