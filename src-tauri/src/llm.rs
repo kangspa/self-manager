@@ -250,7 +250,8 @@ mod engine {
                 .new_context(backend()?, cp)
                 .map_err(|e| Error::msg(format!("추론 준비 실패: {e}")))?;
             let sampler = LlamaSampler::chain_simple([
-                LlamaSampler::penalties(self.model.n_vocab(), 256, 1.1, 0.0, 0.0),
+                // Over the last 128 tokens.
+                LlamaSampler::penalties(self.model.n_vocab(), 128, 1.1, 0.0, 0.0),
                 LlamaSampler::top_k(40),
                 LlamaSampler::top_p(0.9, 1),
                 LlamaSampler::temp(0.3),
@@ -453,8 +454,9 @@ mod engine {
                 if cancel.load(Ordering::SeqCst) {
                     return Err(Error::msg(CANCELLED));
                 }
+                // Picks the token and accepts it (counted once in the
+                // penalties' window).
                 let tok = self.sampler.sample(&self.ctx, self.batch.n_tokens() - 1);
-                self.sampler.accept(tok);
                 // End-of-generation token: the model finished its turn.
                 if vocab.is_eog(tok) {
                     break;
