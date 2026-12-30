@@ -251,15 +251,15 @@ function AiNoteBody({ m }: { m: Row }) {
   });
   // It takes the place of the audio the note has, so that one is asked about.
   const recover = async () => {
-    if (m.duration_sec > 0 && !(await confirmDialog(`지금 있는 녹음(${fmtClock(m.duration_sec)})을 지우고 끊긴 녹음(${fmtClock(leftover)})으로 바꿀까요?`, true))) return;
+    if (m.duration_sec > 0 && !(await confirmDialog(`지금 있는 녹음(${fmtClock(m.duration_sec)})을 지우고 끊긴 녹음(${fmtClock(leftover)})으로 바꿀까요?`, true, "바꾸기"))) return;
     setBusy(true);
     await run(() => recoverRecording(mid), "녹음을 되살렸습니다");
     setBusy(false);
   };
   const discard = async () => {
-    if (!(await confirmDialog(`끊긴 녹음(${fmtClock(leftover)})을 지울까요? 되살릴 수 없습니다.`, true))) return;
+    if (!(await confirmDialog(`끊긴 녹음(${fmtClock(leftover)})을 버릴까요? 다시 되살릴 수 없습니다.`, true, "버리기"))) return;
     setBusy(true);
-    await run(() => discardRecording(mid), "끊긴 녹음을 지웠습니다");
+    await run(() => discardRecording(mid), "끊긴 녹음을 버렸습니다");
     setBusy(false);
   };
   // Each "할 일" line of the minutes becomes a checklist task, in one write.
