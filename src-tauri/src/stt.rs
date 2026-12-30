@@ -604,6 +604,33 @@ mod recorder_tests {
         assert!(leftovers_in(&dir.join("none"), 7).is_empty());
     }
 
+    /// whisper.cpp throws on sizes like these; it must not end the app.
+    #[cfg(feature = "ai")]
+    #[test]
+    fn a_damaged_model_is_an_error() {
+        let path = crate::db::test_dir("rec", "model").join("ggml-bad.bin");
+        // The magic number, the model's own numbers, then an absurd filter size.
+        let numbers: [i32; 14] = [
+            0x6767_6d6c,
+            51_865,
+            1500,
+            384,
+            6,
+            4,
+            448,
+            384,
+            6,
+            4,
+            80,
+            1,
+            -1,
+            1,
+        ];
+        let bytes: Vec<u8> = numbers.iter().flat_map(|n| n.to_le_bytes()).collect();
+        std::fs::write(&path, bytes).unwrap();
+        assert!(whisper_lite::Whisper::load(&path).is_err());
+    }
+
     #[test]
     fn a_long_recording_comes_in_chunks() {
         let dir = crate::db::test_dir("rec", "chunks");
