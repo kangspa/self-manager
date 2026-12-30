@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { isDay, useLinkQuery } from "../../lib/links";
 import { diaryPreview as previewOf, moodStars as stars } from "./preview";
 import { entryStars, entryValues, otherValues, textValues, splitEntry, starsSlotTaken, switchedValues, bodyHolds, isArchived, templateText, valueText, withStarsCopy } from "./template";
@@ -42,6 +42,17 @@ async function entryOf(date: string): Promise<Row | undefined> {
   return (await db.list("diary_entries", { filters: [{ col: "date", op: "=", value: date }], limit: 1 }))[0];
 }
 
+/** The texts of a DiaryRow, worked out again only when the entry changed: typing redraws all rows, and each text is parsed from JSON. */
+const DiaryRowText = memo(({ date, mood, values_json }: { date: string; mood: number | null; values_json: string }) => {
+  const r = { date, mood, values_json } as unknown as Row;
+  return (
+    <>
+      <span className="small"><b>{fmtDate(date)}</b> {stars(r)}</span>
+      <span className="faint small ellipsis" style={{ maxWidth: "100%" }}>{previewOf(r)}</span>
+    </>
+  );
+});
+
 /**
  * One entry in a list (date, stars, one-line preview); `active` = the day shown.
  * Used by: the search results and the "최근 일기" list.
@@ -49,8 +60,7 @@ async function entryOf(date: string): Promise<Row | undefined> {
 function DiaryRow({ r, active, onClick }: { r: Row; active?: boolean; onClick: () => void }) {
   return (
     <div className="list-row click" {...pressable(onClick)} aria-current={active ? "date" : undefined} style={{ background: active ? "var(--bg-hover)" : undefined, flexDirection: "column", alignItems: "flex-start", gap: 2 }}>
-      <span className="small"><b>{fmtDate(r.date)}</b> {stars(r)}</span>
-      <span className="faint small ellipsis" style={{ maxWidth: "100%" }}>{previewOf(r)}</span>
+      <DiaryRowText date={r.date} mood={r.mood} values_json={r.values_json} />
     </div>
   );
 }

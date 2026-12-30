@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { useLinkQuery } from "../../lib/links";
 import { addTextMemo, memoPreview, memoTitle } from "./memoText";
+import type { Row } from "../../lib/api";
 import { useOnce, useRows } from "../../lib/hooks";
 import { relTs } from "../../lib/date";
 import { Empty, PageHeader, pressable, SearchBox, toast, useDebounced } from "../../components/ui";
@@ -21,6 +22,13 @@ import pinnedIcon from "@material-symbols/svg-400/rounded/keep-fill.svg?raw";
  *
  * Used by: app/App.tsx (route).
  */
+
+// A card's texts, worked out again only when the memo's own text changed: every autosave of the open
+// memo and every search key redraws all cards, and each text is parsed from the editor's JSON.
+type Text = { title: string; body: string };
+const CardTitle = memo(({ title, body }: Text) => <>{memoTitle({ title, body } as unknown as Row)}</>);
+/** The card shows six lines (styles.css): 1,000 characters are more than fit. */
+const CardBody = memo(({ title, body }: Text) => <>{memoPreview({ title, body } as unknown as Row).slice(0, 1000)}</>);
 
 /** The memo page; `openId` is the memo open in the editor (null = none). */
 export default function Memos() {
@@ -81,10 +89,10 @@ export default function Memos() {
           {cards.map((m) => (
             <div key={m.id} className="memo-card" style={{ ["--mc" as any]: m.color || "transparent" }} {...pressable(() => setOpenId(m.id))}>
               <div className="row nowrap">
-                <b className="ellipsis grow">{memoTitle(m)}</b>
+                <b className="ellipsis grow"><CardTitle title={m.title} body={m.body} /></b>
                 {m.pinned ? <Icon svg={pinnedIcon} size={18} label="고정됨" style={{ color: "var(--accent)" }} /> : null}
               </div>
-              <div className="memo-body">{memoPreview(m)}</div>
+              <div className="memo-body"><CardBody title={m.title} body={m.body} /></div>
               <div className="faint small" style={{ marginTop: "auto" }}>{relTs(m.updated_at)}</div>
             </div>
           ))}

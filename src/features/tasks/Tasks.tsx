@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { useChoice } from "../../lib/uiPrefs";
 import { db, Row } from "../../lib/api";
 import { useAutosave, useMediaQuery, useRows } from "../../lib/hooks";
@@ -158,6 +158,9 @@ function AddTask({ onClose, onAdded }: { onClose: () => void; onAdded: (row: Row
   );
 }
 
+/** The first line of a task's note, parsed again only when the note changed (typing redraws all rows). */
+const NoteLine = memo(({ note }: { note: string }) => <>{richFirstLine(note)}</>);
+
 /** The checklist page. `openIds`: the tasks unfolded for editing. */
 export default function Tasks() {
   const [tab, setTab] = useChoice("tasks.tab", ["open", "done", "all"] as const, "open");
@@ -281,7 +284,7 @@ export default function Tasks() {
                   <button type="button" className="row-btn task-main" aria-expanded={opened}>
                     {/* One line while open: the title typed below must not wrap here and push its own box down. */}
                     <span className={`${done ? "done-text" : ""} ${opened ? "ellipsis" : ""}`}>{t.title || <span className="faint">제목 없음</span>}</span>
-                    {t.note && !opened && <span className="faint small ellipsis task-note"><Icon svg={noteIcon} size={14} />{richFirstLine(t.note)}</span>}
+                    {t.note && !opened && <span className="faint small ellipsis task-note"><Icon svg={noteIcon} size={14} /><NoteLine note={t.note} /></span>}
                   </button>
                   <span className="task-date" data-label="생성">{created(t.created_at)}</span>
                   {/* A phone row drops an empty "마감 -" line; the PC table keeps the column. An open
