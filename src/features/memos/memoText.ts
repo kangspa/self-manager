@@ -1,6 +1,6 @@
 import { db, Row } from "../../lib/api";
 import { richFirstLine, richPlain } from "../../lib/rich";
-import { describeSchedule, findNewSchedule, scheduleKey, type ScheduleGuess } from "../../lib/schedule";
+import type { ScheduleGuess } from "../../lib/schedule";
 import { link } from "../../lib/links";
 import { readStore, writeStore } from "../../lib/storage";
 import { confirmDialog } from "../../components/ui";
@@ -72,6 +72,8 @@ export async function offerSchedule(o: { memoId: number; title?: string; before:
   try {
     if (o.before === o.after) return;
     const now = new Date();
+    // Loaded here: it is big, and the home screen imports this file at start.
+    const { describeSchedule, findNewSchedule, scheduleKey } = await import("../../lib/schedule");
     const declined = readDeclined();
     const keyOf = (g: ScheduleGuess) => `${o.memoId}|${scheduleKey(g)}`;
     // One question per new schedule, first to last, skipping those declined before

@@ -245,7 +245,8 @@ export function LooseFiles({ ownerTable, ownerId, texts, hideRoles = ["audio"] }
   useEffect(() => {
     api.attSummary().then((s) => setLimit(s.limit_mb)).catch(() => {});
   }, [items.length]);
-  const used = new Set(texts.flatMap((t) => richFileIds(t)));
+  // No files: nothing to compare, so the text is not read again on every key.
+  const used = new Set(items.length ? texts.flatMap((t) => richFileIds(t)) : []);
   const loose = items.filter((a) => !used.has(a.id) && !(a.role && hideRoles.includes(a.role)));
   const current = items.find((a) => a.id === edit);
   // Nothing loose: draw nothing, but keep an open editor alive (e.g. the file
