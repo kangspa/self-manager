@@ -908,7 +908,12 @@ pub(super) fn agreed(text: &str, before: &Before) -> Option<WebPlan> {
     // One unknown word with only a place or time ("비트코인 오늘"): no query
     // worth showing; the model may search, vetted.
     let lone = !m.has_topic() && m.parts.is_empty() && m.others.len() + m.spots.len() < 2;
-    Some(if lone {
+    // "강남 피부과 가격 비교" and a yes to the model's own ask: without the
+    // words left out as personal it is another question, so the model writes
+    // the query (vetted), not the app.
+    let prev = before.prev_question.as_deref().unwrap_or("");
+    let lost = base.personal && terms_in(prev, false, true).others != base.others;
+    Some(if lone || lost {
         WebPlan::Model
     } else {
         WebPlan::Offer(q)
@@ -1047,6 +1052,28 @@ pub(super) fn redirect(text: &str, before: &Before) -> Option<WebPlan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_yes_does_not_search_half_the_question() {
+        let asked = |q: &str| Before {
+            asked: true,
+            prev_question: Some(q.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            agreed("응", &asked("강남 피부과 가격 비교")),
+            Some(WebPlan::Model)
+        );
+        // Nothing left out, or a topic that stands alone: as before.
+        assert_eq!(
+            agreed("응", &asked("강남 맛집 가격 비교")),
+            Some(WebPlan::Offer("강남 맛집 가격 비교".into()))
+        );
+        assert_eq!(
+            agreed("응", &asked("엄마 병원 가는데 서울 날씨 어때?")),
+            Some(WebPlan::Search("서울 날씨".into()))
+        );
+    }
 
     #[test]
     fn by_the_hour_is_no_doubt() {
