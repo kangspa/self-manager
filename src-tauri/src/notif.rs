@@ -482,15 +482,18 @@ pub fn suggest(items: &[RawNotification]) -> Vec<Option<Parsed>> {
         .collect()
 }
 
+/// `meta` key: this DB went through `resort`. A new one starts with it (see
+/// `db::migrate`), as nothing in it was stored under earlier rules.
+/// v2: the "starts with 출금" rule (v1 sorted with the older per-app rules).
+/// The bank rules added later read the same alerts as withdrawals, so v2 still holds.
+pub(crate) const SORTED: &str = "notif_sorted_v2";
+
 /// Once per database: moves the "확인 필요" notifications that are not
 /// withdrawal alerts (stored under earlier, wider rules: card approvals,
 /// shopping orders, ads) to 무시함. Only once, so one the user brings back
 /// with 되돌리기 stays where they put it. Returns how many moved.
 pub fn resort(tx: &Connection) -> Result<usize> {
-    // v2: the "starts with 출금" rule (v1 sorted with the older per-app rules).
-    // The bank rules added later read the same alerts as withdrawals, so v2 still holds.
-    const DONE: &str = "notif_sorted_v2";
-    if db::meta_value(tx, DONE)?.is_some() {
+    if db::meta_value(tx, SORTED)?.is_some() {
         return Ok(0);
     }
     let rows: Vec<(i64, String, String, String, i64)> = tx
@@ -507,7 +510,7 @@ pub fn resort(tx: &Connection) -> Result<usize> {
             moved += 1;
         }
     }
-    db::set_meta(tx, DONE, "1")?;
+    db::set_meta(tx, SORTED, "1")?;
     Ok(moved)
 }
 
@@ -1047,7 +1050,13 @@ mod tests {
     fn resort_moves_what_is_not_a_withdrawal_once() {
         let dir = db::test_dir("notif", "resort");
         let d = db::Db::open(dir.join("a.db")).unwrap();
+        // A new DB has nothing to sort: looking at the list writes nothing.
+        let before = d.last_modified().unwrap();
+        assert_eq!(d.write(|tx| resort(tx)).unwrap(), 0);
+        assert_eq!(d.last_modified().unwrap(), before);
         d.write(|tx| {
+            // One of an earlier release, not sorted yet.
+            tx.execute("DELETE FROM meta WHERE key=?1", [SORTED])?;
             // Stored under the earlier rules: all pending.
             for (title, text) in [("(광고) 혜택", "퀴즈"), ("KB국민카드", "승인 9,900원 11/28 10:00 편의점"), (WOORI_TITLE, "[입금] 홍길동 1,000원 1-2-3계좌 12/01 10:00:00"), (WOORI_TITLE, "[출금] 가게 5,000원 1-2-3계좌 12/01 11:00:00")] {
                 tx.execute("INSERT INTO notif_inbox (package, title, text, posted_at, status) VALUES ('com.bank', ?1, ?2, ?3, 'pending')", rusqlite::params![title, text, ts("2026-12-01 11:00")])?;

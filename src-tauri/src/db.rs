@@ -1,4 +1,4 @@
-//! SQLite access. The live database file *is* the "auto-save": every write is
+//! SQLite access. The live database file *is* the "auto-save": every edit is
 //! committed immediately and stamps `meta.last_modified`, so what the UI shows
 //! always matches what is on disk.
 //!
@@ -110,6 +110,7 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         let now = now_ms().to_string();
         set_meta(&tx, "last_modified", &now)?;
         set_meta(&tx, "created_at", &now)?;
+        set_meta(&tx, crate::notif::SORTED, "1")?;
         mark_writer(&tx)?;
         tx.commit()?;
     }
@@ -460,15 +461,19 @@ impl Db {
         f(conn)
     }
 
-    /// Runs `f` in a transaction and stamps the auto-save time on success.
+    /// Runs `f` in a transaction and stamps the auto-save time on success, if
+    /// it changed any row: a stamp alone would have sync upload the whole DB.
     /// If `f` returns an error, `?` leaves before `commit`, and the dropped
     /// transaction rolls back: nothing of it is saved.
     /// Used by: every command and module that edits data.
     pub fn write<T>(&self, f: impl FnOnce(&rusqlite::Transaction) -> Result<T>) -> Result<T> {
         self.with(|conn| {
             let tx = conn.transaction()?;
+            let before = tx.total_changes();
             let out = f(&tx)?;
-            touch(&tx)?;
+            if tx.total_changes() != before {
+                touch(&tx)?;
+            }
             tx.commit()?;
             Ok(out)
         })
@@ -1327,6 +1332,32 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(db.with(|c| list(c, "expenses", &q)).unwrap().len(), 1);
+    }
+
+    /// Only a write that changed a row counts as an edit (sync uploads after one).
+    #[test]
+    fn a_write_that_changes_nothing_is_no_edit() {
+        let db = Db::open(test_dir("test", "stamp").join("live.db")).unwrap();
+        let at = || db.last_modified().unwrap();
+        let first = at();
+        db.write(|tx| Ok(tx.execute("UPDATE memos SET title='x' WHERE id=1", [])?))
+            .unwrap();
+        assert_eq!(at(), first);
+        db.write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "a"}))))
+            .unwrap();
+        let second = at();
+        assert!(second > first);
+        // The same value again, a key of `meta`, a deletion: all are writes.
+        db.write(|tx| Ok(tx.execute("UPDATE memos SET title='a'", [])?))
+            .unwrap();
+        let third = at();
+        assert!(third > second);
+        db.write(|tx| Ok(set_meta(tx, "k", "v")?)).unwrap();
+        let fourth = at();
+        assert!(fourth > third);
+        db.write(|tx| Ok(tx.execute("DELETE FROM memos", [])?))
+            .unwrap();
+        assert!(at() > fourth);
     }
 
     /// Totals cover every matching row, past the list's 5000-row cap.
