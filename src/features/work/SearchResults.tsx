@@ -2,7 +2,7 @@ import { Row } from "../../lib/api";
 import { useRows } from "../../lib/hooks";
 import { Empty } from "../../components/ui";
 import { AiNote, WorkItem } from "./WorkItem";
-import { useKept, useNotes, usePhases, useSettled } from "./workData";
+import { NO_TRANSCRIPT, useKept, useNotes, usePhases, useSettled } from "./workData";
 
 // The work page's search results: shown by Work instead of the project/date
 // view while the search box has text.
@@ -19,7 +19,7 @@ const newestFirst = (a: Row, b: Row) => (b.date ?? "").localeCompare(a.date ?? "
  */
 export function SearchResults({ q, projects }: { q: string; projects: Row[] }) {
   const logsQ = useRows("work_logs", { search: q, order: [["date", "desc"], ["id", "desc"]], limit: 300 });
-  const notesQ = useRows("meetings", { search: q, order: [["date", "desc"], ["id", "desc"]], limit: 300 });
+  const notesQ = useRows("meetings", { search: q, order: [["date", "desc"], ["id", "desc"]], limit: 300, omit: NO_TRANSCRIPT });
   const logs = useKept("work_logs", q, logsQ.rows, logsQ.fresh, newestFirst).rows;
   const loose = useKept("meetings", q, notesQ.rows, notesQ.fresh, newestFirst).rows;
   const linked = useNotes(q, logs, []);

@@ -900,6 +900,10 @@ pub struct ListQuery {
     pub order: Vec<(String, String)>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+    /// Large columns the list does not show. Each comes as `has_<column>`
+    /// instead: 1 when it holds something, else 0. Only `db_list` reads it.
+    #[serde(default)]
+    pub omit: Vec<String>,
 }
 
 /// The whitelisted table `name`, or an "unknown table" error.
@@ -1095,12 +1099,33 @@ fn where_sql(t: &TableDef, q: &ListQuery) -> Result<(String, Vec<SqlValue>)> {
     ))
 }
 
-/// Rows of `table` matching `q`, as JSON objects (all columns).
+/// The columns a list query reads: all, or all but the ones in `q.omit`.
+fn select_sql(t: &TableDef, q: &ListQuery) -> Result<String> {
+    if q.omit.is_empty() {
+        return Ok("*".into());
+    }
+    let mut out = vec!["id".to_string()];
+    for c in &q.omit {
+        check_col(t, c)?;
+        out.push(format!(
+            "({c} IS NOT NULL AND {c} NOT IN ('', '[]')) AS has_{c}"
+        ));
+    }
+    let kept = t.cols.iter().filter(|c| !q.omit.iter().any(|o| o == *c));
+    out.extend(kept.map(|c| c.to_string()));
+    out.push("updated_at".into());
+    if t.has_created {
+        out.push("created_at".into());
+    }
+    Ok(out.join(", "))
+}
+
+/// Rows of `table` matching `q`, as JSON objects (all columns but `q.omit`).
 /// Used by: the `db_list` command (lib.rs).
 pub fn list(conn: &Connection, table: &str, q: &ListQuery) -> Result<Vec<Value>> {
     let t = table_def(table)?;
     let (wh, params) = where_sql(t, q)?;
-    let mut sql = format!("SELECT * FROM {}{wh}", t.name);
+    let mut sql = format!("SELECT {} FROM {}{wh}", select_sql(t, q)?, t.name);
     if !q.order.is_empty() {
         let mut parts = Vec::new();
         for (c, d) in &q.order {
@@ -1606,6 +1631,50 @@ mod tests {
         assert!(found("memos", "a%b").is_empty() && found("memos", "제_목").is_empty());
         assert_eq!(found("expenses", "shop.example/a_b").len(), 1);
         assert!(found("expenses", "shop_example").is_empty());
+    }
+
+    /// A list may leave a large column out; it then says whether it is filled.
+    #[test]
+    fn a_list_can_leave_a_column_out() {
+        let db = Db::open(test_dir("test", "omit").join("live.db")).unwrap();
+        db.write(|tx| {
+            for t in [None, Some("[]"), Some("[{\"start\":0}]")] {
+                upsert(
+                    tx,
+                    "meetings",
+                    &row(serde_json::json!({"title": "m", "transcript_json": t})),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let read = |omit: &[&str]| {
+            let q = ListQuery {
+                omit: omit.iter().map(|s| s.to_string()).collect(),
+                order: vec![("id".into(), "asc".into())],
+                ..Default::default()
+            };
+            db.with(|c| list(c, "meetings", &q))
+        };
+        let full = read(&[]).unwrap();
+        let short = read(&["transcript_json"]).unwrap();
+        let has: Vec<_> = short
+            .iter()
+            .map(|r| r["has_transcript_json"].as_i64())
+            .collect();
+        assert_eq!(has, vec![Some(0), Some(0), Some(1)]);
+        // Otherwise the same row.
+        for (f, s) in full.iter().zip(&short) {
+            let (mut f, mut s) = (
+                f.as_object().unwrap().clone(),
+                s.as_object().unwrap().clone(),
+            );
+            assert!(
+                f.remove("transcript_json").is_some() && s.remove("has_transcript_json").is_some()
+            );
+            assert_eq!(f, s);
+        }
+        assert!(read(&["1; DROP TABLE memos"]).is_err());
     }
 
     /// Totals cover every matching row, past the list's 5000-row cap.
