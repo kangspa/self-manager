@@ -398,8 +398,16 @@ fn apply_remote(tx: &Connection, items: &[Value]) -> Result<usize> {
                 },
             )
             .optional()?;
+        // No unsynced local edits.
+        let clean = local.as_ref().is_some_and(|(_, _, updated, synced, _)| {
+            let synced = synced.as_ref().and_then(|s| s.parse::<i64>().ok());
+            synced.is_some() && synced == *updated
+        });
         if g["status"].as_str() == Some("cancelled") {
-            if let Some((id, ..)) = local {
+            // Edited here and not on Google yet (or refused there): the row
+            // stays, with its text and files. The next push brings the event
+            // back there, or names it as refused again.
+            if let (Some((id, ..)), true) = (local, clean) {
                 crate::db::delete(tx, "events", id)?;
                 changed += 1;
             }
@@ -412,12 +420,10 @@ fn apply_remote(tx: &Connection, items: &[Value]) -> Result<usize> {
         let etag = g["etag"].as_str();
         let ts = google_ms(g);
         match local {
-            Some((id, letag, updated, synced, text)) => {
+            Some((id, letag, _, _, text)) => {
                 // Overwrite only if the row has no unsynced local edits
                 // and Google's version actually changed.
-                let synced = synced.and_then(|s| s.parse::<i64>().ok());
-                let locally_clean = synced.is_some() && synced == updated;
-                if locally_clean && letag.as_deref() != etag {
+                if clean && letag.as_deref() != etag {
                     // Google has only the plain text: unless that changed there,
                     // the formatting and images here stay.
                     let theirs = g["description"].as_str();
@@ -908,6 +914,28 @@ mod tests {
             .with(|c| query_json(c, "SELECT id FROM attachments", &[]))
             .unwrap();
         assert_eq!(left, vec![json!({"id": 2})]);
+    }
+
+    /// Text Google has not got (it refused the edit, or the edit came after the
+    /// push) is nowhere else: cancelling the event there must not remove it.
+    #[test]
+    fn an_unsent_edit_survives_a_cancelled_event() {
+        let db = db("cancelled-dirty");
+        db.write(|tx| apply_remote(tx, &[on_google("g1", "가", 1)]))
+            .unwrap();
+        let id = events(&db)[0]["id"].as_i64().unwrap();
+        up(&db, json!({"id": id, "description": "내 메모"}));
+        let gone = json!({"id": "g1", "status": "cancelled"});
+        let changed = db
+            .write(|tx| apply_remote(tx, std::slice::from_ref(&gone)))
+            .unwrap();
+        assert_eq!(changed, 0);
+        assert_eq!(events(&db)[0]["description"], "내 메모");
+        assert_eq!(
+            db.with(|c| query_json(c, DIRTY, &[])).unwrap().len(),
+            1,
+            "still to be sent"
+        );
     }
 
     /// Deletions queued at the same moment are all kept (each reads and writes

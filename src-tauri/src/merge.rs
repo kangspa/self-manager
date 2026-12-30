@@ -24,7 +24,9 @@
 //! 2. Smooth over copies from older app versions (expense days, withdrawal
 //!    days, timetable bookings) so what they can't hold never reads as an edit.
 //! 3. [`merge_table`] decides each row, then `dedupe` enforces unique keys.
-//!    Which events are in step with Google is worked out anew (`mark_synced`).
+//!    Which events are in step with Google is worked out anew (`mark_synced`),
+//!    and a description that only lost its formatting there gets it back first
+//!    (`keep_formatting`).
 //! 4. If there are conflicts and the user has not picked a side yet, stop and
 //!    report them (nothing written); sync.rs then asks the user.
 //! 5. Otherwise write the result into `out` (a copy of `local`), repair it,
@@ -37,6 +39,7 @@ use rusqlite::types::Value;
 use rusqlite::Connection;
 
 use crate::calendar::{read_tombstones, write_tombstones};
+use crate::chat::rich_plain;
 use crate::db::{self, open_conn, touch};
 use crate::error::Result;
 use crate::schema::TABLES;
@@ -432,6 +435,61 @@ fn repoint(cols: &[String], rows: &mut [Merged], moved: &HashMap<String, HashMap
     }
 }
 
+/// Google Calendar holds a description as plain text (calendar.rs `to_google`),
+/// and a device that fetches the event stores that text. Where the other side or
+/// the base has the formatted text it was made from, the copy reads as that one:
+/// it is no edit, and taking it would lose the tables, links and images.
+/// The editor always stores blocks, so a plain text with the very same words
+/// never comes from the user.
+fn keep_formatting(b: &Table, l: &mut Table, r: &mut Table) {
+    let pos = |name: &str| l.cols.iter().position(|c| c == name);
+    let (Some(d), Some(g)) = (pos("description"), pos("gcal_id")) else {
+        return;
+    };
+    let restored = |mine: &Table, other: &Table| -> Vec<(i64, Value)> {
+        let linked: HashMap<&str, &Row> = other
+            .rows
+            .values()
+            .filter_map(|row| match &row[g] {
+                Value::Text(gid) => Some((gid.as_str(), row)),
+                _ => None,
+            })
+            .collect();
+        let mut out = Vec::new();
+        for (id, row) in &mine.rows {
+            let Value::Text(plain) = &row[d] else {
+                continue;
+            };
+            let same_event = match &row[g] {
+                Value::Text(gid) => linked.get(gid.as_str()).copied(),
+                _ => None,
+            };
+            let from = [other.rows.get(id), same_event, b.rows.get(id)]
+                .into_iter()
+                .flatten()
+                .find(|x| match &x[d] {
+                    Value::Text(full) if full != plain => {
+                        let text = rich_plain(full);
+                        text != *full && text.trim() == plain.trim()
+                    }
+                    _ => false,
+                });
+            if let Some(x) = from {
+                out.push((*id, x[d].clone()));
+            }
+        }
+        out
+    };
+    let (for_l, for_r) = (restored(l, r), restored(r, l));
+    for (t, texts) in [(l, for_l), (r, for_r)] {
+        for (id, text) in texts {
+            if let Some(row) = t.rows.get_mut(&id) {
+                row[d] = text;
+            }
+        }
+    }
+}
+
 /// Takes the "in step with Google" mark (`gcal_updated`, see calendar.rs) off
 /// loaded `events` rows and returns the ids of those that had it. The mark is a
 /// time of its device, not content: compared like a column, the same event
@@ -555,6 +613,7 @@ pub fn merge_files(
             };
         }
         let synced = (t.name == "events").then(|| {
+            keep_formatting(&b, &mut l, &mut r);
             take_synced(&mut b);
             (take_synced(&mut l), take_synced(&mut r))
         });
@@ -1457,6 +1516,63 @@ mod tests {
         assert_eq!(merged_events(&sent_only), (0, event("one", "10", false)));
         retitled(&d, "r.db", "two");
         assert_eq!(merged_events(&d), (0, event("two", "10", true)));
+    }
+
+    /// A description that went through Google and another device's calendar sync
+    /// comes back as plain text: the formatted one stays and nothing is asked. A
+    /// text changed there is still taken.
+    #[test]
+    fn a_description_back_from_google_keeps_its_formatting() {
+        let blocks = |bold: &str| {
+            format!(
+                r#"[{{"id":"a","type":"paragraph","content":[{{"type":"text","text":"{bold}","styles":{{"bold":true}}}}],"children":[]}}]"#
+            )
+        };
+        let (one, two) = (blocks("회의실 3층"), blocks("회의실 4층"));
+        let describe = |d: &Path, side: &str, text: &str| {
+            let c = Connection::open(d.join(side)).unwrap();
+            c.execute("UPDATE events SET description=?1", [text])
+                .unwrap();
+        };
+        let result = |d: &Path| {
+            let (conflicts, rows) = merged_events(d);
+            assert_eq!(rows.len(), 1);
+            let c = Connection::open(d.join("out.db")).unwrap();
+            let text: String = c
+                .query_row("SELECT description FROM events", [], |r| r.get(0))
+                .unwrap();
+            (conflicts, text, rows[0].2)
+        };
+        // (name, base, here, there, wanted). The mark says "in step with Google".
+        let rows = [
+            ("untouched", &*one, &*one, "회의실 3층", &*one),
+            ("edited here", &*one, &*two, "회의실 4층", &*two),
+            ("fetched before", &*one, &*two, "회의실 3층", &*two),
+            ("new text there", &*one, &*one, "로비", "로비"),
+        ];
+        for (name, base, here, there, wanted) in rows {
+            for (mine, other) in [("l.db", "r.db"), ("r.db", "l.db")] {
+                let d = test_dir("merge", &format!("gcal-text-{name}-{mine}"));
+                three(&d, |_| {});
+                for f in ["b.db", "l.db", "r.db"] {
+                    synced(&d, f, 1, "E", "10", 100);
+                }
+                describe(&d, "b.db", base);
+                describe(&d, mine, here);
+                describe(&d, other, there);
+                assert_eq!(result(&d), (0, wanted.to_string(), false), "{name} {mine}");
+            }
+        }
+        // New here, fetched there as a row of its own before the two met.
+        for (mine, other) in [("l.db", "r.db"), ("r.db", "l.db")] {
+            let d = test_dir("merge", &format!("gcal-text-new-{mine}"));
+            three(&d, |_| {});
+            synced(&d, mine, 1, "E", "10", 100);
+            synced(&d, other, 2, "E", "10", 200);
+            describe(&d, mine, &one);
+            describe(&d, other, "회의실 3층");
+            assert_eq!(result(&d), (0, one.clone(), false), "new {mine}");
+        }
     }
 
     /// The same key made on both sides with different values is still a conflict
