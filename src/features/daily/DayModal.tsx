@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { richPlain } from "../../lib/rich";
 import { db, Row } from "../../lib/api";
 import { useOnce } from "../../lib/hooks";
@@ -90,19 +90,32 @@ export function DayModal({ date, day, presets, onClose }: { date: string; day: D
   // a number = a memo for that preset.
   const [memoFor, setMemoFor] = useState<number | null | undefined>(undefined);
   const [note, setNote] = useState("");
-  useUnsaved(memoFor !== undefined && !!note.trim());
+  const pending = memoFor !== undefined && !!note.trim();
+  useUnsaved(pending);
+  // Asks before a note being typed is dropped. (Modal's own question, `form`, would miss a text
+  // pasted in one go.) A second Esc can come before the question is on screen: it does not ask again.
+  const asking = useRef(false);
+  const mayDrop = async () => {
+    if (!pending) return true;
+    if (asking.current) return false;
+    asking.current = true;
+    try {
+      return await confirmDialog("적던 메모를 저장하지 않고 버릴까요?", true, "버리기");
+    } finally {
+      asking.current = false;
+    }
+  };
   const noteLabelId = useId();
   const logsOf = (pid: number) => day.logs.filter((l) => l.preset_id === pid);
 
-  // A memo item opens the note box; a check item is checked/unchecked at once.
-  const toggle = async (p: Row) => {
-    if (p.kind === "memo") {
-      setMemoFor(p.id);
-      setNote("");
-      return;
-    }
-    await toggleCheck(date, p.id, day.logs);
+  // Opens the note box for memo item `id` (null = a free memo); pressed again, it keeps the text.
+  const openNote = async (id: number | null) => {
+    if (memoFor === id || !(await mayDrop())) return;
+    setMemoFor(id);
+    setNote("");
   };
+  // A memo item opens the note box; a check item is checked/unchecked at once.
+  const toggle = (p: Row) => (p.kind === "memo" ? openNote(p.id) : toggleCheck(date, p.id, day.logs));
   // A note is a log with `note` set (preset_id null for a free memo).
   const saveNote = useOnce(async () => {
     if (!note.trim()) return;
@@ -110,10 +123,22 @@ export function DayModal({ date, day, presets, onClose }: { date: string; day: D
     setMemoFor(undefined);
     setNote("");
   });
+  const noteBox = useRef<HTMLDivElement>(null);
+  const close = async () => {
+    // On Esc the dialog has let go of the focus. It takes it back before the question, which
+    // returns it there: after 취소, Tab must not walk through the page behind.
+    if (pending && document.activeElement === document.body) noteBox.current?.closest<HTMLElement>("[role=dialog]")?.focus({ preventScroll: true });
+    if (await mayDrop()) onClose();
+  };
+  // 완료 also stores the note still in the box (not stored: it throws, and the dialog stays).
+  const finish = async () => {
+    if (pending) await saveNote();
+    onClose();
+  };
 
   return (
     // steady (and .day-log on a PC): checks and notes change the content's height, not the dialog's.
-    <Modal open steady onClose={onClose} title={`${fmtDate(date)} 기록`} footer={<button className="btn primary" onClick={onClose}>완료</button>}>
+    <Modal open steady onClose={close} title={`${fmtDate(date)} 기록`} footer={<button className="btn primary" onClick={finish}>완료</button>}>
       <p className="muted small" style={{ marginTop: 0 }}>눌러서 이 날 한 일로 기록합니다. 점선 항목은 이 날 하기로 정해 둔 일입니다.</p>
       <div className="preset-pick">
         {presets.map((p) => {
@@ -123,10 +148,10 @@ export function DayModal({ date, day, presets, onClose }: { date: string; day: D
             <PresetButton key={p.id} p={p} done={done} planned={planned} onClick={() => toggle(p)} />
           );
         })}
-        <button className="preset-btn" onClick={() => { setMemoFor(null); setNote(""); }}><Icon svg={addIcon} size={18} /> 자유 메모</button>
+        <button className="preset-btn" onClick={() => openNote(null)}><Icon svg={addIcon} size={18} /> 자유 메모</button>
       </div>
       {memoFor !== undefined && (
-        <div className="section" style={{ marginTop: 14 }}>
+        <div ref={noteBox} className="section" style={{ marginTop: 14 }}>
           <div className="field-label" id={noteLabelId}>{memoFor ? presets.find((p) => p.id === memoFor)?.label : "자유 메모"}</div>
           {/* RichText takes no label of its own; the group names it after the caption. */}
           <div role="group" aria-labelledby={noteLabelId}>
