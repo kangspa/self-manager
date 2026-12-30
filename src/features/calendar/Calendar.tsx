@@ -1,9 +1,9 @@
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { richFirstLine } from "../../lib/rich";
 import { api, db, Row } from "../../lib/api";
 import { useMediaQuery, useOnce, useRows } from "../../lib/hooks";
 import { isDay, isHm, useLinkQuery } from "../../lib/links";
-import { addDays, daysBetween, fmtDate, keepLength, monthSpan, overlaps, today } from "../../lib/date";
+import { addDays, daysBetween, eventLastDay, fmtDate, joinEvents, keepLength, monthSpan, overlaps, today } from "../../lib/date";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
 import { scheduleReminder, cancelReminder } from "./reminders";
 import { confirmDialog, Empty, Field, FootError, Modal, PageHeader, pressable, run, toast } from "../../components/ui";
@@ -147,7 +147,7 @@ function EventEditor({ ev, onClose }: { ev: Partial<Row>; onClose: () => void })
 /** "09:00~10:00" / "종일" / multi-day ranges, as seen from day `d`. */
 function timeText(e: Row, d: string) {
   if (e.all_day) return "종일";
-  const s = e.start_at.slice(0, 10), en = (e.end_at || e.start_at).slice(0, 10);
+  const s = e.start_at.slice(0, 10), en = eventLastDay(e);
   const st = s === d ? e.start_at.slice(11, 16) : "…";
   const et = e.end_at ? (en === d ? e.end_at.slice(11, 16) : "…") : "";
   return et ? `${st}~${et}` : st;
@@ -175,6 +175,9 @@ function EventRows({ events, day, onOpen }: { events: Row[]; day: string; onOpen
   );
 }
 
+/** All-day events first, then by start. */
+const EVENT_ORDER: [string, "asc" | "desc"][] = [["all_day", "desc"], ["start_at", "asc"]];
+
 /** The calendar page. No props. */
 export default function Calendar() {
   const p = usePeriod("calendar", "month");
@@ -191,15 +194,20 @@ export default function Calendar() {
   };
   // The month view shows whole weeks (see monthSpan in lib/date).
   const [from, to] = p.mode === "month" ? monthSpan(p.anchor) : p.range;
-  // Events that started up to 40 days before the range can still be running in it.
-  // (`${to}T99` sorts after any time on the last day.)
-  const { rows, loading, fresh } = useRows("events", { filters: [{ col: "start_at", op: "<=", value: `${to}T99` }, { col: "start_at", op: ">=", value: addDays(from, -40) }], order: [["all_day", "desc"], ["start_at", "asc"]], limit: 5000 });
+  // Two queries: the events that start in the range or shortly before it, and the
+  // older ones still running in it. (`${to}T99` sorts after any time on the last day.)
+  const since = addDays(from, -40);
+  const near = useRows("events", { filters: [{ col: "start_at", op: "<=", value: `${to}T99` }, { col: "start_at", op: ">=", value: since }], order: EVENT_ORDER, limit: 5000 });
+  const older = useRows("events", { filters: [{ col: "start_at", op: "<", value: since }, { col: "end_at", op: ">=", value: from }], order: EVENT_ORDER, limit: 5000 });
+  const fresh = near.fresh && older.fresh;
+  // In EVENT_ORDER as a whole: every day lists its all-day events first.
+  const rows = useMemo(() => joinEvents(older.rows, near.rows).sort((a, b) => (b.all_day ?? 0) - (a.all_day ?? 0) || (a.start_at < b.start_at ? -1 : a.start_at > b.start_at ? 1 : 0)), [older.rows, near.rows]);
   // The period drawn: the previous one stays (not usable) until the events of a new
   // one are read. Drawn empty first, the weeks and lists would shrink and grow back.
   const drawn = useRef<{ mode: typeof p.mode; anchor: string; from: string; to: string; rows: Row[] } | null>(null);
-  if (fresh || (!loading && !drawn.current)) drawn.current = { mode: p.mode, anchor: p.anchor, from, to, rows };
+  if (fresh) drawn.current = { mode: p.mode, anchor: p.anchor, from, to, rows };
   const v = drawn.current;
-  const onDay = (d: string) => (v?.rows ?? []).filter((e) => overlaps(e.start_at, e.end_at, d, d));
+  const onDay = (d: string) => (v?.rows ?? []).filter((e) => overlaps(e.start_at, eventLastDay(e), d, d));
   const newAt = (d: string) => setEdit({ start_at: `${d}T09:00`, end_at: `${d}T10:00` });
   // The day "일정 추가" (header) uses: the picked day in month view, else the shown day/week.
   const focus = p.mode === "month" ? sel : p.anchor;

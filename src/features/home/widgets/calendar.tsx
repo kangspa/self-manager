@@ -1,7 +1,6 @@
 import { useRows, useToday } from "../../../lib/hooks";
-import { addDays, overlaps } from "../../../lib/date";
+import { addDays, eventLastDay, joinEvents, overlaps } from "../../../lib/date";
 import { mmdd as md } from "../../../lib/date";
-import type { Row } from "../../../lib/api";
 import { link } from "../../../lib/links";
 import { F, labelOf, Note, pick, Seg } from "./shared";
 import type { ConfigProps, ViewProps, WidgetDef } from "./types";
@@ -21,12 +20,12 @@ const EVENT_DAYS = [[1, "오늘"], [3, "3일"], [7, "7일"]] as const;
 function EventsView({ cfg }: ViewProps) {
   const days = pick(cfg.days, EVENT_DAYS, 1);
   const t = useToday();
-  // Read from 40 days back, like the calendar page: such an event can still be under way.
-  const read = useRows("events", { filters: [{ col: "start_at", op: ">=", value: addDays(t, -40) }, { col: "start_at", op: "<", value: addDays(t, days) }], order: [["start_at", "asc"]], limit: 1000 });
-  const fresh = read.fresh;
-  // One that ended at 00:00 today is over, though its last day is today.
-  const over = (e: Row) => !e.all_day && e.start_at < t && e.end_at?.slice(0, 16) === `${t}T00:00`;
-  const rows = read.rows.filter((e) => overlaps(e.start_at, e.end_at, t, addDays(t, days - 1)) && !over(e));
+  // Two queries, like the calendar page: the recent ones, and those begun earlier but still under way.
+  const since = addDays(t, -40);
+  const near = useRows("events", { filters: [{ col: "start_at", op: ">=", value: since }, { col: "start_at", op: "<", value: addDays(t, days) }], order: [["start_at", "asc"]], limit: 1000 });
+  const older = useRows("events", { filters: [{ col: "start_at", op: "<", value: since }, { col: "end_at", op: ">=", value: t }], order: [["start_at", "asc"]], limit: 1000 });
+  const fresh = near.fresh && older.fresh;
+  const rows = joinEvents(older.rows, near.rows).filter((e) => overlaps(e.start_at, eventLastDay(e), t, addDays(t, days - 1)));
   // Nothing until the rows for these settings arrived (no flash of old rows).
   if (!fresh) return null;
   if (!rows.length) return <Note>일정 없음</Note>;
@@ -34,7 +33,7 @@ function EventsView({ cfg }: ViewProps) {
     <>
       {rows.map((e) => (
         <div key={e.id} className="w-row" tabIndex={0} data-go={link.event(e.id)}>
-          <span className="meta">{e.start_at.slice(0, 10) < t ? `~${md(e.end_at)}` : <>{days > 1 ? `${md(e.start_at)} ` : ""}{e.all_day ? "종일" : e.start_at.slice(11, 16)}</>}</span>
+          <span className="meta">{e.start_at.slice(0, 10) < t ? `~${md(eventLastDay(e))}` : <>{days > 1 ? `${md(e.start_at)} ` : ""}{e.all_day ? "종일" : e.start_at.slice(11, 16)}</>}</span>
           <span className="ellipsis grow">{e.title}</span>
         </div>
       ))}

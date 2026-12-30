@@ -1,3 +1,4 @@
+import type { Row } from "./api";
 import { readStore, writeStore } from "./storage";
 
 /*
@@ -198,6 +199,26 @@ export function monthGrid(anchor: string) {
 
 /** Whether the date range [s, e] (e optional = single day) touches [a, b]. */
 export const overlaps = (s: string, e: string | null | undefined, a: string, b: string) => s.slice(0, 10) <= b && (e || s).slice(0, 10) >= a;
+
+/**
+ * The last day event `e` is on. One that ends at midnight ("22:00~00:00") is over when that day
+ * begins, so it is not on it; an all-day event is on its end day, and one without a length on its own.
+ * Used by: features/calendar/Calendar, features/home/widgets/calendar.
+ */
+export function eventLastDay(e: Row) {
+  const end: string = e.end_at || e.start_at;
+  return !e.all_day && end > e.start_at && end.slice(11, 16) === "00:00" ? addDays(end, -1) : end.slice(0, 10);
+}
+
+/**
+ * Events of two queries (begun before / since a day) as one list, each once: after an edit the
+ * two are read again one by one, and for a moment both can hold an event moved across that day.
+ * Used by: features/calendar/Calendar, features/home/widgets/calendar.
+ */
+export function joinEvents(older: Row[], near: Row[]) {
+  const ids = new Set(near.map((e) => e.id));
+  return [...older.filter((e) => !ids.has(e.id)), ...near];
+}
 
 /** `end` moved with its start: as long after `to` as it was after `from` (all date-times, or all dates). */
 export function keepLength(from: string, end: string, to: string) {
