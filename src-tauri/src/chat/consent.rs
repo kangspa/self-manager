@@ -16,7 +16,7 @@ pub(super) fn refuses(text: &str) -> bool {
     let grammar = crate::literal_regex(concat!(
         "안(돼|되|됩|됨|해|하|할|함|써|쓰|씀|찾|봐|궁금)",
         "|면안|지(마|말|않)|(마세요|마요|마라|말아|말고|말자|맙시다)",
-        "|아니|아뇨|싫|그만|취소|됐(어|고|다|습|으|네|거든|지|대)|필요(없|가없|는없)|ㄴㄴ|패스|금지|없이|빼고|않아도|않게|하면안|못하게|자제",
+        "|아니|아뇨|싫|그만|취소(해|하자|하고|할래|할게|요|좀|부탁|시켜|ㄱ|$)|됐(어|고|다|습|으|네|거든|지|대)|필요(없|가없|는없)|ㄴㄴ|패스|금지|없이|빼고|않아도|않게|하면안|못하게|자제",
         // "노땡큐", "스킵", "굳이?", "마음만 받을게", "이미 봤어", "관심 없어".
         "|노땡큐|스킵|스톱|멈춰|굳이|마음만|이미(봤|알|찾|확인|검색)|관심(없|이없)|궁금하지않|몰라도",
         // "내가 볼게", "직접 찾을게": the user will look it up.
@@ -434,7 +434,7 @@ pub(super) fn stops_search(text: &str) -> bool {
         .replace("대충하지", "대충");
     refuses_web(text)
         || crate::literal_regex(concat!(
-            "(하지|찾지|알려주지|검색하지)(마|말)|필요(없|가없|는없)|안해도|하면안|그만|취소|안돼",
+            "(하지|찾지|알려주지|검색하지)(마|말)|필요(없|가없|는없)|안해도|하면안|그만|취소(해|하자|하고|할래|할게|요|좀|부탁|시켜|ㄱ|$)|안돼",
             "|안(봐|볼|읽|찾아)|몰라도|안궁금|궁금하지않|궁금안|관심(없|이없)|아는데|알고있|이미(봤|알|찾|확인|검색)",
         ))
         .is_match(&t)
@@ -537,14 +537,15 @@ pub(super) fn questions_back(text: &str) -> bool {
         "글쎄",
         "고민",
         "내키",
-        "별로",
         "그건좀",
         "좀...",
         "애매",
         "했으면좋겠",
     ]
     .iter()
-    .any(|k| s.contains(k));
+    .any(|k| s.contains(k))
+        // "별로야", not "시간별로".
+        || words_of(text).iter().any(|w| w.starts_with("별로"));
     first_q || doubt
 }
 
@@ -1066,4 +1067,19 @@ pub(super) fn redirect(text: &str, before: &Before) -> Option<WebPlan> {
     }
     let q = m.query();
     (m.fresh() && !same(&q)).then_some(WebPlan::Search(q))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn by_the_hour_is_no_doubt() {
+        for t in ["응 시간별로 알려줘", "네 지역별로 검색해줘"] {
+            assert_eq!(reply_to_offer(t), Reply::Yes, "{t}");
+        }
+        for t in ["응 별로 안 내키는데", "별로야", "별로인데"] {
+            assert_ne!(reply_to_offer(t), Reply::Yes, "{t}");
+        }
+    }
 }

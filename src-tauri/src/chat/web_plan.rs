@@ -76,7 +76,7 @@ pub(super) fn follow_up(text: &str, prev: &str) -> Option<WebPlan> {
 /// ("내가 산 주식 주가"). A subject the whitelist does not know ("오늘
 /// 삼성전자 주가") is shown first. "인터넷에서 ... 찾아줘" asks for those words.
 pub(super) fn fresh_question(text: &str) -> Option<WebPlan> {
-    let mut t = terms_of(text, false);
+    let mut t = terms_in(text, false, asks_web(text));
     // "오늘 달러 얼마야?": the exchange rate.
     if t.topics.is_empty()
         && t.quals.iter().any(|q| CURRENCIES.contains(&q.as_str()))
@@ -522,4 +522,88 @@ pub(super) fn plan_web(text: &str, before: &Before) -> WebPlan {
         return p;
     }
     fresh_question(text).unwrap_or(fallback)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offer(q: &str) -> WebPlan {
+        WebPlan::Offer(q.into())
+    }
+
+    #[test]
+    fn an_explicit_search_keeps_the_words_typed() {
+        let none = Before::default();
+        for (t, q) in [
+            ("인터넷에서 강남 피부과 추천 검색해줘", "강남 피부과 추천"),
+            ("인터넷에서 자동차 보험 비교 검색해줘", "자동차 보험 비교"),
+            ("인터넷에서 감기 약 추천 찾아줘", "감기 약 추천"),
+            ("구글에서 손예진 배우 나이 찾아줘", "손예진 배우 나이"),
+        ] {
+            assert_eq!(plan_web(t, &none), offer(q), "{t}");
+        }
+        // Not asked for in so many words: as before.
+        assert_eq!(
+            plan_web("엄마 병원 가는데 서울 날씨 어때?", &none),
+            WebPlan::Search("서울 날씨".into())
+        );
+        // People and phone numbers stay out.
+        assert_eq!(
+            plan_web("인터넷에서 우리 남편 이름 검색해줘", &none),
+            WebPlan::Model
+        );
+    }
+
+    #[test]
+    fn food_and_conditions_are_no_places() {
+        let after = Before {
+            searched: Some("서울 오늘 날씨".into()),
+            ..Default::default()
+        };
+        for t in ["점심 짜장면 어때?", "늦으면?", "취소되면?", "비빔면은?"] {
+            assert_eq!(plan_web(t, &after), WebPlan::Model, "{t}");
+        }
+        assert_eq!(
+            plan_web("강남구는?", &after),
+            offer("서울 강남구 오늘 날씨")
+        );
+    }
+
+    #[test]
+    fn a_remark_about_the_weather_is_not_searched() {
+        let none = Before::default();
+        for t in [
+            "오늘 서울 날씨 추우니까",
+            "오늘 서울 날씨 추우니까요",
+            "오늘 서울 날씨 좋구나",
+        ] {
+            assert_eq!(plan_web(t, &none), WebPlan::Model, "{t}");
+        }
+        for t in [
+            "오늘 서울 날씨 어떻습니까",
+            "오늘 서울 날씨 춥습니까",
+            "오늘 서울 날씨 추울까",
+            "오늘 서울 날씨 추우니까?",
+        ] {
+            assert_eq!(
+                plan_web(t, &none),
+                WebPlan::Search("서울 오늘 날씨".into()),
+                "{t}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancelling_something_else_is_no_refusal() {
+        let asked = Before {
+            asked: true,
+            prev_question: Some("서울 오늘 날씨".into()),
+            ..Default::default()
+        };
+        assert_eq!(plan_web("KTX 취소 수수료 알려줘", &asked), WebPlan::Model);
+        for t in ["취소해줘", "취소", "아 취소", "검색 취소", "검색 취소해줘"] {
+            assert_eq!(plan_web(t, &asked), WebPlan::Declined, "{t}");
+        }
+    }
 }

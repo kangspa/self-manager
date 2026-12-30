@@ -3150,7 +3150,7 @@ mod tests {
         ] {
             assert_eq!(plan_web(model, &none), WebPlan::Model, "{model}");
         }
-        // Changed on purpose: even an explicit request shows words the whitelist does not know.
+        // Even an explicit request with words the whitelist does not know is an Offer.
         assert_eq!(
             plan_web("인터넷에서 아이폰 가격 검색해줘", &none),
             offer("아이폰 가격")
@@ -3158,8 +3158,8 @@ mod tests {
         assert_eq!(plan_web("환율 인터넷에서 찾아줘", &none), search("환율"));
         assert_eq!(
             plan_web("인터넷에서 엄마 생일 선물 추천 검색해줘", &none),
-            offer("선물 추천"),
-            "personal words are dropped and the rest shown first"
+            offer("생일 선물 추천"),
+            "words for people are dropped, the other words typed stay"
         );
         // G: particles and time words.
         for (t, q) in [
@@ -3580,7 +3580,7 @@ mod tests {
         ] {
             assert!(asks_web(ask), "{ask}");
         }
-        // Explicit or not, words the whitelist does not know are shown first.
+        // Explicit or not, a query with words the whitelist does not know is an Offer.
         assert_eq!(plan_web("구글에서 김민준 찾아봐", &none), offer("김민준"));
         assert_eq!(
             plan_web("인터넷 검색해줘 오늘 환율", &none),
@@ -3589,7 +3589,7 @@ mod tests {
         assert_eq!(plan_web("구글 주가 알려줘", &none), offer("구글 주가"));
         assert_eq!(
             plan_web("인터넷에 서울아산병원 진료 시간 검색해줘", &none),
-            WebPlan::Model
+            offer("서울아산병원 진료 시간")
         );
     }
 
