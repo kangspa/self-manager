@@ -7,7 +7,9 @@ pub(super) type Days = (chrono::NaiveDate, chrono::NaiveDate);
 
 /// A part of a month at the start of `after` ("초", "중순", "말에"):
 /// (its length in bytes, first day, last day; 31 for the month's end).
-pub(super) fn month_part(after: &str) -> Option<(usize, u32, u32)> {
+/// `ends`: whether a typed word ended that many bytes in ("11월 말 지출", not
+/// "11월 말고"), which the joined text alone does not tell.
+pub(super) fn month_part(after: &str, ends: impl Fn(usize) -> bool) -> Option<(usize, u32, u32)> {
     [
         ("초순", 1, 10),
         ("상순", 1, 10),
@@ -31,7 +33,11 @@ pub(super) fn month_part(after: &str) -> Option<(usize, u32, u32)> {
         ("말", 21, 31),
     ]
     .iter()
-    .find(|(p, _, _)| after.strip_prefix(p).is_some_and(date_end))
+    .find(|(p, _, _)| {
+        after
+            .strip_prefix(p)
+            .is_some_and(|r| date_end(r) || ends(p.len()))
+    })
     .map(|(p, lo, hi)| (p.len(), *lo, *hi))
 }
 
@@ -39,7 +45,7 @@ pub(super) fn month_part(after: &str) -> Option<(usize, u32, u32)> {
 /// time of day ("7시", "5시간", "30분"): read by `record_spans`, never in
 /// a row's text.
 pub(super) fn time_word(w: &str) -> bool {
-    if month_part(w).is_some_and(|(len, _, _)| {
+    if month_part(w, |_| false).is_some_and(|(len, _, _)| {
         let r = &w[len..];
         ["", "에", "엔", "쯤", "경", "께", "부터", "까지", "에는"].contains(&r)
     }) {
@@ -130,6 +136,14 @@ pub(super) enum Shift {
     Lasting,
 }
 
+/// The one of `days` nearest `today`, the later one on a tie.
+pub(super) fn nearest_day(
+    days: impl Iterator<Item = chrono::NaiveDate>,
+    today: chrono::NaiveDate,
+) -> Option<chrono::NaiveDate> {
+    days.min_by_key(|d| ((*d - today).num_days().abs(), *d < today))
+}
+
 /// The days a record question names, each span on its own, sorted, the
 /// overlapping or touching ones joined: "12월 12일", "11월", "5일",
 /// "오늘", "어제", "엊그제", "지난주", "지지난주", "지난 수요일", "주말",
@@ -138,7 +152,9 @@ pub(super) enum Shift {
 /// 전", "1년 전 오늘", "며칠 전", "최근 일주일", "최근", "3일부터 10일까지",
 /// "11월부터 2월까지", "12월 3일 이전", "5일 전후"... A date with no year
 /// that would be after `today` is last year's (the question is about the
-/// past). A date word counts only where its word ends or goes on as a date
+/// past), but one asked about plans ("12월 25일 일정", "금요일에 약속 있어?")
+/// is the nearest or the coming one. "다음 금요일" is next week's, never the
+/// one of this week. A date word counts only where its word ends or goes on as a date
 /// (`date_end`): "오늘의집", "지난 해외여행", "저번 주유" are not dates.
 pub(super) fn record_spans(text: &str, today: chrono::NaiveDate) -> Vec<Days> {
     spans_in(text, today, true)
@@ -152,6 +168,17 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
     let (compact, ends) = date_text(text);
     // A date word ending at `e` ends there or goes on as a date.
     let ends_ok = |e: usize| ends.contains(&e) || date_end(&compact[e..]);
+    // The rest of the typed word `e` falls in.
+    let rest_of_word = |e: usize| {
+        let end = ends.iter().find(|&&x| x >= e).copied();
+        &compact[e..end.unwrap_or(compact.len())]
+    };
+    // A question about plans ("이번 주 일정", "이번 달 할 일") looks to the
+    // end of the week, month or year; one about the past up to today.
+    let ahead = about_plans(text);
+    // Its dates with no year or week of their own are still to come, unless
+    // it is about what was done ("12월 1일에 예약한 거").
+    let coming = ahead && !says_done(text);
     let ymd = |y: i32, m: u32, d: u32| NaiveDate::from_ymd_opt(y, m, d);
     let month_end = |y: i32, m: u32| {
         let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
@@ -170,6 +197,21 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
         .with_day(1)
         .and_then(|d| d.pred_opt())
         .unwrap_or(today);
+    let next_month_start = month_end(today.year(), today.month())
+        .and_then(|e| e.succ_opt())
+        .unwrap_or(today);
+    // Months said from today, the longer name first: a day in each.
+    let months = [
+        ("지지난달", two_months_end),
+        ("저저번달", two_months_end),
+        ("지난달", last_month_end),
+        ("저번달", last_month_end),
+        ("이번달", today),
+        ("요번달", today),
+        ("이달", today),
+        ("다음달", next_month_start),
+        ("담달", next_month_start),
+    ];
     // Every date named: where it starts and ends in `compact`, its days,
     // how a range may move it. A later pattern skips text an earlier one
     // took.
@@ -304,7 +346,7 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
     // 월요일부터 수요일까지"); alone, the latest one begun by today. 평일,
     // 주중, 주초, 중반 and 후반 need a week.
     let day_re = crate::literal_regex(
-        r"(지지난주|저저번주|지난주|저번주|이번주|요번주|(\d{1,2})주전|지지난|저저번|지난|저번|이번|요번)?(?:([월화수목금토일])요일|(주말|평일|주중|주초|중반|후반))",
+        r"(지지난주|저저번주|지난주|저번주|이번주|요번주|다음주|담주|(\d{1,2})주전|지지난|저저번|지난|저번|이번|요번|다음|담)?(?:([월화수목금토일])요일|(주말|평일|주중|주초|중반|후반))",
     );
     let mut prev_week = None;
     for c in day_re.captures_iter(&compact) {
@@ -322,6 +364,15 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
             continue;
         }
         let part = c.get(4).map(|w| w.as_str());
+        let lead = c.get(1).map(|w| w.as_str()).filter(|w| {
+            // "상담 금요일", "부담 주말": the end of another word.
+            !w.starts_with('담') || m.start() == 0 || ends.contains(&m.start())
+        });
+        let next_week = matches!(lead, Some("다음주" | "담주" | "다음" | "담"));
+        // "다음 주 중에": any day of that week, weekend included.
+        if next_week && part == Some("주중") {
+            continue;
+        }
         let (lo, hi) = match (c.get(3), part) {
             (Some(d), _) => {
                 let i = "월화수목금토일"
@@ -343,7 +394,8 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
         } else {
             monday - Duration::days(7)
         };
-        let named = match c.get(1).map(|w| w.as_str()) {
+        let named = match lead {
+            _ if next_week => Some(monday + Duration::days(7)),
             Some("지지난주" | "저저번주") => Some(monday - Duration::days(14)),
             Some("지난주" | "저번주") => Some(monday - Duration::days(7)),
             Some("이번주" | "요번주" | "이번" | "요번") => Some(monday),
@@ -363,6 +415,15 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
             (Some(w), _) => (w, Shift::None),
             (None, Some(w)) => (w, Shift::Week),
             (None, None) if part.is_some_and(|w| w != "주말") => continue,
+            // "금요일에 약속 있어?": the coming one, today included.
+            (None, None) if coming && part.is_none() => (
+                if monday + Duration::days(lo) >= today {
+                    monday
+                } else {
+                    monday + Duration::days(7)
+                },
+                Shift::Week,
+            ),
             // A bare 주말 not begun yet is the coming one unless the question
             // is in the past tense ("주말에 뭐 있더라" on a Friday, but "주말에
             // 뭐 먹었지?").
@@ -379,9 +440,9 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
         };
         prev_week = Some(week);
         let (f, t) = (week + Duration::days(lo), week + Duration::days(hi));
-        // Days still to come ("이번 주말 일정") stay whole; the past ends
-        // today.
-        let t = if f > today { t } else { t.min(today) };
+        // Days still to come ("이번 주말 일정", on its Saturday too) stay
+        // whole; the past ends today.
+        let t = if f > today || ahead { t } else { t.min(today) };
         items.push((m.start(), m.end(), (f, t), shift));
     }
 
@@ -396,8 +457,26 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
         let (Some(m), Some((n, unit))) = (c.get(0), amount(&c, 2)) else {
             continue;
         };
-        let lead = c.get(1).map(|l| l.as_str());
+        // "중요한 주제", "했어요 한 달 동안": 요 there ends another word.
+        let lead = c
+            .get(1)
+            .map(|l| l.as_str())
+            .filter(|l| *l != "요" || m.start() == 0 || ends.contains(&m.start()));
         let lasting = c.get(7).is_some();
+        // "최근 한 주문", "최근 한 해외여행": the unit starts another word.
+        let split = c
+            .get(2)
+            .or_else(|| c.get(4))
+            .is_some_and(|n| ends.contains(&n.end()));
+        if !lasting
+            && split
+            && !ends_ok(m.end())
+            && !["치", "정도", "째", "꺼", "거", "것", "인"]
+                .iter()
+                .any(|k| rest_of_word(m.end()).starts_with(k))
+        {
+            continue;
+        }
         let rate = !lasting && compact[m.end()..].starts_with('에');
         // "1일과 10일 사이": two dates, not a length.
         let pair = c.get(7).is_some_and(|s| s.as_str() == "사이")
@@ -434,6 +513,21 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
         if after_date(m.start()) || after.starts_with('후') || !free(&items, m.start(), m.end()) {
             continue;
         }
+        // "10일 전기요금", "5일 전화", "한 달 전부": 전 starts another word.
+        let jeon = m.end() - c.get(6).map_or(0, |o| o.len()) - "전".len();
+        if ends.contains(&jeon) && !ends.contains(&m.end()) {
+            const AFTER_AGO: &[&str] = &[
+                "에", "엔", "까지", "까진", "부터", "부턴", "의", "이", "인", "였", "임?", "꺼",
+                "거", "것", "만", "도", "은", "는", "으로", "과", "랑", "하고", "보다", "보단",
+                "처럼", "날", "오늘",
+            ];
+            let rest = rest_of_word(m.end());
+            if rest.starts_with(|c: char| ('가'..='힣').contains(&c))
+                && !AFTER_AGO.iter().any(|k| rest.starts_with(k))
+            {
+                continue;
+            }
+        }
         let exact = c.get(6).is_some() || after.starts_with("부터") || after.starts_with("까지");
         let span = match unit.as_str() {
             "일" => back(n, "일").map(|d| (d, d)),
@@ -463,10 +557,11 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
     let year_of_word = |w: &str| match w {
         "재작년" => today.year() - 2,
         "작년" | "지난해" => today.year() - 1,
+        "내년" => today.year() + 1,
         _ => today.year(),
     };
     let year_part_re = crate::literal_regex(
-        r"(재작년|작년|지난해|올해|금년|올)(연초|연말|초|말|상반기|하반기|봄|여름|가을|겨울|마지막날|첫날)|(지난|저번)?(연초|연말|상반기|하반기)",
+        r"(재작년|작년|지난해|올해|금년|올|내년)(연초|연말|초|말|상반기|하반기|봄|여름|가을|겨울|마지막날|첫날)|(지난|저번)?(연초|연말|상반기|하반기)",
     );
     for c in year_part_re.captures_iter(&compact) {
         let Some(m) = c.get(0) else { continue };
@@ -519,25 +614,17 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
     // is the latest January over.
     let year_word = |prefix: &str| -> Option<(usize, i32)> {
         let p = prefix.strip_suffix('에').unwrap_or(prefix);
-        ["재작년", "작년", "지난해", "올해", "금년"]
+        ["재작년", "작년", "지난해", "올해", "금년", "내년"]
             .iter()
             .find(|w| p.ends_with(*w))
             .map(|w| (p.len() - w.len(), year_of_word(w)))
     };
     let month_word = |prefix: &str| -> Option<(usize, NaiveDate)> {
         let p = prefix.strip_suffix('에').unwrap_or(prefix);
-        [
-            ("지지난달", two_months_end),
-            ("저저번달", two_months_end),
-            ("지난달", last_month_end),
-            ("저번달", last_month_end),
-            ("이번달", today),
-            ("요번달", today),
-            ("이달", today),
-        ]
-        .iter()
-        .find(|(w, _)| p.ends_with(w))
-        .map(|(w, d)| (p.len() - w.len(), *d))
+        months
+            .iter()
+            .find(|(w, _)| p.ends_with(w))
+            .map(|(w, d)| (p.len() - w.len(), *d))
     };
     let mut prev_month: Option<(i32, u32)> = None;
     let mut prev_year: Option<i32> = None;
@@ -567,7 +654,7 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
             // "11월 초", "12월 중순", "11월 말일", "11월 첫째 주".
             let part = match num(3) {
                 Some(_) => None,
-                None => month_part(&compact[m.end()..]),
+                None => month_part(&compact[m.end()..], |n| ends.contains(&(m.end() + n))),
             };
             let (lo, hi) = match (num(3), part) {
                 (Some(d), _) => (d, d),
@@ -597,6 +684,12 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
                 if !over {
                     y -= 1;
                 }
+            } else if anchored.is_none() && coming {
+                // "12월 25일 일정", "1월 3일 약속": the nearest one.
+                let starts = [y - 1, y, y + 1].into_iter();
+                let starts = starts.filter_map(|y| Some(part_of(y, mo, lo, lo)?.0));
+                y = nearest_day(starts, today).map_or(y, |d| d.year());
+                shift = Shift::Rolled;
             } else if anchored.is_none() && part_of(y, mo, lo, lo).is_some_and(|f| f.0 > today) {
                 // No year and still to come: last year's.
                 y -= 1;
@@ -613,6 +706,10 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
                 _ => part_of(y, mo, lo, hi),
             }
         } else if let Some(d) = num(4) {
+            // "120일 선물": the end of a longer number.
+            if prefix.ends_with(|c: char| c.is_ascii_digit()) {
+                continue;
+            }
             // "5일장", "1일 1커피", "3일 연속", "7일 무료체험": a count.
             let next = &compact[end..];
             if !ends_ok(end)
@@ -636,6 +733,11 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
             } else if let Some((y, mo)) = prev_month {
                 shift = Shift::Month;
                 ymd(y, mo, d)
+            } else if coming {
+                // "25일에 약속 있어?": the nearest one.
+                shift = Shift::Month;
+                let near = [last_month_end, today, next_month_start].into_iter();
+                nearest_day(near.filter_map(|mo| ymd(mo.year(), mo.month(), d)), today)
             } else {
                 shift = Shift::Month;
                 // This month's if it has come, else the latest month that
@@ -670,24 +772,21 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
             }
         }
     }
-    // "지난달 말", "이번 달 초", "지난달 마지막 날".
-    for (name, month) in [
-        ("지지난달", two_months_end),
-        ("저저번달", two_months_end),
-        ("지난달", last_month_end),
-        ("저번달", last_month_end),
-        ("이번달", today),
-        ("요번달", today),
-        ("이달", today),
-    ] {
+    // "지난달 말", "이번 달 초", "지난달 마지막 날", "다음 달 초".
+    for (name, month) in months {
         for (s, _) in compact.match_indices(name) {
             let e = s + name.len();
-            let Some((len, lo, hi)) = month_part(&compact[e..]) else {
+            let Some((len, lo, hi)) = month_part(&compact[e..], |n| ends.contains(&(e + n))) else {
                 continue;
             };
             if let Some(sp) = part_of(month.year(), month.month(), lo, hi) {
+                let to = if ahead || sp.0 > today {
+                    sp.1
+                } else {
+                    sp.1.min(today)
+                };
                 if free(&items, s, e + len) {
-                    items.push((s, e + len, (sp.0, sp.1.min(today).max(sp.0)), Shift::None));
+                    items.push((s, e + len, (sp.0, to), Shift::None));
                 }
             }
         }
@@ -701,9 +800,6 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
     };
     let year = |y: i32| ymd(y, 1, 1).zip(ymd(y, 12, 31));
     let few_days = Some((today - Duration::days(3), today - Duration::days(1)));
-    // A question about plans ("이번 주 일정", "이번 달 할 일") looks to the
-    // end of the week, month or year; one about the past up to today.
-    let ahead = about_plans(text);
     let this_year = ymd(today.year(), 1, 1).map(|f| {
         (
             f,
@@ -730,22 +826,12 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
             today
         },
     ));
-    let next_month = month_end(today.year(), today.month())
-        .and_then(|e| e.succ_opt())
-        .and_then(month_of);
-    let keys: [(&str, Option<Days>); 46] = [
+    let next_month = month_of(next_month_start);
+    let keys: [(&str, Option<Days>); 44] = [
         // Days ahead: plans, bookings, deadlines ("내일 일정 있나").
         ("내일모레", day(-2)),
         ("모레", day(-2)),
         ("내일", day(-1)),
-        (
-            "다음주말",
-            Some((monday + Duration::days(12), monday + Duration::days(13))),
-        ),
-        (
-            "담주말",
-            Some((monday + Duration::days(12), monday + Duration::days(13))),
-        ),
         ("다음주", week(-1)),
         ("담주", week(-1)),
         ("다음달", next_month),
@@ -793,6 +879,10 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
         let Some(span) = span else { continue };
         for (s, _) in compact.match_indices(name) {
             let e = s + name.len();
+            // "내 일 언제 끝났지": my work, not tomorrow.
+            if name == "내일" && ends.contains(&(s + "내".len())) {
+                continue;
+            }
             if ends_ok(e) && !named_of(name, &compact[e..]) && free(&items, s, e) {
                 items.push((s, e, span, Shift::None));
             }
@@ -879,29 +969,42 @@ pub(super) fn spans_in(text: &str, today: chrono::NaiveDate, nested: bool) -> Ve
             }
         }
         let after = &compact[end..];
+        // Whole particles only: "전부" is all of it, not 전 (before).
         let glued = |p: &str| {
             after.strip_prefix(p).is_some_and(|r| {
                 ends.contains(&(end + p.len()))
-                    || r.chars()
-                        .next()
-                        .is_none_or(|c| !('가'..='힣').contains(&c) || "에엔까부로의".contains(c))
+                    || r.chars().next().is_none_or(|c| !('가'..='힣').contains(&c))
+                    || ["에", "엔", "까지", "까진", "부터", "부턴", "로", "의"]
+                        .iter()
+                        .any(|t| r.starts_with(t))
             })
+        };
+        // "이번 주 다음 주 일정": 다음 there is a date of its own.
+        let next_named = items.get(i + 1).is_some_and(|n| n.0 == end);
+        // Plans from a day on: a month ahead, not only up to today.
+        let onward = if coming {
+            span.1.max(today) + Duration::days(30)
+        } else {
+            today.max(span.1)
         };
         spans.push(if glued("전후") {
             let f = span.0 - Duration::days(3);
-            (f, (span.1 + Duration::days(3)).min(today).max(f))
+            let t = span.1 + Duration::days(3);
+            (f, if coming { t } else { t.min(today).max(f) })
         } else if glued("전날") || glued("전일") {
             (span.0 - Duration::days(1), span.0 - Duration::days(1))
-        } else if glued("다음날") || glued("이튿날") || glued("다음") {
+        } else if glued("다음날") || glued("이튿날") || (glued("다음") && !next_named) {
             (span.1 + Duration::days(1), span.1 + Duration::days(1))
         } else if glued("이전") || glued("전") {
             (long_ago, span.0.pred_opt().unwrap_or(span.0))
         } else if after.starts_with("까지") {
             (long_ago, span.1)
-        } else if glued("이후") || glued("이래") || after.starts_with("부터") {
+        } else if glued("이래") {
             (span.0, today.max(span.1))
+        } else if glued("이후") || after.starts_with("부터") {
+            (span.0, onward)
         } else if glued("후") {
-            (span.1.succ_opt().unwrap_or(span.1), today.max(span.1))
+            (span.1.succ_opt().unwrap_or(span.1), onward)
         } else {
             span
         });
@@ -1028,5 +1131,194 @@ pub(super) fn date_token(t: &str) -> bool {
         [y, m] if y.len() == 4 => num(y, 1900, 2100) && num(m, 1, 12),
         [m, d] => num(m, 1, 12) && num(d, 1, 31),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(s: &str) -> chrono::NaiveDate {
+        chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    /// (the question, its spans) asked on `today`; "a~b" or one day.
+    fn check(today: &str, rows: &[(&str, &str)]) {
+        for (q, want) in rows {
+            let want: Vec<Days> = want
+                .split_whitespace()
+                .map(|s| match s.split_once('~') {
+                    Some((a, b)) => (d(a), d(b)),
+                    None => (d(s), d(s)),
+                })
+                .collect();
+            assert_eq!(record_spans(q, d(today)), want, "{q} @{today}");
+        }
+    }
+
+    // A Wednesday.
+    const WED: &str = "2026-12-16";
+
+    #[test]
+    fn all_of_it_is_not_before_it() {
+        check(
+            WED,
+            &[
+                ("이번 달 전부 얼마 썼어?", "2026-12-01~2026-12-16"),
+                ("어제 전부 얼마 썼어?", "2026-12-15"),
+                ("지난달 전부 보여줘", "2026-11-01~2026-11-30"),
+                ("한 달 전부 얼마 썼어?", ""),
+                ("이번 주 다음 주 일정", "2026-12-14~2026-12-27"),
+                // Still before, after and around.
+                ("12월 3일 전부터 뭐 샀지", "1900-01-01~2026-12-02"),
+                ("12월 5일 전까지 산 거", "1900-01-01~2026-12-04"),
+                ("12월 5일 전까진 뭐 했지", "1900-01-01~2026-12-04"),
+                ("11월 이후로 뭐 샀지", "2026-11-01~2026-12-16"),
+                ("12월 5일 전후로 뭐 샀지", "2026-12-02~2026-12-08"),
+                ("12월 5일 다음 날 뭐 했지", "2026-12-06"),
+            ],
+        );
+    }
+
+    #[test]
+    fn plans_look_ahead() {
+        check(
+            WED,
+            &[
+                ("12월 25일 일정 뭐 있어?", "2026-12-25"),
+                ("1월 3일 일정 뭐야?", "2027-01-03"),
+                ("11월 3일 일정", "2026-11-03"),
+                ("금요일에 약속 있어?", "2026-12-18"),
+                ("수요일에 약속 있어?", "2026-12-16"),
+                ("월요일에 약속 있어?", "2026-12-21"),
+                ("금요일까지 할 일 뭐야?", "1900-01-01~2026-12-18"),
+                ("25일에 약속 있어?", "2026-12-25"),
+                ("12월 28일부터 1월 3일까지 일정", "2026-12-28~2027-01-03"),
+                ("28일부터 3일까지 일정", "2026-12-28~2027-01-03"),
+                ("12월 25일 전후로 일정 있어?", "2026-12-22~2026-12-28"),
+                // Not about plans, or about what was done: the past.
+                ("금요일에 뭐 먹었지?", "2026-12-11"),
+                ("금요일에 운동 기록 있어?", "2026-12-11"),
+                ("3월 메모 있어?", "2026-03-01~2026-03-31"),
+                ("25일에 약속 있었나?", "2026-11-25"),
+                ("12월 25일에 예약한 거", "2025-12-25"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_part_of_a_month_before_a_noun() {
+        check(
+            WED,
+            &[
+                ("지난달 초 식비 얼마야?", "2026-11-01~2026-11-10"),
+                ("지난달 말 카드값 얼마야?", "2026-11-21~2026-11-30"),
+                ("11월 말 지출 얼마야?", "2026-11-21~2026-11-30"),
+                ("11월 중순 지출", "2026-11-11~2026-11-20"),
+                ("11월 첫째 주 식비", "2026-11-01~2026-11-07"),
+                // Other words: the whole month.
+                ("11월 말고 12월", "2026-11-01~2026-12-31"),
+                ("11월 초밥 얼마 썼지", "2026-11-01~2026-11-30"),
+                ("11월 첫 주문 뭐였지", "2026-11-01~2026-11-30"),
+                ("이번 달 초대장 보냈나", "2026-12-01~2026-12-16"),
+            ],
+        );
+    }
+
+    #[test]
+    fn next_week_month_and_year() {
+        check(
+            WED,
+            &[
+                ("다음 주말 일정 있어?", "2026-12-26~2026-12-27"),
+                ("담주말 일정", "2026-12-26~2026-12-27"),
+                ("다음 주 금요일 일정 뭐야?", "2026-12-25"),
+                ("다음 금요일 일정", "2026-12-25"),
+                ("다음주 일정", "2026-12-21~2026-12-27"),
+                ("다음 주 중에 일정 있어?", "2026-12-21~2026-12-27"),
+                ("다음 달 5일 일정 있어?", "2027-01-05"),
+                ("다음 달 초 일정", "2027-01-01~2027-01-10"),
+                ("다음 달 말 약속", "2027-01-21~2027-01-31"),
+                ("다음 달 일정", "2027-01-01~2027-01-31"),
+                ("내년 3월 일정", "2027-03-01~2027-03-31"),
+                ("내년 초 일정", "2027-01-01~2027-02-28"),
+                ("내년 상반기 계획", "2027-01-01~2027-06-30"),
+                ("내년 계획", "2027-01-01~2027-12-31"),
+                // 담 only as a word of its own.
+                ("상담 금요일에 했지?", "2026-12-11"),
+            ],
+        );
+    }
+
+    #[test]
+    fn plans_in_a_period_begun_are_not_cut_today() {
+        check(
+            "2026-12-19",
+            &[
+                ("주말 일정 뭐 있어?", "2026-12-19~2026-12-20"),
+                ("이번 주말 일정 뭐 있어?", "2026-12-19~2026-12-20"),
+                ("이번 주말에 산 거", "2026-12-19"),
+            ],
+        );
+        check(
+            WED,
+            &[
+                ("이번 달 말에 약속 있어?", "2026-12-21~2026-12-31"),
+                ("이번 달 말 일정", "2026-12-21~2026-12-31"),
+                ("이번 달 중순 약속", "2026-12-11~2026-12-20"),
+                ("이번 달 중순에 산 거", "2026-12-11~2026-12-16"),
+                ("오늘 이후 일정 알려줘", "2026-12-16~2027-01-15"),
+                ("오늘부터 일정", "2026-12-16~2027-01-15"),
+                ("내일부터 일정 알려줘", "2026-12-17~2027-01-16"),
+                ("12월 1일부터 예약한 거", "2026-12-01~2026-12-16"),
+                ("12월 1일부터 얼마 썼지", "2026-12-01~2026-12-16"),
+                ("11월 이래 일정", "2026-11-01~2026-12-16"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_length_ends_where_its_word_ends() {
+        check(
+            WED,
+            &[
+                ("10일 전기요금 얼마 냈지?", "2026-12-10"),
+                ("5일 전화 통화 누구랑 했지", "2026-12-05"),
+                ("한 달 전기요금 얼마 나왔어?", ""),
+                ("중요한 주제 메모 있었나", ""),
+                ("필요한 주문 뭐 있었지", ""),
+                ("중요한 해외 출장 언제였지", ""),
+                ("최근 한 주문 뭐 있어?", "2026-11-16~2026-12-16"),
+                // Typed apart, together or with an ending: as before.
+                ("3일 전에 뭐 샀지", "2026-12-13"),
+                ("3일 전인가 뭐 샀지", "2026-12-13"),
+                ("3일전꺼 보여줘", "2026-12-13"),
+                ("한달전에 뭐 했지", "2026-11-01~2026-11-30"),
+                ("한 달 전처럼 썼나", "2026-11-01~2026-11-30"),
+                ("한 달 전과 비교해줘", "2026-11-01~2026-11-30"),
+                ("최근일주일지출", "2026-12-10~2026-12-16"),
+                ("최근 일주일정도 얼마 썼어", "2026-12-10~2026-12-16"),
+                ("최근 한 달치 지출", "2026-11-17~2026-12-16"),
+                ("최근 한 달정도 얼마 썼어", "2026-11-17~2026-12-16"),
+                ("요 일주일 뭐 먹었지", "2026-12-10~2026-12-16"),
+                ("운동했어요 한 달 동안", "2026-11-17~2026-12-16"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_date_does_not_start_inside_a_word_or_number() {
+        check(
+            WED,
+            &[
+                ("내 일 언제 끝났지", ""),
+                ("오늘 내 일 뭐 있어", "2026-12-16"),
+                ("사귄 지 120일 선물 뭐 샀지", ""),
+                // Typed apart as often as not.
+                ("내일 모레 일정", "2026-12-18"),
+                ("어제오늘 뭐 샀지?", "2026-12-15~2026-12-16"),
+                ("올 해 얼마 썼지", "2026-01-01~2026-12-16"),
+            ],
+        );
     }
 }
