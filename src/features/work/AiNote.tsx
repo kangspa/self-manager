@@ -34,7 +34,10 @@ import closedIcon from "@material-symbols/svg-400/rounded/keyboard_arrow_right.s
 // MeetingDetail, components/RichEditor (AiNoteById, a note block inside text).
 
 /** Korean label for each `status` value of a note. */
-export const MEETING_STATUS: Record<string, string> = { recording: "녹음 중", importing: "가져오는 중", recorded: "녹음 대기", transcribing: "받아쓰는 중", transcribed: "받아쓰기 완료", summarizing: "요약 중", done: "정리 완료", error: "오류" };
+const MEETING_STATUS: Record<string, string> = { recording: "녹음 중", importing: "가져오는 중", recorded: "녹음 대기", transcribing: "받아쓰는 중", transcribed: "받아쓰기 완료", summarizing: "요약 중", done: "정리 완료", error: "오류" };
+
+/** The note's state in words. A new note starts as "recorded" too, with no audio yet (WorkItem.tsx, addAiNote). */
+const statusText = (m: Row) => (m.status === "recorded" && m.duration_sec > 0 ? "녹음 완료" : (MEETING_STATUS[m.status] ?? m.status));
 
 /** One transcript segment: start/end in seconds and the spoken text. */
 type Seg = { start: number; end: number; text: string };
@@ -178,7 +181,7 @@ export function AiNote({ m, defaultOpen }: { m: Row; defaultOpen?: boolean }) {
             On a phone they stand first in the second line, and leave it to the running controls. */}
         <RecordControls m={m} />
         <span className="faint small nowrap tabnum ai-note-date">{m.duration_sec ? `${Math.max(1, Math.round(m.duration_sec / 60))}분 · ` : ""}{fmtDate(m.date)}</span>
-        <span className={`badge ${m.status === "done" ? "ok" : m.status === "error" ? "warn" : ""}`}>{MEETING_STATUS[m.status] ?? m.status}</span>
+        <span className={`badge ${m.status === "done" ? "ok" : m.status === "error" ? "warn" : ""}`}>{statusText(m)}</span>
       </div>
       {!open && preview && <div className="faint small ellipsis ai-note-preview">{preview}</div>}
       {open && <AiNoteBody m={m} />}
