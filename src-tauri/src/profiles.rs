@@ -80,12 +80,19 @@ pub fn dir_of(data_dir: &Path, id: &str) -> PathBuf {
     }
 }
 
-/// Reads `profiles.json`, never failing: a missing or broken file gives just
-/// the default profile. Invalid ids are dropped, the default profile is always
-/// there, and an unknown active id falls back to the default.
+/// Reads `profiles.json`. Invalid ids are dropped, the default profile is always
+/// there, and an unknown active id falls back to the default. Without a
+/// readable list the profiles are taken from their folders (`found_folders`);
+/// a list that only can't be read right now is an error.
 /// Used by: lib.rs (`run`, at start).
-pub fn load(data_dir: &Path) -> Registry {
-    let mut r: Registry = crate::device::read_json(&registry_path(data_dir));
+pub fn load(data_dir: &Path) -> Result<Registry> {
+    let mut r: Registry = match crate::device::read_json(&registry_path(data_dir))? {
+        Some(r) => r,
+        None => Registry {
+            active: DEFAULT_ID.into(),
+            profiles: found_folders(data_dir)?,
+        },
+    };
     r.profiles.retain(|p| valid_id(&p.id));
     if !r.profiles.iter().any(|p| p.id == DEFAULT_ID) {
         r.profiles.insert(
@@ -99,7 +106,29 @@ pub fn load(data_dir: &Path) -> Registry {
     if !r.profiles.iter().any(|p| p.id == r.active) {
         r.active = DEFAULT_ID.into();
     }
-    r
+    Ok(r)
+}
+
+/// The profiles that have a folder with data, for when the list of them is
+/// lost: an account not listed could not be reached from the app any more. Only
+/// then, as a folder may also be left from a removal that failed.
+fn found_folders(data_dir: &Path) -> Result<Vec<Profile>> {
+    let dir = data_dir.join("profiles");
+    if !dir.try_exists()? {
+        return Ok(Vec::new());
+    }
+    let mut ids = Vec::new();
+    for e in std::fs::read_dir(&dir)? {
+        let id = e?.file_name().to_string_lossy().into_owned();
+        if valid_id(&id) && dir.join(&id).join("live.db").exists() {
+            ids.push(id);
+        }
+    }
+    ids.sort();
+    Ok(ids
+        .into_iter()
+        .map(|id| Profile { id, created_at: 0 })
+        .collect())
 }
 
 /// Writes `profiles.json` via a temp file and rename, so a crash never leaves
@@ -127,8 +156,8 @@ pub fn active_id(app: &AppHandle) -> String {
         .unwrap_or_else(|_| DEFAULT_ID.into())
 }
 
-/// The Google account a profile's data belongs to (kept after logout or
-/// expiry: the data is still that account's).
+/// The Google account a profile's data belongs to (kept when the login expires:
+/// the data is still that account's; a logout clears it).
 /// The active profile's comes from memory; another's is read from its
 /// device.json (defaults when unreadable).
 /// Used by: this module, reset.rs.
@@ -138,7 +167,7 @@ pub fn account_of(app: &AppHandle, id: &str) -> crate::device::GoogleConfig {
         return state.device.get().google;
     }
     let path = dir_of(&state.data_dir, id).join("device.json");
-    crate::device::read_json::<crate::device::DeviceConfig>(&path).google
+    crate::device::peek_json::<crate::device::DeviceConfig>(&path).google
 }
 
 /// Another profile already holding `email`, if any: one account per profile,
@@ -300,9 +329,50 @@ pub async fn add(app: &AppHandle) -> Result<String> {
     Ok(id)
 }
 
-/// Deletes a profile that is not in use, with its data folder. Its Google
-/// access is revoked first (best effort; it can also be revoked in the Google
-/// account settings). The default profile is the app folder and stays.
+/// Where a removed profile's folder waits to be deleted: a name no profile has.
+fn removed_dir(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join("profiles").join(format!("{id}{REMOVED}"))
+}
+
+const REMOVED: &str = ".removed";
+
+/// Moves the folder of profile `id` aside in one step, or fails with nothing
+/// changed (Windows refuses while a file in it is open). A profile without a
+/// folder is fine.
+fn set_aside(data_dir: &Path, id: &str) -> Result<()> {
+    let gone_ok = |r: std::io::Result<()>| match r {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    };
+    let to = removed_dir(data_dir, id);
+    gone_ok(std::fs::remove_dir_all(&to))
+        .and_then(|_| gone_ok(std::fs::rename(dir_of(data_dir, id), &to)))
+        .map_err(|e| {
+            eprintln!("profile remove: {e}");
+            Error::msg("이 계정의 파일이 다른 프로그램에 열려 있어 지우지 않았습니다. 그 프로그램을 닫은 뒤 다시 시도해 주세요.")
+        })
+}
+
+/// Deletes folders of removed profiles that could not be deleted at once.
+/// Used by: lib.rs (`run`, at start).
+pub fn clear_removed(data_dir: &Path) {
+    let Ok(all) = std::fs::read_dir(data_dir.join("profiles")) else {
+        return;
+    };
+    for e in all.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.strip_suffix(REMOVED).is_some_and(valid_id) {
+            if let Err(e) = std::fs::remove_dir_all(e.path()) {
+                eprintln!("removed profile: {e}");
+            }
+        }
+    }
+}
+
+/// Deletes a profile that is not in use, with its data folder, and revokes its
+/// Google access (best effort; it can also be revoked in the Google account
+/// settings). Refused, with nothing changed, while a file of it is open in
+/// another program. The default profile is the app folder and stays.
 pub fn remove(app: &AppHandle, id: &str) -> Result<()> {
     let state = app.state::<AppState>();
     if id == DEFAULT_ID {
@@ -324,19 +394,25 @@ pub fn remove(app: &AppHandle, id: &str) -> Result<()> {
         if !reg.profiles.iter().any(|p| p.id == id) {
             return Ok(());
         }
+        set_aside(&state.data_dir, id)?;
+        let before = reg.profiles.clone();
         reg.profiles.retain(|p| p.id != id);
-        save(&state.data_dir, &reg)?;
+        if let Err(e) = save(&state.data_dir, &reg) {
+            reg.profiles = before;
+            let _ = std::fs::rename(
+                removed_dir(&state.data_dir, id),
+                dir_of(&state.data_dir, id),
+            );
+            return Err(e);
+        }
     }
     let http = state.http.clone();
     tauri::async_runtime::spawn(async move { crate::google::revoke(&http, g).await });
-    let dir = dir_of(&state.data_dir, id);
-    std::fs::remove_dir_all(&dir).or_else(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            Ok(())
-        } else {
-            Err(e)
-        }
-    })?;
+    // What can't be deleted now goes at the next start (`clear_removed`).
+    match std::fs::remove_dir_all(removed_dir(&state.data_dir, id)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => eprintln!("profile remove: {e}"),
+        _ => {}
+    }
     Ok(())
 }
 
@@ -348,7 +424,7 @@ mod tests {
     fn the_registry_always_has_the_default_profile_and_a_valid_active_one() {
         let dir = crate::db::test_dir("prof", "reg");
         // No file yet (data from before profiles): the default profile, active.
-        let r = load(&dir);
+        let r = load(&dir).unwrap();
         assert_eq!(r.active, DEFAULT_ID);
         assert_eq!(r.profiles.len(), 1);
         assert_eq!(
@@ -362,7 +438,7 @@ mod tests {
             r#"{"active":"../x","profiles":[{"id":"../x","created_at":1},{"id":"00112233aabbccdd","created_at":2}]}"#,
         )
         .unwrap();
-        let r = load(&dir);
+        let r = load(&dir).unwrap();
         assert_eq!(r.active, DEFAULT_ID);
         let ids: Vec<&str> = r.profiles.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, vec![DEFAULT_ID, "00112233aabbccdd"]);
@@ -372,6 +448,60 @@ mod tests {
         );
         // A broken file reads as the default profile.
         std::fs::write(registry_path(&dir), "{oops").unwrap();
-        assert_eq!(load(&dir).active, DEFAULT_ID);
+        assert_eq!(load(&dir).unwrap().active, DEFAULT_ID);
+    }
+
+    const A: &str = "00112233aabbccdd";
+    const B: &str = "ffeeddccbbaa0011";
+
+    fn with_data(dir: &Path, name: &str) {
+        let d = dir.join("profiles").join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("live.db"), "x").unwrap();
+    }
+
+    fn ids(dir: &Path) -> Vec<String> {
+        let all = load(dir).unwrap().profiles;
+        all.into_iter().map(|p| p.id).collect()
+    }
+
+    #[test]
+    fn a_lost_list_is_made_again_from_the_folders() {
+        let dir = crate::db::test_dir("prof", "lost");
+        with_data(&dir, A);
+        with_data(&dir, &format!("{B}{REMOVED}"));
+        std::fs::create_dir_all(dir.join("profiles").join(B)).unwrap();
+        assert_eq!(ids(&dir), vec![DEFAULT_ID, A], "missing");
+        std::fs::write(registry_path(&dir), "\0\0\0\0").unwrap();
+        assert_eq!(ids(&dir), vec![DEFAULT_ID, A], "zero-filled by a power cut");
+        assert!(dir.join("profiles.json.bad").exists());
+        // A list in order is believed: this folder is left from a removal.
+        let r = r#"{"active":"default","profiles":[{"id":"default","created_at":0}]}"#;
+        std::fs::write(registry_path(&dir), r).unwrap();
+        assert_eq!(ids(&dir), vec![DEFAULT_ID]);
+    }
+
+    #[test]
+    fn a_removed_profile_goes_in_one_step_or_not_at_all() {
+        let dir = crate::db::test_dir("prof", "remove");
+        with_data(&dir, A);
+        with_data(&dir, B);
+        // Left from before: does not get in the way.
+        with_data(&dir, &format!("{A}{REMOVED}"));
+        let live = dir_of(&dir, A).join("live.db");
+        #[cfg(windows)]
+        {
+            let open = std::fs::File::open(&live).unwrap();
+            assert!(set_aside(&dir, A).is_err());
+            assert!(live.exists());
+            drop(open);
+        }
+        set_aside(&dir, A).unwrap();
+        assert!(!live.exists() && removed_dir(&dir, A).join("live.db").exists());
+        set_aside(&dir, "0000000000000000").unwrap();
+        std::fs::create_dir_all(dir.join("profiles/mine.removed")).unwrap();
+        clear_removed(&dir);
+        assert!(!removed_dir(&dir, A).exists());
+        assert!(dir_of(&dir, B).exists() && dir.join("profiles/mine.removed").exists());
     }
 }
