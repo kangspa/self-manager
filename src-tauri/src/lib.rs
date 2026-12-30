@@ -1090,9 +1090,11 @@ async fn meeting_transcribe(app: AppHandle, id: i64, profile_token: String) -> R
     } else {
         cfg.language.clone()
     };
-    let res =
-        blocking(move || stt::transcribe(&app2, id, &wav, &model, &lang, cfg.threads, &cancel))
-            .await;
+    let res = blocking(move || {
+        free_chat_models();
+        stt::transcribe(&app2, id, &wav, &model, &lang, cfg.threads, &cancel)
+    })
+    .await;
     drop(job);
     match res.and_then(|r| r) {
         Ok(segs) => set_meeting(
@@ -1108,6 +1110,17 @@ async fn meeting_transcribe(app: AppHandle, id: i64, profile_token: String) -> R
             )?;
             Err(e)
         }
+    }
+}
+
+/// Lets go of the models the chatbot keeps loaded after an answer, before
+/// other work that needs the memory (on a phone the app is killed when both
+/// do not fit). May wait for one that is loading: on a worker thread only.
+fn free_chat_models() {
+    #[cfg(feature = "ai")]
+    {
+        chat::release_unused();
+        embed::release(std::time::Duration::ZERO);
     }
 }
 
@@ -1146,8 +1159,11 @@ async fn meeting_summarize(app: AppHandle, id: i64, profile_token: String) -> Re
     let title = m["title"].as_str().unwrap_or("회의").to_string();
     let app2 = app.clone();
     let threads = cfg.stt.threads;
-    let res =
-        blocking(move || llm::summarize(&app2, id, &model, threads, &title, &segs, &cancel)).await;
+    let res = blocking(move || {
+        free_chat_models();
+        llm::summarize(&app2, id, &model, threads, &title, &segs, &cancel)
+    })
+    .await;
     drop(job);
     match res.and_then(|r| r) {
         Ok(md) => set_meeting(&app, id, json!({ "status": "done", "summary_md": md })),
@@ -1449,12 +1465,12 @@ async fn model_cancel(app: AppHandle, file: String) {
 
 #[tauri::command]
 async fn model_delete(app: AppHandle, kind: models::Kind, file: String) -> Result<()> {
-    // A loaded embedding model holds its file open: let it go first.
-    #[cfg(feature = "ai")]
-    if kind == models::Kind::Embed {
-        embed::release(std::time::Duration::ZERO);
-    }
-    models::delete(&app, kind, &file)?;
+    let (app2, name) = (app.clone(), file.clone());
+    blocking(move || {
+        let_go_of_model(&app2, kind, &name)?;
+        models::delete(&app2, kind, &name)
+    })
+    .await??;
     // Forget the selection if the chosen model was removed.
     app.state::<AppState>().device.update(|d| match kind {
         models::Kind::Stt if d.stt.model_file() == file => d.stt.model.clear(),
@@ -1464,11 +1480,36 @@ async fn model_delete(app: AppHandle, kind: models::Kind, file: String) -> Resul
     Ok(())
 }
 
+/// A loaded model holds its file open: lets it go before the file is
+/// deleted or replaced.
+fn let_go_of_model(app: &AppHandle, kind: models::Kind, file: &str) -> Result<()> {
+    #[cfg(feature = "ai")]
+    match kind {
+        models::Kind::Embed => embed::release(std::time::Duration::ZERO),
+        models::Kind::Llm => {
+            if let Some(p) = models::path_of(app, kind, file) {
+                chat::release_model(app, &p)?;
+            }
+        }
+        models::Kind::Stt => {}
+    }
+    #[cfg(not(feature = "ai"))]
+    let _ = (app, kind, file);
+    Ok(())
+}
+
 /// Copies a model file the user picked into the models folder (worker thread).
 #[tauri::command]
 async fn model_import(app: AppHandle, kind: models::Kind, path: String) -> Result<String> {
     let app2 = app.clone();
-    blocking(move || models::import(&app2, kind, std::path::Path::new(&path))).await?
+    blocking(move || {
+        let src = std::path::Path::new(&path);
+        if let Some(name) = src.file_name() {
+            let_go_of_model(&app2, kind, &name.to_string_lossy())?;
+        }
+        models::import(&app2, kind, src)
+    })
+    .await?
 }
 
 // ---------------- App lifecycle ----------------

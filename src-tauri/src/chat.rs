@@ -241,6 +241,39 @@ fn engine(model: &PathBuf, threads: i32) -> Result<Arc<llm::Engine>> {
     Ok(e)
 }
 
+/// Lets go of the model at `path` if it is the loaded one, so its file can
+/// be deleted or replaced (a loaded model holds it open). Refused while an
+/// answer is being made with it. May wait for a model that is loading: call
+/// it on a worker thread.
+/// Used by: `model_delete`, `model_import` (lib.rs).
+#[cfg(feature = "ai")]
+pub fn release_model(app: &AppHandle, path: &std::path::Path) -> Result<()> {
+    let cfg = app.state::<AppState>().device.get();
+    let chosen = models::path_of(app, models::Kind::Llm, &cfg.llm.model);
+    if running_session().is_some() && chosen.as_deref() == Some(path) {
+        return Err(Error::msg(
+            "이 모델로 답변을 만드는 중입니다. 답변이 끝나거나 멈춘 뒤 다시 해 주세요.",
+        ));
+    }
+    let mut slot = ENGINE
+        .lock()
+        .map_err(|_| Error::msg("engine lock poisoned"))?;
+    if slot.as_ref().is_some_and(|(p, _, _)| p == path) {
+        *slot = None;
+    }
+    Ok(())
+}
+
+/// Lets go of the loaded model, for other work that needs the memory; an
+/// answer being made keeps it until done.
+/// Used by: `meeting_transcribe`, `meeting_summarize` (lib.rs).
+#[cfg(feature = "ai")]
+pub fn release_unused() {
+    if let Ok(mut slot) = ENGINE.lock() {
+        *slot = None;
+    }
+}
+
 /// After an answer: a background thread waits a little longer than
 /// `KEEP_LOADED`, then drops the cached engine unless it was used again
 /// meanwhile or an answer is running.

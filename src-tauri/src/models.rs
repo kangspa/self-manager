@@ -406,7 +406,11 @@ pub fn delete(app: &AppHandle, kind: Kind, file: &str) -> Result<()> {
     }
     cancel_download(app, file);
     if let Some(p) = path_of(app, kind, file) {
-        std::fs::remove_file(p)?;
+        std::fs::remove_file(p).map_err(|e| {
+            Error::msg(format!(
+                "모델 파일을 지우지 못했습니다. 사용 중이면 잠시 뒤 다시 해 주세요. ({e})"
+            ))
+        })?;
     }
     let part = dir(app, kind).join(format!("{file}.part"));
     if part.exists() {
