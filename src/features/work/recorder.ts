@@ -14,6 +14,8 @@ import { toast } from "../../components/ui";
 // blob: URL, which the content security policy (tauri.conf.json) refuses.
 const WORKLET = "/pcm-tap.js";
 
+const MIC: MediaStreamConstraints = { audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } };
+
 /**
  * Records the microphone as 16 kHz mono PCM and streams it to Rust once per
  * second, so a long meeting never sits in webview memory and a crash loses at
@@ -22,7 +24,13 @@ const WORKLET = "/pcm-tap.js";
 export class MeetingRecorder {
   private ctx?: AudioContext;
   private stream?: MediaStream;
+  private src?: MediaStreamAudioSourceNode;
   private node?: AudioWorkletNode;
+  // The microphone went away (unplugged, permission taken back): going on needs a new stream.
+  private lostMic = false;
+  private reconnecting = false;
+  // Set by stop(): what ends from then on ends on purpose.
+  private stopping = false;
   private buf: Float32Array[] = [];
   private bufLen = 0;
   private wake?: { release: () => Promise<void> };
@@ -43,7 +51,7 @@ export class MeetingRecorder {
 
   /** Ask for the mic, open the recording in Rust, and start capturing. Throws (after cleaning up) on failure. */
   async start() {
-    this.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+    this.stream = await navigator.mediaDevices.getUserMedia(MIC);
     // Open the recording (and get its token) before any audio is taken: a
     // chunk sent earlier would carry no token and be refused, losing audio.
     try {
@@ -56,10 +64,10 @@ export class MeetingRecorder {
       // Asking for 16 kHz makes the browser resample for us (what whisper expects).
       this.ctx = new AudioContext({ sampleRate: 16000 });
       await this.ctx.audioWorklet.addModule(WORKLET);
-      const src = this.ctx.createMediaStreamSource(this.stream);
       this.node = new AudioWorkletNode(this.ctx, "sm-tap");
       this.node.port.onmessage = (e) => this.push(e.data as Float32Array);
-      src.connect(this.node);
+      this.connect(this.ctx, this.node, this.stream);
+      this.ctx.onstatechange = () => this.keepRunning();
     } catch (e) {
       // Close the recording opened above, or it would stay open (and block switching accounts).
       this.stream.getTracks().forEach((t) => t.stop());
@@ -72,6 +80,55 @@ export class MeetingRecorder {
       this.wake = await (navigator as any).wakeLock?.request("screen");
     } catch {
       /* wake lock not available */
+    }
+  }
+
+  /** Feeds `stream` to the worklet and watches for its microphone going away. */
+  private connect(ctx: AudioContext, node: AudioWorkletNode, stream: MediaStream) {
+    this.src?.disconnect();
+    this.stream = stream;
+    this.src = ctx.createMediaStreamSource(stream);
+    this.src.connect(node);
+    this.lostMic = false;
+    for (const t of stream.getAudioTracks()) {
+      t.onended = () => this.stream === stream && this.micLost();
+      if (t.readyState === "ended") this.micLost(); // gone before anyone listened
+    }
+  }
+
+  /** No sound arrives any more: pause (keeping what was recorded) and say so, instead of showing "녹음 중" over nothing. */
+  private micLost() {
+    if (this.stopping) return;
+    this.lostMic = true;
+    void this.pause(true);
+    toast("마이크 연결이 끊겨 녹음을 일시정지했습니다. 다시 연결한 뒤 '계속'을 누르세요.", "error");
+  }
+
+  /** The system may suspend the audio (another app takes it): start it again, and report only when that fails. */
+  private keepRunning() {
+    const s = this.ctx?.state;
+    if (this.stopping || this.paused || s === "running" || s === "closed") return;
+    this.ctx?.resume().catch(() => this.micLost());
+  }
+
+  /** Asks for the microphone again after it was lost. False (still paused) when there is none, or the recording ended meanwhile. */
+  private async reconnect(): Promise<boolean> {
+    if (this.reconnecting || !this.ctx || !this.node) return false;
+    this.reconnecting = true;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia(MIC);
+      if (this.stopping) {
+        stream.getTracks().forEach((t) => t.stop());
+        return false;
+      }
+      this.stream?.getTracks().forEach((t) => t.stop());
+      this.connect(this.ctx, this.node, stream);
+      return !this.lostMic;
+    } catch (e) {
+      if (!this.stopping) toast(`마이크를 다시 연결할 수 없습니다: ${e}`, "error");
+      return false;
+    } finally {
+      this.reconnecting = false;
     }
   }
 
@@ -111,15 +168,22 @@ export class MeetingRecorder {
     notStored("recording", { id: this.meetingId, audio: 1 }, String(e), writeStarted());
   }
 
-  /** Pause sends what is buffered; frames arriving while paused are dropped in `push`. */
-  pause(p: boolean) {
+  /**
+   * Pause sends what is buffered; frames arriving while paused are dropped in
+   * `push`. Going on after the microphone was lost takes a new one first, and
+   * stays paused (saying why) without it.
+   */
+  async pause(p: boolean) {
+    if (!p && this.lostMic && !(await this.reconnect())) return;
     this.paused = p;
     if (p) this.flush();
+    else this.keepRunning();
     this.onTick();
   }
 
   /** Send the rest, release the mic and audio context, wait for every upload, then close the recording in Rust. */
   async stop() {
+    this.stopping = true;
     this.flush();
     this.node?.disconnect();
     this.stream?.getTracks().forEach((t) => t.stop());

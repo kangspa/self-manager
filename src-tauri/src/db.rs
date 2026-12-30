@@ -885,8 +885,8 @@ pub struct Filter {
 }
 
 /// The `query` argument of `db_list` / `db_stats`: filters (all must match),
-/// a free-text search over the table's `search` columns, the order, and paging
-/// (limit defaults to 500, at most 5000).
+/// a free-text search over the table's `search` columns, the order, paging
+/// (limit defaults to 500, at most 5000) and the columns to leave out.
 #[derive(Deserialize, Default)]
 pub struct ListQuery {
     #[serde(default)]
@@ -1672,7 +1672,7 @@ mod tests {
             );
             assert_eq!(f, s);
         }
-        assert!(read(&["1; DROP TABLE memos"]).is_err());
+        assert!(read(&["1; DROP TABLE memos"]).is_err() && read(&["nope"]).is_err());
     }
 
     /// A damaged live file is an error to show (lib.rs `quit_unopened`), and is

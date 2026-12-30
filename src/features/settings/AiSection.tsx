@@ -126,6 +126,8 @@ export default function AiSection() {
     setDev(d);
     setStt(d.stt);
     setModels(m);
+    // A stopped or broken-off download sends no last progress: what Rust does not download is not busy.
+    setProgress((p) => Object.fromEntries(Object.entries(p).filter(([file]) => m.some((x) => x.file === file && x.downloading))));
   }, []);
   useEffect(() => {
     reload();
@@ -134,6 +136,9 @@ export default function AiSection() {
     // Finished (got >= total): drop the file's entry; otherwise store the fraction.
     setProgress((p) => (total && got >= total ? (({ [file]: _, ...rest }) => rest)(p) : { ...p, [file]: total ? got / total : 0 }));
   });
+
+  // Also for a download started before this tab was left and opened again.
+  useTauriEvent("model-ended", () => void reload());
 
   if (!dev || !stt) return <div className="empty">불러오는 중…</div>;
   const android = dev.platform === "android";

@@ -21,13 +21,13 @@ type Summary = Awaited<ReturnType<typeof api.attSummary>>;
  */
 export default function FileSyncCard({ loggedIn }: { loggedIn: boolean }) {
   const [sum, setSum] = useState<Summary | null>(null);
-  const [mb, setMb] = useState("");
+  // The limit being typed; null = nothing typed, the box shows the stored one.
+  const [typed, setTyped] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<string | null>(null);
 
-  // Re-read the counts; the limit box is filled only the first time, so a
-  // value being typed is not overwritten.
-  const load = () => api.attSummary().then((s) => { setSum(s); setMb((cur) => cur || String(s.limit_mb)); }).catch((e) => toast(String(e), "error"));
+  // Re-read the counts and the stored limit.
+  const load = () => api.attSummary().then(setSum).catch((e) => toast(String(e), "error"));
   // Reload when attachments change; show progress while files sync (manual or
   // the automatic run after a DB sync). The returned function unsubscribes.
   useEffect(() => {
@@ -42,12 +42,14 @@ export default function FileSyncCard({ loggedIn }: { loggedIn: boolean }) {
   );
   useTauriEvent("files-synced", () => { setProgress(null); load(); });
 
-  useUnsaved(!!sum && Number(mb) !== sum.limit_mb);
+  // null: nothing to save. An emptied box is not 0, a limit that would take every file off Drive.
+  const limit = !sum || typed === null || typed.trim() === "" || !Number.isFinite(Number(typed)) || Number(typed) === sum.limit_mb ? null : Number(typed);
+  useUnsaved(limit !== null);
   const saveLimit = async () => {
-    const v = Number(mb);
-    if (!Number.isFinite(v) || v < 0) return toast("0 이상의 숫자를 입력하세요", "error");
-    await run(() => api.attSetLimit(v), `${v}MB 이하 파일을 동기화합니다`);
-    load();
+    if (limit === null || limit < 0) return;
+    const ok = await run(async () => { await api.attSetLimit(limit); return true; }, `${limit}MB 이하 파일을 동기화합니다`);
+    await load();
+    if (ok) setTyped((t) => (t === typed ? null : t));
   };
 
   return (
@@ -55,9 +57,9 @@ export default function FileSyncCard({ loggedIn }: { loggedIn: boolean }) {
       <div className="section-title">첨부 파일 동기화</div>
       <div className="row" style={{ marginBottom: 8 }}>
         <span>이 크기 이하 파일만 드라이브에 동기화</span>
-        <input type="number" min={0} step={1} value={mb} onChange={(e) => setMb(e.target.value)} style={{ width: 90 }} aria-label="동기화할 최대 파일 크기(MB)" />
+        <input type="number" min={0} step={1} value={typed ?? (sum ? String(sum.limit_mb) : "")} onChange={(e) => setTyped(e.target.value)} onBlur={() => typed?.trim() === "" && setTyped(null)} style={{ width: 90 }} aria-label="동기화할 최대 파일 크기(MB)" />
         <span>MB</span>
-        <button className="btn sm" onClick={saveLimit} disabled={!sum || Number(mb) === sum.limit_mb}>적용</button>
+        <button className="btn sm" onClick={saveLimit} disabled={limit === null || limit < 0}>적용</button>
       </div>
       <p className="faint small" style={{ marginTop: 0 }}>
         기본값은 이 기준을 따르고, 파일마다 <b>길게 누르기(우클릭)</b>로 "항상 동기화 / 동기화 안 함"을 따로 정할 수 있습니다.

@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Filter, Row } from "../../lib/api";
 import { useRows, useStats } from "../../lib/hooks";
 import { addDays } from "../../lib/date";
 import { Empty, Modal, Seg, SteadyText } from "../../components/ui";
-import { basisCol, type Basis } from "./ledgerMath";
+import { basisCol, unnamed, type Basis } from "./ledgerMath";
 import { BASIS_LABEL, CapNotice, LedgerTotal, LIST_CAP, paidDay } from "./ledgerShared";
 import { ExpenseTable } from "./ExpenseTable";
 
@@ -46,15 +46,18 @@ export function ItemExpenses({ item, from, to, basis, onClose, onEdit }: {
   const { rows, loading } = useRows("expenses", { filters, order: [[col, "desc"], ["id", "desc"]], limit: LIST_CAP });
   // Count and total over every matching row in Rust, not only the listed ones (the list stops at LIST_CAP).
   const st = useStats("expenses", { filters }, "amount", col);
-  const dayOf = (r: Row) => (basis === "paid" ? paidDay(r) : String(r.purchased_at ?? "").slice(0, 10));
-  const sign = dir === "asc" ? 1 : -1;
-  // Ties fall back to the newest first, so equal amounts keep a stable order.
-  const sorted = [...rows].sort((a, b) => {
-    const d = dayOf(a).localeCompare(dayOf(b));
-    const primary = key === "amount" ? (Number(a.amount) || 0) - (Number(b.amount) || 0) : d;
-    return primary !== 0 ? primary * sign : -d || b.id - a.id;
-  });
-  const name = item.label ?? (item.id === null ? "미지정" : "삭제된 항목");
+  // The same array while nothing changed, so ExpenseTable is not drawn again.
+  const sorted = useMemo(() => {
+    const dayOf = (r: Row) => (basis === "paid" ? paidDay(r) : String(r.purchased_at ?? "").slice(0, 10));
+    const sign = dir === "asc" ? 1 : -1;
+    // Ties fall back to the newest first, so equal amounts keep a stable order.
+    return [...rows].sort((a, b) => {
+      const d = dayOf(a).localeCompare(dayOf(b));
+      const primary = key === "amount" ? (Number(a.amount) || 0) - (Number(b.amount) || 0) : d;
+      return primary !== 0 ? primary * sign : -d || b.id - a.id;
+    });
+  }, [rows, key, dir, basis]);
+  const name = item.label ?? unnamed(item);
   // A row edited away (deleted, or moved to another item or day) takes its
   // button with it after the editor gave focus back to it; pull focus back
   // into this dialog so Tab does not wander to the page behind it.

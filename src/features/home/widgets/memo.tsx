@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useRows } from "../../../lib/hooks";
+import { useOnce, useRows } from "../../../lib/hooks";
 import { useUnsaved } from "../../../lib/unsaved";
 import { relTs } from "../../../lib/date";
 import { onEnter, run } from "../../../components/ui";
@@ -31,14 +31,14 @@ function QuickMemo() {
   const [v, setV] = useState("");
   useUnsaved(!!v.trim());
   const go = useNavigate();
-  const save = async () => {
+  const save = useOnce(async () => {
     const t = v.trim();
     if (!t) return;
     const r = await run(() => addTextMemo(t), "메모를 저장했습니다");
     if (!r) return;
-    setV("");
+    setV((x) => (x.trim() === t ? "" : x)); // typed on meanwhile: kept
     void offerSchedule({ memoId: r.id, before: "", after: t, go });
-  };
+  });
   // `isComposing`: an Enter that only finishes a Korean syllable is not a save.
   return (
     <div className="w-quick">

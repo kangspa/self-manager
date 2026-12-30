@@ -92,6 +92,7 @@ export type Row = Record<string, any> & { id: number };
  * WHERE conditions, `search` is a text search, `order` is ORDER BY pairs.
  * Op "null"/"notnull" need no value; "in" takes an array.
  * `omit`: large columns the rows come without; `has_<column>` (1/0) tells whether one is filled.
+ * Such a row must never be written back whole.
  */
 export type Filter = { col: string; op: "=" | "!=" | "<" | "<=" | ">" | ">=" | "like" | "null" | "notnull" | "in"; value?: unknown };
 export type Query = {

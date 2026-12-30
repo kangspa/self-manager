@@ -143,8 +143,10 @@ export default function Inbox() {
     if (!(await run(() => db.upsert("notif_inbox", { id: n.id, status })))) held.keep(n);
   };
   const openExpense = async (n: Row) => {
-    const e = await db.get("expenses", n.expense_id);
+    const e = await run(() => db.get("expenses", n.expense_id));
+    if (e === undefined) return; // could not be read (run says why)
     if (e) setEdit({ row: e, inbox: n });
+    else toast("지출을 찾을 수 없습니다 (지워졌을 수 있습니다)", "error");
   };
 
   useEffect(() => {

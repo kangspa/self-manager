@@ -11,3 +11,11 @@ export function parseJson<T>(text: string | null | undefined, fallback: T): T {
     return fallback;
   }
 }
+
+/**
+ * The fields of `after` that differ from `before`: a dialog saves only these, so
+ * a change of another field merged in meanwhile (a sync) is not written back.
+ * Used by: features/ledger/Subscriptions, features/work/ProjectModal.
+ */
+export const changedOnly = (before: Record<string, unknown>, after: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(after).filter(([k, v]) => v !== before[k]));

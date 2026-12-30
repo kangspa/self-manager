@@ -4,7 +4,8 @@ import { useNavigate } from "react-router-dom";
 import { usePrefJson } from "../../lib/uiPrefs";
 import { isAndroid } from "../../lib/platform";
 import { placePopup, POPUP_GRACE_MS } from "../../lib/safeArea";
-import { today, WEEKDAYS } from "../../lib/date";
+import { parseYmd, today, WEEKDAYS } from "../../lib/date";
+import { useToday } from "../../lib/hooks";
 import { confirmDialog, Modal, PageHeader, toast, useEscLayer } from "../../components/ui";
 import { MenuButton } from "../../components/MenuButton";
 import { link } from "../../lib/links";
@@ -110,6 +111,7 @@ function CellSteps({ label, v, can, set }: { label: string; v: number | undefine
  * (`cfgId`), the add / grid dialogs, and the current drag.
  */
 export default function Home() {
+  const day = useToday();
   const [layout, setLayout] = usePrefJson<Layout>(HOME_KEY, readLayout);
   // Handlers that run later (drags, dialogs) read the newest layout, not the one of their render.
   const latest = useRef(layout);
@@ -382,7 +384,7 @@ export default function Home() {
   const cfgDef = cfgW ? defOf(cfgW.type) : undefined;
   // While dragging: where every widget would end up on release (null = not allowed there).
   const plan = drag ? dropPlan(layout, drag.cur, layout.widgets.find((x) => x.id === drag.id) ?? drag.start) : null;
-  const d = new Date();
+  const d = parseYmd(day);
 
   return (
     <div className={`home ${arranging ? "arranging" : ""}`}>

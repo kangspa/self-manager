@@ -1,3 +1,4 @@
+import { memo } from "react";
 import type { Row } from "../../lib/api";
 import { mmdd as md, won } from "../../lib/date";
 import { useMediaQuery } from "../../lib/hooks";
@@ -18,9 +19,11 @@ import { BASIS_LABEL, paidDay, useLedgerOptions } from "./ledgerShared";
  * `hideItem` drops the 품목 column, for a list that is all one item.
  * The columns have fixed widths (the name takes the rest; a long chip is cut),
  * so the headings stay in place from one month or filter to the next.
+ * memo: thousands of rows are not drawn again for a letter typed in the search
+ * box or the dialog opening; pass it the same `rows` and `onEdit` while they stay.
  * Used by: Expenses (지출 내역), Lists (리스트 templates) and ItemExpenses (대시보드 > 품목별).
  */
-export function ExpenseTable({ rows, basis, onEdit, hideItem = false }: { rows: Row[]; basis: Basis; onEdit: (r: Row) => void; hideItem?: boolean }) {
+export const ExpenseTable = memo(function ExpenseTable({ rows, basis, onEdit, hideItem = false }: { rows: Row[]; basis: Basis; onEdit: (r: Row) => void; hideItem?: boolean }) {
   const o = useLedgerOptions();
   // Also a small window with the sidebar: six columns would push 금액 out of view (.exp-tbl in styles.css).
   const narrow = useMediaQuery("(max-width: 900px)");
@@ -96,4 +99,4 @@ export function ExpenseTable({ rows, basis, onEdit, hideItem = false }: { rows: 
       </table>
     </div>
   );
-}
+});

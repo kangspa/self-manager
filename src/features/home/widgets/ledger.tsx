@@ -1,7 +1,7 @@
 import { api, Filter, Row } from "../../../lib/api";
-import { useKeyedLoad, useRows, useStats } from "../../../lib/hooks";
-import { addDays, fmtDate, monthRange, parseYmd, relTs, today, won } from "../../../lib/date";
-import { Basis, basisCol, dashRange, DASH_PERIODS, DashPeriod, monthsAgo } from "../../ledger/ledgerMath";
+import { useKeyedLoad, useRows, useStats, useToday } from "../../../lib/hooks";
+import { addDays, fmtDate, monthRange, parseYmd, relTs, won } from "../../../lib/date";
+import { Basis, basisCol, dashRange, DASH_PERIODS, DashPeriod, monthsAgo, unnamed } from "../../ledger/ledgerMath";
 import { getTemplates, ListTemplate, listPath, templateQuery, templateSummary, useTemplates } from "../../ledger/ledgerTemplates";
 import { setPref } from "../../../lib/uiPrefs";
 import { link } from "../../../lib/links";
@@ -64,6 +64,7 @@ function ExpensesView(p: ViewProps) {
   return <TemplateView t={t} />;
 }
 function TemplateView({ t }: { t: ListTemplate }) {
+  useToday(); // a new day moves the template's range (templateQuery)
   const loc = useOpts("expense.location");
   const item = useOpts("expense.item");
   const status = useOpts("expense.status");
@@ -73,12 +74,16 @@ function TemplateView({ t }: { t: ListTemplate }) {
   const day = (r: Row) => (t.basis === "paid" ? r.paid_at || r.purchased_at : t.basis === "delivery" ? r.expected_delivery : r.purchased_at) ?? "";
   // Wait for the option sets: until then the filters would be dropped (an unfiltered flash).
   if (!(loc.ready && item.ready && status.ready) || !fresh) return null;
+  return <ExpenseRows rows={rows} st={st} day={day} go={(r) => `${listPath(t.id)}?edit=${r.id}`} />;
+}
+/** Count and sum over all matching expenses, then the loaded ones; `go` = where a row leads. */
+function ExpenseRows({ rows, st, day, go }: { rows: Row[]; st: ReturnType<typeof useStats>; day: (r: Row) => string; go: (r: Row) => string }) {
   return (
     <>
       <div className="w-sum" style={{ opacity: st?.stale ? 0.5 : undefined }}>{!st ? "계산 중…" : st.ok ? <>{st.count.toLocaleString("ko-KR")}건 · <b>{won(st.sum)}</b></> : "합계를 계산하지 못했습니다"}</div>
       {rows.length === 0 && <Note>지출이 없습니다</Note>}
       {rows.map((r) => (
-        <div key={r.id} className="w-row" tabIndex={0} data-go={`${listPath(t.id)}?edit=${r.id}`}>
+        <div key={r.id} className="w-row" tabIndex={0} data-go={go(r)}>
           <span className="meta">{md(day(r))}</span>
           <span className="ellipsis grow">{r.name || "이름 없음"}</span>
           <span className="meta">{won(r.amount)}</span>
@@ -130,6 +135,7 @@ function ExpensesNote({ cfg }: { cfg: Cfg }) {
  * Each row opens that expense (link.expense).
  */
 function LegacyExpensesView({ cfg }: ViewProps) {
+  const t = useToday();
   const loc = useOpts("expense.location");
   const item = useOpts("expense.item");
   const status = useOpts("expense.status");
@@ -139,7 +145,7 @@ function LegacyExpensesView({ cfg }: ViewProps) {
   // The date column the period applies to (purchase, payment or delivery date).
   const col = basisCol(basis);
   // [from, to] are whole days, both included; null = no bound.
-  const [from, to] = range === "month" ? monthRange(new Date()) : range === "all" ? [null, null] : [monthsAgo(Number(range)), today()];
+  const [from, to] = range === "month" ? monthRange(parseYmd(t)) : range === "all" ? [null, null] : [monthsAgo(Number(range)), t];
   const filters: Filter[] = [];
   if (from) filters.push({ col, op: ">=", value: from });
   // The column may hold "YYYY-MM-DD HH:MM": "<day> 99" sorts after any time
@@ -158,19 +164,7 @@ function LegacyExpensesView({ cfg }: ViewProps) {
   // The date shown on a row: the chosen basis (payment falls back to purchase).
   const day = (r: Row) => (basis === "paid" ? r.paid_at || r.purchased_at : basis === "delivery" ? r.expected_delivery : r.purchased_at) ?? "";
   if (!ready || !fresh) return null;
-  return (
-    <>
-      <div className="w-sum" style={{ opacity: st?.stale ? 0.5 : undefined }}>{!st ? "계산 중…" : st.ok ? <>{st.count.toLocaleString("ko-KR")}건 · <b>{won(st.sum)}</b></> : "합계를 계산하지 못했습니다"}</div>
-      {rows.length === 0 && <Note>지출이 없습니다</Note>}
-      {rows.map((r) => (
-        <div key={r.id} className="w-row" tabIndex={0} data-go={link.expense(r.id)}>
-          <span className="meta">{md(day(r))}</span>
-          <span className="ellipsis grow">{r.name || "이름 없음"}</span>
-          <span className="meta">{won(r.amount)}</span>
-        </div>
-      ))}
-    </>
-  );
+  return <ExpenseRows rows={rows} st={st} day={day} go={(r) => link.expense(r.id)} />;
 }
 // ---------- 가계부 대시보드 ----------
 const DASH_BASES = [["purchase", "구매일"], ["paid", "출금일"]] as const;
@@ -180,6 +174,7 @@ const DASH_BASES = [["purchase", "구매일"], ["paid", "출금일"]] as const;
  */
 function DashView({ cfg, h }: ViewProps) {
   const p: DashPeriod = pick(cfg.period, DASH_PERIODS, "month");
+  const t = useToday(); // also moves the period (dashRange)
   const byPaid = cfg.basis === "paid";
   const [from, to] = dashRange(p);
   // The result is tagged with the settings it was loaded for: useLoad keeps the
@@ -189,16 +184,16 @@ function DashView({ cfg, h }: ViewProps) {
   const d = useKeyedLoad(key, () => api.expenseDashboard(from, to, byPaid), ["expenses", "subscriptions", "option_items"]);
   if (!d) return <Note>불러오는 중…</Note>;
   // Daily average over the days so far (a current period has not ended yet).
-  const end = to < today() ? to : today();
+  const end = to < t ? to : t;
   const days = Math.max(1, Math.round((parseYmd(end).getTime() - parseYmd(from).getTime()) / 86400000) + 1);
-  const items = (d.by_item as { label: string | null; color: string | null; total: number }[]).slice(0, Math.max(0, h * 2 - 1));
+  const items = (d.by_item as { id: number | null; label: string | null; color: string | null; total: number }[]).slice(0, Math.max(0, h * 2 - 1));
   return (
     <>
       <div className="w-big">{won(d.total)}</div>
       <div className="faint small">{d.count}건 · 하루 평균 {won(d.total / days)}</div>
       {items.map((r, i) => (
         <div key={i} className="w-hbar">
-          <span className="ellipsis">{r.label ?? "미지정"}</span>
+          <span className="ellipsis">{r.label ?? unnamed(r)}</span>
           <div className="hbar-track"><div className="hbar-fill" style={{ width: `${(r.total / Math.max(1, d.total)) * 100}%`, ["--c" as any]: r.color || "#9b9b9b" }} /></div>
           <span className="meta">{won(r.total)}</span>
         </div>
@@ -225,7 +220,7 @@ const SUB_DAYS = [[7, "7일"], [14, "14일"], [30, "30일"]] as const;
  */
 function SubsView({ cfg }: ViewProps) {
   const days = pick(cfg.days, SUB_DAYS, 7);
-  const t = today();
+  const t = useToday();
   const list = useKeyedLoad(`${t}|${days}`, () => api.subscriptionSchedule(t, addDays(t, days)), ["subscriptions"]);
   if (!list) return null;
   if (!list.length) return <Note>예정된 결제 없음</Note>;

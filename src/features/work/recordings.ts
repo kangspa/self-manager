@@ -71,9 +71,9 @@ export async function deleteNote(meetingId: number) {
   unstored.delete(meetingId);
 }
 
-/** Pause (true) or resume (false); audio taken while paused is dropped. */
+/** Pause (true) or resume (false); audio taken while paused is dropped. Resuming may fail (no microphone): it says so and stays paused. */
 export function pauseRecording(meetingId: number, paused: boolean) {
-  active.get(meetingId)?.pause(paused);
+  void active.get(meetingId)?.pause(paused);
 }
 
 /** Subscribe the calling component to `tick`, so it re-renders on every recording change. */

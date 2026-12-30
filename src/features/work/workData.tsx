@@ -112,7 +112,7 @@ export function usePhases() {
   return useRows("work_logs", { filters: [{ col: "kind", op: "=", value: "phase" }], order: ORDER, limit: 5000 }).rows;
 }
 
-/** AI notes (meetings) matching `filters`, oldest first (date, then id). Used by: useNotes, ByDate, ByProject. */
+/** AI notes (meetings) matching `filters`, oldest first (date, then id), without their transcripts. Used by: useNotes, ByDate, ByProject. */
 export function useMeetings(filters: Filter[]) {
   return useRows("meetings", { filters, order: [["date", "asc"], ["id", "asc"]], limit: 5000, omit: NO_TRANSCRIPT });
 }

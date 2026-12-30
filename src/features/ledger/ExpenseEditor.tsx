@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { db, Row } from "../../lib/api";
-import { useAutosave } from "../../lib/hooks";
+import { useAutosave, useRows } from "../../lib/hooks";
 import { today } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
 import { confirmDialog, toast, Field, FootError, Modal, MoneyInput, OptionSelect } from "../../components/ui";
@@ -50,8 +50,11 @@ function webUrl(url: unknown): string | null {
 export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onClose: () => void; create?: (r: Record<string, unknown>) => Promise<Row> }) {
   const o = useLedgerOptions();
   const isNew = !row.id;
+  // The row as stored now: a sync merged while the dialog is open reaches the
+  // fields not edited here, instead of being written back. A new one has no row yet.
+  const live = useRows("expenses", { filters: [{ col: "id", op: "=", value: row.id ?? -1 }], limit: 1 }).rows[0];
   // d = the form's working copy; edits autosave only for an existing row.
-  const [d, setD, flush] = useAutosave<Partial<Row>>(row, async (v) => {
+  const [d, setD, flush] = useAutosave<Partial<Row>>(row.id ? live ?? row : row, async (v) => {
     if (!isNew) await db.upsert("expenses", { ...v, id: row.id });
   });
   const set = (k: string, v: unknown) => setD((x) => ({ ...x, [k]: v }));

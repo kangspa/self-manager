@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { InputHTMLAttributes, useEffect, useRef, useState } from "react";
 import { db, Table } from "../../lib/api";
+import { useOnce } from "../../lib/hooks";
 import { useUnsaved } from "../../lib/unsaved";
 import { onEnter } from "../../components/ui";
 import { Icon } from "../../components/Icon";
@@ -44,9 +45,43 @@ export async function moveRow(table: Table, list: readonly { id: number; sort?: 
   if (next) await saveOrder(table, next);
 }
 
-/** Saves an edited name when the box loses focus: trimmed, and only when it changed and is not empty. */
-export function saveLabel(table: Table, row: { id: number; label?: string | null }, label: string) {
-  if (label.trim() && label !== row.label) void db.upsert(table, { id: row.id, label: label.trim() });
+/**
+ * A text box saved when it loses focus. Until something is typed it shows the
+ * stored `value`, so a change from another device appears and is never written
+ * back by just passing through. `clean` makes the text to store of what was
+ * typed; null = not acceptable, the stored one shows again. After a failed save
+ * the text stays, and leaving the box again retries.
+ */
+export function BlurInput({ value, clean, onSave, ...rest }: { value: string; clean: (typed: string) => string | null; onSave: (v: string) => unknown } & Omit<InputHTMLAttributes<HTMLInputElement>, "value" | "onChange" | "onBlur">) {
+  const [typed, setTyped] = useState<string | null>(null);
+  // Typed in since it got the focus: a stored value arriving now does not replace the text.
+  const editing = useRef(false);
+  // The saved text is shown until the row is read again, so the old one does not flash up.
+  useEffect(() => {
+    if (!editing.current) setTyped(null);
+  }, [value]);
+  return (
+    <input
+      {...rest}
+      value={typed ?? value}
+      onChange={(e) => {
+        editing.current = true;
+        setTyped(e.target.value);
+      }}
+      onBlur={() => {
+        editing.current = false;
+        const v = typed === null ? null : clean(typed);
+        if (v === null || v === value) return setTyped(null);
+        setTyped(v);
+        void onSave(v);
+      }}
+    />
+  );
+}
+
+/** The name box of a list row: trimmed, and an emptied one keeps the stored name. */
+export function LabelInput({ table, row, label }: { table: Table; row: { id: number; label?: string | null }; label: string }) {
+  return <BlurInput className="grow" aria-label={label} value={row.label ?? ""} clean={(s) => s.trim() || null} onSave={(v) => db.upsert(table, { id: row.id, label: v })} />;
 }
 
 /**
@@ -91,12 +126,12 @@ export function DeleteButton({ label, onDelete }: { label: string; onDelete: () 
 export function AddRow({ label, placeholder, onAdd, autoFocus }: { label: string; placeholder?: string; onAdd: (name: string) => Promise<unknown> | void; autoFocus?: boolean }) {
   const [name, setName] = useState("");
   useUnsaved(!!name.trim());
-  const add = async () => {
+  const add = useOnce(async () => {
     const v = name.trim();
     if (!v) return;
     await onAdd(v);
-    setName("");
-  };
+    setName((x) => (x.trim() === v ? "" : x)); // typed on meanwhile: kept
+  });
   return (
     <div className="row nowrap add-row">
       <input className="grow" value={name} aria-label={label} placeholder={placeholder ?? label} autoFocus={autoFocus} onChange={(e) => setName(e.target.value)} onKeyDown={onEnter(add)} />
