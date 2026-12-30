@@ -32,9 +32,15 @@ pub(super) fn query_arg(args: &Value) -> String {
 /// search_records: one table when the model named it, else every table (a
 /// small model often guesses the table wrong).
 pub(super) fn search_records(app: &AppHandle, args: &Value) -> Result<(String, String)> {
-    app.state::<AppState>()
-        .db
-        .with(|c| search_records_in(c, args, true))
+    // On a connection of its own, as the app's own search: the screens do
+    // not wait while every table is read.
+    match records_read(app) {
+        Some(c) => search_records_in(&c, args, true),
+        None => app
+            .state::<AppState>()
+            .db
+            .with(|c| search_records_in(c, args, true)),
+    }
 }
 
 /// `search_records` on a given connection (tests pass a copy). `narrow`
@@ -89,10 +95,8 @@ pub(super) fn search_records_in(
         }
     };
     if let Some(src) = source(args["table"].as_str().unwrap_or("")) {
-        let (mut body, mut total, best) = search_source(c, src, args, 15, 0)?;
-        if floor(best) > 1 {
-            (body, total, _) = search_source(c, src, args, 15, floor(best))?;
-        }
+        let rows = find_rows(c, src, args)?;
+        let (body, total) = rows_text(src, args, &rows, floor(best_of(&rows)), 15);
         return Ok((body, format!("{total}건")));
     }
     if query.is_empty() && valid_date(&args["from"]).is_none() && valid_date(&args["to"]).is_none()
@@ -125,25 +129,20 @@ pub(super) fn search_tables(
         .iter()
         .filter(|s| only.is_empty() || only.contains(&s.key))
     {
-        let (body, total, best) = search_source(c, src, args, 5, 0)?;
-        if total > 0 {
-            firsts.push((src, body, total, best));
+        let rows = find_rows(c, src, args)?;
+        if !rows.is_empty() {
+            firsts.push((src, rows));
         }
     }
-    let top = firsts.iter().map(|f| f.3).max().unwrap_or(0);
+    let top = firsts.iter().map(|f| best_of(&f.1)).max().unwrap_or(0);
     let least = floor(top);
     let mut parts = Vec::new();
     let mut all = 0;
-    for (src, body, total, best) in firsts {
-        if best < least {
+    for (src, rows) in &firsts {
+        if best_of(rows) < least {
             continue;
         }
-        let (body, total) = if least > 1 {
-            let (b, t, _) = search_source(c, src, args, 5, least)?;
-            (b, t)
-        } else {
-            (body, total)
-        };
+        let (body, total) = rows_text(src, args, rows, least, 5);
         all += total;
         parts.push(body);
     }
@@ -185,7 +184,7 @@ pub(super) fn has_word(hay: &str, w: &str) -> bool {
     let one = ONE_SYLLABLE.contains(&w);
     if !short_latin && !one {
         // Spacing aside for a longer word, and a short shop name's full
-        // name, as in `search_source`.
+        // name, as in `find_rows`.
         return hay.contains(w)
             || (w.chars().count() >= LOOSE_LETTERS && hay.replace(' ', "").contains(w))
             || long_name(w).is_some_and(|l| hay.contains(&l.to_lowercase()));
@@ -222,23 +221,77 @@ pub(super) fn has_word(hay: &str, w: &str) -> bool {
     })
 }
 
-/// Rows of one table matching any of the words (most words first, then
-/// newest), within the date range, with at least `floor` of the words:
-/// (text for the model, number found, most words any row has).
-pub(super) fn search_source(
-    c: &Connection,
-    src: &Source,
-    args: &Value,
-    default_limit: u64,
-    floor: usize,
-) -> Result<(String, usize, usize)> {
-    let query = query_arg(args);
-    let words: Vec<String> = query
+/// A row found by `find_rows`.
+pub(super) struct Found {
+    /// How many of the search words it has.
+    score: usize,
+    /// The row as the model reads it (`describe`).
+    line: String,
+    amount: i64,
+}
+
+/// The most words any of `rows` (from `find_rows`) has.
+fn best_of(rows: &[Found]) -> usize {
+    rows.first().map_or(0, |r| r.score)
+}
+
+/// Letters shown on each side of a word found past the cut of its row.
+const AROUND: usize = 40;
+
+/// Where the word `w` (lowercased) stands in `full`, with some text on both
+/// sides, on one line and as written there. None when it is not there
+/// letter by letter (found with its spacing aside).
+fn around(full: &str, w: &str) -> Option<String> {
+    let chars: Vec<char> = full.chars().collect();
+    // One letter for one, so places in it are places in `chars`.
+    let low: Vec<char> = chars
+        .iter()
+        .map(|c| {
+            let mut l = c.to_lowercase();
+            match (l.next(), l.next()) {
+                (Some(x), None) => x,
+                _ => *c,
+            }
+        })
+        .collect();
+    let place = |w: &str| {
+        let letters: Vec<char> = w.chars().collect();
+        let n = letters.len().max(1);
+        (0..low.len().saturating_sub(n - 1)).find_map(|i| {
+            if low[i..i + n] != letters[..] {
+                return None;
+            }
+            // With its neighbours: "책" on its own, not the one in "책상"
+            // before it.
+            let near = &low[i.saturating_sub(1)..(i + n + 3).min(low.len())];
+            has_word(&near.iter().collect::<String>(), w).then_some((i, i + n))
+        })
+    };
+    let (a, b) = place(w).or_else(|| place(&long_name(w)?.to_lowercase()))?;
+    let (from, to) = (a.saturating_sub(AROUND), (b + AROUND).min(chars.len()));
+    let text: String = chars[from..to].iter().collect();
+    Some(format!(
+        "{}{}{}",
+        if from > 0 { "…" } else { "" },
+        text.split_whitespace().collect::<Vec<_>>().join(" "),
+        if to < chars.len() { "…" } else { "" }
+    ))
+}
+
+/// The search words of `args`, lowercased.
+fn words_in(args: &Value) -> Vec<String> {
+    query_arg(args)
         .split_whitespace()
         .map(|w| w.to_lowercase())
         .filter(|w| !w.is_empty())
         .take(MAX_WORDS)
-        .collect();
+        .collect()
+}
+
+/// Rows of one table matching any of the words, within the date range:
+/// most words first, then newest (or biggest payment, when asked so).
+pub(super) fn find_rows(c: &Connection, src: &Source, args: &Value) -> Result<Vec<Found>> {
+    let words = words_in(args);
     let (from, to) = (valid_date(&args["from"]), valid_date(&args["to"]));
     // Builds the WHERE clause as text, but every user/model value goes in as
     // a numbered parameter (?1, ?2, ...), never into the SQL itself. Column
@@ -246,9 +299,6 @@ pub(super) fn search_source(
     // condition start with AND.
     let mut inner = format!("{} WHERE 1=1", src.select);
     let mut ps: Vec<String> = Vec::new();
-    // How many of the words a row has, as SQL sees it: rows with the most
-    // words come first.
-    let mut hits = Vec::new();
     if !words.is_empty() {
         let mut ors = Vec::new();
         for w in &words {
@@ -262,25 +312,16 @@ pub(super) fn search_source(
             // "크리스마스이브" in "크리스마스 이브 약속": spacing aside, for a
             // word long enough to tell ("이마트" is not in "같이 마트").
             let loose = w.chars().count() >= LOOSE_LETTERS;
-            let one: Vec<String> = src
-                .search
-                .iter()
-                .map(|c| {
-                    let mut any = vec![format!("{c} LIKE ?{i}")];
-                    if loose {
-                        any.push(format!("replace({c}, ' ', '') LIKE ?{i}"));
-                    }
-                    if let Some(j) = alt {
-                        any.push(format!("{c} LIKE ?{j}"));
-                    }
-                    format!("({})", any.join(" OR "))
-                })
-                .collect();
-            hits.push(format!(
-                "(CASE WHEN {} THEN 1 ELSE 0 END)",
-                one.join(" OR ")
-            ));
-            ors.extend(one);
+            ors.extend(src.search.iter().map(|c| {
+                let mut any = vec![format!("{c} LIKE ?{i}")];
+                if loose {
+                    any.push(format!("replace({c}, ' ', '') LIKE ?{i}"));
+                }
+                if let Some(j) = alt {
+                    any.push(format!("{c} LIKE ?{j}"));
+                }
+                format!("({})", any.join(" OR "))
+            }));
         }
         inner += &format!(" AND ({})", ors.join(" OR "));
     }
@@ -293,15 +334,9 @@ pub(super) fn search_source(
         ps.push(t.clone());
         inner += &format!(" AND {} <= ?{}", src.date, ps.len());
     }
-    let rank = if hits.is_empty() {
-        String::new()
-    } else {
-        format!("{} DESC, ", hits.join(" + "))
-    };
     // Every row SQL finds is read (no LIMIT): the count and the sum must be
     // of the rows that really have the words, by the same rule as those
     // shown (`has_word`), even for "음식" over every date.
-    inner += &format!(" ORDER BY {rank}{} DESC", src.date);
     // The SQL LIKE pre-filters; scoring below then decides on what the row
     // reads as.
     let sql = format!("SELECT * FROM ({inner}) ORDER BY d DESC, id DESC");
@@ -309,47 +344,71 @@ pub(super) fn search_source(
     let ps: Vec<rusqlite::types::Value> =
         ps.into_iter().map(rusqlite::types::Value::Text).collect();
     let rows: Vec<Value> = db::query_json(c, &sql, &ps)?;
-    // Words must be in what the row reads as (not only in its stored JSON).
+    // Words must be in what the row reads as (not only in its stored JSON),
+    // all of it: the line shown is cut.
     // Score = how many of the words the row contains.
-    let mut scored: Vec<(usize, String, &Value)> = rows
-        .iter()
-        .map(|r| {
-            let line = describe(src, r);
-            let hay = format!(
-                "{line} {}",
-                if src.key == "meetings" {
-                    s(r, "summary_md")
-                } else {
-                    String::new()
+    let amount = |r: &Value| r["amount"].as_i64().unwrap_or(0);
+    let mut found: Vec<Found> = Vec::new();
+    for r in &rows {
+        let mut line = describe(src, r);
+        let mut score = 0;
+        if !words.is_empty() {
+            let full = describe_full(src, r);
+            let (hay, seen) = (full.to_lowercase(), line.to_lowercase());
+            let mut places: Vec<String> = Vec::new();
+            for w in words.iter().filter(|w| has_word(&hay, w)) {
+                score += 1;
+                if has_word(&seen, w) || places.iter().any(|p| has_word(&p.to_lowercase(), w)) {
+                    continue;
                 }
-            )
-            .to_lowercase();
-            (words.iter().filter(|w| has_word(&hay, w)).count(), line, r)
-        })
-        .filter(|(n, _, _)| words.is_empty() || *n > 0)
-        .collect();
-    // Meetings also match on their transcript, which the line leaves out.
-    if src.key == "meetings" && scored.is_empty() && !words.is_empty() {
-        scored = rows.iter().map(|r| (1, describe(src, r), r)).collect();
-    }
-    scored.sort_by_key(|b| std::cmp::Reverse(b.0)); // stable: newest first within a score
-                                                    // "제일 비싼 건?": the biggest payments first (within a score).
-    if args["order"] == "amount" {
-        scored.sort_by_key(|b| {
-            (
-                std::cmp::Reverse(b.0),
-                std::cmp::Reverse(b.2["amount"].as_i64().unwrap_or(0)),
-            )
+                places.extend(around(&full, w));
+            }
+            if score == 0 {
+                continue;
+            }
+            if !places.is_empty() {
+                line += &format!(" | 찾은 곳: {}", places.join(" / "));
+            }
+        }
+        found.push(Found {
+            score,
+            line,
+            amount: amount(r),
         });
     }
-    let best = scored.first().map_or(0, |r| r.0);
-    scored.retain(|r| r.0 >= floor);
+    // Meetings also match on their transcript, which the line leaves out.
+    if src.key == "meetings" && found.is_empty() && !words.is_empty() {
+        found.extend(rows.iter().map(|r| Found {
+            score: 1,
+            line: describe(src, r),
+            amount: amount(r),
+        }));
+    }
+    // Stable: newest first within a score.
+    found.sort_by_key(|f| std::cmp::Reverse(f.score));
+    // "제일 비싼 건?": the biggest payments first (within a score).
+    if args["order"] == "amount" {
+        found.sort_by_key(|f| (std::cmp::Reverse(f.score), std::cmp::Reverse(f.amount)));
+    }
+    Ok(found)
+}
+
+/// The rows of `find_rows` with at least `floor` of the words, as text for
+/// the model, and how many there are.
+fn rows_text(
+    src: &Source,
+    args: &Value,
+    rows: &[Found],
+    floor: usize,
+    default_limit: u64,
+) -> (String, usize) {
+    // Most words first, so those with enough of them lead.
+    let rows = &rows[..rows.iter().take_while(|f| f.score >= floor).count()];
+    let query = query_arg(args);
+    let (from, to) = (valid_date(&args["from"]), valid_date(&args["to"]));
     let limit = args["limit"].as_u64().unwrap_or(default_limit).clamp(1, 30) as usize;
-    let total = scored.len();
-    let sum: i64 = scored
-        .iter()
-        .map(|(_, _, r)| r["amount"].as_i64().unwrap_or(0))
-        .sum();
+    let total = rows.len();
+    let sum: i64 = rows.iter().map(|f| f.amount).sum();
     let mut head = format!("{} 검색", src.label);
     if !query.is_empty() {
         head += &format!(" '{query}'");
@@ -373,11 +432,11 @@ pub(super) fn search_source(
         };
     }
     let mut body = head.clone();
-    for (_, line, _) in scored.iter().take(limit) {
+    for f in rows.iter().take(limit) {
         body.push('\n');
-        body += line;
+        body += &f.line;
     }
-    Ok((body, total, best))
+    (body, total)
 }
 
 /// Makes the record search of `ask`: in its table first, then in all of
@@ -509,4 +568,110 @@ pub(super) fn search_days_in(
         format!("{all}건"),
         top,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::params;
+
+    fn db() -> Connection {
+        db::open_conn(std::path::Path::new(":memory:")).unwrap()
+    }
+
+    /// `n` letters of other text, then `tail`.
+    fn long(n: usize, tail: &str) -> String {
+        format!("{} {tail}", "가나 ".repeat(n / 3))
+    }
+
+    #[test]
+    fn a_word_past_the_cut_of_a_row_is_found_and_shown() {
+        let c = db();
+        let memo = long(600, "와이파이 비번 \n  AbC-Def9 입니다");
+        let diary = long(1500, "고등어구이 먹음");
+        let work = long(700, "바코드리더 교체");
+        c.execute(
+            "INSERT INTO memos(id,title,body) VALUES (1,'집',?1)",
+            params![memo],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO diary_entries(id,date,values_json) VALUES (1,'2026-12-10',?1)",
+            params![json!({ "body": diary }).to_string()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO work_logs(id,date,title,body) VALUES (1,'2026-12-08','매장',?1)",
+            params![work],
+        )
+        .unwrap();
+        let (t, n) = search_records_in(&c, &json!({ "query": "와이파이 비번" }), true).unwrap();
+        assert_eq!(n, "1건", "{t}");
+        // As written, capitals too, and on the row's own line.
+        assert!(
+            t.contains("찾은 곳: …") && t.contains("와이파이 비번 AbC-Def9 입니다"),
+            "{t}"
+        );
+        assert_eq!(t.matches("와이파이").count(), 2, "head and one place: {t}");
+        for (q, table) in [("고등어구이", "일기"), ("바코드리더", "업무")] {
+            let (t, n) = search_records_in(&c, &json!({ "query": q }), true).unwrap();
+            assert_eq!(n, "1건", "{t}");
+            assert!(t.contains(table) && t.contains("찾은 곳"), "{t}");
+        }
+        // A word in the part shown needs no place.
+        let (t, _) = search_records_in(&c, &json!({ "query": "가나" }), true).unwrap();
+        assert!(!t.contains("찾은 곳"), "{t}");
+    }
+
+    #[test]
+    fn words_in_a_table_are_found_and_stored_json_is_not() {
+        let c = db();
+        let body = json!([
+            { "type": "paragraph", "content": [{ "type": "text", "text": "연락처" }] },
+            { "type": "table", "content": { "type": "tableContent", "rows": [
+                { "cells": [[{ "type": "text", "text": "정수기" }], [{ "type": "text", "text": "010-1" }]] },
+                { "cells": [{ "type": "tableCell", "content": [{ "type": "text", "text": "보일러" }] }] },
+            ] } },
+        ])
+        .to_string();
+        c.execute(
+            "INSERT INTO memos(id,title,body) VALUES (1,'집',?1)",
+            params![body],
+        )
+        .unwrap();
+        for q in ["정수기", "보일러"] {
+            let (t, n) = search_records_in(&c, &json!({ "query": q }), true).unwrap();
+            assert_eq!(n, "1건", "{t}");
+            assert!(t.contains("[표]") && t.contains("찾은 곳"), "{t}");
+        }
+        for q in ["paragraph", "tableContent", "cells"] {
+            let (_, n) = search_records_in(&c, &json!({ "query": q }), true).unwrap();
+            assert_eq!(n, "0건", "{q}");
+        }
+    }
+
+    #[test]
+    fn the_place_of_a_word_is_the_word_itself() {
+        assert_eq!(
+            around("책상 정리\n그리고  책 샀다", "책").as_deref(),
+            Some("책상 정리 그리고 책 샀다")
+        );
+        // Not there letter by letter, or only inside another word.
+        assert_eq!(around("크리스마스 이브 약속", "크리스마스이브"), None);
+        assert_eq!(around("책상", "책"), None);
+        // A letter whose small form is longer keeps the places right.
+        let t = format!("{}İİ Key", "가".repeat(60));
+        assert!(around(&t, "key").is_some_and(|p| p.ends_with("İİ Key")));
+    }
+
+    /// The text of a payment notification is kept but never shown, so it
+    /// makes no row (and no word "seen in the records").
+    #[test]
+    fn the_raw_notification_is_not_searched() {
+        let c = db();
+        c.execute_batch("INSERT INTO expenses(id,name,amount,purchased_at,raw_text) VALUES (1,'점심',9000,'2026-12-03','누적한도 안내')").unwrap();
+        assert!(recall::seen_in_records(&c, "누적한도") == recall::Seen::No);
+        let (_, n) = search_records_in(&c, &json!({ "query": "누적한도" }), true).unwrap();
+        assert_eq!(n, "0건");
+    }
 }
