@@ -54,6 +54,7 @@ export function PresetButton({ p, done, planned, onClick }: { p: Row; done: bool
  * otherwise adds one. `logs` = what the screen shows, so what the press meant; the rows are
  * read again, and a second press while the first is being written is ignored (a quick double
  * tap would record the item twice). Two devices can each have ticked it: unticking takes both.
+ * A written note is never deleted without asking.
  * Used by: the day dialog below, Daily (today's items) and features/home/widgets/daily.tsx.
  */
 export async function toggleCheck(date: string, presetId: number, logs: Row[]) {
@@ -67,8 +68,10 @@ export async function toggleCheck(date: string, presetId: number, logs: Row[]) {
       if (!now.length) await db.upsert("daily_logs", { date, preset_id: presetId, done: 1 });
       return;
     }
-    // A written note is only taken when nothing else is left to take.
+    // Notes stay as long as a plain check can be taken. An item can also hold only notes (it was a
+    // memo item before its kind was changed in 설정); taking one of those asks, like the list's 삭제.
     const plain = now.filter((l) => !l.note);
+    if (!plain.length && now.length && !(await confirmDialog(`이 항목에 적은 메모를 지울까요?\n\n${richPlain(now[0].note).slice(0, 80)}`, true))) return;
     for (const l of plain.length ? plain : now.slice(0, 1)) await db.remove("daily_logs", l.id);
   } finally {
     ticking.delete(key);
