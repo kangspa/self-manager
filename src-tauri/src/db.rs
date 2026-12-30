@@ -1677,6 +1677,17 @@ mod tests {
         assert!(read(&["1; DROP TABLE memos"]).is_err());
     }
 
+    /// A damaged live file is an error to show (lib.rs `quit_unopened`), and is
+    /// left as it was.
+    #[test]
+    fn a_damaged_file_is_not_opened_and_not_touched() {
+        let path = test_dir("test", "damaged").join("live.db");
+        let junk = "not a database ".repeat(1000);
+        std::fs::write(&path, &junk).unwrap();
+        assert!(Db::open(path.clone()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), junk);
+    }
+
     /// Totals cover every matching row, past the list's 5000-row cap.
     #[test]
     fn stats_count_past_the_list_cap() {
