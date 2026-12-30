@@ -401,7 +401,7 @@ fn apply_remote(tx: &Connection, items: &[Value]) -> Result<usize> {
             .optional()?;
         if g["status"].as_str() == Some("cancelled") {
             if let Some((id, ..)) = local {
-                tx.execute("DELETE FROM events WHERE id=?1", [id])?;
+                crate::db::delete(tx, "events", id)?;
                 changed += 1;
             }
             continue;
@@ -879,6 +879,25 @@ mod tests {
         );
         let none = json!({"start_at": "2026-12-01", "all_day": 1});
         assert_eq!(to_google(&none, None).unwrap()["description"], Value::Null);
+    }
+
+    /// An event cancelled on Google goes with the files attached to it here.
+    #[test]
+    fn an_event_cancelled_on_google_takes_its_files_along() {
+        let db = db("cancelled");
+        db.write(|tx| apply_remote(tx, &[on_google("g1", "가", 1)]))
+            .unwrap();
+        let id = events(&db)[0]["id"].as_i64().unwrap();
+        db.write(|tx| {
+            tx.execute("INSERT INTO attachments(id, owner_table, owner_id, name, sha256) VALUES (1, 'events', ?1, 'x', 'x'), (2, 'memos', ?1, 'x', 'x')", [id])?;
+            apply_remote(tx, &[json!({"id": "g1", "status": "cancelled"})])
+        })
+        .unwrap();
+        assert!(events(&db).is_empty());
+        let left = db
+            .with(|c| query_json(c, "SELECT id FROM attachments", &[]))
+            .unwrap();
+        assert_eq!(left, vec![json!({"id": 2})]);
     }
 
     /// Deletions queued at the same moment are all kept (each reads and writes

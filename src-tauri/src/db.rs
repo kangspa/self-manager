@@ -1159,6 +1159,10 @@ pub fn delete(conn: &Connection, table: &str, id: i64) -> Result<()> {
     // whole-file restores never trip constraint checks).
     match t.name {
         "goals" => {
+            conn.execute(
+                "DELETE FROM attachments WHERE owner_table='goal_notes' AND owner_id IN (SELECT id FROM goal_notes WHERE goal_id=?)",
+                [id],
+            )?;
             conn.execute("DELETE FROM goal_notes WHERE goal_id=?", [id])?;
         }
         "daily_presets" => {
@@ -1358,6 +1362,29 @@ mod tests {
         db.write(|tx| Ok(tx.execute("DELETE FROM memos", [])?))
             .unwrap();
         assert!(at() > fourth);
+    }
+
+    /// The files of a goal's notes go with the goal, nobody else's.
+    #[test]
+    fn deleting_a_goal_deletes_its_notes_files() {
+        let db = Db::open(test_dir("test", "goal-files").join("live.db")).unwrap();
+        db.write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO goals(id, title) VALUES (1, 'a'), (2, 'b');
+                 INSERT INTO goal_notes(id, goal_id, period_type, period_key) VALUES (10, 1, 'month', '2026-12'), (20, 2, 'month', '2026-12');
+                 INSERT INTO attachments(id, owner_table, owner_id, name, sha256) VALUES
+                   (1, 'goals', 1, 'x', 'x'), (2, 'goal_notes', 10, 'x', 'x'), (3, 'goal_notes', 20, 'x', 'x'), (4, 'memos', 10, 'x', 'x');",
+            )?;
+            delete(tx, "goals", 1)
+        })
+        .unwrap();
+        let left = db
+            .with(|c| query_json(c, "SELECT id FROM attachments ORDER BY id", &[]))
+            .unwrap();
+        assert_eq!(
+            left,
+            vec![serde_json::json!({"id": 3}), serde_json::json!({"id": 4})]
+        );
     }
 
     /// Totals cover every matching row, past the list's 5000-row cap.
