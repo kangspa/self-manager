@@ -1393,13 +1393,54 @@ async fn find_app_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<Opt
             return Ok(Some(id));
         }
     }
-    let id = find_folder(app, token, FOLDER_NAME, None).await?;
+    let all = find_folders(app, token, FOLDER_NAME, None).await?;
+    let mut id = all.first().cloned();
+    if all.len() > 1 {
+        // Two devices made one each at their first backup: the one with the
+        // backup, so that all of them keep the attachments in the same place.
+        if let Some(backup) = drive_state(app, epoch)?.drive_file_id {
+            let parents = parents_of(app, token, &backup).await?;
+            if let Some(f) = all.iter().find(|f| parents.contains(f)) {
+                id = Some(f.clone());
+            }
+        }
+    }
     record_drive(app, epoch, |d| d.drive_folder_id = id.clone())?;
     Ok(id)
 }
 
-/// `find_app_folder`, creating the folder when there is none.
+/// The folders file `id` is in; none when it is gone. Used by: `find_app_folder`.
+async fn parents_of(app: &AppHandle, token: &str, id: &str) -> Result<Vec<String>> {
+    let resp = app
+        .state::<AppState>()
+        .http
+        .get(format!("{DRIVE_FILES}/{id}"))
+        .bearer_auth(token)
+        .query(&[("fields", "parents")])
+        .send()
+        .await?;
+    let v: Value = match check(resp).await {
+        Err(e) if status_of(&e) == Some(404) => return Ok(Vec::new()),
+        r => r?.json().await?,
+    };
+    Ok(ids_in(&v["parents"], |p| p))
+}
+
+/// The strings `id` finds in the entries of a JSON list.
+fn ids_in(list: &Value, id: impl Fn(&Value) -> &Value) -> Vec<String> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| id(x).as_str().map(String::from))
+        .collect()
+}
+
+/// `find_app_folder`, creating the folder when there is none. One at a time:
+/// the attachments and the conversations go up side by side, and would each
+/// make a folder.
 async fn ensure_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<String> {
+    static MAKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = MAKING.lock().await;
     if let Some(id) = find_app_folder(app, token, epoch).await? {
         return Ok(id);
     }
@@ -1410,15 +1451,15 @@ async fn ensure_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<Strin
 
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 
-/// Id of the Drive folder `name` (inside `parent` if given, else anywhere
-/// the app can see): the first one found. Remembering it is left to the caller.
-/// Used by: `find_app_folder`, `find_files_folder`.
-async fn find_folder(
+/// Ids of the Drive folders `name` (inside `parent` if given, else anywhere
+/// the app can see), the oldest first: normally one. Remembering it is left to
+/// the caller. Used by: `find_app_folder`, `find_files_folder`.
+async fn find_folders(
     app: &AppHandle,
     token: &str,
     name: &str,
     parent: Option<&str>,
-) -> Result<Option<String>> {
+) -> Result<Vec<String>> {
     let state = app.state::<AppState>();
     let in_parent = parent
         .map(|p| format!("'{p}' in parents and "))
@@ -1429,18 +1470,18 @@ async fn find_folder(
             .http
             .get(DRIVE_FILES)
             .bearer_auth(token)
-            .query(&[("q", q.as_str()), ("fields", "files(id)")])
+            .query(&[
+                ("q", q.as_str()),
+                ("fields", "files(id)"),
+                ("orderBy", "createdTime"),
+            ])
             .send()
             .await?,
     )
     .await?
     .json()
     .await?;
-    Ok(v["files"]
-        .as_array()
-        .and_then(|a| a.first())
-        .and_then(|f| f["id"].as_str())
-        .map(String::from))
+    Ok(ids_in(&v["files"], |f| &f["id"]))
 }
 
 /// Creates the Drive folder `name` (inside `parent` if given); returns its id.
@@ -1805,7 +1846,10 @@ async fn find_files_folder(app: &AppHandle, token: &str, epoch: u64) -> Result<O
         }
     }
     let id = match find_app_folder(app, token, epoch).await? {
-        Some(parent) => find_folder(app, token, "files", Some(&parent)).await?,
+        Some(parent) => {
+            let all = find_folders(app, token, "files", Some(&parent)).await?;
+            all.into_iter().next()
+        }
         None => None,
     };
     record_drive(app, epoch, |d| d.drive_files_folder_id = id.clone())?;
