@@ -93,20 +93,6 @@ export function useKept(table: "work_logs" | "meetings", key: string, rows: Row[
   return { rows: out.sort((a, b) => cmp(place(a), place(b))), place };
 }
 
-/**
- * Draws a view only when all of it is there. Its parts come from several
- * queries that finish one by one; drawn as they arrive, the page would jump for
- * each. `ready` = every part belongs to `key`. Until then the previous key's
- * view is returned with `stale: true` (make it `inert`: it is not the one the
- * header names), or null before the first one. Once a key was ready, its later
- * reloads (after an edit) are drawn as they come.
- */
-export function useSettled<T>(key: string, view: T, ready: boolean): { view: T | null; stale: boolean } {
-  const last = useRef<{ key: string; view: T } | null>(null);
-  if (ready || last.current?.key === key) last.current = { key, view };
-  return { view: last.current?.view ?? null, stale: !!last.current && last.current.key !== key };
-}
-
 /** Every phase (for the "단계" selects); phases are few compared with items. */
 export function usePhases() {
   return useRows("work_logs", { filters: [{ col: "kind", op: "=", value: "phase" }], order: ORDER, limit: 5000 }).rows;

@@ -1,8 +1,8 @@
 import { Row } from "../../lib/api";
-import { useRows } from "../../lib/hooks";
+import { useRows, useSettled } from "../../lib/hooks";
 import { Empty } from "../../components/ui";
 import { AiNote, WorkItem } from "./WorkItem";
-import { NO_TRANSCRIPT, useKept, useNotes, usePhases, useSettled } from "./workData";
+import { NO_TRANSCRIPT, useKept, useNotes, usePhases } from "./workData";
 
 // The work page's search results: shown by Work instead of the project/date
 // view while the search box has text.

@@ -1,9 +1,9 @@
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { richFirstLine } from "../../lib/rich";
 import { api, db, Row } from "../../lib/api";
-import { useMediaQuery, useRows } from "../../lib/hooks";
+import { useMediaQuery, useOnce, useRows, useSettled } from "../../lib/hooks";
 import { isDay, isHm, useLinkQuery } from "../../lib/links";
-import { addDays, daysBetween, fmtDate, keepLength, monthSpan, overlaps, today } from "../../lib/date";
+import { addDays, daysBetween, eventLastDay, fmtDate, joinEvents, keepLength, monthSpan, overlaps, today } from "../../lib/date";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
 import { scheduleReminder, cancelReminder } from "./reminders";
 import { confirmDialog, Empty, Field, FootError, Modal, PageHeader, pressable, run, toast } from "../../components/ui";
@@ -35,6 +35,9 @@ const REMIND: [string, string][] = [["", "알림 없음"], ["0", "정시"], ["5"
 
 /** `t` in the shape of the all-day flag: a date, or a date + time (`time` for one that has none). */
 const shaped = (t: string, allDay: boolean, time: string) => (allDay ? t.slice(0, 10) : t.length === 10 ? `${t}T${time}` : t);
+
+/** The columns that say when an event is: written together or not at all. */
+const TIME = ["all_day", "start_at", "end_at"];
 
 /**
  * Add/edit dialog for one event (`ev` without id = new). A new start takes the end along; an
@@ -70,7 +73,7 @@ function EventEditor({ ev, onClose }: { ev: Partial<Row>; onClose: () => void })
     const p = pair.current;
     setD((x) => ({ ...x, start_at: v, ...(real && p ? { end_at: keepLength(shaped(p.start, allDay, "09:00"), shaped(p.end, allDay, "10:00"), v) } : {}) }));
   };
-  const save = async () => {
+  const save = useOnce(async () => {
     const untitled = !d.title?.trim();
     if (untitled || noStart) {
       setTried(true);
@@ -80,10 +83,22 @@ function EventEditor({ ev, onClose }: { ev: Partial<Row>; onClose: () => void })
     if (wrong) return;
     // Leave out the columns this form must not write: timestamps and the Google sync bookkeeping.
     const { id, created_at, updated_at, gcal_id, gcal_etag, gcal_updated, ...rest } = d;
-    const saved = await db.upsert("events", { ...rest, start_at: start, end_at: end || null, ...(id ? { id } : {}) });
-    await scheduleReminder(saved);
+    const next: Record<string, unknown> = { ...rest, start_at: start, end_at: end || null };
+    let saved: Row | null;
+    if (!id) saved = await db.upsert("events", next);
+    else {
+      // Only what was changed here: a sync may have brought other values in since the dialog opened.
+      const differs = (k: string) => (next[k] ?? null) !== (ev[k] ?? null);
+      const cols = Object.keys(next).filter(differs);
+      // The three time columns only make sense together (16:00 from the PC with an end of 15:30 from here).
+      const changed = cols.some((k) => TIME.includes(k)) ? [...new Set([...cols, ...TIME])] : cols;
+      saved = changed.length ? await db.upsert("events", { id, ...Object.fromEntries(changed.map((k) => [k, next[k]])) }) : await db.get("events", id);
+      if (!saved) return toast("일정이 지워져 저장하지 못했습니다", "error");
+    }
     onClose();
-  };
+    // Not waited for: on Android it can ask for the notification permission. It never throws.
+    void scheduleReminder(saved);
+  });
   return (
     <Modal
       open
@@ -132,7 +147,7 @@ function EventEditor({ ev, onClose }: { ev: Partial<Row>; onClose: () => void })
 /** "09:00~10:00" / "종일" / multi-day ranges, as seen from day `d`. */
 function timeText(e: Row, d: string) {
   if (e.all_day) return "종일";
-  const s = e.start_at.slice(0, 10), en = (e.end_at || e.start_at).slice(0, 10);
+  const s = e.start_at.slice(0, 10), en = eventLastDay(e);
   const st = s === d ? e.start_at.slice(11, 16) : "…";
   const et = e.end_at ? (en === d ? e.end_at.slice(11, 16) : "…") : "";
   return et ? `${st}~${et}` : st;
@@ -160,6 +175,9 @@ function EventRows({ events, day, onOpen }: { events: Row[]; day: string; onOpen
   );
 }
 
+/** All-day events first, then by start. */
+const EVENT_ORDER: [string, "asc" | "desc"][] = [["all_day", "desc"], ["start_at", "asc"]];
+
 /** The calendar page. No props. */
 export default function Calendar() {
   const p = usePeriod("calendar", "month");
@@ -176,15 +194,17 @@ export default function Calendar() {
   };
   // The month view shows whole weeks (see monthSpan in lib/date).
   const [from, to] = p.mode === "month" ? monthSpan(p.anchor) : p.range;
-  // Events that started up to 40 days before the range can still be running in it.
-  // (`${to}T99` sorts after any time on the last day.)
-  const { rows, loading, fresh } = useRows("events", { filters: [{ col: "start_at", op: "<=", value: `${to}T99` }, { col: "start_at", op: ">=", value: addDays(from, -40) }], order: [["all_day", "desc"], ["start_at", "asc"]], limit: 5000 });
+  // Two queries: the events that start in the range or shortly before it, and the
+  // older ones still running in it. (`${to}T99` sorts after any time on the last day.)
+  const since = addDays(from, -40);
+  const near = useRows("events", { filters: [{ col: "start_at", op: "<=", value: `${to}T99` }, { col: "start_at", op: ">=", value: since }], order: EVENT_ORDER, limit: 5000 });
+  const older = useRows("events", { filters: [{ col: "start_at", op: "<", value: since }, { col: "end_at", op: ">=", value: from }], order: EVENT_ORDER, limit: 5000 });
+  // In EVENT_ORDER as a whole: every day lists its all-day events first.
+  const rows = useMemo(() => joinEvents(older.rows, near.rows).sort((a, b) => (b.all_day ?? 0) - (a.all_day ?? 0) || (a.start_at < b.start_at ? -1 : a.start_at > b.start_at ? 1 : 0)), [older.rows, near.rows]);
   // The period drawn: the previous one stays (not usable) until the events of a new
   // one are read. Drawn empty first, the weeks and lists would shrink and grow back.
-  const drawn = useRef<{ mode: typeof p.mode; anchor: string; from: string; to: string; rows: Row[] } | null>(null);
-  if (fresh || (!loading && !drawn.current)) drawn.current = { mode: p.mode, anchor: p.anchor, from, to, rows };
-  const v = drawn.current;
-  const onDay = (d: string) => (v?.rows ?? []).filter((e) => overlaps(e.start_at, e.end_at, d, d));
+  const { view: v, stale } = useSettled(`${p.mode}|${from}|${to}`, { mode: p.mode, anchor: p.anchor, from, to, rows }, near.fresh && older.fresh);
+  const onDay = (d: string) => (v?.rows ?? []).filter((e) => overlaps(e.start_at, eventLastDay(e), d, d));
   const newAt = (d: string) => setEdit({ start_at: `${d}T09:00`, end_at: `${d}T10:00` });
   // The day "일정 추가" (header) uses: the picked day in month view, else the shown day/week.
   const focus = p.mode === "month" ? sel : p.anchor;
@@ -235,7 +255,7 @@ export default function Calendar() {
         }
       />
       <PeriodNav p={p} />
-      <div inert={!fresh}>
+      <div inert={stale}>
         {v?.mode === "day" && <EventRows events={onDay(v.anchor)} day={v.anchor} onOpen={setEdit} />}
         {v?.mode === "week" && (
           <WeekColumns

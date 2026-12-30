@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { isDay, useLinkQuery } from "../../lib/links";
 import { diaryPreview as previewOf, moodStars as stars } from "./preview";
 import { entryStars, entryValues, otherValues, textValues, splitEntry, starsSlotTaken, switchedValues, bodyHolds, isArchived, templateText, valueText, withStarsCopy } from "./template";
@@ -7,7 +7,7 @@ import { useTemplateRepair } from "./repair";
 import { useNavigate } from "react-router-dom";
 import { db, Row } from "../../lib/api";
 import { userWrite } from "../../lib/failedWrites";
-import { flushAllSaves, useAutosave, useKeyedLoad, useMediaQuery, useRows } from "../../lib/hooks";
+import { flushAllSaves, useAutosave, useKeyedLoad, useMediaQuery, useRows, useSettled } from "../../lib/hooks";
 import { daysBetween, fmtDate, monthSpan, relTs } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
@@ -42,6 +42,17 @@ async function entryOf(date: string): Promise<Row | undefined> {
   return (await db.list("diary_entries", { filters: [{ col: "date", op: "=", value: date }], limit: 1 }))[0];
 }
 
+/** The texts of a DiaryRow, worked out again only when the entry changed: typing redraws all rows, and each text is parsed from JSON. */
+const DiaryRowText = memo(({ date, mood, values_json }: { date: string; mood: number | null; values_json: string }) => {
+  const r = { date, mood, values_json } as unknown as Row;
+  return (
+    <>
+      <span className="small"><b>{fmtDate(date)}</b> {stars(r)}</span>
+      <span className="faint small ellipsis" style={{ maxWidth: "100%" }}>{previewOf(r)}</span>
+    </>
+  );
+});
+
 /**
  * One entry in a list (date, stars, one-line preview); `active` = the day shown.
  * Used by: the search results and the "최근 일기" list.
@@ -49,8 +60,7 @@ async function entryOf(date: string): Promise<Row | undefined> {
 function DiaryRow({ r, active, onClick }: { r: Row; active?: boolean; onClick: () => void }) {
   return (
     <div className="list-row click" {...pressable(onClick)} aria-current={active ? "date" : undefined} style={{ background: active ? "var(--bg-hover)" : undefined, flexDirection: "column", alignItems: "flex-start", gap: 2 }}>
-      <span className="small"><b>{fmtDate(r.date)}</b> {stars(r)}</span>
-      <span className="faint small ellipsis" style={{ maxWidth: "100%" }}>{previewOf(r)}</span>
+      <DiaryRowText date={r.date} mood={r.mood} values_json={r.values_json} />
     </div>
   );
 }
@@ -388,6 +398,9 @@ function DayEditor({ date, templates, ready }: { date: string; templates: Row[];
   );
 }
 
+/** The most search results shown (the newest ones; a line says so when there are that many). */
+const FOUND_MAX = 1000;
+
 /** The diary page: period navigation, search, and the day / week / month view. */
 export default function Diary() {
   // The view mode and shown day (`anchor`), with openDay() to jump to a day.
@@ -402,13 +415,11 @@ export default function Diary() {
   const [from, to] = p.mode === "month" ? monthSpan(p.anchor) : p.range;
   const inRange = useRows("diary_entries", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"]], limit: 100 });
   // The side list in day view, and the search results while searching.
-  const recent = useRows("diary_entries", { search, order: [["date", "desc"]], limit: 60 });
+  const recent = useRows("diary_entries", { search, order: [["date", "desc"]], limit: search ? FOUND_MAX : 60 });
   // What is drawn. The previous week or month stays (not usable) until the entries of a new
   // one are read, instead of boxes that empty and refill. The day view reads its own entry
   // (DayEditor), so it follows at once.
-  const drawn = useRef<{ mode: typeof p.mode; anchor: string; from: string; to: string; rows: Row[] } | null>(null);
-  if (p.mode === "day" || inRange.fresh || (!inRange.loading && !drawn.current)) drawn.current = { mode: p.mode, anchor: p.anchor, from, to, rows: inRange.rows };
-  const v = drawn.current;
+  const { view: v, stale } = useSettled(`${p.mode}|${from}|${to}`, { mode: p.mode, anchor: p.anchor, from, to, rows: inRange.rows }, p.mode === "day" || inRange.fresh);
   // The search whose results `recent` holds: the results come and go with their rows.
   const found = useRef("");
   if (recent.fresh) found.current = search;
@@ -426,13 +437,16 @@ export default function Diary() {
       <PageHeader title="일기" icon={<Icon svg={diaryIcon} />} actions={<SearchBox value={q} onChange={setQ} placeholder="일기 검색" />} />
       <PeriodNav p={p} />
       {found.current ? (
-        <div className="list">
-          {recent.rows.map((r) => <DiaryRow key={r.id} r={r} onClick={() => { setQ(""); p.openDay(r.date); }} />)}
-          {recent.rows.length === 0 && <Empty>찾는 일기가 없습니다</Empty>}
-        </div>
+        <>
+          <div className="list">
+            {recent.rows.map((r) => <DiaryRow key={r.id} r={r} onClick={() => { setQ(""); p.openDay(r.date); }} />)}
+            {recent.rows.length === 0 && <Empty>찾는 일기가 없습니다</Empty>}
+          </div>
+          {recent.rows.length >= FOUND_MAX && <div className="faint small" style={{ marginTop: 10 }}>최근 {FOUND_MAX}개만 보여 줍니다</div>}
+        </>
       ) : !v ? null : v.mode === "day" ? (
         // inert: kept only until the week or month chosen now is read.
-        <div className="split" inert={p.mode !== "day"}>
+        <div className="split" inert={stale}>
           <DayEditor date={v.anchor} templates={templates.rows} ready={!templates.loading} />
           <div>
             <div className="section-title">최근 일기</div>
@@ -444,7 +458,7 @@ export default function Diary() {
           </div>
         </div>
       ) : v.mode === "week" ? (
-        <div inert={!inRange.fresh}>
+        <div inert={stale}>
           <WeekColumns
             days={daysBetween(v.from, v.to)}
             onPick={p.openDay}
@@ -463,7 +477,7 @@ export default function Diary() {
         </div>
       ) : (
         // .diary-month scopes the phone cell rules (two-line preview, short stars) to the diary; the calendar shares MonthGrid.
-        <div className="diary-month" inert={!inRange.fresh}>
+        <div className="diary-month" inert={stale}>
           <MonthGrid
             anchor={v.anchor}
             onPick={p.openDay}

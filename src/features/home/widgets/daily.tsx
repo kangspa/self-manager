@@ -26,7 +26,8 @@ function DailyWeekView(_: ViewProps) {
   const [from, to] = weekRange(t);
   // The items (presets) and, per day, which are planned and what was logged:
   // the same data the 일일 관리 page loads (api.dailyView is computed in Rust).
-  const presets = useRows("daily_presets", { filters: [{ col: "archived", op: "=", value: 0 }], order: [["sort", "asc"], ["id", "asc"]] }).rows;
+  // Hidden items show only where they were recorded.
+  const presets = useRows("daily_presets", { order: [["sort", "asc"], ["id", "asc"]] }).rows;
   const { data } = useLoad(() => api.dailyView(from, to), [from, to], ["daily_logs", "daily_rules", "daily_presets"]);
   const [open, setOpen] = useState<string | null>(null);
   // One day column's width and height in px, measured (a grid unit is ~40px on a phone
@@ -65,7 +66,7 @@ function DailyWeekView(_: ViewProps) {
       {daysBetween(from, to).map((d) => {
         const day = data?.[d] ?? EMPTY_DAY;
         const done = new Set(day.logs.map((l) => l.preset_id));
-        const shown = presets.filter((p) => day.planned.includes(p.id) || done.has(p.id) || unticked.current.get(d)?.has(p.id));
+        const shown = presets.filter((p) => done.has(p.id) || unticked.current.get(d)?.has(p.id) || (!p.archived && day.planned.includes(p.id)));
         const tick = (id: number) => {
           if (done.has(id)) unticked.current.set(d, new Set(unticked.current.get(d)).add(id));
           void run(() => toggleCheck(d, id, day.logs));
@@ -108,7 +109,7 @@ function DailyWeekView(_: ViewProps) {
           </button>
         );
       })}
-      {open && <DayModal date={open} day={data?.[open] ?? EMPTY_DAY} presets={presets} onClose={() => setOpen(null)} />}
+      {open && <DayModal date={open} day={data?.[open] ?? EMPTY_DAY} presets={presets.filter((p) => !p.archived)} all={presets} onClose={() => setOpen(null)} />}
     </div>
   );
 }

@@ -65,8 +65,7 @@ function readDeclined(): string[] {
  * dated line with a secret is never offered. Never throws; does nothing when there
  * is nothing new.
  *
- * Used by: features/memos/MemoEditor (on close), features/memos/Memos (quick add),
- * features/home/widgets/memo (빠른 메모).
+ * Used by: features/memos/MemoEditor (on close), features/home/widgets/memo (빠른 메모).
  */
 export async function offerSchedule(o: { memoId: number; title?: string; before: string; after: string; go: (to: string) => void }) {
   try {

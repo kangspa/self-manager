@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { richPlain } from "../../lib/rich";
 import { db, Row } from "../../lib/api";
-import { useMediaQuery, useRows } from "../../lib/hooks";
+import { useMediaQuery, useRows, useSettled } from "../../lib/hooks";
 import { usePref } from "../../lib/uiPrefs";
 import { today } from "../../lib/date";
 import { Chip, Empty, HeaderActions, pressable } from "../../components/ui";
@@ -10,7 +10,7 @@ import { Icon } from "../../components/Icon";
 import { addAiNote, addItem, AddMenu, AiNote, Kind, kindOf, WorkItem } from "./WorkItem";
 import { ProjectModal } from "./ProjectModal";
 import { Timeline } from "./Timeline";
-import { byDateAsc, Capped, LIMIT, newest, NEWEST, NONE, useKept, useMeetings, useNotes, useSettled } from "./workData";
+import { byDateAsc, Capped, LIMIT, newest, NEWEST, NONE, useKept, useMeetings, useNotes } from "./workData";
 import newFolderIcon from "@material-symbols/svg-400/rounded/create_new_folder.svg?raw";
 import settingsIcon from "@material-symbols/svg-400/rounded/settings.svg?raw";
 
@@ -20,7 +20,7 @@ import settingsIcon from "@material-symbols/svg-400/rounded/settings.svg?raw";
 // then each phase (holding its children) and the items outside any phase.
 // The right side changes as a whole once the chosen project's rows are in, and a
 // card whose date, kind or phase is edited keeps its place until the project (or
-// the page) is left: see useKept and useSettled in workData.
+// the page) is left: see useKept in workData and useSettled in lib/hooks.
 // Its buttons "새 프로젝트" and "추가" (into the selected project) sit in the
 // app header (HeaderActions) while this view shows.
 // Shown by: Work.

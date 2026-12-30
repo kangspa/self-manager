@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { db, Row } from "../../lib/api";
 import { useUnsaved } from "../../lib/unsaved";
 import { userWrite } from "../../lib/failedWrites";
-import { useRows } from "../../lib/hooks";
+import { useRows, useSettled } from "../../lib/hooks";
 import { daysBetween, fmtDate, monthSpan, parseYmd, today, WEEKDAYS } from "../../lib/date";
 import { MonthGrid, PeriodNav, usePeriod } from "../../components/Period";
 import { confirmDialog, Empty, Field, Modal, PageHeader, pressable, toast } from "../../components/ui";
@@ -38,13 +38,12 @@ export default function Timetable() {
   const [draft, setDraft] = useState<Draft | null>(null);
   // Month view: every day of its weeks, so the edge days get counts too.
   const [from, to] = p.mode === "month" ? monthSpan(p.anchor) : p.range;
-  const { rows, loading, fresh } = useRows("bookings", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"], ["start_time", "asc"]], limit: 5000 });
+  const { rows, fresh } = useRows("bookings", { filters: [{ col: "date", op: ">=", value: from }, { col: "date", op: "<=", value: to }], order: [["date", "asc"], ["start_time", "asc"]], limit: 5000 });
   // The period drawn: the previous one stays (not usable) until the bookings of a new
   // one are read. Drawn as all free first, its rows would grow a moment later.
-  const drawn = useRef<{ mode: typeof p.mode; anchor: string; from: string; to: string; rows: Row[] } | null>(null);
-  if (fresh || (!loading && !drawn.current)) drawn.current = { mode: p.mode, anchor: p.anchor, from, to, rows };
+  const { view, stale } = useSettled(`${p.mode}|${from}|${to}`, { mode: p.mode, anchor: p.anchor, from, to, rows }, fresh);
   // Nothing until the hours are known too: the default ones have another number of rows.
-  const v = configLoading ? null : drawn.current;
+  const v = configLoading ? null : view;
   const shown = v?.rows;
   // useMemo = recompute only when the listed values change (config is a new object each render).
   const slots = useMemo(() => slotsOf(config), [config.unit, config.start, config.end]);
@@ -65,7 +64,7 @@ export default function Timetable() {
         actions={<button className="btn" aria-label="타임테이블 설정" title="타임테이블 설정" onClick={() => setSetup(true)}><Icon svg={settingsIcon} /> <span className="btn-label">설정</span></button>}
       />
       <PeriodNav p={p} />
-      <div inert={!fresh}>
+      <div inert={stale}>
         {/* key: another day starts with nothing picked. */}
         {v?.mode === "day" && <DayView key={v.anchor} slots={slots} list={byDay[v.anchor] ?? []} onNew={(runs) => setDraft({ kind: "new", date: v.anchor, runs })} onOpen={(row) => setDraft({ kind: "edit", row })} />}
         {v?.mode === "week" && <WeekGrid days={daysBetween(v.from, v.to)} slots={slots} byDay={byDay} onPick={p.openDay} />}
@@ -308,13 +307,13 @@ function SetupModal({ config, onSave, onClose }: { config: TtConfig; onSave: (c:
   );
 }
 
+/** The message when a save would overlap booking `hit`. */
+const bookedMsg = (hit: Row) => `${hit.start_time}~${endLabel(hit.end_time)}에 이미 예약이 있습니다`;
+
 /**
  * Overlap with another booking of that day (the list is read fresh, so other devices' bookings count).
  * Returns the first clashing booking, or undefined. `except` = the booking being edited.
  */
-/** The message when a save would overlap booking `hit`. */
-const bookedMsg = (hit: Row) => `${hit.start_time}~${endLabel(hit.end_time)}에 이미 예약이 있습니다`;
-
 async function clash(date: string, ranges: Slot[], except?: number) {
   const others = (await db.list("bookings", { filters: [{ col: "date", op: "=", value: date }], limit: 1000 })).filter((b) => b.id !== except);
   return others.find((b) => ranges.some((r) => overlapsSlot(b, r)));
@@ -323,7 +322,7 @@ async function clash(date: string, ranges: Slot[], except?: number) {
 /**
  * Add or edit a booking. New: the picked runs are fixed (shown, not editable)
  * and each run is saved as its own row with the same memo, in one db.bulk call.
- * Edit: date, start and end can be changed. Both refuse to save over another
+ * Edit: date, start and end can be changed; only what was changed is written. Both refuse to save over another
  * booking (see clash).
  */
 function BookingModal({ draft, onClose }: { draft: Draft; onClose: () => void }) {
@@ -346,10 +345,18 @@ function BookingModal({ draft, onClose }: { draft: Draft; onClose: () => void })
         if (hit) return toast(bookedMsg(hit), "error");
         await db.bulk(draft.runs.map((r) => ({ table: "bookings" as const, row: { date: draft.date, start_time: toHm(r.start), end_time: toHm(r.end), memo } })));
       } else {
-        if (!date || !start || !end || toMin(start) >= toMin(endN)) return toast("종료 시각은 시작 시각보다 늦어야 합니다", "error");
-        const hit = await free(date, [{ start: toMin(start), end: toMin(endN) }], row!.id);
-        if (hit) return toast(bookedMsg(hit), "error");
-        await db.upsert("bookings", { id: row!.id, date, start_time: start, end_time: endN, memo });
+        // Only what was changed here: a sync may have moved the booking since the dialog opened.
+        // Day, start and end go together, as only the three as a whole were checked.
+        const moved = date !== row!.date || start !== row!.start_time || endN !== row!.end_time;
+        const changed: Record<string, unknown> = memo !== (row!.memo ?? "") ? { memo } : {};
+        if (moved) {
+          if (!date || !start || !end || toMin(start) >= toMin(endN)) return toast("종료 시각은 시작 시각보다 늦어야 합니다", "error");
+          const hit = await free(date, [{ start: toMin(start), end: toMin(endN) }], row!.id);
+          if (hit) return toast(bookedMsg(hit), "error");
+          Object.assign(changed, { date, start_time: start, end_time: endN });
+        }
+        const saved: Row | null = Object.keys(changed).length ? await db.upsert("bookings", { id: row!.id, ...changed }) : await db.get("bookings", row!.id);
+        if (!saved) return toast("예약이 지워져 저장하지 못했습니다", "error");
       }
       onClose();
     } catch (e) {
