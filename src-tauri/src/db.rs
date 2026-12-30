@@ -136,8 +136,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 
 /// Opens a DB file read-only, as it is: no settings, no migration, no repair.
 /// For looking at a file that is not (yet) ours to change.
-/// Used by: `schema_version`, `meta_of`, `writer_knows_bookings`, `validate_db_file`.
-fn open_read_only(path: &Path) -> Result<Connection> {
+/// Used by: `schema_version`, `meta_of`, `writer_knows_bookings`, `validate_db_file`,
+/// merge.rs (`lost_formatting`).
+pub fn open_read_only(path: &Path) -> Result<Connection> {
     Ok(Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,

@@ -44,7 +44,7 @@ use crate::db::{now_ms, validate_db_file};
 use crate::device::SeenBackup;
 use crate::error::{Error, Result};
 use crate::google::{self, DriveFile};
-use crate::merge::{merge_files, Prefer};
+use crate::merge::{lost_formatting, merge_files, Prefer};
 use crate::AppState;
 
 /// What the sync settings screen shows (`sync_status` command). Times are ms.
@@ -640,8 +640,9 @@ async fn reconcile_once(
     let remote_changed = remote.local_modified.is_none() || remote.local_modified != synced;
 
     // A copy last written by an older app lacks what it can't hold (withdrawal
-    // days, timetable bookings): taking it as is would erase those made here,
-    // so it is merged instead, which keeps them (see merge_files).
+    // days, timetable bookings, the formatting of a description that came back
+    // from Google): taking it as is would erase those made here, so it is merged
+    // instead, which keeps them (see merge_files).
     let mut fetched = None;
     let mut keep_local = false;
     if !local_changed && remote_changed && mode != Mode::Backup {
@@ -654,7 +655,8 @@ async fn reconcile_once(
         keep_local = (crate::db::schema_version(&tmp.0)? < crate::schema::EXPENSE_PAID_SINCE
             && has("SELECT EXISTS(SELECT 1 FROM expenses WHERE paid_at IS NOT NULL)")?)
             || (!crate::db::writer_knows_bookings(&tmp.0)?
-                && has("SELECT EXISTS(SELECT 1 FROM bookings)")?);
+                && has("SELECT EXISTS(SELECT 1 FROM bookings)")?)
+            || state.db.with(|c| lost_formatting(c, &tmp.0))?;
         fetched = Some(tmp);
     }
 

@@ -441,9 +441,9 @@ fn repoint(cols: &[String], rows: &mut [Merged], moved: &HashMap<String, HashMap
 /// it is no edit, and taking it would lose the tables, links and images.
 /// The editor always stores blocks, so a plain text with the very same words
 /// never comes from the user.
-fn keep_formatting(b: &Table, l: &mut Table, r: &mut Table) {
+fn keep_formatting(b: &mut Table, l: &mut Table, r: &mut Table) {
     let pos = |name: &str| l.cols.iter().position(|c| c == name);
-    let (Some(d), Some(g)) = (pos("description"), pos("gcal_id")) else {
+    let (Some(d), Some(g), Some(e)) = (pos("description"), pos("gcal_id"), pos("gcal_etag")) else {
         return;
     };
     let restored = |mine: &Table, other: &Table| -> Vec<(i64, Value)> {
@@ -464,16 +464,17 @@ fn keep_formatting(b: &Table, l: &mut Table, r: &mut Table) {
                 Value::Text(gid) => linked.get(gid.as_str()).copied(),
                 _ => None,
             };
-            let from = [other.rows.get(id), same_event, b.rows.get(id)]
+            let there = other.rows.get(id).or(same_event);
+            // Three states of the event at Google: the text was changed on the
+            // other side and then back to the base's, so it is an edit.
+            let base = b
+                .rows
+                .get(id)
+                .filter(|x| there.is_none_or(|o| o[e] == row[e] || o[e] == x[e] || row[e] == x[e]));
+            let from = [there, base]
                 .into_iter()
                 .flatten()
-                .find(|x| match &x[d] {
-                    Value::Text(full) if full != plain => {
-                        let text = rich_plain(full);
-                        text != *full && text.trim() == plain.trim()
-                    }
-                    _ => false,
-                });
+                .find(|x| is_plain_copy(plain, &x[d]));
             if let Some(x) = from {
                 out.push((*id, x[d].clone()));
             }
@@ -481,6 +482,21 @@ fn keep_formatting(b: &Table, l: &mut Table, r: &mut Table) {
         out
     };
     let (for_l, for_r) = (restored(l, r), restored(r, l));
+    for (id, text) in for_l.iter().chain(&for_r) {
+        // The other side dropped this row for its own of the same event: it has
+        // to go on reading as one nobody edited here.
+        if l.rows.contains_key(id) && r.rows.contains_key(id) {
+            continue;
+        }
+        let before = l.rows.get(id).or(r.rows.get(id)).map(|x| x[d].clone());
+        if let Some(row) = b
+            .rows
+            .get_mut(id)
+            .filter(|x| Some(&x[d]) == before.as_ref())
+        {
+            row[d] = text.clone();
+        }
+    }
     for (t, texts) in [(l, for_l), (r, for_r)] {
         for (id, text) in texts {
             if let Some(row) = t.rows.get_mut(&id) {
@@ -488,6 +504,40 @@ fn keep_formatting(b: &Table, l: &mut Table, r: &mut Table) {
             }
         }
     }
+}
+
+/// `plain` holds just the words of the formatted text `full`.
+fn is_plain_copy(plain: &str, full: &Value) -> bool {
+    let Value::Text(full) = full else {
+        return false;
+    };
+    let text = rich_plain(full);
+    full != plain && text != *full && text.trim() == plain.trim()
+}
+
+/// `remote` has only the words of an event description that `local` (the live
+/// DB) holds with its formatting: an app up to 0.6.1 stores what Google sends
+/// back. Such a file is merged (`keep_formatting`), not taken as it is.
+/// Used by: sync.rs.
+pub fn lost_formatting(local: &Connection, remote: &Path) -> Result<bool> {
+    let remote = db::open_read_only(remote)?;
+    let mut there = remote.prepare(
+        "SELECT description FROM events WHERE (id = ?1 OR gcal_id = ?2) AND description IS NOT NULL",
+    )?;
+    let mut here =
+        local.prepare("SELECT id, gcal_id, description FROM events WHERE description LIKE '[%'")?;
+    let mut rows = here.query([])?;
+    while let Some(row) = rows.next()? {
+        let (id, gid): (i64, Option<String>) = (row.get(0)?, row.get(1)?);
+        let full: Value = row.get(2)?;
+        let mut copies = there.query(rusqlite::params![id, gid])?;
+        while let Some(copy) = copies.next()? {
+            if is_plain_copy(&copy.get::<_, String>(0)?, &full) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Takes the "in step with Google" mark (`gcal_updated`, see calendar.rs) off
@@ -613,7 +663,7 @@ pub fn merge_files(
             };
         }
         let synced = (t.name == "events").then(|| {
-            keep_formatting(&b, &mut l, &mut r);
+            keep_formatting(&mut b, &mut l, &mut r);
             take_synced(&mut b);
             (take_synced(&mut l), take_synced(&mut r))
         });
@@ -1572,6 +1622,60 @@ mod tests {
             describe(&d, mine, &one);
             describe(&d, other, "회의실 3층");
             assert_eq!(result(&d), (0, one.clone(), false), "new {mine}");
+        }
+        // The same, but the row fetched there was in the sync before and has
+        // since been dropped for the formatted one: nobody edited it.
+        for (mine, other) in [("l.db", "r.db"), ("r.db", "l.db")] {
+            let d = test_dir("merge", &format!("gcal-text-dropped-{mine}"));
+            three(&d, |_| {});
+            for f in ["b.db", other] {
+                synced(&d, f, 2, "E", "10", 200);
+                describe(&d, f, "회의실 3층");
+            }
+            synced(&d, mine, 1, "E", "10", 100);
+            describe(&d, mine, &one);
+            assert_eq!(result(&d), (0, one.clone(), false), "dropped {mine}");
+        }
+        // Changed on the other side, then back at Google: the newest text is the
+        // one fetched last, and it is the one picked.
+        let d = test_dir("merge", "gcal-text-back");
+        three(&d, |_| {});
+        for (f, start, text) in [
+            ("b.db", "10", &*one),
+            ("l.db", "12", "회의실 3층"),
+            ("r.db", "11", &*two),
+        ] {
+            synced(&d, f, 1, "E", start, 100);
+            describe(&d, f, text);
+        }
+        assert_eq!(result(&d).1, "회의실 3층");
+    }
+
+    /// An older app's copy with the words only is told from one that is the same
+    /// or says something else.
+    #[test]
+    fn a_copy_that_lost_its_formatting_is_noticed() {
+        let full = r#"[{"id":"a","type":"paragraph","content":[{"type":"text","text":"회의실 3층","styles":{"bold":true}}],"children":[]}]"#;
+        for (there, id, lost) in [
+            ("회의실 3층", 1, true),
+            ("회의실 3층", 2, true),
+            ("로비", 1, false),
+            (full, 1, false),
+        ] {
+            let d = test_dir("merge", &format!("gcal-lost-{id}-{}", there.len()));
+            three(&d, |_| {});
+            for (f, id, text) in [("l.db", 1, full), ("r.db", id, there)] {
+                synced(&d, f, id, "E", "10", 100);
+                let c = Connection::open(d.join(f)).unwrap();
+                c.execute("UPDATE events SET description=?1", [text])
+                    .unwrap();
+            }
+            let l = Connection::open(d.join("l.db")).unwrap();
+            assert_eq!(
+                lost_formatting(&l, &d.join("r.db")).unwrap(),
+                lost,
+                "{there} {id}"
+            );
         }
     }
 
