@@ -40,6 +40,9 @@ export const MEETING_STATUS: Record<string, string> = { recording: "녹음 중",
 type Seg = { start: number; end: number; text: string };
 /** States in which Rust is working on the note: recording and the two steps are disabled. */
 const BUSY = ["transcribing", "summarizing", "importing"];
+// The notes this window is summarizing now. The status alone does not tell: it
+// is synced, and stays "summarizing" when the app is killed on the way.
+const summarizing = new Set<number>();
 
 /** "- [ ] item" lines under the 할 일 heading of a summary. */
 function actionItems(value: string) {
@@ -177,7 +180,7 @@ function AiNoteBody({ m }: { m: Row }) {
   const [progress, setProgress] = useState<number | null>(null);
   const [llm, setLlm] = useState<{ done: number; total: number; stage: string } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [summary, setSummary] = useAutosave(m.summary_md ?? "", (v) => db.upsert("meetings", { id: mid, summary_md: v }));
+  const [summary, setSummary, flushSummary] = useAutosave(m.summary_md ?? "", (v) => db.upsert("meetings", { id: mid, summary_md: v }));
   // The work item this note belongs to (null for a project-level note).
   // `id` tells "not read yet" (the button below waits) from "gone" (deleted on another device: row is null).
   const { data: owner } = useLoad(async () => ({ id: m.work_log_id ?? null, row: m.work_log_id ? ((await db.get("work_logs", m.work_log_id)) ?? null) : null }), [m.work_log_id], ["work_logs"]);
@@ -211,6 +214,19 @@ function AiNoteBody({ m }: { m: Row }) {
     await run(() => importAudio(mid, path), "오디오를 가져왔습니다");
     setBusy(false);
   };
+  // The summary replaces the minutes: ask when there are any, and keep the
+  // editor closed meanwhile (see `editable` below), or what is typed would be lost.
+  const summarize = async () => {
+    await flushSummary();
+    if (summary.trim() && !(await confirmDialog("지금 회의록을 AI 요약으로 바꿀까요? 직접 고친 내용은 사라집니다.", true, "바꾸기"))) return;
+    if (summarizing.has(mid)) return;
+    summarizing.add(mid);
+    try {
+      await run(() => api.meetingSummarize(mid), "회의록을 정리했습니다");
+    } finally {
+      summarizing.delete(mid);
+    }
+  };
   // Each "할 일" line of the minutes becomes a checklist task, in one write.
   const toTasks = async () => {
     await db.bulk(items.map((t) => ({ table: "tasks" as const, row: { title: t, note: `회의: ${m.title}` } })));
@@ -238,7 +254,7 @@ function AiNoteBody({ m }: { m: Row }) {
     <div className="ai-note-panel">
       <div className="row ai-note-tools">
         <button className="btn sm" disabled={working || !(m.duration_sec > 0)} onClick={() => run(() => api.meetingTranscribe(mid), "받아쓰기를 마쳤습니다")}>① 받아쓰기</button>
-        <button className="btn sm primary" disabled={working || segs.length === 0} onClick={() => run(() => api.meetingSummarize(mid), "회의록을 정리했습니다")}>② AI 요약·정리</button>
+        <button className="btn sm primary" disabled={working || segs.length === 0} onClick={summarize}>② AI 요약·정리</button>
         <button className="btn sm" onClick={importFile} disabled={busy || working}>오디오 파일 가져오기</button>
         <span className="spacer" />
         <DayBox value={m.date ?? ""} onChange={(v) => v && db.upsert("meetings", { id: mid, date: v })} aria-label="날짜" />
@@ -296,7 +312,7 @@ function AiNoteBody({ m }: { m: Row }) {
             <button className="btn sm tabnum" disabled={!items.length} onClick={toTasks}>할 일 {items.length}개 → 체크리스트</button>
           </div>
           <div className="card ai-note-minutes">
-            <RichText value={summary} onChange={setSummary} owner={{ table: "meetings", id: mid }} placeholder="회의록을 적거나 AI 요약을 받으세요" />
+            <RichText value={summary} onChange={setSummary} editable={!(m.status === "summarizing" && summarizing.has(mid))} owner={{ table: "meetings", id: mid }} placeholder="회의록을 적거나 AI 요약을 받으세요" />
           </div>
           <LooseFiles ownerTable="meetings" ownerId={mid} texts={[summary]} />
         </div>

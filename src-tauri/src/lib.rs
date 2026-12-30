@@ -991,6 +991,22 @@ fn status_without_recording(
     })
 }
 
+/// Where a note goes back to that says a transcription or summary is under way
+/// while no job runs (the app was killed during it), by what it has. `None`: it says something else.
+fn status_after_dead_job(m: &Value) -> Option<&'static str> {
+    if !matches!(m["status"].as_str(), Some("transcribing" | "summarizing")) {
+        return None;
+    }
+    let has = |k: &str| m[k].as_str().is_some_and(|s| !s.trim().is_empty());
+    Some(if has("summary_md") {
+        "done"
+    } else if has("transcript_json") {
+        "transcribed"
+    } else {
+        "recorded"
+    })
+}
+
 /// [`job_start_inner`] for any job other than a recording's own save.
 fn job_start(app: &AppHandle, id: i64) -> Result<Arc<AtomicBool>> {
     job_start_inner(app, id, false)
@@ -1035,13 +1051,30 @@ impl Drop for JobGuard<'_> {
 }
 
 /// Asks a running transcription / summary of meeting `id` to stop (it checks
-/// the flag and ends with an error).
+/// the flag and ends with an error). With no job running, a status left behind
+/// by one is set back, or the note could never be recorded or summarized again.
 #[tauri::command]
 async fn meeting_cancel(app: AppHandle, id: i64, profile_token: String) -> Result<()> {
     // Only the screen of the profile the job runs in may stop it (ids alone could match).
     let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
     if let Some(f) = app.state::<AppState>().ai_jobs.locked().get(&id) {
         f.store(true, Ordering::SeqCst);
+        return Ok(());
+    }
+    // Read and written in one transaction: a job storing its result right now is not overwritten.
+    let row = app.state::<AppState>().db.write(|tx| {
+        let m = db::get(tx, "meetings", id)?.unwrap_or(Value::Null);
+        let Some(status) = status_after_dead_job(&m) else {
+            return Ok(None);
+        };
+        let fields = json!({ "id": id, "status": status });
+        match fields.as_object() {
+            Some(f) => db::upsert(tx, "meetings", f).map(Some),
+            None => Ok(None),
+        }
+    })?;
+    if let Some(v) = row {
+        let _ = app.emit("meeting-updated", &v);
     }
     Ok(())
 }
@@ -1865,6 +1898,30 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_note_left_by_a_killed_job_goes_back_to_what_it_has() {
+        let at = |status: &str, transcript: &str, summary: &str| {
+            status_after_dead_job(
+                &json!({ "status": status, "transcript_json": transcript, "summary_md": summary }),
+            )
+        };
+        assert_eq!(at("summarizing", "[1]", ""), Some("transcribed"));
+        assert_eq!(at("summarizing", "[1]", "회의록"), Some("done"));
+        assert_eq!(at("transcribing", "", ""), Some("recorded"));
+        // Any other status is not this job's.
+        for s in [
+            "recording",
+            "importing",
+            "recorded",
+            "transcribed",
+            "done",
+            "error",
+        ] {
+            assert_eq!(at(s, "[1]", "회의록"), None);
+        }
+        assert_eq!(status_after_dead_job(&Value::Null), None);
+    }
 
     #[test]
     fn window_stays_on_the_app() {
