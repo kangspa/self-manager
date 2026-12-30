@@ -32,6 +32,9 @@
 //! pauses at `.await` while network I/O runs). `let _x = lock` keeps a lock
 //! held until `_x` goes out of scope at the end of the function.
 
+use std::path::Path;
+
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -161,6 +164,59 @@ fn base_path(app: &AppHandle) -> std::path::PathBuf {
     app.state::<AppState>().profile_dir().join("base.db")
 }
 
+/// Puts everything written to `path` on the disk itself, so a power cut after
+/// the rename that follows can't leave an empty file under the final name.
+fn flush_file(path: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()
+}
+
+/// Makes a copy of `src` the merge base `base`. The old base stays until the
+/// whole copy can take its place: a missing base brings deleted rows back.
+fn put_base(src: &Path, base: &Path) -> Result<()> {
+    let tmp = base.with_extension("new.db");
+    let put = std::fs::copy(src, &tmp)
+        .and_then(|_| flush_file(&tmp))
+        .and_then(|_| std::fs::rename(&tmp, base));
+    if put.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(put?)
+}
+
+/// Whether the merge can use `base`. False when there is none, or when its
+/// content is damaged for good (it would fail every later sync): then the merge
+/// goes without one, which may bring deleted rows back and ask more. A file
+/// that only can't be read right now is an error instead, to try again later.
+fn usable_base(base: &Path) -> Result<bool> {
+    if !base.try_exists()? {
+        return Ok(false);
+    }
+    let check = || -> rusqlite::Result<bool> {
+        let c = Connection::open_with_flags(base, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let state: String = c.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        // An empty file opens as a DB without tables.
+        let has_meta =
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')";
+        Ok(state == "ok" && c.query_row(has_meta, [], |r| r.get(0))?)
+    };
+    let damaged = |e: &rusqlite::Error| {
+        matches!(
+            e.sqlite_error_code(),
+            Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+        )
+    };
+    match check() {
+        Ok(true) => return Ok(true),
+        Err(e) if !damaged(&e) => return Err(e.into()),
+        _ => {}
+    }
+    eprintln!("sync: base.db is damaged, merging without it");
+    Ok(false)
+}
+
 /// Uploads the live DB as-is and records it as the new merge base.
 /// The uploaded snapshot itself becomes `base.db`, and its stamp the new
 /// `synced_local_modified`.
@@ -178,9 +234,9 @@ async fn upload_live(app: &AppHandle) -> Result<DriveFile> {
             return Err(e);
         }
     };
-    let base = base_path(app);
-    let _ = tokio::fs::remove_file(&base).await;
-    tokio::fs::rename(&tmp, &base).await?;
+    let put = put_base(&tmp, &base_path(app));
+    let _ = std::fs::remove_file(&tmp);
+    put?;
     let now = now_ms();
     state.device.update(|d| {
         d.synced_local_modified = Some(lm);
@@ -211,7 +267,7 @@ const MERGE_OUT: &str = "merge-out.db";
 /// which never removed the merge's: each is a whole copy of the user's data.
 /// Only at start, before any sync: a merge must never lose its files.
 /// Used by: lib.rs (`run`).
-pub fn clear_stale_copies(cache_dir: &std::path::Path) {
+pub fn clear_stale_copies(cache_dir: &Path) {
     let names = [
         DOWNLOAD,
         MERGE_LOCAL,
@@ -246,10 +302,10 @@ enum SyncPoint {
 ///   frontend knows to reload.
 fn adopt(
     app: &AppHandle,
-    file: &std::path::Path,
+    file: &Path,
     why: &str,
     expected_lm: Option<i64>,
-    base_src: &std::path::Path,
+    base_src: &Path,
     synced: SyncPoint,
 ) -> Result<bool> {
     let state = app.state::<AppState>();
@@ -263,10 +319,10 @@ fn adopt(
     if !swapped {
         return Ok(false);
     }
-    let base = base_path(app);
-    if base_src != base.as_path() {
-        std::fs::copy(base_src, &base)?;
-    }
+    // First of all: a screen left open would save its old text over the new
+    // rows, also when a step below fails.
+    let _ = app.emit("db-replaced", why);
+    put_base(base_src, &base_path(app))?;
     // Never let an unknown Drive stamp become the merged stamp: that would mark
     // un-uploaded local changes as synced, and a failed upload would then lose them.
     let synced = match synced {
@@ -278,7 +334,6 @@ fn adopt(
         d.synced_local_modified = synced;
         d.last_load_at = Some(now);
     })?;
-    let _ = app.emit("db-replaced", why);
     Ok(true)
 }
 
@@ -511,7 +566,7 @@ async fn reconcile_once(
                 None => download_remote(app, cfg.drive_epoch, &remote).await?,
             };
             let base = base_path(app);
-            let has_base = base.exists();
+            let has_base = usable_base(&base)?;
             // They live until `adopt` below has read the result.
             let c = |n: &str| TempDb::new(state.cache_dir.join(n));
             let (local_snap, remote_copy, base_copy, out) =
@@ -732,13 +787,49 @@ mod tests {
     use crate::db::{test_dir, Db};
 
     /// Every file named like a DB in `dir`.
-    fn dbs(dir: &std::path::Path) -> Vec<String> {
+    fn dbs(dir: &Path) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn a_new_base_takes_the_place_of_the_old_one() {
+        let d = test_dir("sync", "put-base");
+        let (src, base) = (d.join("src.db"), d.join("base.db"));
+        std::fs::write(&src, "one").unwrap();
+        put_base(&src, &base).unwrap();
+        std::fs::write(&src, "two").unwrap();
+        put_base(&src, &base).unwrap();
+        assert_eq!(std::fs::read(&base).unwrap(), b"two");
+        // A copy that can't be made leaves the old base as it was.
+        assert!(put_base(&d.join("none.db"), &base).is_err());
+        assert_eq!(std::fs::read(&base).unwrap(), b"two");
+        assert_eq!(dbs(&d), vec!["base.db", "src.db"]);
+    }
+
+    #[test]
+    fn a_damaged_base_counts_as_none() {
+        let d = test_dir("sync", "bad-base");
+        let base = d.join("base.db");
+        assert!(!usable_base(&base).unwrap(), "never synced");
+        let live = Db::open(d.join("live.db")).unwrap();
+        live.snapshot_to(&base).unwrap();
+        assert!(usable_base(&base).unwrap());
+        let whole = std::fs::read(&base).unwrap();
+        std::fs::write(&base, &whole[..whole.len() / 2]).unwrap();
+        assert!(!usable_base(&base).unwrap(), "cut off");
+        std::fs::write(&base, "").unwrap();
+        assert!(!usable_base(&base).unwrap(), "empty");
+        std::fs::write(&base, "x".repeat(5000)).unwrap();
+        assert!(!usable_base(&base).unwrap(), "something else");
+        // Not a damaged content: tried again later, never merged without it.
+        std::fs::remove_file(&base).unwrap();
+        std::fs::create_dir(&base).unwrap();
+        assert!(usable_base(&base).is_err());
     }
 
     #[test]
