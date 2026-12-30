@@ -22,16 +22,12 @@ pub(super) const DISPUTED: &str = "(사용자가 틀렸다고 한 답변: 그대
 /// 아니야?", "내 계산이 맞아?", "뭐라고?", "감독 바뀌었다고?" (when the
 /// answer did not say so), "이따 다시 확인해볼게", "아니 괜찮아".
 pub(super) fn disputes(text: &str, answer: &str) -> bool {
-    static STRONG: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static QUOTE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     if answer.trim().is_empty() {
         return false;
     }
-    let strong = STRONG.get_or_init(|| {
-        crate::literal_regex(
-            r"틀렸|틀린\s*(거|것|듯|데|말|답)|잘못\s*(알|말|된|됐|봤|찾|나왔)|잘못됐|말이\s*안\s*돼|말도\s*안\s*돼|아닌데|아니잖|아닌\s*것\s*같|아닌거\s*같|아닌\s*듯|아니지\s*않|확실해|확실한\s*거야|(정말|진짜)(이야|야|예요|이에요|요)?\s*[?？]|다시\s*확인해\s*(줘|줄래|주세요|봐줘|봐\s*줘|보세요|봐(\s|$|[?？.!]))|제대로\s*(확인|찾아|알아)",
-        )
-    });
+    let strong = crate::literal_regex(
+        r"틀렸|틀린\s*(거|것|듯|데|말|답)|잘못\s*(알|말|된|됐|봤|찾|나왔)|잘못됐|말이\s*안\s*돼|말도\s*안\s*돼|아닌데|아니잖|아닌\s*것\s*같|아닌거\s*같|아닌\s*듯|아니지\s*않|확실해|확실한\s*거야|(정말|진짜)(이야|야|예요|이에요|요)?\s*[?？]|다시\s*확인해\s*(줘|줄래|주세요|봐줘|봐\s*줘|보세요|봐(\s|$|[?？.!]))|제대로\s*(확인|찾아|알아)",
+    );
     if strong.is_match(text) {
         return true;
     }
@@ -85,7 +81,7 @@ pub(super) fn disputes(text: &str, answer: &str) -> bool {
         return true;
     }
     // "13도라고?", "13도까지 된다고?": a word of the answer, questioned.
-    let quote = QUOTE.get_or_init(|| crate::literal_regex(r"(이?라고|다고|라구|다구)\s*[?？]"));
+    let quote = crate::literal_regex(r"(이?라고|다고|라구|다구)\s*[?？]");
     if let Some(m) = quote.find(text) {
         let quoted = &text[..m.start()];
         let quoted = quoted
@@ -144,10 +140,8 @@ pub(super) fn disputes(text: &str, answer: &str) -> bool {
 /// `asked`, a clock question ("오전 아니야?", "오후 7시라고?"). A push-back
 /// on the rest of that answer ("비 안 온다고?") is not.
 pub(super) fn about_clock(text: &str, disputed: bool, asked: &str) -> bool {
-    static TIME: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let time = TIME.get_or_init(|| {
-        crate::literal_regex(r"오전|오후|새벽|시각|요일|날짜|며칠|몇\s*시|\d+\s*시|\d+\s*분")
-    });
+    let time =
+        crate::literal_regex(r"오전|오후|새벽|시각|요일|날짜|며칠|몇\s*시|\d+\s*시|\d+\s*분");
     asks_clock(text) || (disputed && asks_clock(asked) && time.is_match(text))
 }
 
@@ -173,28 +167,19 @@ pub(super) fn private_life(text: &str) -> bool {
 /// what the user sees or remembers of the world ("나 지금 밖인데 비 와,
 /// 확실해?", "제 기억엔 13도 아니었는데"), which a fresh search can.
 pub(super) fn about_self(text: &str) -> bool {
-    static SAID: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static WHO: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static ASKED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let asked = ASKED.get_or_init(|| {
-        crate::literal_regex(
-            r"물어본|물어 본|물어봤|물은\s*(거|것|건|게)|질문(을|은|이|의)?\s*(잘못|그게|그거|제대로)|원한\s*(거|것|건|게)|원하는\s*(거|것|건|게)|잘못\s*이해|이해를?\s*잘못|이해\s*못|못\s*알아들|잘못\s*알아들|잘못\s*들었|(그런|그|무슨)\s*말\s*안\s*했|그런 뜻|뜻이 아니|뜻으로 말|의미가 아니|그 얘기가 아니|그 얘기 아니",
-        )
-    });
+    let asked = crate::literal_regex(
+        r"물어본|물어 본|물어봤|물은\s*(거|것|건|게)|질문(을|은|이|의)?\s*(잘못|그게|그거|제대로)|원한\s*(거|것|건|게)|원하는\s*(거|것|건|게)|잘못\s*이해|이해를?\s*잘못|이해\s*못|못\s*알아들|잘못\s*알아들|잘못\s*들었|(그런|그|무슨)\s*말\s*안\s*했|그런 뜻|뜻이 아니|뜻으로 말|의미가 아니|그 얘기가 아니|그 얘기 아니",
+    );
     if asked.is_match(text) {
         return true;
     }
-    let said = SAID.get_or_init(|| {
-        crate::literal_regex(
-            r"말했|얘기했|말한\s*(거|것|게|건|대로)|얘기한\s*(거|것|게|건|대로)|알려줬|적어\s*(놨|뒀|둔)|써\s*(놨|뒀|둔)|저장해\s*(놨|뒀|둔)|저장했|기록했",
-        )
-    });
+    let said = crate::literal_regex(
+        r"말했|얘기했|말한\s*(거|것|게|건|대로)|얘기한\s*(거|것|게|건|대로)|알려줬|적어\s*(놨|뒀|둔)|써\s*(놨|뒀|둔)|저장해\s*(놨|뒀|둔)|저장했|기록했",
+    );
     // Who said it, or when: "내가", "제가", "아까", "전에", "지난번".
-    let who = WHO.get_or_init(|| {
-        crate::literal_regex(
-            r"(^|\s)(내가|제가|나|저|우리|저희|난|전)(\s|$)|아까|전에|지난번|예전에",
-        )
-    });
+    let who = crate::literal_regex(
+        r"(^|\s)(내가|제가|나|저|우리|저희|난|전)(\s|$)|아까|전에|지난번|예전에",
+    );
     said.is_match(text) && who.is_match(text)
 }
 
@@ -202,11 +187,8 @@ pub(super) fn about_self(text: &str) -> bool {
 /// 근데 손흥민은?"): that question is answered, not the answer before
 /// searched again (`recheck`).
 pub(super) fn moves_on(text: &str) -> bool {
-    static ON: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    ON.get_or_init(|| {
-        crate::literal_regex(r"(^|[\s.,!?？])(근데|그런데|그나저나|그건 그렇고|그리고)\s")
-    })
-    .is_match(text)
+    crate::literal_regex(r"(^|[\s.,!?？])(근데|그런데|그나저나|그건 그렇고|그리고)\s")
+        .is_match(text)
 }
 
 /// A push-back on an answer made from a web search ("13도라고? 너무

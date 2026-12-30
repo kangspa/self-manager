@@ -250,7 +250,8 @@ mod engine {
                 .new_context(backend()?, cp)
                 .map_err(|e| Error::msg(format!("추론 준비 실패: {e}")))?;
             let sampler = LlamaSampler::chain_simple([
-                LlamaSampler::penalties(self.model.n_vocab(), 256, 1.1, 0.0, 0.0),
+                // Over the last 128 tokens.
+                LlamaSampler::penalties(self.model.n_vocab(), 128, 1.1, 0.0, 0.0),
                 LlamaSampler::top_k(40),
                 LlamaSampler::top_p(0.9, 1),
                 LlamaSampler::temp(0.3),
@@ -453,8 +454,9 @@ mod engine {
                 if cancel.load(Ordering::SeqCst) {
                     return Err(Error::msg(CANCELLED));
                 }
+                // Picks the token and accepts it (counted once in the
+                // penalties' window).
                 let tok = self.sampler.sample(&self.ctx, self.batch.n_tokens() - 1);
-                self.sampler.accept(tok);
                 // End-of-generation token: the model finished its turn.
                 if vocab.is_eog(tok) {
                     break;
@@ -499,8 +501,8 @@ pub const NO_AI: &str = "이 빌드에는 온디바이스 AI(ai 기능)가 포�
 pub const CANCELLED: &str = "취소했습니다";
 
 /// Removes end-of-turn and other control tokens left in sampled text
-/// (`<|im_end|>`, `<|turn>`, `<turn|>`, ...). The regex is compiled on every
-/// call; cheap enough at this rate.
+/// (`<|im_end|>`, `<|turn>`, `<turn|>`, ...). Text from elsewhere needs more
+/// (chat's `untrusted`).
 pub fn clean_tokens(s: &str) -> String {
     let re = crate::literal_regex(r"<\|[A-Za-z_]+\|>|<\|[A-Za-z_]+>|<[A-Za-z_]+\|>");
     re.replace_all(s, "").into_owned()

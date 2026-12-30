@@ -58,8 +58,8 @@ pub(super) const QUERY_NOISE: &[&str] = &[
 /// 메모"), and not another country's time ("뉴욕은 지금 몇 시야?"), which
 /// the clock here does not tell.
 pub(super) fn asks_clock(text: &str) -> bool {
-    static ASK: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static ALONE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static ASK: std::sync::OnceLock<&'static regex::Regex> = std::sync::OnceLock::new();
+    static ALONE: std::sync::OnceLock<&'static regex::Regex> = std::sync::OnceLock::new();
     // Group 1: the clock word; 2: what is glued to it; 3: the next word.
     let ask = ASK.get_or_init(|| {
         crate::literal_regex(

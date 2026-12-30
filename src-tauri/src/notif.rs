@@ -62,7 +62,7 @@ pub struct RawNotification {
 /// thread-safe "initialize on first use" slot (like a function-level
 /// `static` in C++); each caller passes its own `static` slot.
 fn re(cell: &'static OnceLock<Regex>, pat: &'static str) -> &'static Regex {
-    cell.get_or_init(|| crate::literal_regex(pat))
+    cell.get_or_init(|| crate::literal_regex(pat).clone())
 }
 
 /// "12,300" -> 12300: keeps only the digits; None for zero or no digits.

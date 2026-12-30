@@ -13,10 +13,11 @@
 //! `llm::Embedder`; tests use a stand-in through the `Embed` trait.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 
 /// What turns texts into unit-length vectors: the model, or a stand-in in
 /// tests.
@@ -133,11 +134,13 @@ impl Cache {
 const BATCH: usize = 32;
 
 /// Vectors for `items` (key, text), in order: from the cache when the text
-/// is unchanged, the rest from the model (and stored).
+/// is unchanged, the rest from the model (and stored). `cancel` is looked at
+/// before each batch; what was embedded by then stays in the cache.
 pub fn vectors(
     cache: &Cache,
     emb: &dyn Embed,
     items: &[(String, String)],
+    cancel: &AtomicBool,
 ) -> Result<Vec<Vec<f32>>> {
     let model = emb.name().to_string();
     let mut out: Vec<Option<Vec<f32>>> = Vec::with_capacity(items.len());
@@ -150,6 +153,9 @@ pub fn vectors(
         out.push(v);
     }
     for chunk in missing.chunks(BATCH) {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(Error::msg(crate::llm::CANCELLED));
+        }
         let texts: Vec<String> = chunk.iter().map(|&i| items[i].1.clone()).collect();
         let vs = emb.embed(&texts, false)?;
         let tx = cache.c.unchecked_transaction()?;
@@ -273,9 +279,10 @@ mod tests {
             ("expenses:1".to_string(), "콰삭킹 치킨".to_string()),
             ("expenses:2".to_string(), "스팀 게임".to_string()),
         ];
-        let a = vectors(&cache, &f, &items).unwrap();
+        let go = AtomicBool::new(false);
+        let a = vectors(&cache, &f, &items, &go).unwrap();
         assert_eq!(f.calls.get(), 2);
-        let b = vectors(&cache, &f, &items).unwrap();
+        let b = vectors(&cache, &f, &items, &go).unwrap();
         assert_eq!(f.calls.get(), 2, "cached");
         assert_eq!(a, b);
         assert!((similarity(&a[0], &a[0]) - 1.0).abs() < 1e-5);
@@ -284,8 +291,37 @@ mod tests {
             ("expenses:1".to_string(), "콰삭킹 치킨 2마리".to_string()),
             items[1].clone(),
         ];
-        vectors(&cache, &f, &edited).unwrap();
+        vectors(&cache, &f, &edited, &go).unwrap();
         assert_eq!(f.calls.get(), 3);
+    }
+
+    /// Stops the answer while its first batch is embedded.
+    struct Stopping<'a>(&'a AtomicBool);
+
+    impl Embed for Stopping<'_> {
+        fn embed(&self, texts: &[String], _query: bool) -> Result<Vec<Vec<f32>>> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(vec![vec![1.0]; texts.len()])
+        }
+        fn name(&self) -> &str {
+            "stopping"
+        }
+    }
+
+    #[test]
+    fn a_stop_ends_at_the_next_batch_and_keeps_the_work() {
+        let cache = Cache::in_memory().unwrap();
+        let stop = AtomicBool::new(false);
+        let items: Vec<(String, String)> = (0..BATCH + 1)
+            .map(|i| (format!("memos:{i}"), format!("글 {i}")))
+            .collect();
+        let r = vectors(&cache, &Stopping(&stop), &items, &stop);
+        assert!(r.is_err_and(|e| e.to_string() == crate::llm::CANCELLED));
+        let kept: i64 = cache
+            .c
+            .query_row("SELECT count(*) FROM vecs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept as usize, BATCH);
     }
 
     #[test]

@@ -29,9 +29,15 @@ pub(super) fn won(n: i64) -> String {
 /// same as `richPlain` in the frontend. Other text is returned as it is.
 /// Blocks become lines (nested ones indented), list items get "- " or
 /// "[ ] "/"[x] ", and images/files/tables become placeholders like "[이미지]".
-/// The inner `fn`s are helpers visible only inside this function.
 /// Used by the record-search tool below (only within this module).
 pub fn rich_plain(v: &str) -> String {
+    rich_text(v, false)
+}
+
+/// `rich_plain`, with the words in table cells instead of "[표]" when
+/// `tables` (to look for a word in, not to show).
+/// The inner `fn`s are helpers visible only inside this function.
+fn rich_text(v: &str, tables: bool) -> String {
     let t = v.trim();
     let blocks: Vec<Value> = match t
         .starts_with('[')
@@ -55,7 +61,24 @@ pub fn rich_plain(v: &str) -> String {
             _ => String::new(),
         }
     }
-    fn walk(bs: &[Value], depth: usize, out: &mut Vec<String>) {
+    // One line per row. A cell is its inline content, or a `tableCell`
+    // object holding it (newer editor versions).
+    fn table(b: &Value) -> Vec<String> {
+        let rows = b["content"]["rows"].as_array();
+        rows.into_iter()
+            .flatten()
+            .map(|row| {
+                let cells = row["cells"].as_array();
+                cells
+                    .into_iter()
+                    .flatten()
+                    .map(|c| inline(if c.is_object() { &c["content"] } else { c }))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .collect()
+    }
+    fn walk(bs: &[Value], depth: usize, tables: bool, out: &mut Vec<String>) {
         for b in bs {
             let pad = "  ".repeat(depth);
             let name = b["props"]["name"]
@@ -65,6 +88,7 @@ pub fn rich_plain(v: &str) -> String {
             match b["type"].as_str().unwrap_or("") {
                 "image" => out.push(format!("{pad}[이미지{name}]")),
                 "file" | "video" | "audio" => out.push(format!("{pad}[파일{name}]")),
+                "table" if tables => out.extend(table(b)),
                 "table" => out.push(format!("{pad}[표]")),
                 ty => {
                     let t = inline(&b["content"]);
@@ -80,12 +104,12 @@ pub fn rich_plain(v: &str) -> String {
                 }
             }
             if let Some(ch) = b["children"].as_array() {
-                walk(ch, depth + 1, out);
+                walk(ch, depth + 1, tables, out);
             }
         }
     }
     let mut out = Vec::new();
-    walk(&blocks, 0, &mut out);
+    walk(&blocks, 0, tables, &mut out);
     out.join("\n")
 }
 
@@ -118,7 +142,7 @@ pub(super) const SOURCES: &[Source] = &[
         aliases: &["가계부", "지출", "구매", "ledger", "expense"],
         select: "SELECT e.id, substr(e.purchased_at,1,10) AS d, substr(e.paid_at,1,10) AS paid, e.name, e.amount, e.memo, e.url, e.expected_delivery, l.label AS loc, i.label AS item, s.label AS status \
                  FROM expenses e LEFT JOIN option_items l ON l.id=e.location_id LEFT JOIN option_items i ON i.id=e.item_id LEFT JOIN option_items s ON s.id=e.status_id",
-        search: &["e.name", "e.memo", "e.raw_text", "l.label", "i.label"],
+        search: &["e.name", "e.memo", "l.label", "i.label"],
         date: "substr(e.purchased_at,1,10)",
         end: "substr(e.purchased_at,1,10)",
     },
@@ -274,6 +298,18 @@ pub(super) fn with_weekday(d: &str) -> String {
 /// Format: "#<id> <date> | value | label: value | ..."; empty fields are left
 /// out and long text is clipped to keep the tool result short.
 pub(super) fn describe(src: &Source, r: &Value) -> String {
+    row_line(src, r, false)
+}
+
+/// `describe` with nothing cut and table cells written out: what a search
+/// word is looked for in, as SQL looks in the whole columns.
+pub(super) fn describe_full(src: &Source, r: &Value) -> String {
+    row_line(src, r, true)
+}
+
+fn row_line(src: &Source, r: &Value, full: bool) -> String {
+    let cut = |v: String, n: usize| if full { v } else { clip(&v, n) };
+    let long = |v: &str, n: usize| cut(rich_text(v, full), n);
     let mut parts: Vec<String> = vec![with_weekday(&s(r, "d"))];
     // A closure that appends to `parts` (`mut` because it changes them).
     let mut add = |label: &str, v: String| {
@@ -303,7 +339,7 @@ pub(super) fn describe(src: &Source, r: &Value) -> String {
                 },
             );
             add("도착 예정", s(r, "expected_delivery"));
-            add("메모", clip(&rich_plain(&s(r, "memo")), 200));
+            add("메모", long(&s(r, "memo"), 200));
         }
         "subscriptions" => {
             add("", s(r, "name"));
@@ -325,11 +361,11 @@ pub(super) fn describe(src: &Source, r: &Value) -> String {
             );
             add("결제처", s(r, "loc"));
             add("분류", s(r, "item"));
-            add("메모", clip(&rich_plain(&s(r, "memo")), 200));
+            add("메모", long(&s(r, "memo"), 200));
         }
         "memos" => {
             add("", s(r, "title"));
-            add("", clip(&rich_plain(&s(r, "body")), 400));
+            add("", long(&s(r, "body"), 400));
         }
         "tasks" => {
             add("", s(r, "title"));
@@ -342,7 +378,7 @@ pub(super) fn describe(src: &Source, r: &Value) -> String {
                 },
             );
             add("마감", s(r, "due_at"));
-            add("메모", clip(&rich_plain(&s(r, "note")), 200));
+            add("메모", long(&s(r, "note"), 200));
         }
         "events" => {
             add("", s(r, "title"));
@@ -355,7 +391,7 @@ pub(super) fn describe(src: &Source, r: &Value) -> String {
                 },
             );
             add("장소", s(r, "location"));
-            add("설명", clip(&rich_plain(&s(r, "description")), 200));
+            add("설명", long(&s(r, "description"), 200));
         }
         "work" => {
             let kind = match s(r, "kind").as_str() {
@@ -369,7 +405,7 @@ pub(super) fn describe(src: &Source, r: &Value) -> String {
             add("프로젝트", s(r, "project"));
             add("단계", s(r, "phase"));
             add("태그", s(r, "tags"));
-            add("내용", clip(&rich_plain(&s(r, "body")), 400));
+            add("내용", long(&s(r, "body"), 400));
         }
         "projects" => {
             add("", s(r, "name"));
@@ -383,12 +419,12 @@ pub(super) fn describe(src: &Source, r: &Value) -> String {
                     String::new()
                 },
             );
-            add("설명", clip(&rich_plain(&s(r, "description")), 300));
+            add("설명", long(&s(r, "description"), 300));
         }
         "meetings" => {
             add("", s(r, "title"));
             add("프로젝트", s(r, "project"));
-            add("요약", clip(&rich_plain(&s(r, "summary_md")), 500));
+            add("요약", long(&s(r, "summary_md"), 500));
         }
         "diary" => {
             // An entry is one text under "body" (src/features/diary/template.ts).
@@ -428,7 +464,7 @@ pub(super) fn describe(src: &Source, r: &Value) -> String {
                     )
                 };
                 let text = match &v {
-                    Value::String(t) => rich_plain(t),
+                    Value::String(t) => rich_text(t, full),
                     Value::Bool(b) => {
                         if *b {
                             "예".into()
@@ -439,7 +475,7 @@ pub(super) fn describe(src: &Source, r: &Value) -> String {
                     Value::Null => String::new(),
                     o => o.to_string(),
                 };
-                add(&label, clip(&text, max));
+                add(&label, cut(text, max));
             }
         }
         "goals" => {
@@ -447,8 +483,8 @@ pub(super) fn describe(src: &Source, r: &Value) -> String {
             add("상태", s(r, "status"));
             add("분류", s(r, "category"));
             add("종료", s(r, "end_date"));
-            add("요약", clip(&s(r, "summary"), 200));
-            add("내용", clip(&rich_plain(&s(r, "body")), 300));
+            add("요약", cut(s(r, "summary"), 200));
+            add("내용", long(&s(r, "body"), 300));
         }
         "daily" => {
             add("", s(r, "label"));
@@ -461,14 +497,14 @@ pub(super) fn describe(src: &Source, r: &Value) -> String {
                 },
             );
             add("값", s(r, "value"));
-            add("메모", clip(&rich_plain(&s(r, "note")), 200));
+            add("메모", long(&s(r, "note"), 200));
         }
         "bookings" => {
             add(
                 "시간",
                 format!("{} ~ {}", s(r, "start_time"), s(r, "end_time")),
             );
-            add("메모", clip(&s(r, "memo"), 200));
+            add("메모", cut(s(r, "memo"), 200));
         }
         _ => {}
     }
