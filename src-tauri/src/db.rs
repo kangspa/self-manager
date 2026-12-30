@@ -30,6 +30,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{params_from_iter, Connection, OptionalExtension};
 use serde::Deserialize;
@@ -87,6 +88,24 @@ fn configure(conn: &Connection) -> Result<()> {
          PRAGMA busy_timeout=3000;",
     )?;
     conn.set_prepared_statement_cache_capacity(64);
+    // For the free-text search (`search_sql`).
+    let readable: [(&str, fn(&str) -> String); 2] =
+        [("rich_text", rich_text), ("diary_text", diary_text)];
+    for (name, f) in readable {
+        conn.create_scalar_function(
+            name,
+            1,
+            FunctionFlags::SQLITE_UTF8
+                | FunctionFlags::SQLITE_DETERMINISTIC
+                | FunctionFlags::SQLITE_DIRECTONLY,
+            move |ctx| {
+                Ok(match ctx.get_raw(0) {
+                    ValueRef::Text(t) => Some(f(&String::from_utf8_lossy(t))),
+                    _ => None,
+                })
+            },
+        )?;
+    }
     Ok(())
 }
 
@@ -902,6 +921,131 @@ fn check_col(t: &TableDef, col: &str) -> Result<()> {
     }
 }
 
+/// Everything a reader sees in a rich-text value (the editor's blocks as
+/// JSON), a line per block: its text, table cells, link addresses, and the
+/// name, caption and address of a file. Other text is returned as it is.
+/// (`chat::rich_plain` is for reading aloud: it leaves tables and links out.)
+fn rich_text(v: &str) -> String {
+    /// The runs of one line joined, so a word that is half bold stays one;
+    /// link addresses go to `out`.
+    fn inline(c: &Value, out: &mut Vec<String>) -> String {
+        match c {
+            Value::String(s) => s.clone(),
+            Value::Array(a) => a
+                .iter()
+                .map(|x| match x["text"].as_str() {
+                    Some(t) => t.to_string(),
+                    None => {
+                        out.extend(x["href"].as_str().map(String::from));
+                        inline(&x["content"], out)
+                    }
+                })
+                .collect(),
+            _ => String::new(),
+        }
+    }
+    fn walk(blocks: &[Value], out: &mut Vec<String>) {
+        for b in blocks {
+            let content = &b["content"];
+            let line = inline(content, out);
+            out.push(line);
+            for row in content["rows"].as_array().into_iter().flatten() {
+                for cell in row["cells"].as_array().into_iter().flatten() {
+                    // A cell is its runs, or (newer) an object holding them.
+                    let runs = if cell.is_object() {
+                        &cell["content"]
+                    } else {
+                        cell
+                    };
+                    let line = inline(runs, out);
+                    out.push(line);
+                }
+            }
+            for p in ["name", "caption", "url"] {
+                // "sm-att://<id>" is this app's own address of a stored file.
+                out.extend(
+                    b["props"][p]
+                        .as_str()
+                        .filter(|s| !s.starts_with("sm-att://"))
+                        .map(String::from),
+                );
+            }
+            if let Some(children) = b["children"].as_array() {
+                walk(children, out);
+            }
+        }
+    }
+    let blocks = v
+        .trim_start()
+        .starts_with('[')
+        .then(|| serde_json::from_str::<Vec<Value>>(v).ok())
+        .flatten();
+    match blocks {
+        Some(b) if b.iter().all(|x| x["type"].is_string()) => {
+            let mut out = Vec::new();
+            walk(&b, &mut out);
+            out.join("\n")
+        }
+        _ => v.to_string(),
+    }
+}
+
+/// The same for a diary entry's `values_json` ({field: text, ...}): the texts,
+/// without the field names.
+fn diary_text(v: &str) -> String {
+    fn texts(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) => out.push(rich_text(s)),
+            Value::Array(a) => a.iter().for_each(|x| texts(x, out)),
+            Value::Object(o) => o.values().for_each(|x| texts(x, out)),
+            _ => {}
+        }
+    }
+    match serde_json::from_str::<Value>(v) {
+        Ok(j @ Value::Object(_)) => {
+            let mut out = Vec::new();
+            texts(&j, &mut out);
+            out.join("\n")
+        }
+        _ => v.to_string(),
+    }
+}
+
+/// Search columns written with the rich editor (or, by older versions, as plain text).
+const RICH: &[&str] = &["body", "note", "memo", "description", "summary_md"];
+
+/// The condition "some search column of `t` contains `term`", as it reads on
+/// screen. Adds its values to `params`.
+fn search_sql(t: &TableDef, term: &str, params: &mut Vec<SqlValue>) -> String {
+    // What the user types is text: % and _ are no wildcards.
+    let like = |s: &str| {
+        let s = s
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        SqlValue::Text(format!("%{s}%"))
+    };
+    let shown = like(term);
+    // The term as the editor's JSON holds it (a quote is \" there).
+    let json = Value::from(term).to_string();
+    let stored = like(&json[1..json.len() - 1]);
+    let mut ors = Vec::new();
+    for c in t.search {
+        if *c == "values_json" {
+            params.push(shown.clone());
+            ors.push(format!("diary_text({c}) LIKE ? ESCAPE '\\'"));
+        } else if RICH.contains(c) {
+            // Read as blocks only where the stored text has the term at all.
+            params.extend([shown.clone(), stored.clone(), shown.clone()]);
+            ors.push(format!("(({c} LIKE ? ESCAPE '\\' OR {c} LIKE ? ESCAPE '\\') AND rich_text({c}) LIKE ? ESCAPE '\\')"));
+        } else {
+            params.push(shown.clone());
+            ors.push(format!("{c} LIKE ? ESCAPE '\\'"));
+        }
+    }
+    format!("({})", ors.join(" OR "))
+}
+
 /// The WHERE part of a list query (filters and search), shared by [`list`] and [`stats`].
 /// Returns the SQL text (empty, or starting with " WHERE") and the values for
 /// its `?` placeholders, in order. An `in` with an empty list matches nothing
@@ -938,12 +1082,7 @@ fn where_sql(t: &TableDef, q: &ListQuery) -> Result<(String, Vec<SqlValue>)> {
     }
     if let Some(s) = q.search.as_ref().filter(|s| !s.trim().is_empty()) {
         if !t.search.is_empty() {
-            let like = format!("%{}%", s.trim());
-            let ors: Vec<String> = t.search.iter().map(|c| format!("{c} LIKE ?")).collect();
-            for _ in t.search {
-                params.push(SqlValue::Text(like.clone()));
-            }
-            wheres.push(format!("({})", ors.join(" OR ")));
+            wheres.push(search_sql(t, s.trim(), &mut params));
         }
     }
     Ok((
@@ -1385,6 +1524,88 @@ mod tests {
             left,
             vec![serde_json::json!({"id": 3}), serde_json::json!({"id": 4})]
         );
+    }
+
+    /// Search finds what a reader sees, never the format it is stored in.
+    #[test]
+    fn search_reads_the_text_not_the_format() {
+        let db = Db::open(test_dir("test", "search").join("live.db")).unwrap();
+        let doc = serde_json::json!([
+            {"id": "12ab", "type": "paragraph", "props": {"textAlignment": "left"}, "content": [
+                {"type": "text", "text": "회의 \"확인\" ", "styles": {}},
+                {"type": "link", "href": "https://example.com/map", "content": [{"type": "text", "text": "지도", "styles": {}}]}],
+             "children": [{"id": "c", "type": "paragraph", "content": [{"type": "text", "text": "들여쓴 줄", "styles": {}}]}]},
+            {"id": "34cd", "type": "table", "content": {"type": "tableContent", "rows": [
+                {"cells": [[{"type": "text", "text": "옛 칸", "styles": {}}], {"type": "tableCell", "content": [{"type": "text", "text": "예산 50%", "styles": {}}]}]}]}},
+            {"id": "56ef", "type": "image", "props": {"url": "sm-att://789", "name": "photo.png", "caption": "바다"}}
+        ])
+        .to_string();
+        let diary = serde_json::json!({"body": doc, "mood": 4}).to_string();
+        db.write(|tx| {
+            for (table, v) in [
+                ("memos", serde_json::json!({"title": "문서", "body": doc})),
+                ("memos", serde_json::json!({"title": "옛 글", "body": "# 제목\n- \"따옴표\" 500원 a_b C:\\temp"})),
+                ("diary_entries", serde_json::json!({"date": "2026-12-01", "values_json": diary})),
+                ("expenses", serde_json::json!({"name": "가게", "amount": 7, "memo": doc, "url": "https://shop.example/a_b"})),
+            ] {
+                upsert(tx, table, &row(v))?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let query = |s: &str| ListQuery {
+            search: Some(s.into()),
+            ..Default::default()
+        };
+        let found = |table: &str, s: &str| {
+            db.with(|c| list(c, table, &query(s)))
+                .unwrap()
+                .iter()
+                .map(|r| r["title"].as_str().unwrap_or("").to_string())
+                .collect::<Vec<_>>()
+        };
+        for s in [
+            "회의",
+            "\"확인\"",
+            "지도",
+            "example.com/MAP",
+            "들여쓴",
+            "옛 칸",
+            "50%",
+            "photo",
+            "바다",
+        ] {
+            assert!(found("memos", s).contains(&"문서".to_string()), "{s}");
+            assert_eq!(found("diary_entries", s).len(), 1, "{s}");
+            assert_eq!(found("expenses", s).len(), 1, "{s}");
+            let st = db
+                .with(|c| stats(c, "expenses", &query(s), "amount", "purchased_at"))
+                .unwrap();
+            assert_eq!((&st["count"], &st["sum"]), (&1.into(), &7.into()), "{s}");
+        }
+        for s in [
+            "paragraph",
+            "text",
+            "left",
+            "12ab",
+            "789",
+            "sm-att",
+            "mood",
+            "body",
+            "4",
+        ] {
+            assert!(found("memos", s).is_empty(), "{s}");
+            assert!(found("diary_entries", s).is_empty(), "{s}");
+            assert!(found("expenses", s).is_empty(), "{s}");
+        }
+        // Plain text as before, with % _ " and \ meaning themselves.
+        for s in ["# 제목", "\"따옴표\"", "500", "a_b", "C:\\temp"] {
+            assert_eq!(found("memos", s), vec!["옛 글"], "{s}");
+        }
+        assert_eq!(found("memos", "50%"), vec!["문서"]);
+        assert!(found("memos", "a%b").is_empty() && found("memos", "제_목").is_empty());
+        assert_eq!(found("expenses", "shop.example/a_b").len(), 1);
+        assert!(found("expenses", "shop_example").is_empty());
     }
 
     /// Totals cover every matching row, past the list's 5000-row cap.
