@@ -88,12 +88,18 @@ export async function addAiNote(owner: { item?: Row | null; projectId?: number |
  */
 const moveToProject = (item: Row, projectId: number | null) => api.workMove(item.id, projectId);
 
-/** Change an item's kind. Only phases hold items, so a phase with children asks first (they move up). */
+/**
+ * Change an item's kind. Asks first when that takes something away: only phases
+ * hold items (a phase's children move up), and a log has no end date.
+ */
 const changeKind = (item: Row, kind: Kind) => userWrite("kind" + item.id, async () => {
+  const lost: string[] = [];
   if (kindOf(item) === "phase" && kind !== "phase") {
     const n = (await db.list("work_logs", { filters: [{ col: "parent_id", op: "=", value: item.id }], limit: 5000 })).length;
-    if (n && !(await confirmDialog(`이 단계 안의 항목 ${n}개는 단계 밖(프로젝트 바로 아래)으로 옮겨집니다. 바꿀까요?`))) return;
+    if (n) lost.push(`이 단계 안의 항목 ${n}개는 단계 밖(프로젝트 바로 아래)으로 옮겨집니다.`);
   }
+  if (kind === "log" && item.end_date && item.end_date !== item.date) lost.push("종료일이 지워집니다.");
+  if (lost.length && !(await confirmDialog(`${lost.join(" ")} 바꿀까요?`))) return;
   // The database keeps the tree two levels deep (a phase never has a parent).
   await db.upsert("work_logs", { id: item.id, kind, ...(kind === "log" ? { end_date: null } : {}), ...(kind === "phase" ? { parent_id: null } : {}) });
 });
