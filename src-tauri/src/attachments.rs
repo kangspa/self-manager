@@ -273,7 +273,8 @@ fn store(app: &AppHandle, src: &Path, sha: &str) -> Result<()> {
 }
 
 /// (sha256 hex, size in bytes) of a file, read in 1 MB blocks.
-fn hash_file(path: &Path) -> Result<(String, u64)> {
+/// Used by: this module, sync.rs.
+pub(crate) fn hash_file(path: &Path) -> Result<(String, u64)> {
     let mut f = std::fs::File::open(path)?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];

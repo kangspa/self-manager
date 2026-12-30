@@ -5,6 +5,7 @@
 //! - manual DB (`manual.db`): written only by the "수동 저장" button
 //! - Drive backup           : `SelfManager/selfmanager-backup.db`
 //! - base DB (`base.db`)    : what live and Drive last agreed on; the merge base
+//!   (`base.next.db`: an upload's snapshot, the new base once Drive has it)
 //! - conversations          : `chat-sync.db` <-> `SelfManager/selfmanager-chat.db`,
 //!   a separate file synced by chat_sync.rs at the end of every `reconcile`,
 //!   and last (after the files) in the automatic backups (`backup_chat`)
@@ -164,6 +165,15 @@ fn base_path(app: &AppHandle) -> std::path::PathBuf {
     app.state::<AppState>().profile_dir().join("base.db")
 }
 
+/// The snapshot being uploaded, in the profile folder. It becomes `base.db`
+/// when the upload is known to be done, and stays when that is unknown.
+/// Used by: this module, google.rs (`start_session` removes it with `base.db`).
+pub const NEXT_BASE: &str = "base.next.db";
+
+fn next_base_path(app: &AppHandle) -> std::path::PathBuf {
+    app.state::<AppState>().profile_dir().join(NEXT_BASE)
+}
+
 /// Puts everything written to `path` on the disk itself, so a power cut after
 /// the rename that follows can't leave an empty file under the final name.
 fn flush_file(path: &Path) -> std::io::Result<()> {
@@ -224,25 +234,30 @@ fn usable_base(base: &Path) -> Result<bool> {
 /// which the next pass has to look at first.
 async fn upload_live(app: &AppHandle, remote: Option<&DriveFile>) -> Result<bool> {
     let state = app.state::<AppState>();
-    let tmp = state.cache_dir.join("upload.db");
-    state.db.snapshot_to(&tmp)?;
+    let next = next_base_path(app);
+    remove_temp_db(&next);
+    state.db.snapshot_to(&next)?;
     // Stamp from the snapshot itself, so content and stamp always match even if
     // the user edits while we upload.
-    let lm = validate_db_file(&tmp)?;
+    let lm = validate_db_file(&next)?;
     // Another device may have uploaded the first backup in the meantime.
     if remote.is_none() && google::find_backup(app).await?.is_some() {
         return Ok(false);
     }
-    let f = match google::upload_backup(app, &tmp, lm, remote.map(|r| r.id.as_str())).await {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(e);
-        }
-    };
-    let put = put_base(&tmp, &base_path(app));
-    let _ = std::fs::remove_file(&tmp);
-    put?;
+    // After an error the snapshot stays: Drive may have taken the upload all the
+    // same (see `lost_upload`).
+    let f = google::upload_backup(app, &next, lm, remote.map(|r| r.id.as_str())).await?;
+    finish_upload(app, &f, lm)
+}
+
+/// Drive holds the snapshot `base.next.db` (stamp `lm`) as `f`: records it as
+/// the state both sides agree on. An error leaves the snapshot in place, and
+/// the next pass finishes this (see `lost_upload`).
+fn finish_upload(app: &AppHandle, f: &DriveFile, lm: i64) -> Result<bool> {
+    let state = app.state::<AppState>();
+    let next = next_base_path(app);
+    flush_file(&next)?;
+    std::fs::rename(&next, base_path(app))?;
     let now = now_ms();
     state.device.update(|d| {
         // Not `remember_backup`: the folder it may just have been created in
@@ -252,6 +267,20 @@ async fn upload_live(app: &AppHandle, remote: Option<&DriveFile>) -> Result<bool
         d.last_backup_at = Some(now);
     })?;
     Ok(true)
+}
+
+/// The stamp of the snapshot at `next` when `remote` is that very file: an
+/// upload that reached Drive while its reply never came (the app was killed, the
+/// network changed). Taken for another device's change, it would set the user's
+/// own older text against what was written since.
+fn lost_upload(next: &Path, remote: &DriveFile) -> Result<Option<i64>> {
+    let Some(want) = &remote.sha256 else {
+        return Ok(None);
+    };
+    if !next.try_exists()? || crate::attachments::hash_file(next)?.0 != *want {
+        return Ok(None);
+    }
+    validate_db_file(next).map(Some)
 }
 
 /// Downloads the Drive backup to a temp file and checks it is a valid DB.
@@ -283,7 +312,7 @@ pub fn clear_stale_copies(cache_dir: &Path) {
         MERGE_REMOTE,
         MERGE_BASE,
         MERGE_OUT,
-        // Older versions made the upload's snapshot here.
+        // 0.6.1 and older made the upload's snapshot here.
         "upload.db",
     ];
     for name in names {
@@ -346,6 +375,8 @@ fn adopt(
         d.synced_local_modified = synced;
         d.last_load_at = Some(now);
     })?;
+    // From an earlier upload; the live DB went on from another state.
+    remove_temp_db(&next_base_path(app));
     Ok(true)
 }
 
@@ -498,8 +529,16 @@ async fn reconcile_once(
     if !logged_in(app) {
         return Err(Error::msg("구글 로그인이 필요합니다"));
     }
-    let cfg = state.device.get();
+    let mut cfg = state.device.get();
     let remote = google::find_backup(app).await?;
+    if let Some(r) = &remote {
+        if r.local_modified != cfg.synced_local_modified {
+            if let Some(lm) = lost_upload(&next_base_path(app), r)? {
+                finish_upload(app, r, lm)?;
+                cfg = state.device.get();
+            }
+        }
+    }
     let local_lm = state.db.last_modified()?;
     // Another file is compared from scratch: without a sync point and a base,
     // rows on one side are kept and real differences are asked. It stays so
@@ -831,6 +870,66 @@ mod tests {
         assert!(!same_backup(Some("f1"), None), "deleted, or in the trash");
         assert!(same_backup(None, Some("f1")), "new login");
         assert!(same_backup(None, None));
+    }
+
+    /// v0 synced, v1 uploaded without hearing back, v2 written since: Drive's v1
+    /// is this device's own, not another one's edit of the same memo.
+    #[test]
+    fn an_upload_without_a_reply_is_no_change_of_another_device() {
+        let d = test_dir("sync", "lost-reply");
+        let live = Db::open(d.join("live.db")).unwrap();
+        let mut memo = serde_json::json!({ "title": "v0" });
+        let mut save = |title: &str| {
+            memo["title"] = title.into();
+            memo = live
+                .write(|tx| crate::db::upsert(tx, "memos", memo.as_object().unwrap()))
+                .unwrap();
+        };
+        let (base, next) = (d.join("base.db"), d.join(NEXT_BASE));
+        save("v0");
+        live.snapshot_to(&base).unwrap();
+        save("v1");
+        live.snapshot_to(&next).unwrap();
+        let v1 = live.last_modified().unwrap();
+        let on_drive = std::fs::read(&next).unwrap();
+        save("v2");
+
+        let conflicts = |base: &Path| {
+            let c = |n: &str| TempDb::new(d.join(n));
+            let (b, l, r, out) = (c(MERGE_BASE), c(MERGE_LOCAL), c(MERGE_REMOTE), c(MERGE_OUT));
+            std::fs::copy(base, &b.0).unwrap();
+            live.snapshot_to(&l.0).unwrap();
+            std::fs::write(&r.0, &on_drive).unwrap();
+            merge_files(Some(&b.0), &l.0, &r.0, &out.0, None)
+                .unwrap()
+                .conflicts
+        };
+        assert_eq!(conflicts(&base), 1, "the false question");
+        let sha = crate::attachments::hash_file(&next).unwrap().0;
+        assert_eq!(
+            lost_upload(&next, &drive_file(Some(&sha))).unwrap(),
+            Some(v1)
+        );
+        assert_eq!(conflicts(&next), 0);
+
+        // Anything else on Drive is another device's.
+        assert_eq!(lost_upload(&next, &drive_file(Some("00"))).unwrap(), None);
+        assert_eq!(lost_upload(&next, &drive_file(None)).unwrap(), None);
+        std::fs::remove_file(&next).unwrap();
+        assert_eq!(lost_upload(&next, &drive_file(Some(&sha))).unwrap(), None);
+    }
+
+    fn drive_file(sha256: Option<&str>) -> DriveFile {
+        DriveFile {
+            id: "f".into(),
+            modified_time: None,
+            size: None,
+            local_modified: Some(1),
+            device: None,
+            sha256: sha256.map(String::from),
+            merged_as: None,
+            retired_at: None,
+        }
     }
 
     #[test]

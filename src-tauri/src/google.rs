@@ -639,11 +639,14 @@ async fn start_session(
     let _no_sync = state.sync_lock.lock().await;
     let switched = !same_account(&state.device.get(), email);
     if switched {
-        remove_if_present(&state.profile_dir().join("base.db")).map_err(|e| {
-            Error::msg(format!(
-                "이전 계정의 동기화 기준 파일(base.db)을 지우지 못해 로그인을 중단했습니다: {e}"
-            ))
-        })?;
+        // Also the one an upload was about to make (sync.rs `finish_upload`).
+        for name in ["base.db", crate::sync::NEXT_BASE] {
+            remove_if_present(&state.profile_dir().join(name)).map_err(|e| {
+                Error::msg(format!(
+                    "이전 계정의 동기화 기준 파일({name})을 지우지 못해 로그인을 중단했습니다: {e}"
+                ))
+            })?;
+        }
     }
     let cache = crate::attachments::remote_cache_path(app);
     state.device.update(|d| {
@@ -1135,6 +1138,9 @@ pub struct DriveFile {
     /// `last_modified` of the uploaded DB contents (ms), stored as appProperty.
     pub local_modified: Option<i64>,
     pub device: Option<String>,
+    /// Drive's hash of the content (hex): tells whether it is a certain file here.
+    #[serde(skip_serializing)]
+    pub sha256: Option<String>,
     /// Conversations copies only (chat_sync.rs): `appProperties.mergedAs`,
     /// the stamp a device had merged when it moved the copy to the trash.
     #[serde(skip_serializing)]
@@ -1156,6 +1162,7 @@ fn parse_drive_file(v: &Value) -> DriveFile {
             .as_str()
             .and_then(|s| s.parse().ok()),
         device: v["appProperties"]["device"].as_str().map(String::from),
+        sha256: v["sha256Checksum"].as_str().map(String::from),
         merged_as: v["appProperties"]["mergedAs"].as_str().map(String::from),
         retired_at: v["appProperties"]["retiredAt"]
             .as_str()
@@ -1164,7 +1171,7 @@ fn parse_drive_file(v: &Value) -> DriveFile {
 }
 
 /// What the app asks Drive to tell about a file (`parse_drive_file`).
-const FILE_FIELDS: &str = "id,name,modifiedTime,size,appProperties";
+const FILE_FIELDS: &str = "id,name,modifiedTime,size,appProperties,sha256Checksum";
 
 /// File or folder `id` as it is on Drive now; None when it is deleted or in
 /// the trash (also with the folder it is in). Drive goes on taking uploads
@@ -1678,7 +1685,7 @@ pub async fn resumable_upload(
     use futures_util::stream;
     use tokio::io::AsyncReadExt;
     let state = app.state::<AppState>();
-    let fields = "fields=id,modifiedTime,size,appProperties";
+    let fields = format!("fields={FILE_FIELDS}");
     let url = match existing {
         Some(id) => format!(
             "https://www.googleapis.com/upload/drive/v3/files/{id}?uploadType=resumable&{fields}"
