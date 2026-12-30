@@ -393,7 +393,7 @@ export const api = {
   /** Backs up `backedUp` (profile ids), logs out, then deletes this device's data by restarting the app. Throws = nothing deleted. */
   appReset: (backedUp: string[]) => invoke("app_reset", { backedUp }),
   gcalSync: async () => {
-    const r = await invoke<{ pushed: number; pulled: number; deleted: number }>("gcal_sync");
+    const r = await invoke<{ pushed: number; pulled: number; deleted: number; failed: string[] }>("gcal_sync");
     notifyChange("events");
     return r;
   },

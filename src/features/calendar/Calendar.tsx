@@ -229,7 +229,7 @@ export default function Calendar() {
         icon={<Icon svg={calendarIcon} />}
         actions={
           <>
-            <button className="btn" aria-label="구글 캘린더 동기화" title="구글 캘린더 동기화" onClick={async () => { const r = await run(() => api.gcalSync()); if (r) toast(`구글 캘린더 동기화 완료: 보냄 ${r.pushed} · 받음 ${r.pulled} · 삭제 ${r.deleted}`, "ok"); }}><Icon svg={syncIcon} /> <span className="btn-label">동기화</span></button>
+            <button className="btn" aria-label="구글 캘린더 동기화" title="구글 캘린더 동기화" onClick={async () => { const r = await run(() => api.gcalSync()); if (r) toast(`구글 캘린더 동기화 완료: 보냄 ${r.pushed} · 받음 ${r.pulled} · 삭제 ${r.deleted}`, "ok"); if (r?.failed.length) toast(`구글 캘린더가 받아 주지 않은 일정: ${r.failed.join(", ")}`, "error"); }}><Icon svg={syncIcon} /> <span className="btn-label">동기화</span></button>
             <button className="btn primary" aria-label="일정 추가" title="일정 추가" onClick={() => newAt(focus)}><Icon svg={addIcon} /> <span className="btn-label">일정 추가</span></button>
           </>
         }

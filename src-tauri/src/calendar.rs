@@ -20,13 +20,15 @@
 //!
 //! The REST calls live in google.rs (`calendar_get/put/list/delete`).
 
-use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+use chrono::{
+    DateTime, Duration, Local, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
 use crate::db::{now_ms, query_json};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::google;
 use crate::queries::{format_date, parse_date, rule_hits};
 use crate::AppState;
@@ -34,17 +36,23 @@ use crate::AppState;
 /// `meta` key holding a JSON array of Google event ids still to delete there.
 const TOMBSTONES: &str = "gcal_tombstones";
 
-/// "2024-05-01T09:30" (or with a space) in local time -> RFC 3339 with the
-/// local offset. None if unparsable, or if the local time is ambiguous or does
-/// not exist (daylight-saving switch).
-fn local_to_rfc3339(s: &str) -> Option<String> {
+/// "2024-05-01T09:30" (or with a space) in local time. None if unparsable.
+fn local_time(s: &str) -> Option<DateTime<Local>> {
     let ndt = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M")
         .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M"))
         .ok()?;
-    Local
-        .from_local_datetime(&ndt)
-        .single()
-        .map(|d| d.to_rfc3339())
+    at_switch(ndt, |t| Local.from_local_datetime(&t))
+}
+
+/// `t` in a time zone (`in_zone` looks it up), also at a daylight-saving
+/// switch: the first of a doubled hour, and an hour later when `t` is skipped.
+fn at_switch<Tz: TimeZone>(
+    t: NaiveDateTime,
+    in_zone: impl Fn(NaiveDateTime) -> LocalResult<DateTime<Tz>>,
+) -> Option<DateTime<Tz>> {
+    in_zone(t)
+        .earliest()
+        .or_else(|| in_zone(t + Duration::hours(1)).earliest())
 }
 
 /// Converts a local `events` row (as JSON) to a Google Calendar event body.
@@ -58,7 +66,9 @@ fn local_to_rfc3339(s: &str) -> Option<String> {
 /// both. Reminders the app would show as they are stay out of the body, so an
 /// event's further reminders are kept. One deleted there comes back, as the
 /// local edit wins.
-fn to_google(ev: &Value, now: Option<&Value>) -> Value {
+///
+/// None when the row has no start that can be read.
+fn to_google(ev: &Value, now: Option<&Value>) -> Option<Value> {
     let all_day = ev["all_day"].as_i64() == Some(1);
     let start = ev["start_at"].as_str().unwrap_or("");
     let end = ev["end_at"]
@@ -66,22 +76,21 @@ fn to_google(ev: &Value, now: Option<&Value>) -> Value {
         .filter(|s| !s.is_empty())
         .unwrap_or(start);
     let (mut s, mut e) = if all_day {
-        let sd = start.get(0..10).unwrap_or("").to_string();
+        let sd = format_date(parse_date(start)?);
         // Google's all-day end date is exclusive; ours is inclusive.
         let ed = parse_date(end)
             .map(|d| format_date(d + Duration::days(1)))
             .unwrap_or(sd.clone());
         (json!({ "date": sd }), json!({ "date": ed }))
     } else {
-        let st = local_to_rfc3339(start).unwrap_or_default();
-        let en = local_to_rfc3339(end)
-            .filter(|x| x >= &st)
-            .unwrap_or_else(|| {
-                DateTime::parse_from_rfc3339(&st)
-                    .map(|d| (d + Duration::hours(1)).to_rfc3339())
-                    .unwrap_or(st.clone())
-            });
-        (json!({ "dateTime": st }), json!({ "dateTime": en }))
+        let st = local_time(start)?;
+        let en = local_time(end)
+            .filter(|x| *x >= st)
+            .unwrap_or(st + Duration::hours(1));
+        (
+            json!({ "dateTime": st.to_rfc3339() }),
+            json!({ "dateTime": en.to_rfc3339() }),
+        )
     };
     let remind = ev["remind_minutes"].as_i64();
     let mut reminders = match remind {
@@ -113,7 +122,7 @@ fn to_google(ev: &Value, now: Option<&Value>) -> Value {
     if now.is_some_and(|g| g["status"].as_str() == Some("cancelled")) {
         body["status"] = json!("confirmed");
     }
-    body
+    Some(body)
 }
 
 /// The one reminder of a Google event that the app keeps: the minutes of the
@@ -217,17 +226,47 @@ fn mark_pushed(conn: &Connection, sent: &Value, res: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Counts returned to the UI after a sync.
+/// Whether Google refused this one event for good (a birthday, an event of
+/// another account, a text too long, ...). Everything else - the login, too
+/// many requests, the network - concerns the whole sync.
+fn refused(e: &Error) -> bool {
+    let Error::Msg(m) = e else {
+        return false;
+    };
+    let is = |code: &str| m.starts_with(&format!("Google API {code}"));
+    if is("403") {
+        let m: String = m.split_whitespace().collect();
+        return [
+            "forbiddenForNonOrganizer",
+            "eventTypeRestriction",
+            "\"reason\":\"forbidden\"",
+        ]
+        .iter()
+        .any(|r| m.contains(r));
+    }
+    is("400") || is("404") || is("410")
+}
+
+/// What an event is called in a message.
+fn name_of(title: &Value) -> String {
+    let t = title.as_str().map_or("", str::trim);
+    if t.is_empty() { "(제목 없음)" } else { t }.to_string()
+}
+
+/// Counts returned to the UI after a sync, and the names of the events
+/// Google refused.
 #[derive(serde::Serialize, Default)]
 pub struct SyncReport {
     pub pushed: usize,
     pub pulled: usize,
     pub deleted: usize,
+    pub failed: Vec<String>,
 }
 
-/// Runs the three sync steps described in the module header. Any network
-/// error stops the sync (`?` returns the error to the caller); what already
-/// finished stays done and the rest is retried on the next run.
+/// Runs the three sync steps described in the module header. An event Google
+/// refuses is named in the report and the others go on; any other error stops
+/// the sync (`?` returns the error to the caller). What already finished stays
+/// done and the rest is retried on the next run.
 pub async fn sync(app: &AppHandle) -> Result<SyncReport> {
     let state = app.state::<AppState>();
     // Bound to the active profile: no switch while this runs (see profiles.rs).
@@ -236,24 +275,48 @@ pub async fn sync(app: &AppHandle) -> Result<SyncReport> {
 
     // 1. Deletions made locally.
     let tomb = state.db.with(|c| read_tombstones(c))?;
-    for id in &tomb {
-        google::calendar_delete(app, id).await?;
-        rep.deleted += 1;
-    }
     if !tomb.is_empty() {
-        state.db.write(|tx| drop_tombstones(tx, &tomb))?;
+        // A login that no longer works fails here: its own "400" is not about an event.
+        google::access_token(app).await?;
+    }
+    let mut done = Vec::new();
+    let mut kept_there = Vec::new();
+    let mut stopped = None;
+    for id in tomb {
+        match google::calendar_delete(app, &id).await {
+            Ok(()) => rep.deleted += 1,
+            // Asking again would be refused again: the pull below shows it once more.
+            Err(e) if refused(&e) => kept_there.push(id.clone()),
+            Err(e) => {
+                stopped = Some(e);
+                break;
+            }
+        }
+        done.push(id);
+    }
+    if !done.is_empty() {
+        state.db.write(|tx| drop_tombstones(tx, &done))?;
+    }
+    if let Some(e) = stopped {
+        return Err(e);
     }
 
     // 2. Push new / locally edited events.
     let dirty = state.db.with(|c| query_json(c, DIRTY, &[]))?;
     for ev in dirty {
-        let gid = ev["gcal_id"].as_str();
-        let on_google = match gid {
-            Some(g) => Some(google::calendar_get(app, g).await?),
-            None => None,
+        let res = match push(app, &ev).await {
+            Ok(Some(res)) => res,
+            // The row stays as it is: edited, and not on Google.
+            Ok(None) => {
+                rep.failed.push(name_of(&ev["title"]));
+                continue;
+            }
+            Err(e) if refused(&e) => {
+                rep.failed.push(name_of(&ev["title"]));
+                continue;
+            }
+            Err(e) => return Err(e),
         };
-        let body = to_google(&ev, on_google.as_ref());
-        let res = google::calendar_put(app, gid, &body).await?;
         state.db.write(|tx| mark_pushed(tx, &ev, &res))?;
         rep.pushed += 1;
     }
@@ -268,8 +331,27 @@ pub async fn sync(app: &AppHandle) -> Result<SyncReport> {
     )
     .await?;
     rep.pulled = state.db.write(|tx| apply_remote(tx, &items))?;
+    for id in kept_there {
+        let there = items.iter().find(|g| g["id"].as_str() == Some(&id));
+        rep.failed
+            .push(name_of(there.map_or(&Value::Null, |g| &g["summary"])));
+    }
     state.device.update(|d| d.gcal_last_sync = Some(now_ms()))?;
     Ok(rep)
+}
+
+/// Sends one row to Google and returns its answer; None if the row has no
+/// start that can be sent.
+async fn push(app: &AppHandle, ev: &Value) -> Result<Option<Value>> {
+    let gid = ev["gcal_id"].as_str();
+    let on_google = match gid {
+        Some(g) => Some(google::calendar_get(app, g).await?),
+        None => None,
+    };
+    match to_google(ev, on_google.as_ref()) {
+        Some(body) => Ok(Some(google::calendar_put(app, gid, &body).await?)),
+        None => Ok(None),
+    }
 }
 
 /// Step 3 of `sync`: stores what changed on Google. Returns how many rows changed.
@@ -499,6 +581,7 @@ mod tests {
     /// would leave beside the new ones.
     #[test]
     fn a_change_sends_only_what_the_app_knows() {
+        let to_google = |ev: &Value, now: Option<&Value>| super::to_google(ev, now).unwrap();
         let timed = json!({"title": "회의", "start_at": "2026-12-01T10:00", "end_at": "2026-12-01T11:00", "all_day": 0, "remind_minutes": 10});
         let all_day = json!({"title": "여행", "start_at": "2026-12-01", "end_at": "2026-12-02", "all_day": 1, "remind_minutes": null});
         let popup = json!({"useDefault": false, "overrides": [{"method": "popup", "minutes": 10}]});
@@ -542,6 +625,83 @@ mod tests {
         // Deleted on Google, edited here: the edit wins.
         let change = to_google(&timed, Some(&json!({"id": "g", "status": "cancelled"})));
         assert_eq!(change["status"], "confirmed");
+    }
+
+    /// Only a reply about the one event lets the sync go on with the others.
+    #[test]
+    fn only_a_refused_event_is_passed_over() {
+        let e = |m: &str| Error::msg(format!("Google API {m}"));
+        for m in [
+            "400 Bad Request: {}",
+            "404 Not Found: {}",
+            "410 Gone: {}",
+            r#"403 Forbidden: { "error": { "errors": [ { "domain": "calendar", "reason": "forbiddenForNonOrganizer" } ] } }"#,
+            r#"403 Forbidden: { "error": { "errors": [ { "domain": "global", "reason": "forbidden" } ] } }"#,
+        ] {
+            assert!(refused(&e(m)), "{m}");
+        }
+        for m in [
+            "401 Unauthorized: {}",
+            "429 Too Many Requests: {}",
+            "500 Internal Server Error: {}",
+            r#"403 Forbidden: { "error": { "errors": [ { "reason": "rateLimitExceeded" } ] } }"#,
+            r#"403 Forbidden: { "error": { "errors": [ { "reason": "insufficientPermissions" } ] } }"#,
+        ] {
+            assert!(!refused(&e(m)), "{m}");
+        }
+        assert!(!refused(&Error::session("Google API 400")));
+        assert!(!refused(&Error::msg("오프라인")));
+    }
+
+    /// A time the clock shows twice or never still gives a time to send; a
+    /// start that is none gives nothing rather than an empty one.
+    #[test]
+    fn every_real_start_can_be_sent() {
+        let zone = chrono::FixedOffset::east_opt(3600).unwrap();
+        let summer = chrono::FixedOffset::east_opt(7200).unwrap();
+        let t = |h: u32| {
+            NaiveDate::from_ymd_opt(2026, 3, 29)
+                .unwrap()
+                .and_hms_opt(h, 30, 0)
+                .unwrap()
+        };
+        // 02:30 is skipped, 04:30 comes twice.
+        let look = |x: NaiveDateTime| {
+            if x == t(2) {
+                LocalResult::None
+            } else if x == t(4) {
+                LocalResult::Ambiguous(
+                    summer.from_local_datetime(&x).unwrap(),
+                    zone.from_local_datetime(&x).unwrap(),
+                )
+            } else {
+                zone.from_local_datetime(&x)
+            }
+        };
+        assert_eq!(at_switch(t(1), look).unwrap().naive_local(), t(1));
+        assert_eq!(at_switch(t(2), look).unwrap().naive_local(), t(3));
+        assert_eq!(*at_switch(t(4), look).unwrap().offset(), summer);
+
+        for bad in [
+            json!({"start_at": ""}),
+            json!({"start_at": "언젠가"}),
+            json!({"start_at": "0002", "all_day": 1}),
+            json!({}),
+        ] {
+            assert!(to_google(&bad, None).is_none(), "{bad}");
+        }
+        // No end, or one before the start: an hour, or the same moment.
+        let end = |e: &str| {
+            let g = to_google(
+                &json!({"start_at": "2026-12-01T10:00", "end_at": e, "all_day": 0}),
+                None,
+            )
+            .unwrap();
+            from_google(&g).unwrap().1
+        };
+        assert_eq!(end(""), "2026-12-01T10:00");
+        assert_eq!(end("2026-12-01T09:00"), "2026-12-01T11:00");
+        assert_eq!(end("2026-12-01T12:00"), "2026-12-01T12:00");
     }
 
     fn db(name: &str) -> Db {
