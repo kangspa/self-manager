@@ -1,4 +1,4 @@
-import { useRows } from "../../../lib/hooks";
+import { useRows, useToday } from "../../../lib/hooks";
 import { parseYmd, today, WEEKDAYS } from "../../../lib/date";
 import { link } from "../../../lib/links";
 import { diaryPreview as previewOf, moodStars } from "../../diary/preview";
@@ -17,7 +17,7 @@ import editIcon from "@material-symbols/svg-400/rounded/edit.svg?raw";
 // ---------- 일기 ----------
 /** Today's row and up to 14 earlier entries (future-dated ones are left out). */
 function DiaryView() {
-  const t = today();
+  const t = useToday();
   const { rows, loading } = useRows("diary_entries", { filters: [{ col: "date", op: "<=", value: t }], order: [["date", "desc"]], limit: 15 });
   if (loading) return null;
   const mine = rows.find((r) => r.date === t);

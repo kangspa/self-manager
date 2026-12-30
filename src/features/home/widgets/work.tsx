@@ -1,6 +1,6 @@
 import { Filter } from "../../../lib/api";
-import { useRows } from "../../../lib/hooks";
-import { addDays, today } from "../../../lib/date";
+import { useRows, useToday } from "../../../lib/hooks";
+import { addDays } from "../../../lib/date";
 import { link } from "../../../lib/links";
 import { mmdd as md } from "../../../lib/date";
 import { F, labelOf, Note, num, pick, Seg } from "./shared";
@@ -27,7 +27,7 @@ const WORK_ICON: Record<string, string> = { schedule: calendarIcon, log: editNot
 function WorkView({ cfg }: ViewProps) {
   const days = pick(cfg.days, WORK_DAYS, 7);
   const pid = num(cfg.project, 0);
-  const from = today();
+  const from = useToday();
   const to = addDays(from, days - 1);
   const proj: Filter[] = pid ? [{ col: "project_id", op: "=", value: pid }] : [];
   // Starting in the period, or started earlier and still running. Two queries,
