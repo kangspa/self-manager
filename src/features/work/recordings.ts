@@ -55,6 +55,12 @@ export async function stopRecording(meetingId: number) {
   }
 }
 
+/** Brings back the note's recording that was cut off (or could not be stored): nothing of it is left to store then. */
+export async function recoverRecording(meetingId: number) {
+  await api.recRecover(meetingId);
+  unstored.delete(meetingId);
+}
+
 /** Reads the audio file at `path` into the AI note. */
 export async function importAudio(meetingId: number, path: string) {
   importing++;

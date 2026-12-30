@@ -12,7 +12,7 @@
 //! - Adding from the UI: `att_begin` -> `begin` (temp file in the cache's
 //!   `uploads/`), `att_chunk` -> `chunk` (append + hash as bytes arrive),
 //!   `att_finish` -> `finish` (move into `files/<sha256>` and insert the row).
-//! - Adding from Rust: the meeting commands in lib.rs hand a finished WAV to
+//! - Adding from Rust: the commands in meetings.rs hand a finished WAV to
 //!   `adopt_file`.
 //! - Drive sync: `sync_files` (after a DB sync in sync.rs, or `files_sync`)
 //!   compares the wanted hashes with Drive's list and moves only the
@@ -60,7 +60,8 @@ pub fn local_path(app: &AppHandle, sha: &str) -> PathBuf {
 
 /// A 64-character hex string, i.e. a well-formed sha256 name. Guards against
 /// rows or files whose name could be a path.
-fn valid_sha(s: &str) -> bool {
+/// Used by: lib.rs (before a file is handed out).
+pub(crate) fn valid_sha(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -230,7 +231,7 @@ pub fn finish(app: &AppHandle, token: &str) -> Result<Value> {
     });
     let sha = format!("{:x}", up.hasher.finalize());
     let _g = st.uploads.store_lock.locked();
-    store(app, &up.path, &sha)?;
+    store(&up.path, &local_path(app, &sha))?;
     insert_row(
         app,
         &up.owner_table,
@@ -255,25 +256,47 @@ pub fn cancel(app: &AppHandle, token: &str) {
     }
 }
 
-/// Moves `src` into the content store (or drops it if that content exists).
-/// Falls back to copy + delete when a rename is not possible (e.g. the temp
-/// file is on another drive). Callers hold `store_lock`.
-fn store(app: &AppHandle, src: &Path, sha: &str) -> Result<()> {
-    let dest = local_path(app, sha);
+/// Moves `src` into the content store at `dest` (or drops it if that content
+/// exists: then false). Falls back to copy + delete when a rename is not
+/// possible (e.g. the temp file is on another drive). Callers hold `store_lock`.
+fn store(src: &Path, dest: &Path) -> Result<bool> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    if dest.exists() {
+    // Another length under the same hash is a copy that was cut off: replaced.
+    let size = std::fs::metadata(src)?.len();
+    if std::fs::metadata(dest).is_ok_and(|m| m.len() == size) {
         std::fs::remove_file(src)?;
-    } else if std::fs::rename(src, &dest).is_err() {
-        std::fs::copy(src, &dest)?;
+        return Ok(false);
+    }
+    // On disk before its row is: after a power cut the row would else point at
+    // a file of zeros. Best effort, an odd file system must not block saving.
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .open(src)
+        .and_then(|f| f.sync_all());
+    if std::fs::rename(src, dest).is_err() {
+        let tmp = dest.with_extension(COPYING);
+        let copied = std::fs::copy(src, &tmp)
+            .and_then(|_| std::fs::OpenOptions::new().write(true).open(&tmp))
+            .and_then(|f| f.sync_all())
+            .and_then(|_| std::fs::rename(&tmp, dest));
+        if let Err(e) = copied {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         std::fs::remove_file(src)?;
     }
-    Ok(())
+    Ok(true)
 }
 
+/// Extension of a store file still being copied in (`<sha256>.copy`; google.rs
+/// downloads to `.part`).
+const COPYING: &str = "copy";
+
 /// (sha256 hex, size in bytes) of a file, read in 1 MB blocks.
-fn hash_file(path: &Path) -> Result<(String, u64)> {
+/// Used by: this file, models.rs (a downloaded model).
+pub(crate) fn hash_file(path: &Path) -> Result<(String, u64)> {
     let mut f = std::fs::File::open(path)?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
@@ -355,9 +378,11 @@ fn insert_row(
 
 /// Takes ownership of a finished file (meeting recording / imported audio) and
 /// attaches it with `role`, replacing any previous attachment with that role.
-/// `src` is moved into the store (it no longer exists afterwards). Then runs
-/// `gc_local`, which deletes the replaced recording's file if nothing else
-/// uses it. Used by: lib.rs (`meeting_rec_stop`, `meeting_import`).
+/// `src` is moved into the store (it no longer exists afterwards); when the row
+/// can't be written it goes back to `src`, or gc_local would delete the only
+/// copy of a recording. Then runs `gc_local`, which deletes the replaced
+/// recording's file if nothing else uses it.
+/// Used by: meetings.rs (`store_recording`, `meeting_import`).
 pub fn adopt_file(
     app: &AppHandle,
     src: &Path,
@@ -371,25 +396,39 @@ pub fn adopt_file(
     let v = {
         let st = app.state::<AppState>();
         let _g = st.uploads.store_lock.locked();
-        store(app, src, &sha)?;
-        insert_row(
-            app,
-            owner_table,
-            owner_id,
-            Some(role),
-            name,
-            Some(mime),
-            size,
-            &sha,
-        )?
+        let dest = local_path(app, &sha);
+        keep_unless(src, &dest, || {
+            insert_row(
+                app,
+                owner_table,
+                owner_id,
+                Some(role),
+                name,
+                Some(mime),
+                size,
+                &sha,
+            )
+        })?
     };
-    gc_local(app)?;
+    // Only tidying: the recording is stored, so its failure is not one of saving.
+    let _ = gc_local(app);
     Ok(v)
+}
+
+/// Stores `src` at `dest`, then runs `write_row`; if that fails, `src` is put
+/// back where it was.
+fn keep_unless<T>(src: &Path, dest: &Path, write_row: impl FnOnce() -> Result<T>) -> Result<T> {
+    let moved = store(src, dest)?;
+    write_row().inspect_err(|_| {
+        if moved {
+            let _ = std::fs::rename(dest, src);
+        }
+    })
 }
 
 /// Local file of the attachment with `role` on a record, if this device has it.
 /// None also when the row exists but the file was not synced here.
-/// Used by: lib.rs (meeting status, `meeting_transcribe`).
+/// Used by: meetings.rs (meeting status, `meeting_transcribe`).
 pub fn role_file(
     app: &AppHandle,
     owner_table: &str,
@@ -399,7 +438,35 @@ pub fn role_file(
     let sha: Option<String> = app.state::<AppState>().db.with(|c| {
         Ok(c.query_row("SELECT sha256 FROM attachments WHERE owner_table=?1 AND owner_id=?2 AND role=?3 ORDER BY id DESC LIMIT 1", params![owner_table, owner_id, role], |r| r.get(0)).optional()?)
     })?;
-    Ok(sha.map(|s| local_path(app, &s)).filter(|p| p.exists()))
+    Ok(sha
+        .filter(|s| valid_sha(s))
+        .map(|s| local_path(app, &s))
+        .filter(|p| p.exists()))
+}
+
+/// Ids of the attachments in an open DB: those of record `owner` (table, id), or all.
+/// Used by: lib.rs (deleting the copies opened in other programs, opened.rs).
+pub fn ids_of(c: &rusqlite::Connection, owner: Option<(&str, i64)>) -> Result<Vec<i64>> {
+    let (table, id) = owner.unzip();
+    let mut s = c.prepare(
+        "SELECT id FROM attachments WHERE ?1 IS NULL OR (owner_table=?1 AND owner_id=?2)",
+    )?;
+    let ids = s
+        .query_map(params![table, id], |r| r.get(0))?
+        .collect::<std::result::Result<Vec<i64>, _>>()?;
+    Ok(ids)
+}
+
+/// `ids_of` everything in the profile folder `dir`, which need not be in use.
+/// Empty when its DB can't be read. Used by: lib.rs (`profile_remove`).
+pub fn ids_in(dir: &Path) -> Vec<i64> {
+    rusqlite::Connection::open_with_flags(
+        dir.join("live.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(Error::from)
+    .and_then(|c| ids_of(&c, None))
+    .unwrap_or_default()
 }
 
 // ---------------- Status ----------------
@@ -546,9 +613,73 @@ pub fn set_limit_mb(app: &AppHandle, mb: f64) -> Result<()> {
     })
 }
 
-/// Deletes content-store files no attachment row references (any more).
-/// Returns how many were removed. Run after deletes, loads/merges, file
-/// syncs and at startup (lib.rs, `adopt_file`, `sync_files_with`).
+/// The hashes the attachments of an open DB name.
+fn listed(c: &rusqlite::Connection) -> Result<HashSet<String>> {
+    let mut s = c.prepare("SELECT DISTINCT sha256 FROM attachments")?;
+    let v = s
+        .query_map([], |r| r.get::<_, Option<String>>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(v.into_iter().flatten().collect())
+}
+
+/// `listed` of the DB copies in `dir` that the user can go back to: the manual
+/// save and what the last load replaced. Restoring one brings its rows back,
+/// and a file that never went to Drive would then exist nowhere.
+fn listed_in_copies(dir: &Path) -> Result<HashSet<String>> {
+    let mut used = HashSet::new();
+    for e in std::fs::read_dir(dir)?.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        // Also `live.db.before-load.new-<id>`, not in its place yet (db.rs).
+        let copy = name == "manual.db" || name.starts_with("live.db.before-load");
+        if !copy
+            || ["-journal", "-wal", "-shm"]
+                .iter()
+                .any(|s| name.ends_with(s))
+        {
+            continue;
+        }
+        let c = rusqlite::Connection::open_with_flags(
+            e.path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        // A copy from before attachments existed lists none.
+        let has_table = c
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachments'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if has_table {
+            used.extend(listed(&c)?);
+        }
+    }
+    Ok(used)
+}
+
+/// Deletes the files in the store folder `files` that `used` does not name.
+fn drop_unused(files: &Path, used: &HashSet<String>) -> usize {
+    let mut removed = 0;
+    for e in std::fs::read_dir(files).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let unused = match name.split_once('.') {
+            // Left by a copy that was cut off (`store`, same lock).
+            Some((sha, COPYING)) => valid_sha(sha),
+            Some(_) => false,
+            None => valid_sha(&name) && !used.contains(&name),
+        };
+        if unused && std::fs::remove_file(e.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Deletes content-store files no attachment row references (any more), in the
+/// live DB or in a copy the user can go back to (`listed_in_copies`).
+/// Returns how many were removed. Run after deletes, loads/merges, manual
+/// saves, file syncs and at startup (lib.rs, `adopt_file`, `sync_files_with`).
 pub fn gc_local(app: &AppHandle) -> Result<usize> {
     let st = app.state::<AppState>();
     // The rows and the files must be the same profile's, or this deletes files
@@ -557,23 +688,19 @@ pub fn gc_local(app: &AppHandle) -> Result<usize> {
         return Ok(0);
     };
     let _g = st.uploads.store_lock.locked();
-    let used: HashSet<String> = app.state::<AppState>().db.with(|c| {
-        let mut s = c.prepare("SELECT DISTINCT sha256 FROM attachments")?;
-        let v = s
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<std::result::Result<HashSet<_>, _>>()?;
-        Ok(v)
-    })?;
-    let mut removed = 0;
-    if let Ok(rd) = std::fs::read_dir(files_dir(app)) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if valid_sha(&name) && !used.contains(&name) && std::fs::remove_file(e.path()).is_ok() {
-                removed += 1;
+    // The copies are read under the DB lock too: they are put in place under it
+    // (db.rs, sync.rs `manual_save`), and Windows can't replace a file that is open.
+    let used = st.db.with(|c| {
+        let live = listed(c)?;
+        Ok(match listed_in_copies(&st.profile_dir()) {
+            Ok(copies) => Some(&live | &copies),
+            Err(e) => {
+                eprintln!("attachments: a DB copy can't be read, nothing deleted: {e}");
+                None
             }
-        }
-    }
-    Ok(removed)
+        })
+    })?;
+    Ok(used.map_or(0, |used| drop_unused(&files_dir(app), &used)))
 }
 
 // ---------------- Drive file sync ----------------
@@ -756,7 +883,75 @@ async fn sync_files_with(app: &AppHandle, downloads: bool, wait: bool) -> Result
 
 #[cfg(test)]
 mod tests {
-    use super::effective_sync;
+    use super::*;
+
+    const A: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const B: &str = "aa7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn only_a_hash_names_a_stored_file() {
+        assert!(valid_sha(A));
+        for s in ["../device.json", "", &A[1..], "C:\\device.json"] {
+            assert!(!valid_sha(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn a_cut_off_file_under_the_hash_is_replaced() {
+        let dir = crate::db::test_dir("att", "store");
+        let (src, dest) = (dir.join("up"), dir.join("files").join(A));
+        std::fs::write(&src, b"abc").unwrap();
+        assert!(store(&src, &dest).unwrap());
+        std::fs::write(&dest, b"a").unwrap();
+        std::fs::write(&src, b"abc").unwrap();
+        assert!(store(&src, &dest).unwrap());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+        // The same content again is dropped.
+        std::fs::write(&src, b"abc").unwrap();
+        assert!(!store(&src, &dest).unwrap());
+        assert!(!src.exists());
+    }
+
+    #[test]
+    fn a_recording_whose_row_fails_stays_where_it_was() {
+        let dir = crate::db::test_dir("att", "adopt");
+        let (src, dest) = (dir.join("meeting-1-a.wav"), dir.join("files").join(A));
+        std::fs::write(&src, b"abc").unwrap();
+        let r: Result<()> = keep_unless(&src, &dest, || Err(Error::msg("disk full")));
+        assert!(r.is_err());
+        assert!(!dest.exists());
+        assert_eq!(std::fs::read(&src).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn files_a_db_copy_still_lists_are_kept() {
+        let dir = crate::db::test_dir("att", "gc");
+        let files = dir.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        for f in [A, B] {
+            std::fs::write(files.join(f), b"x").unwrap();
+        }
+        std::fs::write(files.join(format!("{A}.copy")), b"x").unwrap();
+        std::fs::write(files.join(format!("{A}.part")), b"x").unwrap();
+        let open = |n: &str| rusqlite::Connection::open(dir.join(n)).unwrap();
+        // One from before attachments existed does not stop the cleanup.
+        open("live.db.before-load")
+            .execute_batch("CREATE TABLE memos(id INTEGER)")
+            .unwrap();
+        open("manual.db")
+            .execute_batch(&format!(
+                "CREATE TABLE attachments(sha256 TEXT); INSERT INTO attachments VALUES('{A}'),(NULL)"
+            ))
+            .unwrap();
+        let used = listed_in_copies(&dir).unwrap();
+        assert_eq!(drop_unused(&files, &used), 2, "B and the cut-off copy");
+        assert!(files.join(A).exists());
+        assert!(!files.join(B).exists());
+        assert!(files.join(format!("{A}.part")).exists(), "a download");
+        // One that can't be read: the caller then deletes nothing.
+        std::fs::write(dir.join("manual.db"), [7u8; 4096]).unwrap();
+        assert!(listed_in_copies(&dir).is_err());
+    }
 
     /// An attachment can only join a record that is there (checked in the insert's transaction).
     #[test]

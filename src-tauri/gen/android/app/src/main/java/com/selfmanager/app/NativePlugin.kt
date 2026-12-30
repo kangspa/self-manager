@@ -17,6 +17,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.util.Base64
 import android.provider.Settings
 import android.system.ErrnoException
@@ -80,6 +81,16 @@ class SaveArgs {
 @InvokeArg
 class WatchArgs {
     var packages: Array<String> = arrayOf()
+}
+
+@InvokeArg
+class ProfileArgs {
+    var profile: String = ""
+}
+
+@InvokeArg
+class PickedArgs {
+    var uri: String = ""
 }
 
 /**
@@ -254,11 +265,18 @@ class NativePlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun drainNotifications(invoke: Invoke) {
+        val args = invoke.parseArgs(ProfileArgs::class.java)
         val items = JSArray()
-        for (n in NotificationStore.drain(activity)) items.put(n)
+        for (n in NotificationStore.drain(activity, args.profile)) items.put(n)
         val ret = JSObject()
         ret.put("items", items)
         invoke.resolve(ret)
+    }
+
+    @Command
+    fun ackNotifications(invoke: Invoke) {
+        NotificationStore.ack(activity, invoke.parseArgs(ProfileArgs::class.java).profile)
+        invoke.resolve(JSObject())
     }
 
     @Command
@@ -292,9 +310,20 @@ class NativePlugin(private val activity: Activity) : Plugin(activity) {
     /**
      * Launcher apps (visible without QUERY_ALL_PACKAGES via the <queries> entry
      * in the manifest), each with a small icon so the list can be scanned by eye.
+     * Off the main thread: hundreds of icons would freeze the app for seconds.
      */
     @Command
     fun listApps(invoke: Invoke) {
+        thread {
+            try {
+                invoke.resolve(JSObject().put("apps", launcherApps()))
+            } catch (e: Exception) {
+                invoke.reject(e.message ?: "앱 목록을 읽지 못했습니다")
+            }
+        }
+    }
+
+    private fun launcherApps(): JSArray {
         val pm = activity.packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val apps = pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
@@ -308,7 +337,7 @@ class NativePlugin(private val activity: Activity) : Plugin(activity) {
             iconOf(info.loadIcon(pm))?.let { o.put("icon", it) }
             arr.put(o)
         }
-        invoke.resolve(JSObject().put("apps", arr))
+        return arr
     }
 
     /** A 48px PNG data URL of an app icon, or null if it can't be drawn. */
@@ -325,6 +354,40 @@ class NativePlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     // ---------- Files ----------
+
+    /**
+     * Copies a file the user picked (a content:// address, which only Android
+     * can open) into the cache, for Rust to read and delete. The name comes from
+     * the other app, so it is only reported; the copy gets a name of its own.
+     */
+    @Command
+    fun copyPicked(invoke: Invoke) {
+        val uri = Uri.parse(invoke.parseArgs(PickedArgs::class.java).uri)
+        thread {
+            val copy = File(File(activity.cacheDir, "import"), UUID.randomUUID().toString())
+            try {
+                copy.parentFile?.mkdirs()
+                val input = activity.contentResolver.openInputStream(uri) ?: throw IOException("파일을 열 수 없습니다")
+                input.use { from -> copy.outputStream().use { from.copyTo(it) } }
+                invoke.resolve(JSObject().put("path", copy.path).put("name", nameOf(uri)))
+            } catch (e: Exception) {
+                copy.delete()
+                invoke.reject(e.message ?: "파일을 읽지 못했습니다")
+            }
+        }
+    }
+
+    /** The name a picked file is shown under; without one, the end of its address. */
+    private fun nameOf(uri: Uri): String {
+        val shown = try {
+            activity.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        } catch (e: Exception) {
+            null // Some apps answer no questions about their files.
+        }
+        return shown?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment ?: "녹음"
+    }
 
     /** A copy the user can find: where it is, for opening it and for the message. */
     private class Saved(val uri: Uri, val place: String)

@@ -1,5 +1,8 @@
 // Applies this app's Android-specific pieces to the Tauri-generated project
-// (src-tauri/gen/android). Run once after `npm run tauri android init`; safe to re-run.
+// (src-tauri/gen/android), and copies the NDK's libc++_shared.so, which is not
+// in git, into it. Run once per clone; safe to re-run. The Kotlin sources live
+// in gen/android and are tracked there: after a `tauri android init` that
+// changed tracked files, restore those with git.
 import fs from "node:fs";
 import path from "node:path";
 
@@ -10,14 +13,13 @@ if (!fs.existsSync(gen)) {
   process.exit(1);
 }
 
-// 1. Kotlin sources next to MainActivity.kt
-const javaDir = path.join(gen, "src", "main", "java", "com", "selfmanager", "app");
-fs.mkdirSync(javaDir, { recursive: true });
-for (const f of fs.readdirSync(path.join(root, "src-tauri", "android-src"))) {
-  if (f.endsWith(".kt")) fs.copyFileSync(path.join(root, "src-tauri", "android-src", f), path.join(javaDir, f));
+/** Writes `text` unless the file already says the same (a Windows checkout has CRLF line ends, which stay). */
+function save(file, text) {
+  const lf = (s) => s.replace(/\r\n/g, "\n");
+  if (!fs.existsSync(file) || lf(fs.readFileSync(file, "utf8")) !== lf(text)) fs.writeFileSync(file, text);
 }
 
-// 2. Manifest: permissions, launcher-app visibility, notification listener service
+// 1. Manifest: permissions, launcher-app visibility, notification listener service
 const manifestPath = path.join(gen, "src", "main", "AndroidManifest.xml");
 let m = fs.readFileSync(manifestPath, "utf8");
 const MARK = "<!-- self-manager -->";
@@ -62,7 +64,7 @@ if (!m.includes("USE_EXACT_ALARM")) {
   fs.writeFileSync(manifestPath, m);
 }
 
-// 3. Google Identity (AuthorizationClient) dependency
+// 2. Google Identity (AuthorizationClient) dependency
 const gradlePath = path.join(gen, "build.gradle.kts");
 let g = fs.readFileSync(gradlePath, "utf8");
 if (!g.includes("play-services-auth")) {
@@ -70,7 +72,7 @@ if (!g.includes("play-services-auth")) {
   fs.writeFileSync(gradlePath, g);
 }
 
-// 4. whisper.cpp links libc++_shared; the APK must ship it or the app crashes on start.
+// 3. whisper.cpp links libc++_shared; the APK must ship it or the app crashes on start.
 const sdk = process.env.ANDROID_HOME || path.join(process.env.LOCALAPPDATA ?? "", "Android", "Sdk");
 const ndkRoot = process.env.NDK_HOME || (fs.existsSync(path.join(sdk, "ndk")) ? path.join(sdk, "ndk", fs.readdirSync(path.join(sdk, "ndk")).sort().pop()) : "");
 const host = process.platform === "win32" ? "windows-x86_64" : process.platform === "darwin" ? "darwin-x86_64" : "linux-x86_64";
@@ -84,14 +86,14 @@ for (const [triple, abi] of Object.entries(abis)) {
   fs.copyFileSync(src, path.join(dst, "libc++_shared.so"));
 }
 
-// 5. No Android system backup: the app has its own Drive backup, and the data
+// 4. No Android system backup: the app has its own Drive backup, and the data
 // folder holds sign-in tokens that must not be restored onto another phone.
 // allowBackup=false stops cloud backup; from Android 12 device-to-device
 // transfer needs the extraction rules as well.
 const xmlDir = path.join(gen, "src", "main", "res", "xml");
 fs.mkdirSync(xmlDir, { recursive: true });
 const domains = ["root", "file", "database", "sharedpref", "external"].map((d) => `        <exclude domain="${d}" path="." />`).join("\n");
-fs.writeFileSync(
+save(
   path.join(xmlDir, "data_extraction_rules.xml"),
   `<?xml version="1.0" encoding="utf-8"?>
 <!-- self-manager: nothing is backed up or moved by Android itself (see android-setup.mjs). -->
@@ -111,7 +113,7 @@ if (!m2.includes("android:allowBackup")) {
   fs.writeFileSync(manifestPath, m2);
 }
 
-// 6. Release signing. With src-tauri/gen/android/keystore.properties
+// 5. Release signing. With src-tauri/gen/android/keystore.properties
 // (storeFile, storePassword, keyAlias, keyPassword; git-ignored) releases are
 // signed with that release key. Without it they fall back to this PC's debug
 // key, which only this machine has: losing it means no more updates that
@@ -173,6 +175,6 @@ android {
     }`;
 if (g2.includes(oldKeyBlock)) g2 = g2.replace(oldKeyBlock, keyBlock);
 else if (!g2.includes(KEY_MARK)) g2 = g2.replace(/\nandroid\s*\{/, `\n${keyBlock}`);
-fs.writeFileSync(gradlePath, g2);
+save(gradlePath, g2);
 
-console.log("Android 설정을 적용했습니다:", path.relative(root, javaDir));
+console.log("Android 설정을 적용했습니다:", path.relative(root, gen));

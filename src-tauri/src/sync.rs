@@ -128,13 +128,17 @@ pub fn manual_save(app: &AppHandle) -> Result<i64> {
     let manual = state.manual_path();
     let tmp = manual.with_extension("db.tmp");
     state.db.snapshot_to(&tmp)?;
-    std::fs::rename(&tmp, &manual)?;
+    // Under the DB lock: the attachment cleanup reads manual.db under it, and
+    // Windows can't replace a file that is open.
+    state.db.with(|_| Ok(std::fs::rename(&tmp, &manual)?))?;
     let lm = state.db.last_modified()?;
     let now = now_ms();
     state.device.update(|d| {
         d.manual_saved_at = Some(now);
         d.manual_local_modified = Some(lm);
     })?;
+    // Files only the old save listed are free to go now.
+    let _ = crate::attachments::gc_local(app);
     Ok(now)
 }
 

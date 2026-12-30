@@ -32,10 +32,12 @@ mod embed;
 mod error;
 mod google;
 mod llm;
+mod meetings;
 mod merge;
 mod mobile;
 mod models;
 mod notif;
+mod opened;
 mod profiles;
 mod queries;
 mod reset;
@@ -263,7 +265,28 @@ async fn profile_add(app: AppHandle) -> Result<String> {
 
 #[tauri::command]
 async fn profile_remove(app: AppHandle, id: String) -> Result<()> {
-    profiles::remove(&app, &id)
+    let state = app.state::<AppState>();
+    // Read before the DB is gone: the copies of its files opened in other
+    // programs are in the shared cache folder, under their real names.
+    let files = attachments::ids_in(&profiles::dir_of(&state.data_dir, &id));
+    profiles::remove(&app, &id)?;
+    if cfg!(target_os = "android") {
+        // Notifications taken for it but never stored.
+        if let Err(e) = mobile::ack_notifications(&app, &id) {
+            eprintln!("notifications of a removed profile: {e}");
+        }
+    }
+    let open: Vec<String> = files
+        .into_iter()
+        .filter_map(|a| opened::forget(&state.cache_dir, a))
+        .collect();
+    if !open.is_empty() {
+        return Err(Error::msg(format!(
+            "계정은 지웠습니다. 다만 이 앱에서 연 파일이 다른 프로그램에 열려 있어 사본이 남았습니다. 그 프로그램을 닫고 앱을 다시 시작하면 지워집니다: {}",
+            open.join(", ")
+        )));
+    }
+    Ok(())
 }
 
 /// What "초기화" would do to each account here (see reset.rs).
@@ -340,21 +363,27 @@ async fn save_before_close(window: &tauri::Window, round: u64) -> Option<bool> {
     }
 }
 
-/// The system's own question box (the screen may be the part that hangs):
-/// close although the save has not finished? True = close.
+/// Close although the save has not finished? True = close.
 async fn ask_close_unsaved(window: &tauri::Window) -> bool {
+    ask(window, "저장이 아직 끝나지 않았습니다. 지금 닫으면 방금 입력한 내용이 사라질 수 있습니다.\n\n확인: 저장하지 않고 닫기\n취소: 저장이 끝날 때까지 기다리기").await
+}
+
+/// The system's own question box (the screen may be the part that hangs, or
+/// the part that must not answer). True = 확인.
+/// Used by: `ask_close_unsaved`, `may_open`.
+async fn ask(window: &tauri::Window, text: &str) -> bool {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
     let (tx, rx) = tokio::sync::oneshot::channel();
     let question = window
         .dialog()
-        .message("저장이 아직 끝나지 않았습니다. 지금 닫으면 방금 입력한 내용이 사라질 수 있습니다.\n\n확인: 저장하지 않고 닫기\n취소: 저장이 끝날 때까지 기다리기")
+        .message(text)
         .title("Self Manager")
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancel);
     #[cfg(desktop)]
     let question = question.parent(window);
-    question.show(move |close| {
-        let _ = tx.send(close);
+    question.show(move |yes| {
+        let _ = tx.send(yes);
     });
     rx.await.unwrap_or(false)
 }
@@ -587,23 +616,36 @@ fn watched_packages(app: &AppHandle) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Android: push the watched list to the listener and import its queue.
+/// Android: push the watched list to the listener and import its queue. What
+/// was taken from the queue is let go only once it is in the DB; else the same
+/// profile's next sync brings it again (repeats are dropped by `notif::ingest`).
 /// A no-op on desktop. Emits `notif-imported` with the count when any came in.
 /// Used by: `notif_sync`, `before_switch`, `spawn_auto_load`.
 fn notif_sync_inner(app: &AppHandle) -> Result<usize> {
     if !cfg!(target_os = "android") {
         return Ok(0);
     }
+    // One at a time: two at once could let go what the other has not stored.
+    static ONE: Mutex<()> = Mutex::new(());
     let _profile = hold(app.state::<AppState>().inner(), None)?;
+    let _one = ONE.locked();
     mobile::set_watched(app, watched_packages(app)?)?;
-    let items = mobile::drain_notifications(app)?;
+    let profile = profiles::active_id(app);
+    let items = mobile::drain_notifications(app, &profile)?;
+    let n = if items.is_empty() {
+        0
+    } else {
+        app.state::<AppState>()
+            .db
+            .write(|tx| notif::ingest(tx, &items))?
+    };
+    // They are stored: not an error of this sync, the next one drops the repeats.
+    if let Err(e) = mobile::ack_notifications(app, &profile) {
+        eprintln!("notif ack: {e}");
+    }
     if items.is_empty() {
         return Ok(0);
     }
-    let n = app
-        .state::<AppState>()
-        .db
-        .write(|tx| notif::ingest(tx, &items))?;
     let _ = app.emit("notif-imported", n);
     Ok(n)
 }
@@ -757,76 +799,13 @@ async fn device_set_stt(state: State<'_, AppState>, stt: device::SttConfig) -> R
     Ok(())
 }
 
-// ---------------- Meetings ----------------
-// A meeting's audio goes: recording (or import) -> attachment -> transcript
-// (whisper, stt.rs) -> summary (llama, llm.rs). `meetings.status` follows:
-// recording / importing / recorded / transcribing / transcribed /
-// summarizing / done / error. Work on one meeting is registered in
-// `AppState::ai_jobs` so two jobs never touch the same meeting at once.
-
-/// The meeting is still there. Its audio is only ever stored onto an existing
-/// meeting, or the attachment would belong to nothing.
-fn meeting_exists(app: &AppHandle, id: i64) -> Result<bool> {
-    app.state::<AppState>()
-        .db
-        .with(|c| Ok(db::get(c, "meetings", id)?.is_some()))
-}
-
-const NO_MEETING: &str = "이 회의는 이미 지워졌습니다";
-
-/// Updates the given fields of meeting `id` and tells the screens
-/// (`meeting-updated` event with the new row).
-fn set_meeting(app: &AppHandle, id: i64, fields: Value) -> Result<Value> {
-    let mut row = fields.as_object().cloned().unwrap_or_default();
-    row.insert("id".into(), json!(id));
-    let v = app
-        .state::<AppState>()
-        .db
-        .write(|tx| db::upsert(tx, "meetings", &row))?;
-    let _ = app.emit("meeting-updated", &v);
-    Ok(v)
-}
-
-#[tauri::command]
-/// Returns the recording's token; the chunks of this recording must carry it.
-/// Starts recording into a staged file of meeting `id`; the audio itself
-/// arrives through `meeting_rec_append`.
-async fn meeting_rec_start(app: AppHandle, id: i64, profile_token: String) -> Result<String> {
-    let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
-    let state = app.state::<AppState>();
-    let path = stt::staged_path(&app, id);
-    let before: Option<String> = state.db.with(|c| {
-        Ok(db::get(c, "meetings", id)?.and_then(|m| m["status"].as_str().map(String::from)))
-    })?;
-    let token = {
-        // Checked and opened under the jobs lock (job_start checks the other way
-        // round under it too): a recording and a transcription / summary /
-        // import of the same meeting never run at once, so neither can leave
-        // the other's status behind.
-        let jobs = state.ai_jobs.locked();
-        if jobs.contains_key(&id) {
-            return Err(Error::msg("받아쓰기·요약·가져오기가 끝난 뒤 녹음해 주세요"));
-        }
-        // Under the same lock a delete registers itself: once it is done the
-        // row is gone and this refuses; while it runs, the check above does.
-        if !meeting_exists(&app, id)? {
-            return Err(Error::msg(NO_MEETING));
-        }
-        state.recorder.start(&path, id, before)?
-    };
-    set_meeting(
-        &app,
-        id,
-        json!({ "status": "recording", "audio_path": path.to_string_lossy() }),
-    )?;
-    Ok(token)
-}
+// ---------------- Shared by the commands ----------------
 
 /// Runs `f` (heavy CPU or file work) on a worker thread and waits for it
 /// without blocking other commands. A worker that panicked becomes an error.
 /// `f` may itself return a `Result`; the caller then gets one inside another.
-/// Used by: `meeting_import`, `meeting_transcribe`, `meeting_summarize`,
-/// `att_finish`, `att_export`, `model_import`.
+/// Used by: meetings.rs, `att_finish`, `att_export`, `att_open`, `open_file`,
+/// `model_import`.
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
     tauri::async_runtime::spawn_blocking(f)
         .await
@@ -850,357 +829,6 @@ fn body_bytes(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>> {
             Ok(a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect())
         }
         _ => Err(Error::msg("파일 데이터 형식을 알 수 없습니다")),
-    }
-}
-
-/// Raw body: little-endian i16 PCM at 16 kHz. Header `x-meeting-id`.
-/// Header `x-rec-token`: the token from `meeting_rec_start`. Not async, so the
-/// chunks are handled one after another in the order sent (see `chat_set_web`).
-#[tauri::command]
-fn meeting_rec_append(request: tauri::ipc::Request<'_>, state: State<'_, AppState>) -> Result<()> {
-    // No profile lock: appends to the recording opened at start (see att_chunk).
-    let id: i64 = request
-        .headers()
-        .get("x-meeting-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| Error::msg("x-meeting-id 누락"))?;
-    let token = request
-        .headers()
-        .get("x-rec-token")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| Error::msg("x-rec-token 누락"))?
-        .to_string();
-    state.recorder.append(id, &token, &body_bytes(&request)?)
-}
-
-/// Stops the recording and stores it as the meeting's audio attachment
-/// (status "recorded"). An empty recording leaves the meeting as it was.
-#[tauri::command]
-async fn meeting_rec_stop(app: AppHandle, id: i64, profile_token: String) -> Result<Value> {
-    let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
-    // Saving is work on the meeting until the file is its attachment: no
-    // delete, import or new recording slips in once the recorder lets go.
-    let _flag = job_start_inner(&app, id, true)?;
-    let _job = JobGuard(&app, id);
-    let stopped = app.state::<AppState>().recorder.stop(id)?;
-    let staged = stopped.path.clone();
-    if stopped.seconds <= 0.0 {
-        // Nothing was recorded (e.g. the microphone never started): the
-        // meeting keeps its previous recording, transcript and status.
-        let _ = std::fs::remove_file(&staged);
-        let m = app
-            .state::<AppState>()
-            .db
-            .with(|c| db::get(c, "meetings", id))?
-            .unwrap_or(Value::Null);
-        if m["status"].as_str() != Some("recording") {
-            // Changed meanwhile by something else: leave it as it is.
-            return set_meeting(&app, id, json!({ "audio_path": null }));
-        }
-        return set_meeting(
-            &app,
-            id,
-            json!({ "status": status_without_recording(&app, id, &m, stopped.before.as_deref())?, "audio_path": null }),
-        );
-    }
-    if !meeting_exists(&app, id)? {
-        let _ = std::fs::remove_file(&staged);
-        return Err(Error::msg(NO_MEETING));
-    }
-    let name = format!("녹음 {}.wav", chrono::Local::now().format("%Y-%m-%d %H%M"));
-    attachments::adopt_file(&app, &staged, "meetings", id, "audio", &name, "audio/wav")?;
-    set_meeting(
-        &app,
-        id,
-        json!({ "status": "recorded", "duration_sec": stopped.seconds, "audio_path": null }),
-    )
-}
-
-/// Imports an audio file (any format stt.rs can decode) as the meeting's
-/// recording, converted to 16 kHz WAV on a worker thread.
-#[tauri::command]
-async fn meeting_import(
-    app: AppHandle,
-    id: i64,
-    path: String,
-    profile_token: String,
-) -> Result<Value> {
-    let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
-    let dest = stt::staged_path(&app, id);
-    let src = PathBuf::from(path);
-    let src_name = src
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "녹음.wav".into());
-    let d2 = dest.clone();
-    let _flag = job_start(&app, id)?;
-    let _job = JobGuard(&app, id);
-    // A delete can't run while this job is registered; one done before is caught here.
-    if !meeting_exists(&app, id)? {
-        return Err(Error::msg(NO_MEETING));
-    }
-    set_meeting(&app, id, json!({ "status": "importing" }))?;
-    let dur = blocking(move || stt::import_audio(&src, &d2)).await?;
-    match dur {
-        Ok(dur) => {
-            let name = std::path::Path::new(&src_name)
-                .with_extension("wav")
-                .to_string_lossy()
-                .to_string();
-            attachments::adopt_file(&app, &dest, "meetings", id, "audio", &name, "audio/wav")?;
-            set_meeting(
-                &app,
-                id,
-                json!({ "status": "recorded", "duration_sec": dur, "audio_path": null, "error": null }),
-            )
-        }
-        Err(e) => {
-            // This import's own file; nothing else uses it.
-            let _ = std::fs::remove_file(&dest);
-            set_meeting(
-                &app,
-                id,
-                json!({ "status": "error", "error": e.to_string() }),
-            )?;
-            Err(e)
-        }
-    }
-}
-
-/// The status to go back to after a recording that got no audio. The status
-/// from before it is used if it describes a finished state; one that says work
-/// is under way (left by a crash, say) is not brought back - the status then
-/// follows what the meeting actually has.
-fn status_without_recording(
-    app: &AppHandle,
-    id: i64,
-    m: &Value,
-    before: Option<&str>,
-) -> Result<Option<String>> {
-    if let Some(b) = before.filter(|b| matches!(*b, "recorded" | "transcribed" | "done" | "error"))
-    {
-        return Ok(Some(b.to_string()));
-    }
-    let has = |k: &str| m[k].as_str().is_some_and(|s| !s.trim().is_empty());
-    Ok(if has("summary_md") {
-        Some("done".into())
-    } else if has("transcript_json") {
-        Some("transcribed".into())
-    } else if attachments::role_file(app, "meetings", id, "audio")?.is_some() {
-        Some("recorded".into())
-    } else {
-        // Nothing yet: the table's default for a new meeting.
-        Some("recording".into())
-    })
-}
-
-/// Where a note goes back to that says a transcription or summary is under way
-/// while no job runs (the app was killed during it), by what it has. `None`: it says something else.
-fn status_after_dead_job(m: &Value) -> Option<&'static str> {
-    if !matches!(m["status"].as_str(), Some("transcribing" | "summarizing")) {
-        return None;
-    }
-    let has = |k: &str| m[k].as_str().is_some_and(|s| !s.trim().is_empty());
-    Some(if has("summary_md") {
-        "done"
-    } else if has("transcript_json") {
-        "transcribed"
-    } else {
-        "recorded"
-    })
-}
-
-/// [`job_start_inner`] for any job other than a recording's own save.
-fn job_start(app: &AppHandle, id: i64) -> Result<Arc<AtomicBool>> {
-    job_start_inner(app, id, false)
-}
-
-/// Registers work on meeting `id`. While it is registered no recording starts,
-/// no other job runs, the meeting can't be deleted and the profile can't be
-/// switched. `while_recording`: the job is the recording's own save.
-/// Returns the job's cancel flag (set by `meeting_cancel`, polled by the
-/// worker). The caller must end the job with a `JobGuard` (dropped early with
-/// `drop(guard)` where the job ends before the command does).
-fn job_start_inner(app: &AppHandle, id: i64, while_recording: bool) -> Result<Arc<AtomicBool>> {
-    let state = app.state::<AppState>();
-    let mut jobs = state.ai_jobs.locked();
-    if jobs.contains_key(&id) {
-        return Err(Error::msg("이미 처리 중입니다"));
-    }
-    // See meeting_rec_start: checked under the same lock.
-    if !while_recording && state.recorder.is_recording(id) {
-        return Err(Error::msg(
-            "녹음 중에는 할 수 없습니다. 녹음을 끝낸 뒤 다시 해 주세요.",
-        ));
-    }
-    let flag = Arc::new(AtomicBool::new(false));
-    jobs.insert(id, flag.clone());
-    Ok(flag)
-}
-
-/// Unregisters the job of meeting `id`. Used by: `JobGuard`.
-fn job_end(app: &AppHandle, id: i64) {
-    app.state::<AppState>().ai_jobs.locked().remove(&id);
-}
-
-/// Ends the job of a meeting when dropped (every return path).
-/// `Drop` is Rust's destructor: it runs when the value goes out of scope,
-/// also on an early `return` or `?` - like a `finally:` block.
-struct JobGuard<'a>(&'a AppHandle, i64);
-impl Drop for JobGuard<'_> {
-    fn drop(&mut self) {
-        job_end(self.0, self.1);
-    }
-}
-
-/// Asks a running transcription / summary of meeting `id` to stop (it checks
-/// the flag and ends with an error). With no job running, a status left behind
-/// by one is set back, or the note could never be recorded or summarized again.
-#[tauri::command]
-async fn meeting_cancel(app: AppHandle, id: i64, profile_token: String) -> Result<()> {
-    // Only the screen of the profile the job runs in may stop it (ids alone could match).
-    let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
-    if let Some(f) = app.state::<AppState>().ai_jobs.locked().get(&id) {
-        f.store(true, Ordering::SeqCst);
-        return Ok(());
-    }
-    // Read and written in one transaction: a job storing its result right now is not overwritten.
-    let row = app.state::<AppState>().db.write(|tx| {
-        let m = db::get(tx, "meetings", id)?.unwrap_or(Value::Null);
-        let Some(status) = status_after_dead_job(&m) else {
-            return Ok(None);
-        };
-        let fields = json!({ "id": id, "status": status });
-        match fields.as_object() {
-            Some(f) => db::upsert(tx, "meetings", f).map(Some),
-            None => Ok(None),
-        }
-    })?;
-    if let Some(v) = row {
-        let _ = app.emit("meeting-updated", &v);
-    }
-    Ok(())
-}
-
-/// Transcribes the meeting's recording with the chosen whisper model, on a
-/// worker thread; stores the segments as `transcript_json`.
-#[tauri::command]
-async fn meeting_transcribe(app: AppHandle, id: i64, profile_token: String) -> Result<Value> {
-    let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
-    let cfg = app.state::<AppState>().device.get().stt;
-    // The recording is an attachment; it may live only on another device if it
-    // was larger than the sync limit (or excluded from sync).
-    let wav = match attachments::role_file(&app, "meetings", id, "audio")? {
-        Some(p) => p,
-        None if stt::audio_path(&app, id).exists() => stt::audio_path(&app, id),
-        None => {
-            return Err(Error::msg(
-                "녹음 파일이 이 기기에 없습니다 (동기화되지 않음)",
-            ))
-        }
-    };
-    let model = models::path_of(&app, models::Kind::Stt, &cfg.model_file()).ok_or_else(|| {
-        Error::msg("음성 인식 모델이 없습니다. 설정 › AI 모델에서 내려받고 선택하세요")
-    })?;
-    // The guard ends the job on every early return (an error from the
-    // `set_meeting` below included); on the normal path it is dropped as soon
-    // as the work is done, before the result is stored, as before.
-    let cancel = job_start(&app, id)?;
-    let job = JobGuard(&app, id);
-    set_meeting(&app, id, json!({ "status": "transcribing", "error": null }))?;
-    let app2 = app.clone();
-    let lang = if cfg.language == "auto" {
-        "auto".to_string()
-    } else {
-        cfg.language.clone()
-    };
-    let res = blocking(move || {
-        free_chat_models();
-        stt::transcribe(&app2, id, &wav, &model, &lang, cfg.threads, &cancel)
-    })
-    .await;
-    drop(job);
-    match res.and_then(|r| r) {
-        Ok(segs) => set_meeting(
-            &app,
-            id,
-            json!({ "status": "transcribed", "transcript_json": serde_json::to_string(&segs)? }),
-        ),
-        Err(e) => {
-            set_meeting(
-                &app,
-                id,
-                json!({ "status": "recorded", "error": e.to_string() }),
-            )?;
-            Err(e)
-        }
-    }
-}
-
-/// Lets go of the models the chatbot keeps loaded after an answer, before
-/// other work that needs the memory (on a phone the app is killed when both
-/// do not fit). May wait for one that is loading: on a worker thread only.
-fn free_chat_models() {
-    #[cfg(feature = "ai")]
-    {
-        chat::release_unused();
-        embed::release(std::time::Duration::ZERO);
-    }
-}
-
-/// Summarizes the transcript with the chosen local LLM, on a worker thread;
-/// stores Markdown as `summary_md`. On failure the status goes back.
-#[tauri::command]
-async fn meeting_summarize(app: AppHandle, id: i64, profile_token: String) -> Result<Value> {
-    let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
-    let state = app.state::<AppState>();
-    let m = state
-        .db
-        .with(|c| db::get(c, "meetings", id))?
-        .ok_or_else(|| Error::msg("회의가 없습니다"))?;
-    let segs: Vec<stt::Segment> = m["transcript_json"]
-        .as_str()
-        .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|v| {
-            Some(stt::Segment {
-                start: v["start"].as_f64()?,
-                end: v["end"].as_f64().unwrap_or(0.0),
-                text: v["text"].as_str()?.to_string(),
-            })
-        })
-        .collect();
-    let cfg = state.device.get();
-    let model = models::path_of(&app, models::Kind::Llm, &cfg.llm.model).ok_or_else(|| {
-        Error::msg("요약 모델이 없습니다. 설정 › AI 모델에서 내려받고 선택하세요")
-    })?;
-    let prev_status = m["status"].as_str().unwrap_or("transcribed").to_string();
-    // Ended by the guard on every path, as in `meeting_transcribe`.
-    let cancel = job_start(&app, id)?;
-    let job = JobGuard(&app, id);
-    set_meeting(&app, id, json!({ "status": "summarizing", "error": null }))?;
-    let title = m["title"].as_str().unwrap_or("회의").to_string();
-    let app2 = app.clone();
-    let threads = cfg.stt.threads;
-    let res = blocking(move || {
-        free_chat_models();
-        llm::summarize(&app2, id, &model, threads, &title, &segs, &cancel)
-    })
-    .await;
-    drop(job);
-    match res.and_then(|r| r) {
-        Ok(md) => set_meeting(&app, id, json!({ "status": "done", "summary_md": md })),
-        Err(e) => {
-            let back = if prev_status == "done" {
-                "done"
-            } else {
-                "transcribed"
-            };
-            set_meeting(&app, id, json!({ "status": back, "error": e.to_string() }))?;
-            Err(e)
-        }
     }
 }
 
@@ -1272,23 +900,6 @@ async fn chat_delete(app: AppHandle, session: i64, profile_token: String) -> Res
     chat::delete(&app, session)
 }
 
-/// Deletes a meeting with its recording and attachments.
-#[tauri::command]
-async fn meeting_delete(app: AppHandle, id: i64, profile_token: String) -> Result<()> {
-    let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
-    // Not while it records or other work runs on it, and nothing starts on it
-    // while it is being deleted: they would write into a meeting that is gone.
-    let _flag = job_start(&app, id)
-        .map_err(|_| Error::msg("녹음·받아쓰기·요약·가져오기가 끝난 뒤 지워 주세요"))?;
-    let _job = JobGuard(&app, id);
-    let _ = std::fs::remove_file(stt::audio_path(&app, id));
-    app.state::<AppState>()
-        .db
-        .write(|tx| db::delete(tx, "meetings", id))?;
-    attachments::gc_local(&app)?;
-    Ok(())
-}
-
 // ---------------- Attachments ----------------
 // Files attached to records (attachments.rs). The bytes are stored once per
 // content hash in the profile's `files/` folder; an upload from the screen is
@@ -1355,12 +966,14 @@ async fn att_delete(app: AppHandle, id: i64, profile_token: String) -> Result<()
     app.state::<AppState>()
         .db
         .write(|tx| db::delete(tx, "attachments", id))?;
+    // Best effort: one still open in a program goes at a later start.
+    opened::forget(&app.state::<AppState>().cache_dir, id);
     attachments::gc_local(&app)?;
     Ok(())
 }
 
 /// The attachment row `id`, its stored file on this device, and its name as a
-/// file name (characters Windows forbids in names become `_`). Errors when the
+/// file name (see `opened::file_name`). Errors when the
 /// row is gone or its file is not on this device.
 /// Used by: `att_export`, `att_open`.
 fn attachment_source(app: &AppHandle, id: i64) -> Result<(Value, PathBuf, String)> {
@@ -1369,73 +982,119 @@ fn attachment_source(app: &AppHandle, id: i64) -> Result<(Value, PathBuf, String
         .db
         .with(|c| db::get(c, "attachments", id))?
         .ok_or_else(|| Error::msg("첨부 파일이 없습니다"))?;
-    let src = attachments::local_path(app, row["sha256"].as_str().unwrap_or(""));
-    if !src.exists() {
+    // Checked: the column is writable by the screen, and as a path it could
+    // name any file of the app (device.json holds the Google session).
+    let sha = row["sha256"].as_str().unwrap_or("");
+    let src = attachments::local_path(app, sha);
+    if !attachments::valid_sha(sha) || !src.exists() {
         return Err(Error::msg("이 기기에 파일이 없습니다 (동기화되지 않음)"));
     }
-    let name: String = row["name"]
-        .as_str()
-        .unwrap_or("file")
-        .chars()
-        .map(|c| if r#"/\:*?"<>|"#.contains(c) { '_' } else { c })
-        .collect();
+    let name = opened::file_name(row["name"].as_str().unwrap_or("file"));
     Ok((row, src, name))
 }
 
-/// Saves a copy of an attachment where the user can find it: to `dest` (the
-/// path picked in the save dialog, desktop) or to the phone's Download folder.
-/// With `open` the saved copy is then opened in the system's default app (a
-/// phone without a default asks which one). Returns where it was saved.
+/// The system's save dialog; None when cancelled. Asked here and not by the
+/// screen, so a script in the page can't have a file written where it likes.
+#[cfg(desktop)]
+async fn ask_where(window: &tauri::Window, name: &str) -> Result<Option<PathBuf>> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    window
+        .dialog()
+        .file()
+        .set_parent(window)
+        .set_file_name(name)
+        .save_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+    rx.await
+        .ok()
+        .flatten()
+        .map(|p| p.into_path().map_err(|e| Error::msg(e.to_string())))
+        .transpose()
+}
+
+/// Opens a file with the system's default app, on a worker thread: Windows may
+/// first ask about it. A program is only started when the user says so.
+#[cfg(desktop)]
+async fn open_file(window: &tauri::Window, path: PathBuf) -> Result<()> {
+    if opened::is_program(&path) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let text = format!("'{name}'은(는) 열면 바로 실행되는 프로그램 파일입니다. 믿을 수 있는 파일일 때만 여세요.\n\n확인: 열기\n취소: 열지 않기");
+        if !ask(window, &text).await {
+            return Ok(());
+        }
+    }
+    blocking(move || tauri_plugin_opener::open_path(path, None::<&str>))
+        .await?
+        .map_err(|e| Error::msg(e.to_string()))
+}
+
+/// Saves a copy of an attachment where the user can find it: where the save
+/// dialog says (desktop) or in the phone's Download folder. With `open` the
+/// saved copy is then opened in the system's default app (a phone without a
+/// default asks which one). Returns where it was saved, None when cancelled.
 #[tauri::command]
 async fn att_export(
-    app: AppHandle,
+    window: tauri::Window,
     id: i64,
-    dest: Option<String>,
     open: bool,
     profile_token: String,
-) -> Result<String> {
+) -> Result<Option<String>> {
+    let app = window.app_handle().clone();
     // The profile is held only while the file is looked up: the phone may ask
     // for a permission or a place, and a profile switch must not wait for that.
     let (row, src, name) = {
         let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
         attachment_source(&app, id)?
     };
-    blocking(move || match dest {
-        Some(d) => {
-            std::fs::copy(&src, &d)?;
-            if open {
-                tauri_plugin_opener::open_path(&d, None::<&str>)
-                    .map_err(|e| Error::msg(format!("저장했지만 열지 못했습니다 ({d}): {e}")))?;
-            }
-            Ok(d)
-        }
-        None => mobile::save_to_downloads(
-            &app,
-            &src,
-            &name,
-            row["mime"].as_str().unwrap_or("application/octet-stream"),
-            open,
-        ),
+    #[cfg(mobile)]
+    return blocking(move || {
+        let mime = row["mime"].as_str().unwrap_or("application/octet-stream");
+        mobile::save_to_downloads(&app, &src, &name, mime, open).map(Some)
     })
-    .await?
+    .await?;
+    #[cfg(desktop)]
+    {
+        let _ = row;
+        let Some(dest) = ask_where(&window, &name).await? else {
+            return Ok(None);
+        };
+        let place = dest.to_string_lossy().to_string();
+        let to = dest.clone();
+        blocking(move || -> Result<()> {
+            std::fs::copy(&src, &to)?;
+            opened::mark_downloaded(&to);
+            Ok(())
+        })
+        .await??;
+        if open {
+            open_file(&window, dest)
+                .await
+                .map_err(|e| Error::msg(format!("저장했지만 열지 못했습니다 ({place}): {e}")))?;
+        }
+        Ok(Some(place))
+    }
 }
 
-/// Opens an attachment with the system's default app. Stored files are named by
-/// hash, so a copy with the real name (and extension) is opened instead
-/// (in the cache folder; characters Windows forbids in names become `_`).
+/// Opens an attachment with the system's default app (PC; a phone uses
+/// `att_export`). Stored files are named by hash, so a write-protected copy with
+/// the real name is opened instead (see `opened::copy_for`).
 #[tauri::command]
-async fn att_open(app: AppHandle, id: i64, profile_token: String) -> Result<()> {
-    let _profile = hold(app.state::<AppState>().inner(), Some(&profile_token))?;
-    let (_, src, name) = attachment_source(&app, id)?;
-    let dir = app
-        .state::<AppState>()
-        .cache_dir
-        .join("open")
-        .join(id.to_string());
-    std::fs::create_dir_all(&dir)?;
-    let dest = dir.join(name);
-    std::fs::copy(&src, &dest)?;
-    tauri_plugin_opener::open_path(dest, None::<&str>).map_err(|e| Error::msg(e.to_string()))
+async fn att_open(window: tauri::Window, id: i64, profile_token: String) -> Result<()> {
+    let app = window.app_handle().clone();
+    let state = app.state::<AppState>();
+    let copy = {
+        let _profile = hold(&state, Some(&profile_token))?;
+        let (_, src, name) = attachment_source(&app, id)?;
+        let dir = opened::dir(&state.cache_dir, id);
+        blocking(move || opened::copy_for(&src, &dir, &name)).await??
+    };
+    #[cfg(desktop)]
+    return open_file(&window, copy).await;
+    #[cfg(mobile)]
+    return tauri_plugin_opener::open_path(copy, None::<&str>)
+        .map_err(|e| Error::msg(e.to_string()));
 }
 
 /// Totals for the storage settings (counts and sizes of attachments).
@@ -1807,6 +1466,8 @@ pub fn run() {
             let http = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(600))
                 .connect_timeout(std::time::Duration::from_secs(15))
+                // Also after a redirect: tokens and AI models travel on it.
+                .https_only(true)
                 .build()?;
             app.manage(AppState {
                 db,
@@ -1831,6 +1492,11 @@ pub fn run() {
             calendar::spawn_reminder_loop(app.handle().clone());
             // Files left behind by records deleted while offline / not logged in.
             attachments::clear_stale_uploads(app.handle());
+            // Copies cut off by the end of the app, and copies made to be looked at.
+            stt::clear_stale_imports(app.handle());
+            models::clear_stale_copies(app.handle());
+            mobile::clear_picked(app.handle());
+            opened::clear(&app.state::<AppState>().cache_dir);
             let _ = attachments::gc_local(app.handle());
             spawn_auto_load(app.handle());
             Ok(())
@@ -1920,12 +1586,14 @@ pub fn run() {
             device_settings,
             device_set_llm,
             device_set_stt,
-            meeting_rec_start,
-            meeting_rec_append,
-            meeting_rec_stop,
-            meeting_import,
-            meeting_transcribe,
-            meeting_summarize,
+            meetings::meeting_rec_start,
+            meetings::meeting_rec_append,
+            meetings::meeting_rec_stop,
+            meetings::meeting_rec_recover,
+            meetings::meeting_here,
+            meetings::meeting_import,
+            meetings::meeting_transcribe,
+            meetings::meeting_summarize,
             chat_sessions,
             chat_messages,
             chat_send,
@@ -1933,8 +1601,8 @@ pub fn run() {
             chat_set_web,
             chat_rename,
             chat_delete,
-            meeting_delete,
-            meeting_cancel,
+            meetings::meeting_delete,
+            meetings::meeting_cancel,
             sync_now,
             models_list,
             model_download,
@@ -1970,30 +1638,6 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_note_left_by_a_killed_job_goes_back_to_what_it_has() {
-        let at = |status: &str, transcript: &str, summary: &str| {
-            status_after_dead_job(
-                &json!({ "status": status, "transcript_json": transcript, "summary_md": summary }),
-            )
-        };
-        assert_eq!(at("summarizing", "[1]", ""), Some("transcribed"));
-        assert_eq!(at("summarizing", "[1]", "회의록"), Some("done"));
-        assert_eq!(at("transcribing", "", ""), Some("recorded"));
-        // Any other status is not this job's.
-        for s in [
-            "recording",
-            "importing",
-            "recorded",
-            "transcribed",
-            "done",
-            "error",
-        ] {
-            assert_eq!(at(s, "[1]", "회의록"), None);
-        }
-        assert_eq!(status_after_dead_job(&Value::Null), None);
-    }
 
     #[test]
     fn window_stays_on_the_app() {

@@ -180,7 +180,7 @@ export const waitedFor = <T>(p: Promise<T>) => tracked(p, () => undefined);
 // Quick writes that do not go through `db` below. The long jobs (sync, models,
 // AI) are not here: nothing waits for those.
 const SHORT_WRITES = new Set([
-  "work_move", "notif_register", "notif_add_typed", "event_delete", "meeting_delete", "meeting_rec_stop", "att_delete", "att_set_limit",
+  "work_move", "notif_register", "notif_add_typed", "event_delete", "meeting_delete", "meeting_rec_stop", "meeting_rec_recover", "att_delete", "att_set_limit",
   "chat_rename", "chat_delete", "chat_set_web", "device_set_llm", "device_set_stt", "sync_set_auto",
 ]);
 /** A database call started from this screen is still running. Used by: lib/profiles. */
@@ -397,6 +397,14 @@ export const api = {
   recStart: (id: number) => invoke<string>("meeting_rec_start", { id }),
   recAppend: (id: number, token: string, pcm: Uint8Array) => invoke("meeting_rec_append", binaryBody(pcm), { headers: { "x-meeting-id": String(id), "x-rec-token": token } }),
   recStop: (id: number) => invoke<Row>("meeting_rec_stop", { id }),
+  /** Makes a recording that was cut off (see meetingHere) the note's audio, in place of what it has. */
+  recRecover: async (id: number) => {
+    await invoke<Row>("meeting_rec_recover", { id });
+    notifyChange("meetings");
+    notifyChange("attachments");
+  },
+  /** Only this device knows: is work on the note going on here, and how long is a recording that was cut off (null: none). */
+  meetingHere: (id: number) => invoke<{ running: boolean; leftover_sec: number | null }>("meeting_here", { id }),
   meetingImport: (id: number, path: string) => invoke<Row>("meeting_import", { id, path }),
   meetingTranscribe: (id: number) => invoke<Row>("meeting_transcribe", { id }),
   meetingSummarize: (id: number) => invoke<Row>("meeting_summarize", { id }),
@@ -416,15 +424,11 @@ export const api = {
   },
   attOpen: (id: number) => invoke("att_open", { id }),
   /**
-   * Saves a copy: PC asks where; Android puts it in Download. `open`: then
-   * opens it in the default app. The place, or null if cancelled.
+   * Saves a copy: PC asks where (Rust shows the dialog); Android puts it in
+   * Download. `open`: then opens it in the default app. The place, or null if
+   * cancelled.
    */
-  async attExport(a: { id: number; name: string }, open = false) {
-    if (isAndroid) return invoke<string>("att_export", { id: a.id, dest: null, open });
-    const { save } = await import("@tauri-apps/plugin-dialog");
-    const dest = await save({ defaultPath: a.name });
-    return dest ? invoke<string>("att_export", { id: a.id, dest, open }) : null;
-  },
+  attExport: (a: { id: number }, open = false) => invoke<string | null>("att_export", { id: a.id, open }),
   async attDelete(id: number) {
     await invoke("att_delete", { id });
     notifyChange("attachments");

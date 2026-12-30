@@ -7,6 +7,7 @@ import android.service.notification.StatusBarNotification
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 
 /**
  * Captures notifications from the apps the user picked (Settings > 알림 가계부)
@@ -36,6 +37,13 @@ object NotificationStore {
 
     private fun queueFile(ctx: Context) = File(ctx.filesDir, "notif_queue.jsonl")
 
+    /**
+     * What was handed to the app for `profile` and is not known to be stored.
+     * One file per profile: alerts taken for one account never reach another's ledger.
+     */
+    private fun takenFile(ctx: Context, profile: String) =
+        File(ctx.filesDir, "notif_queue.taken-${profile.filter { it.isLetterOrDigit() || it == '-' || it == '_' }}.jsonl")
+
     fun setWatched(ctx: Context, pkgs: Set<String>) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putStringSet("watched", pkgs).apply()
     }
@@ -62,12 +70,29 @@ object NotificationStore {
         if (lines.size > MAX_QUEUE) f.writeText(lines.takeLast(MAX_QUEUE).joinToString("\n", postfix = "\n"))
     }
 
-    fun drain(ctx: Context): List<JSONObject> = synchronized(lock) {
-        val f = queueFile(ctx)
-        if (!f.exists()) return emptyList()
-        val out = f.readLines().mapNotNull { runCatching { JSONObject(it) }.getOrNull() }
-        f.delete()
-        out
+    /**
+     * Moves the queue into `profile`'s taken file and returns all of that file:
+     * also what an earlier drain took but the app could not store. It is kept
+     * until `ack`.
+     */
+    fun drain(ctx: Context, profile: String): List<JSONObject> = synchronized(lock) {
+        val queue = queueFile(ctx)
+        val taken = takenFile(ctx, profile)
+        val before = if (taken.exists()) taken.readLines() else emptyList()
+        val lines = (before + if (queue.exists()) queue.readLines() else emptyList()).takeLast(MAX_QUEUE)
+        if (queue.exists()) {
+            // Written whole under another name first: a full disk must not cut the old file off.
+            val next = File(taken.path + ".new")
+            next.writeText(lines.joinToString("\n", postfix = "\n"))
+            if (!next.renameTo(taken)) throw IOException("notification queue: rename failed")
+            queue.delete()
+        }
+        lines.mapNotNull { runCatching { JSONObject(it) }.getOrNull() }
+    }
+
+    /** The app has stored what `drain` returned for `profile` (or the profile is gone). */
+    fun ack(ctx: Context, profile: String) {
+        synchronized(lock) { takenFile(ctx, profile).delete() }
     }
 
     fun toJsonArray(items: List<JSONObject>) = JSONArray(items)

@@ -2,10 +2,12 @@
 //! Meeting audio: recording sink, file import (decode + resample to 16 kHz mono),
 //! whisper.cpp model management and transcription.
 //!
-//! Flow, driven by the meeting commands in lib.rs:
+//! Flow, driven by the commands in meetings.rs:
 //! - Live recording: `meeting_rec_start` -> `Recorder::start` opens a WAV
 //!   file; the webview streams raw PCM chunks through `meeting_rec_append` ->
 //!   `Recorder::append`; `meeting_rec_stop` -> `Recorder::stop` finalizes it.
+//!   One that was cut off (crash, power loss) stays in the audio folder until
+//!   the user asks for it: `meeting_rec_recover` -> `leftover`, `repair_header`.
 //! - Import: `meeting_import` -> `import_audio` decodes any audio file
 //!   (symphonia), mixes it to mono and resamples to 16 kHz WAV.
 //! - Transcription: `meeting_transcribe` -> `transcribe` runs whisper.cpp
@@ -72,23 +74,100 @@ fn wav_spec() -> hound::WavSpec {
     }
 }
 
-/// A file of its own for one recording or import of a meeting, so two of them
-/// (a recording being saved while an import starts, say) never share a file.
-/// `<profile>/audio/meeting-<id>-<random hex>.wav`. Used by the
-/// `meeting_rec_start` and `meeting_import` commands.
+/// The active profile's folder for audio that is not an attachment (yet).
+fn audio_dir(app: &AppHandle) -> PathBuf {
+    app.state::<AppState>().profile_dir().join("audio")
+}
+
+/// A file of its own for one recording of a meeting, so two of them never
+/// share a file: `<profile>/audio/meeting-<id>-<random hex>.wav`.
+/// Used by the `meeting_rec_start` command.
 pub fn staged_path(app: &AppHandle, meeting_id: i64) -> PathBuf {
-    app.state::<AppState>()
-        .profile_dir()
-        .join("audio")
-        .join(format!("meeting-{meeting_id}-{}.wav", crate::db::hex_id()))
+    audio_dir(app).join(format!("meeting-{meeting_id}-{}.wav", crate::db::hex_id()))
+}
+
+/// The same for an import. Another name: what a cut-off import leaves is half
+/// a copy of the user's file, not a recording to bring back.
+/// Used by the `meeting_import` command.
+pub fn import_path(app: &AppHandle) -> PathBuf {
+    audio_dir(app).join(format!("{IMPORT}{}.wav", crate::db::hex_id()))
+}
+
+const IMPORT: &str = "import-";
+
+/// Deletes what imports cut off by the end of the app left. Used by: lib.rs (start).
+pub fn clear_stale_imports(app: &AppHandle) {
+    for e in std::fs::read_dir(audio_dir(app))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if e.file_name().to_string_lossy().starts_with(IMPORT) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 /// Where recordings went before they became attachments (read for old meetings only).
 pub fn audio_path(app: &AppHandle, meeting_id: i64) -> PathBuf {
-    app.state::<AppState>()
-        .profile_dir()
-        .join("audio")
-        .join(format!("meeting-{meeting_id}.wav"))
+    audio_dir(app).join(format!("meeting-{meeting_id}.wav"))
+}
+
+/// Recordings of the meeting that never became its attachment, newest first.
+/// Found by looking in this device's folder: `meetings.audio_path` syncs, so
+/// it may be another device's. The caller makes sure none is still recording.
+pub fn leftovers(app: &AppHandle, meeting_id: i64) -> Vec<PathBuf> {
+    leftovers_in(&audio_dir(app), meeting_id)
+}
+
+fn leftovers_in(dir: &Path, meeting_id: i64) -> Vec<PathBuf> {
+    let start = format!("meeting-{meeting_id}-");
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            name.starts_with(&start) && name.ends_with(".wav")
+        })
+        .filter_map(|e| Some((e.metadata().ok()?, e.path())))
+        .filter(|(m, _)| audio_bytes(m.len()) > 0)
+        .map(|(m, p)| (m.modified().ok(), p))
+        .collect();
+    found.sort_by(|a, b| b.cmp(a));
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Bytes before the samples in the WAV files this module writes (`wav_spec`).
+const WAV_HEADER: u64 = 44;
+
+/// Bytes of whole samples in a recording's file of `len` bytes.
+fn audio_bytes(len: u64) -> u64 {
+    len.saturating_sub(WAV_HEADER) / 2 * 2
+}
+
+/// Seconds of audio in a recording's file, by its size (the header of one that
+/// was cut off may name less).
+pub fn seconds_in(path: &Path) -> f64 {
+    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    audio_bytes(len) as f64 / 2.0 / SAMPLE_RATE as f64
+}
+
+/// Makes the header of a cut-off recording name all the audio in the file;
+/// returns its length in seconds.
+pub fn repair_header(path: &Path) -> Result<f64> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
+    let len = f.metadata()?.len();
+    let too_long = |_| Error::msg("녹음 파일이 너무 큽니다");
+    let data = u32::try_from(audio_bytes(len)).map_err(too_long)?;
+    let riff = u32::try_from(len.saturating_sub(8)).map_err(too_long)?;
+    f.seek(SeekFrom::Start(4))?;
+    f.write_all(&riff.to_le_bytes())?;
+    f.seek(SeekFrom::Start(WAV_HEADER - 4))?;
+    f.write_all(&data.to_le_bytes())?;
+    f.sync_all()?;
+    Ok(seconds_in(path))
 }
 
 impl Recorder {
@@ -150,7 +229,9 @@ impl Recorder {
             w.write_sample(i16::from_le_bytes([ch[0], ch[1]]))
                 .map_err(|e| Error::msg(e.to_string()))?;
         }
-        Ok(())
+        // Chunks come once a second. Each is on its way to the disk with a
+        // header that names it, so a crash loses no more than the last one.
+        w.flush().map_err(|e| Error::msg(e.to_string()))
     }
 
     /// Finalizes the WAV header and closes the recording. The length comes
@@ -174,11 +255,17 @@ impl Recorder {
 }
 
 /// Decodes any supported audio file (mp3, m4a/aac, wav, flac, ogg) to 16 kHz mono WAV.
-/// Returns the length in seconds. Steps: probe the container (the file
-/// extension is a hint), take the default track, then for each packet:
+/// Returns the length in seconds. Steps: probe the container (`ext`, the file
+/// extension, is a hint), take the default track, then for each packet:
 /// decode -> average the channels to mono -> resample -> write i16 samples.
 /// Packets that fail to decode are skipped rather than failing the import.
-pub fn import_audio(src: &Path, dest: &Path) -> Result<f64> {
+/// Setting `cancel` ends it with an error; `dest` is then the caller's to delete.
+pub fn import_audio(
+    src: &Path,
+    ext: Option<&str>,
+    dest: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<f64> {
     use symphonia::core::audio::SampleBuffer;
     use symphonia::core::codecs::DecoderOptions;
     use symphonia::core::formats::FormatOptions;
@@ -189,7 +276,7 @@ pub fn import_audio(src: &Path, dest: &Path) -> Result<f64> {
     let file = File::open(src)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
-    if let Some(ext) = src.extension().and_then(|e| e.to_str()) {
+    if let Some(ext) = ext {
         hint.with_extension(ext);
     }
     let probed = symphonia::default::get_probe()
@@ -205,7 +292,6 @@ pub fn import_audio(src: &Path, dest: &Path) -> Result<f64> {
         .default_track()
         .ok_or_else(|| Error::msg("오디오 트랙이 없습니다"))?;
     let track_id = track.id;
-    let src_rate = track.codec_params.sample_rate.unwrap_or(SAMPLE_RATE);
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| Error::msg(e.to_string()))?;
@@ -215,9 +301,14 @@ pub fn import_audio(src: &Path, dest: &Path) -> Result<f64> {
     }
     let mut writer =
         hound::WavWriter::create(dest, wav_spec()).map_err(|e| Error::msg(e.to_string()))?;
-    let mut resampler = LinearResampler::new(src_rate, SAMPLE_RATE);
+    // Made from the first decoded packet: the rate the container names can
+    // differ from what the decoder delivers (HE-AAC: twice as high).
+    let mut resampler: Option<LinearResampler> = None;
     let mut written: u64 = 0;
     loop {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Error::msg("가져오기를 취소했습니다"));
+        }
         // symphonia signals the end of the stream as an "unexpected EOF"
         // I/O error (or ResetRequired for a changed stream); both end the loop.
         let packet = match format.next_packet() {
@@ -239,6 +330,13 @@ pub fn import_audio(src: &Path, dest: &Path) -> Result<f64> {
             Err(e) => return Err(Error::msg(e.to_string())),
         };
         let spec = *decoded.spec();
+        // A damaged file; a rate near 0 would also fill the disk.
+        if !(4_000..=384_000).contains(&spec.rate) {
+            return Err(Error::msg(format!(
+                "지원하지 않는 오디오 형식입니다: {} Hz",
+                spec.rate
+            )));
+        }
         let channels = spec.channels.count().max(1);
         let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
         buf.copy_interleaved_ref(decoded);
@@ -247,6 +345,8 @@ pub fn import_audio(src: &Path, dest: &Path) -> Result<f64> {
             .chunks(channels)
             .map(|f| f.iter().sum::<f32>() / channels as f32)
             .collect();
+        let resampler =
+            resampler.get_or_insert_with(|| LinearResampler::new(spec.rate, SAMPLE_RATE));
         for s in resampler.process(&mono) {
             writer
                 .write_sample((s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
@@ -312,19 +412,44 @@ pub struct Segment {
     pub text: String,
 }
 
-/// Loads a 16 kHz mono WAV as f32 samples in -1.0..1.0 (whisper's input).
-/// Other formats are refused; recordings and imports are always written in
-/// this format.
-fn read_wav_16k(path: &Path) -> Result<Vec<f32>> {
-    let mut r = hound::WavReader::open(path).map_err(|e| Error::msg(e.to_string()))?;
+/// Opens a 16 kHz mono WAV. Other formats are refused; recordings and imports
+/// are always written in this format.
+fn open_wav_16k(path: &Path) -> Result<hound::WavReader<std::io::BufReader<File>>> {
+    let r = hound::WavReader::open(path).map_err(|e| Error::msg(e.to_string()))?;
     let spec = r.spec();
     if spec.sample_rate != SAMPLE_RATE || spec.channels != 1 {
         return Err(Error::msg("16kHz 모노 WAV만 지원합니다"));
     }
-    Ok(r.samples::<i16>()
-        .filter_map(|s| s.ok())
-        .map(|s| s as f32 / i16::MAX as f32)
-        .collect())
+    Ok(r)
+}
+
+/// Calls `f(index, number of chunks, samples)` for each `chunk` samples of the
+/// WAV, as f32 in -1.0..1.0 (whisper's input). One chunk is in memory at a
+/// time: a long meeting as a whole is more than a phone can hold.
+fn each_chunk(
+    mut wav: hound::WavReader<impl std::io::Read>,
+    chunk: usize,
+    mut f: impl FnMut(usize, usize, &[f32]) -> Result<()>,
+) -> Result<()> {
+    let total = wav.duration() as usize;
+    let n_chunks = total.div_ceil(chunk);
+    let mut samples = wav.samples::<i16>();
+    let mut buf: Vec<f32> = Vec::with_capacity(total.min(chunk));
+    for i in 0..n_chunks {
+        buf.clear();
+        // Samples that can't be read (a file cut short) are left out.
+        buf.extend(
+            samples
+                .by_ref()
+                .take(chunk)
+                .filter_map(|s| s.ok())
+                .map(|s| s as f32 / i16::MAX as f32),
+        );
+        if !buf.is_empty() {
+            f(i, n_chunks, &buf)?;
+        }
+    }
+    Ok(())
 }
 
 /// Chunk length fed to whisper at once. Keeps memory flat on phones and lets
@@ -347,12 +472,11 @@ pub fn transcribe(
     threads: i32,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<Vec<Segment>> {
-    let samples = read_wav_16k(wav)?;
+    let wav = open_wav_16k(wav)?;
     let mut w = whisper_lite::Whisper::load(model).map_err(Error::Msg)?;
     let chunk = CHUNK_SEC * SAMPLE_RATE as usize;
-    let n_chunks = samples.len().div_ceil(chunk).max(1);
     let mut out = Vec::new();
-    for (ci, part) in samples.chunks(chunk).enumerate() {
+    each_chunk(wav, chunk, |ci, n_chunks, part| {
         let offset = (ci * CHUNK_SEC) as f64;
         // The progress closure is `move` (it owns what it uses), so it gets
         // its own clone of the app handle.
@@ -381,7 +505,8 @@ pub fn transcribe(
                     text: s.text,
                 }),
         );
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -414,6 +539,145 @@ mod tests {
 #[cfg(test)]
 mod recorder_tests {
     use super::*;
+
+    /// `n` samples 0, 1, 2, ... in a recording that is never stopped.
+    fn cut_off(path: &Path, n: usize) -> Recorder {
+        let rec = Recorder::default();
+        let token = rec.start(path, 7, None).unwrap();
+        let pcm: Vec<u8> = (0..n).flat_map(|i| (i as i16).to_le_bytes()).collect();
+        rec.append(7, &token, &pcm).unwrap();
+        rec
+    }
+
+    #[test]
+    fn a_recording_that_is_never_stopped_can_be_read() {
+        let dir = crate::db::test_dir("rec", "cut");
+        let path = dir.join("meeting-7-a.wav");
+        let _still_open = cut_off(&path, 16_000);
+        let r = open_wav_16k(&path).unwrap();
+        assert_eq!(r.duration(), 16_000);
+        assert_eq!(seconds_in(&path), 1.0);
+    }
+
+    #[test]
+    fn a_header_that_names_no_audio_is_repaired() {
+        let dir = crate::db::test_dir("rec", "repair");
+        let path = dir.join("meeting-7-a.wav");
+        cut_off(&path, 8_000).stop(7).unwrap();
+        // As older versions left it: lengths 0, and half a sample at the end.
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 16_044);
+        for at in [4, 40] {
+            bytes[at..at + 4].fill(0);
+        }
+        bytes.push(9);
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(repair_header(&path).unwrap(), 0.5);
+        let mut r = open_wav_16k(&path).unwrap();
+        assert_eq!(r.duration(), 8_000);
+        assert_eq!(r.samples::<i16>().last().unwrap().unwrap(), 7_999);
+    }
+
+    #[test]
+    fn leftovers_are_this_meetings_own_newest_first() {
+        let dir = crate::db::test_dir("rec", "left");
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        for (name, bytes) in [
+            ("meeting-7-a.wav", 100),
+            ("meeting-7-b.wav", 100),
+            ("meeting-7-empty.wav", 44),
+            ("meeting-77-c.wav", 100),
+            ("meeting-7.wav", 100),
+            ("import-d.wav", 100),
+        ] {
+            std::fs::write(dir.join(name), vec![0u8; bytes]).unwrap();
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("meeting-7-b.wav"))
+            .and_then(|f| f.set_modified(old))
+            .unwrap();
+        assert_eq!(
+            leftovers_in(&dir, 7),
+            [dir.join("meeting-7-a.wav"), dir.join("meeting-7-b.wav")]
+        );
+        assert!(leftovers_in(&dir.join("none"), 7).is_empty());
+    }
+
+    /// whisper.cpp throws on sizes like these; it must not end the app.
+    #[cfg(feature = "ai")]
+    #[test]
+    fn a_damaged_model_is_an_error() {
+        let path = crate::db::test_dir("rec", "model").join("ggml-bad.bin");
+        // The magic number, the model's own numbers, then an absurd filter size.
+        let numbers: [i32; 14] = [
+            0x6767_6d6c,
+            51_865,
+            1500,
+            384,
+            6,
+            4,
+            448,
+            384,
+            6,
+            4,
+            80,
+            1,
+            -1,
+            1,
+        ];
+        let bytes: Vec<u8> = numbers.iter().flat_map(|n| n.to_le_bytes()).collect();
+        std::fs::write(&path, bytes).unwrap();
+        assert!(whisper_lite::Whisper::load(&path).is_err());
+    }
+
+    #[test]
+    fn a_long_recording_comes_in_chunks() {
+        let dir = crate::db::test_dir("rec", "chunks");
+        for (n, sizes) in [(0, vec![]), (10, vec![10]), (21, vec![10, 10, 1])] {
+            let path = dir.join(format!("{n}.wav"));
+            cut_off(&path, n).stop(7).unwrap();
+            let mut got = Vec::new();
+            let mut all = Vec::new();
+            each_chunk(open_wav_16k(&path).unwrap(), 10, |i, of, part| {
+                assert_eq!((i, of), (got.len(), sizes.len()));
+                got.push(part.len());
+                all.extend(part.iter().map(|s| (s * i16::MAX as f32).round() as usize));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(got, sizes);
+            assert_eq!(all, (0..n).collect::<Vec<_>>());
+        }
+    }
+
+    fn import(src: &Path, cancelled: bool) -> Result<f64> {
+        let cancel = std::sync::atomic::AtomicBool::new(cancelled);
+        import_audio(src, Some("wav"), &src.with_extension("out"), &cancel)
+    }
+
+    #[test]
+    fn an_import_follows_the_real_rate_and_can_be_cancelled() {
+        let dir = crate::db::test_dir("rec", "import");
+        let wav = |name: &str, sample_rate: u32| {
+            let path = dir.join(name);
+            let spec = hound::WavSpec {
+                sample_rate,
+                ..wav_spec()
+            };
+            let mut w = hound::WavWriter::create(&path, spec).unwrap();
+            for _ in 0..48_000 {
+                w.write_sample(100i16).unwrap();
+            }
+            w.finalize().unwrap();
+            path
+        };
+        let good = wav("good.wav", 48_000);
+        assert!((import(&good, false).unwrap() - 1.0).abs() < 0.01);
+        assert!(import(&good, true).is_err());
+        // One output second per input sample would fill the disk.
+        assert!(import(&wav("slow.wav", 1), false).is_err());
+    }
 
     /// Chunks only reach the recording they belong to: the same meeting id
     /// with another token (another profile's screen, an older recording) is refused.

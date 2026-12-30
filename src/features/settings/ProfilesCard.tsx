@@ -32,6 +32,8 @@ export default function ProfilesCard({ list, reload }: { list: ProfileList; relo
       }
     } catch (e) {
       toast(String(e), "error");
+      // Also then: an account can be gone although a file of it is still open elsewhere.
+      if (!reloads) await reload().catch(() => undefined);
       setBusy(false);
     }
   };

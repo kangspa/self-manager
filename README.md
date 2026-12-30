@@ -25,15 +25,17 @@ src-tauri/src/
   google.rs         OAuth(PC 루프백 PKCE), Drive, Calendar REST
   calendar.rs       구글 캘린더 양방향 동기화, PC 알림
   notif.rs          알림 문구 → 지출 파싱
+  meetings.rs       AI 노트(회의) 명령: 녹음 저장·되살리기, 가져오기, 받아쓰기, 요약, 삭제
   stt.rs            녹음 수신, 오디오 가져오기, whisper.cpp 받아쓰기
   llm.rs            회의 요약·챗봇 모델과 임베딩 실행 (llama.cpp, 기기 안에서 실행)
   chat.rs, chat/    챗봇 (chat/ 안에 날짜·단어·웹 검색·기록 검색 규칙, recall.rs: 기록 질문을 어느 기록에서 어떤 말로 찾을지)
   embed.rs          임베딩 벡터와 캐시 (embed-cache.db, 동기화 안 함)
-  models.rs         AI 모델 목록·이어받기·삭제·가져오기
+  models.rs         AI 모델 목록·이어받기·해시 확인·삭제·가져오기
+  opened.rs         다른 프로그램으로 연 첨부 파일의 사본 (cache/open, 읽기 전용)
   merge.rs          두 DB의 3-way 병합 (git 방식)
 src-tauri/crates/whisper-lite/  whisper.cpp v1.9.5를 llama.cpp의 ggml 위에 빌드하는 작은 크레이트
   mobile.rs         Android 네이티브 플러그인 연결
-src-tauri/android-src/  Kotlin: 알림 리스너, 구글 인증, 앱 목록
+src-tauri/gen/android/app/src/main/java/com/selfmanager/app/  Kotlin: 알림 리스너, 구글 인증, 앱 목록, 파일 저장
 ```
 
 ### 데이터 설계 (가벼움 우선)
@@ -131,11 +133,12 @@ Android (PowerShell):
 
 ```powershell
 . .\scripts\android-env.ps1     # JDK·SDK·NDK·whisper 크로스 빌드 환경 (셸마다 1회)
-npm run tauri android init      # 최초 1회 (src-tauri/gen/android 생성)
-node scripts/android-setup.mjs  # Kotlin 소스·권한·의존성·libc++_shared 적용 (init 후 1회)
+node scripts/android-setup.mjs  # 복제 후 1회: git에 없는 libc++_shared.so 복사, 권한·의존성·서명 설정 확인
 npm run tauri android build -- --apk --target aarch64
 ```
 
+- `src-tauri/gen/android`는 git에 들어 있어 `npm run tauri android init`이 필요 없습니다. 프로젝트를 새로 만들어야 해서 실행했다면
+  `git checkout -- src-tauri/gen/android`로 Kotlin 소스와 매니페스트를 되돌린 뒤 `android-setup.mjs`를 다시 실행하세요.
 - Tauri는 마지막에 `.so`를 심볼릭 링크로 연결하므로 **Windows 개발자 모드**가 켜져 있어야 합니다(설정 › 시스템 › 개발자용).
   켜기 어렵다면 Rust 빌드가 끝난 뒤 직접 복사하고 Gradle만 돌리면 됩니다:
   ```powershell
