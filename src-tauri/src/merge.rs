@@ -5,6 +5,7 @@
 //! - changed on one side only  -> take that side
 //! - changed identically       -> take it
 //! - changed differently       -> conflict, resolved by the side the user prefers
+//!   (calendar events: by the later edit, without asking)
 //!
 //! Deletions are changes too (row in base, missing on one side).
 //! Only the three final states are compared: what a side did in between (a
@@ -16,6 +17,9 @@
 //! Screen preferences (app_settings "ui:*") never conflict: the later pick wins
 //! (not user content stored there, such as the ledger list templates). Nor do
 //! the rows every device starts with, as long as nobody edited them.
+//! Calendar events take the later edit too ([`Settle::Later`]): `updated_at` is
+//! Google's time of the change, or this app's for an edit not sent yet (rows
+//! last fetched by 0.6.1 or older hold the time of the fetch instead).
 //!
 //! Flow of [`merge_files`] (called by sync.rs `reconcile_once` when both this
 //! device and Drive changed since the last sync):
@@ -25,9 +29,11 @@
 //! 2. Smooth over copies from older app versions (expense days, withdrawal
 //!    days, timetable bookings) so what they can't hold never reads as an edit.
 //! 3. [`merge_table`] decides each row, then `dedupe` enforces unique keys.
-//!    Which events are in step with Google is worked out anew (`mark_synced`),
-//!    and a description that only lost its formatting there gets it back first
-//!    (`keep_formatting`).
+//!    Which events are in step with Google is worked out anew (`mark_synced`).
+//!    Before that, an event each side fetched by itself becomes one row
+//!    (`adopt_event_ids`), a description that only lost its formatting there gets
+//!    it back (`keep_formatting`), and of two versions Google had one after the
+//!    other the later one is taken as a whole (`align_versions`).
 //! 4. If there are conflicts and the user has not picked a side yet, stop and
 //!    report them (nothing written); sync.rs then asks the user.
 //! 5. Otherwise write the result into `out` (a copy of `local`), repair it,
@@ -152,20 +158,71 @@ fn unique_keys(table: &str) -> &'static [&'static str] {
     }
 }
 
-/// Whether a row is a screen preference: an app_settings row "ui:<key>"
-/// (src/lib/uiPrefs.ts). Each device writes those by itself as the user picks
-/// a view or a sort, so both sides often hold a different pick; which one came
-/// last decides, never a question to the user. Returns the test for `table`
-/// with the columns `cols`. Used by: `merge_files` (for `merge_table`, `dedupe`).
-/// Not the "ui:" rows in `CONTENT_PREFS`: they hold what the user made, not a
-/// pick, and still conflict like any other row.
-fn pref_rows(table: &str, cols: &[String]) -> impl Fn(&Row) -> bool {
+/// How a row edited differently on both sides is settled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Settle {
+    /// The user picks a side.
+    Ask,
+    /// The later edit wins. Deleted on one side and edited on the other is still
+    /// asked: a deleted row leaves no time to compare.
+    Later,
+    /// The later edit wins, and an edit wins over a delete.
+    Quiet,
+}
+
+/// Returns the test for `table` with the columns `cols`. Used by: `merge_files`
+/// (for `merge_table`, `dedupe`).
+/// - Calendar events: the later edit, as the user wants it.
+/// - Screen preferences, app_settings rows "ui:<key>" (src/lib/uiPrefs.ts): each
+///   device writes those by itself as the user picks a view or a sort, so both
+///   sides often hold a different pick; which one came last decides, never a
+///   question to the user. Not the "ui:" rows in `CONTENT_PREFS`: they hold what
+///   the user made, not a pick, and still conflict like any other row.
+fn settle_rows(table: &str, cols: &[String]) -> impl Fn(&Row) -> Settle {
+    let events = table == "events";
     let key = if table == "app_settings" {
         cols.iter().position(|c| c == "key")
     } else {
         None
     };
-    move |row: &Row| matches!(key.map(|k| &row[k]), Some(Value::Text(s)) if s.starts_with("ui:") && !CONTENT_PREFS.contains(&s.as_str()))
+    move |row: &Row| match key.map(|k| &row[k]) {
+        _ if events => Settle::Later,
+        Some(Value::Text(s)) if s.starts_with("ui:") && !CONTENT_PREFS.contains(&s.as_str()) => {
+            Settle::Quiet
+        }
+        _ => Settle::Ask,
+    }
+}
+
+/// Whether two rows of a table agree in a column (its index).
+///
+/// In events (the only table with these columns), when it is (start, end, all
+/// day) is one value: the start of one edit with the end of another is a time
+/// nobody entered. And what only comes back from Google in another form
+/// (calendar.rs) is no edit: an event without an end has its start as the end
+/// there, and an empty text is none.
+fn agreement(cols: &[String]) -> impl Fn(&Row, &Row, usize) -> bool {
+    let pos = |name: &str| cols.iter().position(|c| c == name);
+    let time = pos("start_at").zip(pos("end_at")).zip(pos("all_day"));
+    move |x, y, i| {
+        let Some(((start, end), all_day)) = time else {
+            return x[i] == y[i];
+        };
+        if ![start, end, all_day].contains(&i) {
+            return x[i] == y[i] || (empty(&x[i]) && empty(&y[i]));
+        }
+        let end_of = |row: &Row| if empty(&row[end]) { start } else { end };
+        x[start] == y[start] && x[all_day] == y[all_day] && x[end_of(x)] == y[end_of(y)]
+    }
+}
+
+/// No value, or an empty text.
+fn empty(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Text(s) => s.is_empty(),
+        _ => false,
+    }
 }
 
 /// "ui:" settings that are user content rather than a screen pick: losing one
@@ -293,21 +350,22 @@ fn as_ms(v: &Value) -> i64 {
 /// - remote == base: only local changed it -> local;
 /// - else both changed: column by column, the same rule; a column changed
 ///   differently on both sides is a conflict and takes the `prefer` side.
-///   Deleted on one side and edited on the other is a whole-row conflict.
+///   Deleted on one side and edited on the other is a whole-row conflict, but
+///   not for an event that was only sent to Google there: it is deleted.
 ///
 /// `updated_at` is never compared (only bookkeeping); the later one is kept.
 /// Conflicts are always resolved here (by `prefer`); the caller decides
 /// whether to write the result.
-/// Rows `minor` accepts (screen preferences, see `pref_rows`) never count as
-/// a conflict: edited differently on both sides, the later `updated_at`
-/// wins; deleted on one side and edited on the other, the edit stays.
+/// Rows `settle` does not ask about (see `Settle`) are no conflict: a column
+/// changed differently on both sides takes the later `updated_at`'s (this
+/// device's if they are equal).
 fn merge_table(
     cols: &[String],
     b: &Table,
     l: &Table,
     r: &Table,
     prefer: Prefer,
-    minor: &dyn Fn(&Row) -> bool,
+    settle: &dyn Fn(&Row) -> Settle,
     rep: &mut Report,
 ) -> (Vec<Merged>, usize) {
     let upd = cols.iter().position(|c| c == "updated_at");
@@ -322,6 +380,8 @@ fn merge_table(
         (Some(a), Some(b)) => same(a, b),
         _ => false,
     };
+    let agree = agreement(cols);
+    let link = |i: usize| matches!(cols[i].as_str(), "gcal_id" | "gcal_etag");
     let ids: BTreeSet<i64> = b
         .rows
         .keys()
@@ -347,13 +407,20 @@ fn merge_table(
             rep.from_local += 1;
             pick(lo)
         } else {
+            // An event only sent to Google since. (Sent again: it was kept after a
+            // delete elsewhere, so this delete is asked about.)
+            let unedited = |x: &Row| {
+                bo.is_some_and(|b| {
+                    let sent = |i| link(i) && b[i] == Value::Null;
+                    (0..cols.len()).all(|i| Some(i) == upd || sent(i) || agree(b, x, i))
+                })
+            };
             match (lo, ro) {
                 (Some(a), Some(c)) => {
                     // Column-level: only columns changed differently on both sides conflict.
                     let mut row = a.clone();
                     let mut conflicted = false;
-                    // A preference takes the later edit instead (see above).
-                    let quiet = minor(a) && minor(c);
+                    let quiet = settle(a) != Settle::Ask && settle(c) != Settle::Ask;
                     let take_local = if quiet {
                         upd.is_none_or(|u| as_ms(&a[u]) >= as_ms(&c[u]))
                     } else {
@@ -368,12 +435,12 @@ fn merge_table(
                             };
                             continue;
                         }
-                        let bc = bo.map(|x| &x[i]);
-                        row[i] = if a[i] == c[i] {
+                        let as_base = |x: &Row| bo.is_some_and(|b| agree(b, x, i));
+                        row[i] = if agree(a, c, i) {
                             a[i].clone()
-                        } else if bc == Some(&a[i]) {
+                        } else if as_base(a) {
                             c[i].clone()
-                        } else if bc == Some(&c[i]) {
+                        } else if as_base(c) {
                             a[i].clone()
                         } else {
                             conflicted = true;
@@ -392,12 +459,20 @@ fn merge_table(
                     }
                     Some(row)
                 }
+                (Some(a), None) if unedited(a) => {
+                    rep.from_remote += 1;
+                    None
+                }
+                (None, Some(c)) if unedited(c) => {
+                    rep.from_local += 1;
+                    None
+                }
                 // Deleted on one side, edited on the other: a preference keeps the edit.
-                (Some(a), None) if minor(a) => {
+                (Some(a), None) if settle(a) == Settle::Quiet => {
                     rep.from_local += 1;
                     pick(lo)
                 }
-                (None, Some(c)) if minor(c) => {
+                (None, Some(c)) if settle(c) == Settle::Quiet => {
                     rep.from_remote += 1;
                     pick(ro)
                 }
@@ -430,11 +505,9 @@ fn merge_table(
 /// stays.
 /// Not a conflict, though one row still stays:
 /// - rows equal in everything but id and timestamps (both devices made the
-///   same thing, e.g. imported the same Google Calendar event or saved the
-///   same setting): Drive's row stays, so the other devices keep theirs. A
-///   colour is only in this app, so an event just fetched here has none and is
-///   the same as Drive's with one;
-/// - screen preferences (`minor`, see `pref_rows`): the newest stays.
+///   same thing, e.g. saved the same setting): Drive's row stays, so the other
+///   devices keep theirs;
+/// - rows `settle` does not ask about: the newest stays.
 ///
 /// Each dropped row's id is added to `moved` with the id of the row kept in
 /// its place, so what pointed at it (attachments) can follow (`repoint`).
@@ -443,7 +516,7 @@ fn dedupe(
     cols: &[String],
     rows: &mut Vec<Merged>,
     prefer: Prefer,
-    minor: &dyn Fn(&Row) -> bool,
+    settle: &dyn Fn(&Row) -> Settle,
     moved: &mut HashMap<i64, i64>,
 ) -> usize {
     let keys = unique_keys(table);
@@ -459,7 +532,6 @@ fn dedupe(
     let content: Vec<usize> = (0..cols.len())
         .filter(|&i| !matches!(cols[i].as_str(), "id" | "created_at" | "updated_at"))
         .collect();
-    let color = cols.iter().position(|c| table == "events" && c == "color");
     let mut groups: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
     for (i, m) in rows.iter().enumerate() {
         let key: Vec<String> = kidx.iter().map(|&k| format!("{:?}", m.row[k])).collect();
@@ -473,14 +545,10 @@ fn dedupe(
     for (_, idxs) in groups.into_iter().filter(|(_, v)| v.len() > 1) {
         let first = idxs.iter().find(|&&i| rows[i].in_remote);
         let first = &rows[*first.unwrap_or(&idxs[0])].row;
-        let no_color =
-            |m: &Merged, c: usize| color == Some(c) && !m.in_remote && m.row[c] == Value::Null;
-        let identical = idxs.iter().map(|&i| &rows[i]).all(|m| {
-            content
-                .iter()
-                .all(|&c| m.row[c] == first[c] || no_color(m, c))
-        });
-        let quiet = identical || idxs.iter().all(|&i| minor(&rows[i].row));
+        let identical = idxs
+            .iter()
+            .all(|&i| content.iter().all(|&c| rows[i].row[c] == first[c]));
+        let quiet = identical || idxs.iter().all(|&i| settle(&rows[i].row) != Settle::Ask);
         if !quiet {
             collisions += 1;
         }
@@ -515,8 +583,8 @@ fn dedupe(
     collisions
 }
 
-/// Points attachments of rows `dedupe` dropped at the rows kept in their
-/// place (`moved`: dropped id -> kept id, per owner table), so a file added
+/// Points attachments of rows given up (`dedupe`, `adopt_event_ids`) at the rows
+/// kept in their place (`moved`: old id -> kept id, per owner table), so a file added
 /// on one device to, say, that day's diary entry stays with that entry
 /// instead of becoming invisible. Used by: `merge_files`.
 fn repoint(cols: &[String], rows: &mut [Merged], moved: &HashMap<String, HashMap<i64, i64>>) {
@@ -549,7 +617,7 @@ fn repoint(cols: &[String], rows: &mut [Merged], moved: &HashMap<String, HashMap
 /// never comes from the user.
 fn keep_formatting(b: &mut Table, l: &mut Table, r: &mut Table) {
     let pos = |name: &str| l.cols.iter().position(|c| c == name);
-    let (Some(d), Some(g), Some(e)) = (pos("description"), pos("gcal_id"), pos("gcal_etag")) else {
+    let (Some(d), Some(e)) = (pos("description"), pos("gcal_etag")) else {
         return;
     };
     // A text put back by an earlier merge whose result is not uploaded yet: the
@@ -571,24 +639,12 @@ fn keep_formatting(b: &mut Table, l: &mut Table, r: &mut Table) {
         }
     }
     let restored = |mine: &Table, other: &Table| -> Vec<(i64, Value)> {
-        let linked: HashMap<&str, &Row> = other
-            .rows
-            .values()
-            .filter_map(|row| match &row[g] {
-                Value::Text(gid) => Some((gid.as_str(), row)),
-                _ => None,
-            })
-            .collect();
         let mut out = Vec::new();
         for (id, row) in &mine.rows {
             let Value::Text(plain) = &row[d] else {
                 continue;
             };
-            let same_event = match &row[g] {
-                Value::Text(gid) => linked.get(gid.as_str()).copied(),
-                _ => None,
-            };
-            let there = other.rows.get(id).or(same_event);
+            let there = other.rows.get(id);
             // Three states of the event at Google: the text was changed on the
             // other side and then back to the base's, so it is an edit.
             let base = b
@@ -606,21 +662,6 @@ fn keep_formatting(b: &mut Table, l: &mut Table, r: &mut Table) {
         out
     };
     let (for_l, for_r) = (restored(l, r), restored(r, l));
-    for (id, text) in for_l.iter().chain(&for_r) {
-        // The other side dropped this row for its own of the same event: it has
-        // to go on reading as one nobody edited here.
-        if l.rows.contains_key(id) && r.rows.contains_key(id) {
-            continue;
-        }
-        let before = l.rows.get(id).or(r.rows.get(id)).map(|x| x[d].clone());
-        if let Some(row) = b
-            .rows
-            .get_mut(id)
-            .filter(|x| Some(&x[d]) == before.as_ref())
-        {
-            row[d] = text.clone();
-        }
-    }
     for (t, texts) in [(l, for_l), (r, for_r)] {
         for (id, text) in texts {
             if let Some(row) = t.rows.get_mut(&id) {
@@ -667,6 +708,268 @@ pub fn lost_formatting(local: &Connection, remote: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// A device that fetches an event before it has Drive's row of it gives it an id
+/// of its own. Here it takes Drive's id, so that the two are merged as the one
+/// event they are and the other devices keep their row.
+/// Returns the ids given up with those taken instead (for `repoint`).
+fn adopt_event_ids(b: &mut Table, l: &mut Table, r: &mut Table) -> HashMap<i64, i64> {
+    let mut moved = take_event_ids(b, l, r);
+    // What is left: Drive's copy is the one with two rows (see `take_event_ids`).
+    moved.extend(take_event_ids(b, r, l));
+    moved
+}
+
+/// Gives the events of `mine` the ids the same Google events have in `theirs`.
+///
+/// The id can be taken in `mine`, by the row both devices started from:
+/// - not sent from here: the event was sent by the other device, and `mine`
+///   fetched it as a second row. The two become one (`fold_unsent`).
+/// - sent from here as well: Google has the event twice, and `mine` fetched the
+///   other's copy as a second row. The two swap ids, so that the row both
+///   started from is one Google event on both sides. So do they where both sides
+///   have the two, each under the other's id.
+///
+/// A colour is only in this app: a row just fetched has none, which says nothing
+/// against the other's.
+fn take_event_ids(b: &mut Table, mine: &mut Table, theirs: &mut Table) -> HashMap<i64, i64> {
+    let cols = b.cols.clone();
+    let pos = |name: &str| cols.iter().position(|c| c == name);
+    let (Some(i), Some(g), Some(made), Some(color)) =
+        (pos("id"), pos("gcal_id"), pos("created_at"), pos("color"))
+    else {
+        return HashMap::new();
+    };
+    let gid = |row: &Row| match &row[g] {
+        Value::Text(gid) => Some(gid.clone()),
+        _ => None,
+    };
+    let there: HashMap<String, i64> = theirs
+        .rows
+        .iter()
+        .filter_map(|(id, row)| Some((gid(row)?, *id)))
+        .collect();
+    let mut moved: HashMap<i64, i64> = mine
+        .rows
+        .iter()
+        .filter_map(|(from, row)| {
+            let to = *there.get(&gid(row)?)?;
+            let swapped = |x: &Row| {
+                *from < to && gid(x).is_some() && mine.rows.get(&to).and_then(gid) == gid(x)
+            };
+            let free = theirs.rows.get(from).is_none_or(swapped);
+            free.then_some((*from, to))
+        })
+        .collect();
+    let renamed = |mut row: Row, to: i64, theirs: &Table| {
+        row[i] = Value::Integer(to);
+        if let Some(x) = theirs.rows.get(&to) {
+            row[made] = x[made].clone();
+        }
+        row
+    };
+    let based: BTreeSet<i64> = b.rows.keys().copied().collect();
+    for (&from, &to) in &moved {
+        let Some(mut row) = mine.rows.remove(&from) else {
+            continue;
+        };
+        let mut second = None;
+        match mine.rows.remove(&to) {
+            Some(taken) if gid(&taken).is_none() => {
+                row = fold_unsent(&cols, b.rows.get(&to), &taken, row);
+            }
+            Some(taken) => {
+                let id = gid(&taken).and_then(|gid| there.get(&gid).copied());
+                let id = id.filter(|id| !mine.rows.contains_key(id));
+                second = Some((to, id.unwrap_or(from), taken));
+            }
+            None => {}
+        }
+        // The base's rows of the same two events go along, if they are not there
+        // already. Google's second copy was made from the first, whose row is its
+        // base too - unless the other side lacks it: a base would make it a
+        // deleted one.
+        if b.rows.get(&to).is_none_or(|x| gid(x) != gid(&row)) {
+            let own = b.rows.remove(&from);
+            if let (Some((_, id, taken)), Some(first)) = (&second, b.rows.get(&to).cloned()) {
+                if gid(&first) == gid(taken) || theirs.rows.contains_key(id) {
+                    b.rows
+                        .entry(*id)
+                        .or_insert_with(|| renamed(first, *id, theirs));
+                }
+            }
+            if let Some(own) = own.filter(|_| second.is_some() || !based.contains(&to)) {
+                b.rows.insert(to, renamed(own, to, theirs));
+            }
+        }
+        for (from, to, mut row) in [Some((from, to, row)), second].into_iter().flatten() {
+            if let Some(x) = theirs.rows.get_mut(&to) {
+                if row[color] == Value::Null && !based.contains(&from) {
+                    row[color] = x[color].clone();
+                } else if x[color] == Value::Null && !based.contains(&to) {
+                    x[color] = row[color].clone();
+                }
+            }
+            mine.rows.insert(to, renamed(row, to, theirs));
+        }
+    }
+    // Of a pair swapped, which side a file came from is not known: it stays.
+    moved.retain(|from, _| !theirs.rows.contains_key(from));
+    moved
+}
+
+/// One row out of two of the same event on one side: its copy from before the
+/// event was sent (by another device), and the row fetched from Google. The
+/// fetched one, with what was edited in the other since the base (`base`: that
+/// copy's row there) or, without a base, the later one's values; and with the
+/// colour and the formatting, which Google does not have.
+fn fold_unsent(cols: &[String], base: Option<&Row>, unsent: &Row, fetched: Row) -> Row {
+    let agree = agreement(cols);
+    let time = |row: &Row| {
+        let u = cols.iter().position(|c| c == "updated_at");
+        u.map_or(0, |u| as_ms(&row[u]))
+    };
+    let later = time(unsent) > time(&fetched);
+    let mut out = fetched.clone();
+    let mut edited = false;
+    for (i, col) in cols.iter().enumerate() {
+        let take = match col.as_str() {
+            "id" | "created_at" | "gcal_id" | "gcal_etag" | "gcal_updated" | "updated_at" => false,
+            "color" if fetched[i] == Value::Null => true,
+            "description" if matches!(&fetched[i], Value::Text(s) if is_plain_copy(s, &unsent[i])) => {
+                true
+            }
+            _ => {
+                let take = !agree(unsent, &fetched, i)
+                    && match base {
+                        Some(b) => !agree(b, unsent, i) && (later || agree(b, &fetched, i)),
+                        None => later,
+                    };
+                edited |= take;
+                take
+            }
+        };
+        if take {
+            out[i] = unsent[i].clone();
+        }
+    }
+    if edited {
+        for (i, col) in cols.iter().enumerate() {
+            match col.as_str() {
+                "gcal_updated" => out[i] = Value::Null,
+                "updated_at" if later => out[i] = unsent[i].clone(),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Whether Google has nothing of what two event rows differ by in a column (its
+/// index): the colour, or a description with the same words (calendar.rs
+/// `to_google` sends it as plain text).
+fn hidden_from_google(cols: &[String]) -> impl Fn(&Row, &Row, usize) -> bool {
+    let pos = |name: &str| cols.iter().position(|c| c == name);
+    let (color, text) = (pos("color"), pos("description"));
+    let words = |v: &Value| match v {
+        Value::Text(s) => rich_plain(s).trim().to_string(),
+        _ => String::new(),
+    };
+    move |x, y, i| {
+        Some(i) == color || (Some(i) == text && (x[i] == y[i] || words(&x[i]) == words(&y[i])))
+    }
+}
+
+/// Google's versions of an event (`gcal_etag`) say more than the times do. Given
+/// the rows in step with Google on each side (`synced`: base, local, remote, see
+/// `take_synced`):
+/// - Both sides have the same version, one of them edited since: the other row
+///   is what the edit was made on, so it is the base.
+/// - Both sides are in step, at different versions: the later one is what Google
+///   has now, so the other side reads as that version too, instead of a mix. Not
+///   where one of them is still at the base's version: it has nothing new,
+///   whatever its time says.
+///
+/// What Google does not get stays each side's own: the colour, and the
+/// description if only its formatting, links or tables differ.
+///
+/// Without a base row, a colour or a Google id only one side has is not one the
+/// other took away.
+///
+/// A row to be sent again although it is the one both started from was kept after
+/// a delete (`settle_deleted`): the base is made to differ, or the delete, which
+/// the other side may have fetched, would win unasked.
+fn align_versions(b: &mut Table, l: &mut Table, r: &mut Table, synced: [&BTreeSet<i64>; 3]) {
+    let pos = |name: &str| l.cols.iter().position(|c| c == name);
+    let (Some(gid), Some(etag), Some(mark), Some(color), Some(u)) = (
+        pos("gcal_id"),
+        pos("gcal_etag"),
+        pos("gcal_updated"),
+        pos("color"),
+        pos("updated_at"),
+    ) else {
+        return;
+    };
+    let hidden = hidden_from_google(&l.cols);
+    let [in_b, in_l, in_r] = synced;
+    for (id, old) in b.rows.iter_mut().filter(|(id, _)| in_b.contains(id)) {
+        let again = |t: &Table, sent: &BTreeSet<i64>| {
+            !sent.contains(id) && t.rows.get(id).is_some_and(|x| x[u] == old[u])
+        };
+        if again(l, in_l) || again(r, in_r) {
+            old[mark] = Value::Integer(1);
+        }
+    }
+    for (id, a) in &mut l.rows {
+        let Some(c) = r.rows.get_mut(id) else {
+            continue;
+        };
+        let linked = a[gid] != Value::Null && c[gid] != Value::Null;
+        if !b.rows.contains_key(id) {
+            let links: &[usize] = if linked { &[] } else { &[gid, etag] };
+            for &i in links.iter().chain(&[color]) {
+                if a[i] == Value::Null {
+                    a[i] = c[i].clone();
+                } else if c[i] == Value::Null {
+                    c[i] = a[i].clone();
+                }
+            }
+        }
+        if !linked {
+            continue;
+        }
+        let own: Vec<usize> = (0..a.len()).filter(|&i| hidden(a, c, i)).collect();
+        let own = |i: usize| own.contains(&i);
+        if a[etag] == c[etag] {
+            let unedited = match (in_l.contains(id), in_r.contains(id)) {
+                (true, false) => &*a,
+                (false, true) => &*c,
+                _ => continue,
+            };
+            let old = b.rows.get(id);
+            let row = (0..unedited.len()).map(|i| match old {
+                _ if !own(i) => unedited[i].clone(),
+                Some(old) => old[i].clone(),
+                None => Value::Null,
+            });
+            let row = row.collect();
+            b.rows.insert(*id, row);
+        } else if in_l.contains(id) && in_r.contains(id) {
+            let old = b.rows.get(id).filter(|_| in_b.contains(id));
+            if old.is_some_and(|x| x[etag] == a[etag] || x[etag] == c[etag]) {
+                continue;
+            }
+            let (later, earlier) = if as_ms(&a[u]) >= as_ms(&c[u]) {
+                (a, c)
+            } else {
+                (c, a)
+            };
+            for i in (0..later.len()).filter(|&i| i != u && !own(i)) {
+                earlier[i] = later[i].clone();
+            }
+        }
+    }
+}
+
 /// Takes the "in step with Google" mark (`gcal_updated`, see calendar.rs) off
 /// loaded `events` rows and returns the ids of those that had it. The mark is a
 /// time of its device, not content: compared like a column, the same event
@@ -692,26 +995,114 @@ fn take_synced(t: &mut Table) -> BTreeSet<i64> {
     synced
 }
 
-/// Puts the mark back on merged `events` rows that are, as a whole, a row that
-/// was in step with Google on one side (`sides`: each table and its
-/// `take_synced`). Any other row - an edit, or a mix of both sides - stays
-/// without, and so goes to Google with the next calendar sync.
+/// Puts the mark back on merged `events` rows that hold, as a whole, what a row
+/// in step with Google held on one side (`sides`: each table and its
+/// `take_synced`), and that row's time with it. Any other row - an edit, or a mix
+/// of both sides - stays without, and so goes to Google with the next calendar
+/// sync. So does one the other side has just the same without the mark: it is
+/// to be sent again (`settle_deleted`).
 fn mark_synced(cols: &[String], rows: &mut [Merged], sides: [(&Table, &BTreeSet<i64>); 2]) {
     let pos = |name: &str| cols.iter().position(|c| c == name);
     let (Some(i), Some(g), Some(u)) = (pos("id"), pos("gcal_updated"), pos("updated_at")) else {
         return;
     };
+    let (agree, hidden) = (agreement(cols), hidden_from_google(cols));
     for m in rows {
-        let (Value::Integer(id), Value::Integer(at)) = (&m.row[i], &m.row[u]) else {
+        let id = as_ms(&m.row[i]);
+        let same = sides.iter().filter_map(|(t, synced)| {
+            let x = t.rows.get(&id)?;
+            let whole =
+                (0..cols.len()).all(|c| c == u || agree(x, &m.row, c) || hidden(x, &m.row, c));
+            whole.then_some((as_ms(&x[u]), synced.contains(&id)))
+        });
+        let same: Vec<(i64, bool)> = same.collect();
+        let at = same.iter().filter(|(_, s)| *s).map(|(at, _)| *at).max();
+        let Some(at) = at.filter(|at| !same.contains(&(*at, false))) else {
             continue;
         };
-        let whole = |t: &Table| {
-            t.rows
-                .get(id)
-                .is_some_and(|x| (0..cols.len()).all(|c| c == u || c == g || x[c] == m.row[c]))
-        };
-        if sides.iter().any(|(t, s)| s.contains(id) && whole(t)) {
-            m.row[g] = Value::Text(at.to_string());
+        m.row[u] = Value::Integer(at);
+        m.row[g] = Value::Text(at.to_string());
+    }
+}
+
+/// What became of the events one side deleted and the other changed (edited, or
+/// only sent) has to hold at Google too. One kept loses the mark, so that the
+/// next calendar sync puts it back there if the delete has got there already.
+/// Returns the Google ids of those kept, whose delete must not be sent any more,
+/// and of those deleted, whose delete must be: the deleting side may have known
+/// no Google id, or have sent it before the change. Not to be sent either: the
+/// delete of a copy fetched beside a row that turns out to be the same event.
+/// Used by: `merge_files`.
+fn settle_deleted(
+    b: &Table,
+    sides: [&Table; 2],
+    rows: &mut [Merged],
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let (mut kept, mut gone) = (BTreeSet::new(), BTreeSet::new());
+    let pos = |name: &str| b.cols.iter().position(|c| c == name);
+    let (Some(i), Some(g), Some(mark), Some(u)) = (
+        pos("id"),
+        pos("gcal_id"),
+        pos("gcal_updated"),
+        pos("updated_at"),
+    ) else {
+        return (kept, gone);
+    };
+    let mut left = BTreeSet::new();
+    for m in rows {
+        let id = as_ms(&m.row[i]);
+        left.insert(id);
+        let edited = m.in_local != m.in_remote && b.rows.contains_key(&id);
+        if edited {
+            m.row[mark] = Value::Null;
+        }
+        let unsent = |t: &&Table| t.rows.get(&id).is_some_and(|x| x[g] == Value::Null);
+        if let Value::Text(gid) = &m.row[g] {
+            if edited || sides.iter().any(unsent) {
+                kept.insert(gid.clone());
+            }
+        }
+    }
+    // One both sides still have was not deleted, but joined with another (`dedupe`).
+    let deleted = |id: &i64| !left.contains(id) && !sides.iter().all(|t| t.rows.contains_key(id));
+    for (id, old) in b.rows.iter().filter(|(id, _)| deleted(id)) {
+        for x in sides.iter().filter_map(|t| t.rows.get(id)) {
+            let changed = (0..old.len()).any(|c| c != u && x[c] != old[c]);
+            if let (true, Value::Text(gid)) = (changed, &x[g]) {
+                gone.insert(gid.clone());
+            }
+        }
+    }
+    (kept, gone)
+}
+
+/// Files of the rows in `kept` (table, id), which one side deleted, with their
+/// files, and the other edited: the row stays, so its files do too. `sides` are
+/// the attachments of both; adds what the merge took out. Used by: `merge_files`.
+fn keep_files(
+    cols: &[String],
+    rows: &mut Vec<Merged>,
+    sides: [HashMap<i64, Row>; 2],
+    kept: &BTreeSet<(String, i64)>,
+) {
+    let pos = |name: &str| cols.iter().position(|c| c == name);
+    let (Some(i), Some(t), Some(o)) = (pos("id"), pos("owner_table"), pos("owner_id")) else {
+        return;
+    };
+    let mut there: BTreeSet<i64> = rows.iter().map(|m| as_ms(&m.row[i])).collect();
+    for (n, side) in sides.into_iter().enumerate() {
+        for (id, row) in side {
+            let Value::Text(table) = &row[t] else {
+                continue;
+            };
+            if kept.contains(&(table.clone(), as_ms(&row[o]))) && there.insert(id) {
+                rows.push(Merged {
+                    row,
+                    in_local: n == 0,
+                    in_remote: n == 1,
+                    alike: false,
+                });
+            }
         }
     }
 }
@@ -721,7 +1112,7 @@ fn mark_synced(cols: &[String], rows: &mut [Merged], sides: [(&Table, &BTreeSet<
 /// With conflicts and `prefer == None`, nothing is written and `applied == false`.
 /// `base` is None when this device has never synced (no `base.db`): every row
 /// then counts as added on its side, and differing rows are conflicts, except
-/// for an untouched default (`assumed_base`).
+/// for an untouched default (`assumed_base`) and what goes by time (`Settle`).
 /// Used by: sync.rs (`reconcile_once`).
 pub fn merge_files(
     base: Option<&Path>,
@@ -758,8 +1149,14 @@ pub fn merge_files(
     let mut rep = Report::default();
     let mut merged: Vec<(&str, Vec<String>, Vec<Merged>)> = Vec::new();
     let mut conflicts = 0;
-    // Per table, rows `dedupe` dropped -> the rows kept in their place.
+    // Per table, rows given up -> the rows kept in their place.
     let mut moved: HashMap<String, HashMap<i64, i64>> = HashMap::new();
+    // Google ids of the events one side deleted: see `settle_deleted`.
+    let (mut kept, mut deleted) = (BTreeSet::new(), BTreeSet::new());
+    // Rows (table, id) kept although one side deleted them, and both sides'
+    // attachments: see `keep_files`.
+    let mut edited = BTreeSet::new();
+    let mut files = [HashMap::new(), HashMap::new()];
     // The side conflicts are resolved by. Without a choice, a result with
     // conflicts is not written (below) and one without doesn't depend on the
     // side, so Local is only a placeholder then.
@@ -790,23 +1187,37 @@ pub fn merge_files(
                 rows: b.rows.clone(),
             };
         }
+        let mut gone = HashMap::new();
         let synced = (t.name == "events").then(|| {
+            gone = adopt_event_ids(&mut b, &mut l, &mut r);
             keep_formatting(&mut b, &mut l, &mut r);
-            take_synced(&mut b);
-            (take_synced(&mut l), take_synced(&mut r))
+            let sb = take_synced(&mut b);
+            let (sl, sr) = (take_synced(&mut l), take_synced(&mut r));
+            align_versions(&mut b, &mut l, &mut r, [&sb, &sl, &sr]);
+            (sl, sr)
         });
         if bc.is_none() {
-            b.rows = assumed_base(&l, &r, &as_seeded(t.name, &l.cols));
+            b.rows
+                .extend(assumed_base(&l, &r, &as_seeded(t.name, &l.cols)));
         }
-        let minor = pref_rows(t.name, &l.cols);
-        let (mut rows, c) = merge_table(&l.cols, &b, &l, &r, side, &minor, &mut rep);
-        let mut gone = HashMap::new();
-        conflicts += c + dedupe(t.name, &l.cols, &mut rows, side, &minor, &mut gone);
+        let settle = settle_rows(t.name, &l.cols);
+        let (mut rows, c) = merge_table(&l.cols, &b, &l, &r, side, &settle, &mut rep);
+        conflicts += c + dedupe(t.name, &l.cols, &mut rows, side, &settle, &mut gone);
         if !gone.is_empty() {
             moved.insert(t.name.to_string(), gone);
         }
         if let Some((sl, sr)) = &synced {
             mark_synced(&l.cols, &mut rows, [(&l, sl), (&r, sr)]);
+            (kept, deleted) = settle_deleted(&b, [&l, &r], &mut rows);
+        }
+        if let Some(i) = l.cols.iter().position(|c| c == "id") {
+            let ids = rows.iter().filter(|m| m.in_local != m.in_remote);
+            let ids = ids.map(|m| as_ms(&m.row[i]));
+            let ids = ids.filter(|id| b.rows.contains_key(id));
+            edited.extend(ids.map(|id| (t.name.to_string(), id)));
+        }
+        if t.name == "attachments" {
+            files = [l.rows, r.rows];
         }
         merged.push((t.name, l.cols, rows));
     }
@@ -815,6 +1226,7 @@ pub fn merge_files(
     }
     // After all tables, whatever order they come in.
     if let Some((_, cols, rows)) = merged.iter_mut().find(|(n, _, _)| *n == "attachments") {
+        keep_files(cols, rows, files, &edited);
         repoint(cols, rows, &moved);
     }
     rep.conflicts = conflicts;
@@ -824,12 +1236,19 @@ pub fn merge_files(
     }
     // Google Calendar event ids deleted but not yet on Google (calendar.rs):
     // both sides' lists are united, so a delete made on either device still
-    // reaches Google. A list that can't be read counts as empty.
-    let mut stones: BTreeSet<String> = read_tombstones(&lc)
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    stones.extend(read_tombstones(&rc).unwrap_or_default());
+    // reaches Google. Not those one side has finished since the base. What was
+    // decided in this merge (`settle_deleted`) comes last. A list that can't be
+    // read counts as empty.
+    let queued = |c: &Connection| -> BTreeSet<String> {
+        let list = read_tombstones(c).unwrap_or_default();
+        list.into_iter().collect()
+    };
+    let (sl, sr) = (queued(&lc), queued(&rc));
+    let old = bc.as_ref().map(queued).unwrap_or_default();
+    let mut stones: BTreeSet<String> = sl.union(&sr).cloned().collect();
+    stones.retain(|g| !old.contains(g) || (sl.contains(g) && sr.contains(g)));
+    stones.extend(deleted);
+    stones.retain(|g| !kept.contains(g));
     // Close the input files (Rust closes a connection when it is dropped).
     drop((lc, rc, bc));
 
@@ -896,6 +1315,13 @@ mod tests {
             .collect()
     }
 
+    /// Merges the files b.db, l.db and r.db of `d` into out.db.
+    fn merge(d: &Path, prefer: Option<Prefer>) -> Report {
+        let p = |f: &str| d.join(f);
+        let base = p("b.db");
+        merge_files(Some(&base), &p("l.db"), &p("r.db"), &p("out.db"), prefer).unwrap()
+    }
+
     /// A withdrawal day one device filled in by itself (left empty by an older
     /// app) gives way to one set on the other device, without a conflict.
     #[test]
@@ -911,14 +1337,7 @@ mod tests {
         let r = Db::open(d.join("r.db")).unwrap();
         up(&r, "expenses", json!({"id": 9, "paid_at": "2026-12-15"}));
         drop(r);
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("out.db"),
-            None,
-        )
-        .unwrap();
+        let rep = merge(&d, None);
         assert_eq!(rep.conflicts, 0);
         let c = Connection::open(d.join("out.db")).unwrap();
         let got: (String, String) = c
@@ -949,14 +1368,7 @@ mod tests {
         let c = Connection::open(d.join("r.db")).unwrap();
         c.execute_batch("UPDATE expenses SET name = 'renamed'; DROP INDEX IF EXISTS idx_expenses_paid; ALTER TABLE expenses DROP COLUMN paid_at; DROP TABLE IF EXISTS bookings; PRAGMA user_version = 3;").unwrap();
         drop(c);
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("out.db"),
-            None,
-        )
-        .unwrap();
+        let rep = merge(&d, None);
         assert_eq!(rep.conflicts, 0);
         let c = Connection::open(d.join("out.db")).unwrap();
         let got: (String, String) = c
@@ -990,14 +1402,7 @@ mod tests {
         c.execute_batch(&format!("UPDATE memos SET title='m2' WHERE id={m}; UPDATE meta SET value=CAST(CAST(value AS INTEGER)+5 AS TEXT) WHERE key='last_modified';")).unwrap();
         drop(c);
         assert!(!db::writer_knows_bookings(&d.join("r.db")).unwrap());
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("out.db"),
-            None,
-        )
-        .unwrap();
+        let rep = merge(&d, None);
         assert_eq!(rep.conflicts, 0);
         let c = Connection::open(d.join("out.db")).unwrap();
         let n: i64 = c
@@ -1032,14 +1437,7 @@ mod tests {
         let c = Connection::open(d.join("r.db")).unwrap();
         c.execute_batch(&format!("UPDATE memos SET title='m2' WHERE id={m}; UPDATE meta SET value=CAST(CAST(value AS INTEGER)+5 AS TEXT) WHERE key='last_modified';")).unwrap();
         drop(c);
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("out.db"),
-            None,
-        )
-        .unwrap();
+        let rep = merge(&d, None);
         assert_eq!(rep.conflicts, 0);
         let n: i64 = Connection::open(d.join("out.db"))
             .unwrap()
@@ -1069,14 +1467,7 @@ mod tests {
         let c = Connection::open(d.join("r.db")).unwrap();
         c.execute_batch(&format!("UPDATE memos SET title='m2' WHERE id={m}; UPDATE meta SET value=CAST(CAST(value AS INTEGER)+100000 AS TEXT) WHERE key='last_modified';")).unwrap();
         drop(c);
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("out.db"),
-            None,
-        )
-        .unwrap();
+        let rep = merge(&d, None);
         assert_eq!(rep.conflicts, 0);
         let c = Connection::open(d.join("out.db")).unwrap();
         let n: i64 = c
@@ -1108,14 +1499,7 @@ mod tests {
         let l = Db::open(d.join("l.db")).unwrap();
         up(&l, "bookings", json!({"id": bk, "memo": "here"}));
         drop(l);
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("out.db"),
-            None,
-        )
-        .unwrap();
+        let rep = merge(&d, None);
         assert_eq!(rep.conflicts, 1);
     }
 
@@ -1136,14 +1520,7 @@ mod tests {
         r.write(|tx| db::delete(tx, "bookings", bk)).unwrap();
         drop(r);
         assert!(db::writer_knows_bookings(&d.join("r.db")).unwrap());
-        merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("out.db"),
-            None,
-        )
-        .unwrap();
+        merge(&d, None);
         let n: i64 = Connection::open(d.join("out.db"))
             .unwrap()
             .query_row("SELECT COUNT(*) FROM bookings", [], |r| r.get(0))
@@ -1175,14 +1552,7 @@ mod tests {
         up(&pc, "expenses", json!({"id": id, "paid_at": "2026-12-15"}));
         phone.snapshot_to(&d.join("l.db")).unwrap();
         pc.snapshot_to(&d.join("r.db")).unwrap();
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("out.db"),
-            None,
-        )
-        .unwrap();
+        let rep = merge(&d, None);
         assert_eq!(rep.conflicts, 1);
     }
 
@@ -1254,14 +1624,7 @@ mod tests {
         pc.write(|tx| db::delete(tx, "memos", gone)).unwrap();
         phone.snapshot_to(&d.join("l.db")).unwrap();
         pc.snapshot_to(&d.join("r.db")).unwrap();
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("out.db"),
-            None,
-        )
-        .unwrap();
+        let rep = merge(&d, None);
         assert_eq!(rep.conflicts, 0);
         assert!(rep.applied);
         let m = memos(&d.join("out.db"));
@@ -1306,14 +1669,7 @@ mod tests {
         );
         phone.snapshot_to(&d.join("l.db")).unwrap();
         pc.snapshot_to(&d.join("r.db")).unwrap();
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("out.db"),
-            None,
-        )
-        .unwrap();
+        let rep = merge(&d, None);
         assert!(rep.applied);
         let c = Connection::open(d.join("out.db")).unwrap();
         let (kind, parent): (String, Option<i64>) = c.query_row("SELECT (SELECT kind FROM work_logs WHERE id=?1), (SELECT parent_id FROM work_logs WHERE id=?2)", [ph, child], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
@@ -1345,14 +1701,7 @@ mod tests {
                 [ahead.to_string()],
             )
             .unwrap();
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("out.db"),
-            None,
-        )
-        .unwrap();
+        let rep = merge(&d, None);
         assert!(rep.applied);
         let lm: i64 = Connection::open(d.join("out.db"))
             .unwrap()
@@ -1396,27 +1745,13 @@ mod tests {
             json!({"date": "2026-11-12", "values_json": "{\"x\":\"R\"}"}),
         );
         drop((l, r));
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("o1.db"),
-            None,
-        )
-        .unwrap();
+        let rep = merge(&d, None);
         assert_eq!(rep.conflicts, 2);
-        assert!(!rep.applied && !d.join("o1.db").exists());
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("o2.db"),
-            Some(Prefer::Remote),
-        )
-        .unwrap();
+        assert!(!rep.applied && !d.join("out.db").exists());
+        let rep = merge(&d, Some(Prefer::Remote));
         assert!(rep.applied);
-        assert_eq!(memos(&d.join("o2.db"))[0].1, "remote");
-        let c = Connection::open(d.join("o2.db")).unwrap();
+        assert_eq!(memos(&d.join("out.db"))[0].1, "remote");
+        let c = Connection::open(d.join("out.db")).unwrap();
         let v: String = c
             .query_row(
                 "SELECT values_json FROM diary_entries WHERE date='2026-11-12'",
@@ -1425,16 +1760,9 @@ mod tests {
             )
             .unwrap();
         assert!(v.contains('R'));
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("o3.db"),
-            Some(Prefer::Local),
-        )
-        .unwrap();
+        let rep = merge(&d, Some(Prefer::Local));
         assert!(rep.applied);
-        assert_eq!(memos(&d.join("o3.db"))[0].1, "local");
+        assert_eq!(memos(&d.join("out.db"))[0].1, "local");
     }
 
     /// Calendar deletions queued on either side all reach the merged result.
@@ -1453,20 +1781,21 @@ mod tests {
         r.write(|tx| write_tombstones(tx, &["both".to_string(), "y".to_string()]))
             .unwrap();
         drop((l, r));
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("out.db"),
-            None,
-        )
-        .unwrap();
+        let rep = merge(&d, None);
         assert!(rep.applied);
         let got = read_tombstones(&Connection::open(d.join("out.db")).unwrap()).unwrap();
         assert_eq!(
             got,
             vec!["both".to_string(), "x".to_string(), "y".to_string()]
         );
+        // One in the base that a side no longer has is done there.
+        let b = Db::open(d.join("b.db")).unwrap();
+        b.write(|tx| write_tombstones(tx, &["both".to_string(), "x".to_string()]))
+            .unwrap();
+        drop(b);
+        merge(&d, None);
+        let got = read_tombstones(&Connection::open(d.join("out.db")).unwrap()).unwrap();
+        assert_eq!(got, vec!["both".to_string(), "y".to_string()]);
     }
 
     #[test]
@@ -1482,16 +1811,9 @@ mod tests {
         l.write(|tx| db::delete(tx, "tasks", a)).unwrap();
         up(&r, "tasks", json!({"id": a, "title": "edited"}));
         drop((l, r));
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("o.db"),
-            Some(Prefer::Remote),
-        )
-        .unwrap();
+        let rep = merge(&d, Some(Prefer::Remote));
         assert_eq!(rep.conflicts, 1);
-        let c = Connection::open(d.join("o.db")).unwrap();
+        let c = Connection::open(d.join("out.db")).unwrap();
         let n: i64 = c
             .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
             .unwrap();
@@ -1534,14 +1856,7 @@ mod tests {
         let phone = Db::open(d.join("l.db")).unwrap();
         up(&phone, "memos", json!({"title": "phone"}));
         drop(phone);
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("out.db"),
-            None,
-        )
-        .unwrap();
+        let rep = merge(&d, None);
         assert_eq!(rep.conflicts, 0);
         assert!(rep.applied);
         let titles: Vec<String> = memos(&d.join("out.db")).into_iter().map(|m| m.1).collect();
@@ -1573,14 +1888,7 @@ mod tests {
             json!({"key": "hidden_nav", "value": "[\"/chat\"]"}),
         );
         drop(r);
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("out.db"),
-            None,
-        )
-        .unwrap();
+        let rep = merge(&d, None);
         assert_eq!(rep.conflicts, 0);
         assert!(rep.applied);
         let c = Connection::open(d.join("out.db")).unwrap();
@@ -1595,100 +1903,543 @@ mod tests {
         assert_eq!(settings(&d.join("out.db")).len(), 1);
     }
 
-    /// Writes event "g1" in step with Google at time `at`, as a calendar sync does.
-    fn synced(d: &Path, side: &str, id: i64, title: &str, start: &str, at: i64) {
-        let db = Db::open(d.join(side)).unwrap();
-        db.write(|tx| {
-            Ok(tx.execute(
-                "INSERT OR REPLACE INTO events(id, title, start_at, all_day, gcal_id, gcal_etag, created_at, updated_at, gcal_updated) VALUES(?1, ?2, ?3, 0, 'g1', ?2 || ?3, 1, ?4, CAST(?4 AS TEXT))",
-                rusqlite::params![id, title, start, at],
-            )?)
-        })
-        .unwrap();
+    /// An event on one device; one file holds those of many cases. Id 0 is a delete
+    /// still to be sent to Google.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Ev {
+        id: i64,
+        gid: Option<String>,
+        title: String,
+        start: String,
+        end: Option<String>,
+        all_day: bool,
+        color: Option<String>,
+        place: Option<String>,
+        text: Option<String>,
+        file: bool,
+        /// Google's version of it, the time it was stored, and whether Google has it.
+        version: i64,
+        at: i64,
+        sent: bool,
     }
-    fn retitled(d: &Path, side: &str, title: &str) {
-        let db = Db::open(d.join(side)).unwrap();
-        up(&db, "events", json!({"id": 1, "title": title}));
-    }
-    /// Merges; the conflicts, and each event as (title, start, still to be sent).
-    fn merged_events(d: &Path) -> (usize, Vec<(String, String, bool)>) {
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("out.db"),
-            Some(Prefer::Local),
-        )
-        .unwrap();
-        let c = Connection::open(d.join("out.db")).unwrap();
-        let mut s = c
-            .prepare("SELECT title, start_at, gcal_updated IS NULL OR CAST(gcal_updated AS INTEGER) != updated_at FROM events")
-            .unwrap();
-        let rows = s
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .map(|x| x.unwrap())
-            .collect();
-        (rep.conflicts, rows)
-    }
-    fn event(title: &str, start: &str, unsent: bool) -> Vec<(String, String, bool)> {
-        vec![(title.to_string(), start.to_string(), unsent)]
-    }
+    /// Ids of a wanted row: that of Drive's row of the same event, or whichever.
+    const DRIVES: i64 = -1;
+    const ANY: i64 = -2;
 
-    /// The same Google event fetched on two devices, each at its own time (as
-    /// 0.6.1 stores it): nothing to ask, and nothing to send again.
-    #[test]
-    fn an_event_fetched_on_both_sides_is_no_conflict() {
-        let d = test_dir("merge", "gcal-same");
-        three(&d, |_| {});
-        synced(&d, "l.db", 1, "E", "10", 100);
-        synced(&d, "r.db", 2, "E", "10", 200);
-        assert_eq!(merged_events(&d), (0, event("E", "10", false)));
-
-        // The same change of an event both had.
-        let d = test_dir("merge", "gcal-same-change");
-        three(&d, |_| {});
-        synced(&d, "b.db", 1, "E", "10", 100);
-        synced(&d, "l.db", 1, "E", "11", 300);
-        synced(&d, "r.db", 1, "E", "11", 200);
-        assert_eq!(merged_events(&d), (0, event("E", "11", false)));
-
-        // Different titles are still a question.
-        let d = test_dir("merge", "gcal-differs");
-        three(&d, |_| {});
-        synced(&d, "b.db", 1, "E", "10", 100);
-        synced(&d, "l.db", 1, "L", "10", 300);
-        synced(&d, "r.db", 1, "R", "10", 200);
-        assert_eq!(merged_events(&d), (1, event("L", "10", false)));
-    }
-
-    /// A device that fetched the calendar before its first Drive sync: a colour
-    /// the event has in the account is no question and stays. Anything else that
-    /// differs still is one.
-    #[test]
-    fn a_fetched_event_does_not_ask_about_its_colour() {
-        for (title, conflicts) in [("E", 0), ("other", 1)] {
-            let d = test_dir("merge", &format!("gcal-colour-{title}"));
-            three(&d, |_| {});
-            synced(&d, "l.db", 2, title, "10", 300);
-            synced(&d, "r.db", 1, "E", "10", 100);
-            let c = Connection::open(d.join("r.db")).unwrap();
-            c.execute("UPDATE events SET color='#f00'", []).unwrap();
-            drop(c);
-            let p = |f: &str| d.join(f);
-            let rep = merge_files(None, &p("l.db"), &p("r.db"), &p("out.db"), None).unwrap();
-            assert_eq!((rep.applied, rep.conflicts), (conflicts == 0, conflicts));
-            if conflicts == 0 {
-                let c = Connection::open(p("out.db")).unwrap();
-                let got: (i64, i64, String, bool) = c
-                    .query_row(
-                        "SELECT COUNT(*), id, color, CAST(gcal_updated AS INTEGER) = updated_at FROM events",
-                        [],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )
-                    .unwrap();
-                assert_eq!(got, (1, 1, "#f00".into(), true));
+    /// Reads events as in "#1 title=A at=200 unsent, #2" ("-": none): the id, and what
+    /// is not as in "E" at 10, stored at 100 in version 1 of Google's "g1".
+    /// - "unsent": edited since; "local": not at Google yet; "file": with an attachment;
+    /// - "text=*a": bold, "_a": the editor's text without formats, "a": as Google sends it;
+    /// - "#x": a delete still to be sent; "#drive", "#any": see above.
+    fn events(spec: &str) -> Vec<Ev> {
+        let one = |s: &str| {
+            let mut e = Ev {
+                id: 1,
+                gid: Some("g1".to_string()),
+                title: "E".to_string(),
+                start: "10".to_string(),
+                end: None,
+                all_day: false,
+                color: None,
+                place: None,
+                text: None,
+                file: false,
+                version: 1,
+                at: 100,
+                sent: true,
+            };
+            for word in s.split(' ') {
+                let (key, v) = word.split_once('=').unwrap_or((word, ""));
+                match key {
+                    "#x" => e.id = 0,
+                    "#drive" => e.id = DRIVES,
+                    "#any" => e.id = ANY,
+                    "gid" => e.gid = Some(v.to_string()),
+                    "title" => e.title = v.to_string(),
+                    "start" => e.start = v.to_string(),
+                    "end" => e.end = Some(v.to_string()),
+                    "allday" => e.all_day = true,
+                    "color" => e.color = Some(v.to_string()),
+                    "place" => e.place = Some(v.to_string()),
+                    "text" => e.text = Some(text(v)),
+                    "file" => e.file = true,
+                    "v" => e.version = v.parse().unwrap(),
+                    "at" => e.at = v.parse().unwrap(),
+                    "unsent" => e.sent = false,
+                    "local" => (e.gid, e.sent) = (None, false),
+                    id => e.id = id[1..].parse().unwrap(),
+                }
             }
+            e
+        };
+        spec.split(", ").filter(|s| *s != "-").map(one).collect()
+    }
+    fn text(v: &str) -> String {
+        let blocks = |words: &str, bold: bool| {
+            json!([{"id": "a", "type": "paragraph", "children": [],
+                "content": [{"type": "text", "text": words, "styles": {"bold": bold}}]}])
+            .to_string()
+        };
+        match v.split_at(v.len().min(1)) {
+            ("*", words) => blocks(words, true),
+            ("_", words) => blocks(words, false),
+            _ => v.to_string(),
+        }
+    }
+    /// Adds the events of each case, with ids of its own (`read_events` takes them off).
+    fn write_events(c: &Connection, cases: &[&[Ev]]) {
+        c.execute_batch("BEGIN").unwrap();
+        let mut deletes = read_tombstones(c).unwrap();
+        for (n, e) in cases
+            .iter()
+            .enumerate()
+            .flat_map(|(n, x)| x.iter().map(move |e| (n, e)))
+        {
+            let id = n as i64 * 10 + e.id;
+            let gid = e.gid.as_ref().map(|g| format!("{g}-{n}"));
+            if e.id == 0 {
+                deletes.extend(gid);
+                continue;
+            }
+            // An edit leaves the mark of the time before.
+            let mark = gid.is_some().then_some(if e.sent { e.at } else { 1 });
+            c.prepare_cached("INSERT INTO events(id, gcal_id, title, start_at, end_at, all_day, color, description, gcal_etag, updated_at, gcal_updated, location, created_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, CAST(?11 AS TEXT), ?12, 1)")
+                .unwrap()
+                .execute(rusqlite::params![id, gid, e.title, e.start, e.end, e.all_day, e.color, e.text, gid.as_ref().map(|g| format!("{g} {}", e.version)), e.at, mark, e.place])
+                .unwrap();
+            if e.file {
+                c.execute("INSERT INTO attachments(id, owner_table, owner_id, name, sha256) VALUES(?1, 'events', ?1, 'x', 'x')", [id]).unwrap();
+            }
+        }
+        write_tombstones(c, &deletes).unwrap();
+        c.execute_batch("COMMIT").unwrap();
+    }
+    /// The events of each case in a file, those with a Google id by it.
+    fn read_events(p: &Path, cases: usize) -> Vec<Vec<Ev>> {
+        let c = Connection::open(p).unwrap();
+        let mut out = vec![Vec::new(); cases];
+        let plain = events("#x").remove(0);
+        for gid in read_tombstones(&c).unwrap() {
+            let (gid, n) = gid.split_once('-').unwrap();
+            let gid = Some(gid.to_string());
+            out[n.parse::<usize>().unwrap()].push(Ev {
+                gid,
+                ..plain.clone()
+            });
+        }
+        let mut s = c
+            .prepare("SELECT id, gcal_id, title, start_at, nullif(end_at, ''), all_day, color, nullif(description, ''), EXISTS(SELECT 1 FROM attachments WHERE owner_table = 'events' AND owner_id = events.id), updated_at, ifnull(CAST(gcal_updated AS INTEGER) = updated_at, 0), nullif(location, '') FROM events ORDER BY gcal_id, id")
+            .unwrap();
+        let rows = s.query_map([], |r| {
+            let id: i64 = r.get(0)?;
+            let gid: Option<String> = r.get(1)?;
+            let e = Ev {
+                id: id % 10,
+                gid: gid.map(|g| g.split('-').next().unwrap_or("").to_string()),
+                title: r.get(2)?,
+                start: r.get(3)?,
+                end: r.get(4)?,
+                all_day: r.get(5)?,
+                color: r.get(6)?,
+                text: r.get(7)?,
+                file: r.get(8)?,
+                version: 0,
+                at: r.get(9)?,
+                sent: r.get(10)?,
+                place: r.get(11)?,
+            };
+            Ok((id as usize / 10, e))
+        });
+        for row in rows.unwrap() {
+            let (n, e) = row.unwrap();
+            out[n].push(e);
+        }
+        out
+    }
+    /// The files b.db, l.db and r.db with the events of all cases ([base, here, Drive's]).
+    fn event_files(name: &str, cases: &[[Vec<Ev>; 3]]) -> std::path::PathBuf {
+        let d = test_dir("merge", name);
+        three(&d, |_| {});
+        for (i, f) in ["b.db", "l.db", "r.db"].into_iter().enumerate() {
+            let side: Vec<&[Ev]> = cases.iter().map(|c| &*c[i]).collect();
+            write_events(&Connection::open(d.join(f)).unwrap(), &side);
+        }
+        d
+    }
+    /// Merges all cases of a table at once, each both ways round. A line has its name,
+    /// the base, one side, the other and what is wanted; nothing may be asked.
+    fn check_events(name: &str, based: bool, table: &str) {
+        let lines = table.lines().map(str::trim);
+        let lines: Vec<&str> = lines
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .collect();
+        let mut both = Vec::new();
+        let mut wanted = Vec::new();
+        for line in &lines {
+            let parts: Vec<&str> = line.split('|').map(str::trim).collect();
+            let [_, b, x, y, w] = parts[..] else {
+                panic!("{line}")
+            };
+            both.extend([[b, x, y], [b, y, x]].map(|c| c.map(events)));
+            wanted.push(events(w));
+        }
+        let d = event_files(name, &both);
+        let (b, out) = (d.join("b.db"), d.join("out.db"));
+        let base = based.then_some(b.as_path());
+        let rep = merge_files(base, &d.join("l.db"), &d.join("r.db"), &out, None).unwrap();
+        if rep.conflicts > 0 {
+            assert!(lines.len() > 1, "asked: {table}");
+            lines
+                .iter()
+                .for_each(|line| check_events(name, based, line));
+        }
+        for (n, got) in read_events(&out, both.len()).into_iter().enumerate() {
+            let ids = got.iter().zip(&wanted[n / 2]).map(|(e, w)| match w.id {
+                DRIVES => both[n][2].iter().find(|x| x.gid == e.gid).unwrap().id,
+                ANY => e.id,
+                id => id,
+            });
+            let as_wanted = wanted[n / 2].iter().zip(ids).map(|(w, id)| (id, w));
+            let as_wanted: Vec<Ev> = as_wanted.map(|(id, w)| Ev { id, ..seen(w) }).collect();
+            let got: Vec<Ev> = got.iter().map(seen).collect();
+            assert_eq!(got, as_wanted, "{} (way {})", lines[n / 2], n % 2);
+        }
+    }
+    /// An event without what the user never sees.
+    fn seen(e: &Ev) -> Ev {
+        Ev {
+            version: 0,
+            at: 0,
+            ..e.clone()
+        }
+    }
+
+    /// An event changed on two devices takes the later change, whatever side it is
+    /// on, and what only one of them changed stays. One row per event of Google's.
+    #[test]
+    fn events_changed_on_two_devices_take_the_later_change() {
+        check_events(
+            "events",
+            true,
+            "
+            // Edits not sent yet.
+            columns | #1 | #1 title=A color=#00f at=200 unsent | #1 title=B at=300 unsent | #1 title=B color=#00f unsent
+            // The time is one value: not B's start with A's end.
+            time | #1 | #1 start=14 end=15 title=A at=200 unsent | #1 start=11 at=300 unsent | #1 title=A start=11 unsent
+            all day | #1 | #1 allday at=200 unsent | #1 start=11 end=12 at=300 unsent | #1 start=11 end=12 unsent
+            only all day | #1 | #1 end=15 at=200 unsent | #1 allday at=300 unsent | #1 allday unsent
+            // An edit not sent yet, and a change at Google.
+            fetched later | #1 | #1 title=A at=200 unsent | #1 title=B v=2 at=300 | #1 title=B
+            fetched before | #1 | #1 title=A v=2 at=200 | #1 title=B at=300 unsent | #1 title=B unsent
+            edited and moved | #1 | #1 title=A at=200 unsent | #1 start=11 v=2 at=300 | #1 title=A start=11 unsent
+            sent here | #1 title=A at=150 unsent | #1 title=A v=2 at=300 | #1 title=A at=150 unsent | #1 title=A
+            sent here, edited there | #1 title=A at=150 unsent | #1 title=A v=2 at=300 | #1 title=B at=400 unsent | #1 title=B unsent
+            // Google gives an event without an end its start as the end: not moved.
+            no end | #1 | #1 start=14 at=200 unsent | #1 title=B end=10 v=2 at=300 | #1 title=B start=14 unsent
+            // An emptied text is none to Google, and it has no colours: nothing to send.
+            empty text | #1 | #1 color=#00f place= at=200 unsent | #1 title=B v=2 at=300 | #1 title=B color=#00f
+            // Versions Google had: the later one as a whole, but Google has no colours.
+            fetched twice | - | #1 | #2 at=200 | #drive
+            same change | #1 | #1 start=11 v=2 at=300 | #1 start=11 v=2 at=200 | #1 start=11
+            two versions | #1 | #1 title=A color=#f00 v=2 at=200 | #1 title=B start=11 v=3 at=300 | #1 title=B start=11 color=#f00
+            moved back | #1 | #1 title=A start=11 v=2 at=200 | #1 title=B v=3 at=300 | #1 title=B
+            // The old version fetched late (0.6.1 stored the time of the fetch): nothing new.
+            late fetch | #1 | #1 at=900 | #1 title=N start=11 v=2 at=300 | #1 title=N start=11
+            late fetch of a new version | #1 | #1 title=A start=11 v=2 at=200 unsent | #1 start=11 v=2 at=900 | #1 title=A start=11 unsent
+            newer version edited | #1 | #1 start=11 v=3 at=300 | #1 title=B v=2 at=400 unsent | #1 title=B start=11 unsent
+            // The same version: what Google does not have goes by the base.
+            colour of the unedited | #1 | #1 color=#f00 v=2 at=200 | #1 title=B v=2 at=300 unsent | #1 title=B color=#f00 unsent
+            // Kept after a delete elsewhere, so to be sent again: on the other device too.
+            kept | #1 at=200 | #1 at=200 unsent | #1 at=200 | #1 unsent
+            // Only sent there, and deleted here: no edit to ask about.
+            deleted before it was sent | #1 local | - | #1 end=10 at=200 | #x
+            ",
+        );
+        check_events(
+            "events-no-base",
+            false,
+            "
+            no base | - | #1 title=A end=15 at=200 unsent | #1 title=B at=300 unsent | #1 title=B unsent
+            late fetch | - | #1 title=A at=200 unsent | #1 at=900 | #1 title=A unsent
+            // A link or a colour only one side has was not taken away on the other.
+            link and colour | - | #1 local title=T at=300 | #1 color=#f00 at=200 | #1 title=T color=#f00 unsent
+            ",
+        );
+    }
+
+    /// A device that fetches an event before it has Drive's row of it makes a row of its
+    /// own: one row in the end, under Drive's id, with its files and its base.
+    #[test]
+    fn an_event_under_two_ids_stays_one_row() {
+        check_events(
+            "event-ids",
+            true,
+            "
+            sent since its upload | #1 local color=#f00 at=50 | #1 local color=#f00 at=50, #2 | #1 color=#f00 | #1 color=#f00
+            both rows changed | #1 local color=#f00 at=50 | #1 local color=#f00 at=50, #2 start=11 at=200 unsent file | #1 title=T color=#f00 at=300 unsent | #1 title=T start=11 color=#f00 file unsent
+            the unsent row changed | #1 local color=#f00 at=50 | #1 local title=T allday color=#f00 at=150, #2 | #1 color=#f00 | #1 title=T allday color=#f00 unsent
+            both changed, the unsent one first | #1 local | #1 local title=T at=150, #2 start=11 at=200 | #1 | #1 title=T start=11 unsent
+            the unsent row coloured | #1 local | #1 local color=#00f at=150, #2 | #1 | #1 color=#00f
+            // The base's row goes along: only what one side changed counts as changed.
+            with a base | #2 color=#f00 | #2 title=T color=#f00 at=300 unsent | #1 start=11 color=#f00 v=2 at=200 | #drive title=T start=11 color=#f00 unsent
+            colour taken off | #2 color=#f00 | #2 at=300 unsent | #1 start=11 color=#f00 v=2 at=200 | #drive start=11
+            // Both devices sent it, so Google has it twice; one or both have fetched the other's.
+            sent twice | #1 local color=#f00 at=90 | #1 gid=g2 color=#f00, #2 start=12 v=3 at=400 | #1 title=T color=#f00 v=2 at=250 unsent | #any title=T start=12 color=#f00 unsent, #any gid=g2 color=#f00
+            sent and fetched twice | #1 local color=#f00 at=90 | #1 gid=g2 color=#f00, #2 start=12 v=3 at=400 | #1 title=T color=#f00 v=2 at=250 unsent, #3 gid=g2 | #any title=T start=12 color=#f00 unsent, #any gid=g2 color=#f00
+            // One of the two is deleted, where they have other ids, or swapped ones.
+            double deleted | #5, #1 gid=g2 at=200 | #5, #1 gid=g2 at=200 | #1 | #1
+            double deleted, swapped | #1 gid=g2, #3 | #3 | #1, #3 gid=g2 | #any
+            // The copy fetched beside the unsent row is deleted: the event itself is not.
+            copy deleted | #1 local, #2 | #1 local, #x | #1 | #1
+            // Nobody deleted one of these: no delete goes to Google.
+            double edited, swapped | #1, #2 gid=g2 | #1 title=N v=2 at=300, #2 gid=g2 file | #1 gid=g2 file, #2 | #drive title=N file, #drive gid=g2 file
+            three of them, turned round | #1, #2 gid=g2, #3 gid=g3 | #1 title=N v=2 at=300, #2 gid=g2, #3 gid=g3 | #1 gid=g2, #2 gid=g3, #3 | #any title=N, #any gid=g3
+            ",
+        );
+        check_events(
+            "event-ids-no-base",
+            false,
+            "
+            sent since its upload | #1 local color=#f00 at=50 | #1 local color=#f00 at=50, #2 | #1 color=#f00 | #1 color=#f00
+            the unsent row changed later | - | #1 local title=T at=150, #2 | #1 | #1 title=T unsent
+            first sync | - | #2 title=A color=#f00 file | #1 title=B v=2 at=300 | #drive title=B color=#f00 file
+            first sync, coloured there | - | #2 title=A file | #1 title=B color=#f00 v=2 at=300 | #drive title=B color=#f00 file
+            ",
+        );
+    }
+
+    /// Google has a description as plain words, and so has a device that fetched it:
+    /// formatting, links and tables stay, but a text changed there is taken.
+    #[test]
+    fn a_description_back_from_google_keeps_its_formatting() {
+        check_events(
+            "event-text",
+            true,
+            "
+            untouched | #1 text=*a | #1 text=*a | #1 text=a | #1 text=*a
+            edited here | #1 text=*a | #1 text=*b | #1 text=b | #1 text=*b
+            fetched before | #1 text=*a | #1 text=*b | #1 text=a | #1 text=*b
+            new text there | #1 text=*a | #1 text=*a | #1 text=c | #1 text=c
+            in the earlier version | #1 text=_a | #1 title=A text=*a v=2 at=200 | #1 title=B text=_a v=3 at=300 | #1 title=B text=*a
+            fetched anew | #1 text=*a | #1 text=*b at=200 unsent | #2 start=11 text=a v=2 at=300 | #drive start=11 text=*b unsent
+            fetched there as another row | - | #1 text=*a | #2 text=a at=200 | #drive text=*a
+            that row dropped since | #2 text=a at=200 | #1 text=*a | #2 text=a at=200 | #drive text=*a
+            // Changed on the other side, then back at Google: the newest is the last fetched.
+            changed back | #1 text=*a | #1 start=11 text=*b v=2 at=200 | #1 start=12 text=a v=3 at=300 | #1 start=12 text=a
+            // Put back by a merge not uploaded yet: nobody edited it here.
+            waiting, new text there | #1 text=a | #1 text=*a | #1 text=c at=200 | #1 text=c
+            waiting, deleted there | #1 text=a | #1 text=*a | - | -
+            ",
+        );
+    }
+
+    /// An older app's copy with the words only is told from one that is the same
+    /// or says something else.
+    #[test]
+    fn a_copy_that_lost_its_formatting_is_noticed() {
+        let cases = [
+            ("#1 text=a", true),
+            ("#2 text=a", true),
+            ("#1 text=b", false),
+            ("#1 text=*a", false),
+        ];
+        let d = event_files("event-text-lost", &[["-", "#1 text=*a", "-"].map(events)]);
+        let l = Connection::open(d.join("l.db")).unwrap();
+        let r = Connection::open(d.join("r.db")).unwrap();
+        for (there, lost) in cases {
+            r.execute("DELETE FROM events", []).unwrap();
+            write_events(&r, &[&events(there)]);
+            assert_eq!(
+                lost_formatting(&l, &d.join("r.db")).unwrap(),
+                lost,
+                "{there}"
+            );
+        }
+    }
+
+    /// A deleted event leaves no time to compare with: a question. The answer holds at
+    /// Google too, whatever it has done there already: an event kept is sent again, with
+    /// its files, and its delete is not; one given up is deleted.
+    #[test]
+    fn an_event_deleted_here_and_edited_there_is_asked() {
+        let cases = [
+            ("#1 file", "#x", "#1 title=B v=2 at=200 file"),
+            ("#1", "-", "#1 title=B at=200 unsent"),
+            ("#1 local", "-", "#1 title=B at=200"),
+            // Kept elsewhere, and there sent again; its delete was fetched here before.
+            ("#1 at=200", "-", "#1 at=200 unsent"),
+            ("#1", "-", "#1 v=2 at=200"),
+        ];
+        let both: Vec<[Vec<Ev>; 3]> = cases
+            .iter()
+            .flat_map(|(b, x, y)| [[b, x, y], [b, y, x]].map(|c| c.map(|s| events(s))))
+            .collect();
+        let d = event_files("event-gone", &both);
+        let rep = merge(&d, None);
+        assert_eq!((rep.applied, rep.conflicts), (false, both.len()));
+        for (prefer, side) in [(Prefer::Local, 1), (Prefer::Remote, 2)] {
+            merge(&d, Some(prefer));
+            for (n, got) in read_events(&d.join("out.db"), both.len())
+                .iter()
+                .enumerate()
+            {
+                let [e] = &got[..] else {
+                    panic!("{n}: {got:?}")
+                };
+                let wanted = match both[n][side].iter().find(|e| e.id > 0) {
+                    Some(kept) => Ev {
+                        sent: false,
+                        version: e.version,
+                        ..kept.clone()
+                    },
+                    None => events("#x").remove(0),
+                };
+                assert_eq!(*e, wanted, "{n} {prefer:?}");
+            }
+        }
+    }
+
+    /// Thousands of events changed at random on two devices: no edit is lost, both
+    /// directions agree, and only a delete against an edit is asked about.
+    #[test]
+    fn random_changes_of_events_lose_nothing() {
+        for (seed, based) in [(1, true), (2, true), (3, false)] {
+            let mut state = 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(seed);
+            let mut roll = |k: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % k
+            };
+            let mut clock = 1000;
+            let mut cases = Vec::new();
+            for _ in 0..1000 {
+                clock += 1;
+                let mut first = events(if roll(4) == 0 { "#1 local" } else { "#1" }).remove(0);
+                first.at = clock;
+                let at_google = first.sent;
+                let mut sides = [Some(first.clone()), Some(first.clone())];
+                let order = roll(2) as usize;
+                for (turn, x) in [order, 1 - order].into_iter().enumerate() {
+                    // A user's edit, and a change at Google fetched here.
+                    let edit = |e: &mut Ev, what: u64, clock: &mut i64| {
+                        *clock += 1;
+                        match what {
+                            0 => e.title = format!("t{clock}"),
+                            1 => e.start = format!("s{clock}"),
+                            2 => e.end = Some(format!("e{clock}")),
+                            3 => e.all_day = !e.all_day,
+                            _ => e.color = Some(format!("c{clock}")),
+                        }
+                        (e.at, e.sent) = (*clock, false);
+                    };
+                    let fetch = |e: &mut Ev, what: u64, clock: &mut i64| {
+                        edit(e, what, clock);
+                        (e.version, e.sent) = (*clock, true);
+                    };
+                    let other = sides[1 - x].clone().filter(|o| turn == 1 && o.sent);
+                    let e = sides[x].as_mut().unwrap();
+                    match roll(8) {
+                        0 | 1 => {}
+                        2 | 3 => (0..=roll(2)).for_each(|_| edit(e, roll(5), &mut clock)),
+                        4 if at_google => fetch(e, roll(2), &mut clock),
+                        // On top of what the other device has.
+                        5 if at_google => {
+                            if let Some(o) = other {
+                                *e = Ev { color: None, ..o };
+                                fetch(e, roll(2), &mut clock);
+                            }
+                        }
+                        // Fetched as a row of its own.
+                        6 if at_google => {
+                            e.id = 2 + x as i64;
+                            fetch(e, roll(2), &mut clock);
+                        }
+                        _ => sides[x] = None,
+                    }
+                }
+                let base = based.then(|| first.clone());
+                let [l, r] = sides;
+                cases.push([base, l, r].map(Vec::from_iter));
+            }
+            let there: Vec<[Vec<Ev>; 3]> = cases
+                .iter()
+                .map(|[b, l, r]| [b.clone(), r.clone(), l.clone()])
+                .collect();
+            let outs = [&cases, &there].map(|cases| {
+                let d = event_files(&format!("random-{seed}-{}", cases == &there), cases);
+                let b = d.join("b.db");
+                let rep = merge_files(
+                    based.then_some(&*b),
+                    &d.join("l.db"),
+                    &d.join("r.db"),
+                    &d.join("out.db"),
+                    Some(Prefer::Local),
+                );
+                (
+                    rep.unwrap().conflicts,
+                    read_events(&d.join("out.db"), cases.len()),
+                )
+            });
+            let mut asked = 0;
+            for (n, [b, l, r]) in cases.iter().enumerate() {
+                let row = |rows: &Vec<Ev>| rows.iter().find(|e| e.id > 0).cloned();
+                let (one, two) = (row(&outs[0].1[n]), row(&outs[1].1[n]));
+                let about = format!("{seed} {n}: {:#?} -> {one:#?} {two:#?}", cases[n]);
+                let all = |e: &Ev| Ev { id: 0, ..seen(e) };
+                let same_as = |b: &Ev, e: &Ev| {
+                    all(b)
+                        == Ev {
+                            sent: b.sent,
+                            ..all(e)
+                        }
+                };
+                let time = |e: &Ev| (e.start.clone(), e.end.clone(), e.all_day);
+                let rows = |rows: &Vec<Ev>| rows.iter().filter(|e| e.id > 0).count();
+                assert!(
+                    rows(&outs[0].1[n]) < 2 && rows(&outs[1].1[n]) < 2,
+                    "{about}"
+                );
+                match (l.first(), r.first()) {
+                    (Some(l), Some(r)) => {
+                        let e = one.as_ref().expect(&about);
+                        assert_eq!(Some(all(e)), two.as_ref().map(all), "{about}");
+                        let (early, late) = if l.at > r.at { (r, l) } else { (l, r) };
+                        let base = b.first();
+                        let new_title = |x: &Ev| base.is_some_and(|b| b.title != x.title);
+                        if new_title(late) || (new_title(early) && !early.sent) {
+                            let x = if new_title(late) { late } else { early };
+                            assert_eq!(e.title, x.title, "{about}");
+                        }
+                        if base.is_some_and(|b| time(b) != time(late)) {
+                            assert_eq!(time(e), time(late), "{about}");
+                        }
+                        assert!([l, r].iter().any(|x| time(x) == time(e)), "{about}");
+                        assert!(
+                            e.color.is_some() || (l.color.is_none() && r.color.is_none()),
+                            "{about}"
+                        );
+                        // Never taken for sent when Google does not have just this.
+                        let same = |x: &&Ev| x.sent && x.title == e.title && time(x) == time(e);
+                        assert!(!e.sent || [l, r].iter().any(same), "{about}");
+                    }
+                    (None, None) => assert!(one.is_none() && two.is_none(), "{about}"),
+                    (l, r) => {
+                        let left = l.or(r).unwrap();
+                        let base = b.first().filter(|b| b.id == left.id);
+                        if base.is_none() {
+                            assert!(one.is_some() && two.is_some(), "{about}");
+                        } else if base.is_some_and(|b| same_as(b, left)) {
+                            assert!(one.is_none() && two.is_none(), "{about}");
+                        } else {
+                            asked += 1;
+                            assert!(one.is_some() != two.is_some(), "{about}");
+                        }
+                    }
+                }
+            }
+            assert_eq!((outs[0].0, outs[1].0), (asked, asked), "{seed}");
+            assert!(based == (asked > 50));
         }
     }
 
@@ -1785,181 +2536,6 @@ mod tests {
         }
     }
 
-    /// An edit Google has not got yet stays "to be sent" when the other device
-    /// sent or fetched the same event meanwhile.
-    #[test]
-    fn an_unsent_event_edit_stays_unsent_after_a_merge() {
-        // Edited here, moved on Google and fetched there (and the other way round).
-        for (edited, fetched) in [("l.db", "r.db"), ("r.db", "l.db")] {
-            let d = test_dir("merge", "gcal-edit");
-            three(&d, |_| {});
-            for f in ["b.db", "l.db", "r.db"] {
-                synced(&d, f, 1, "E", "10", 100);
-            }
-            retitled(&d, edited, "mine");
-            synced(&d, fetched, 1, "E", "11", db::now_ms() + 60_000);
-            assert_eq!(merged_events(&d), (0, event("mine", "11", true)));
-        }
-        // An edit made before the last sync: sent here, edited again there.
-        let d = test_dir("merge", "gcal-sent");
-        three(&d, |_| {});
-        for f in ["b.db", "l.db", "r.db"] {
-            synced(&d, f, 1, "E", "10", 100);
-        }
-        for f in ["b.db", "l.db", "r.db"] {
-            let c = Connection::open(d.join(f)).unwrap();
-            c.execute("UPDATE events SET title='one', updated_at=150", [])
-                .unwrap();
-        }
-        synced(&d, "l.db", 1, "one", "10", db::now_ms() + 60_000);
-        let sent_only = d.join("sent");
-        std::fs::create_dir_all(&sent_only).unwrap();
-        for f in ["b.db", "l.db", "r.db"] {
-            Db::open(d.join(f))
-                .unwrap()
-                .snapshot_to(&sent_only.join(f))
-                .unwrap();
-        }
-        assert_eq!(merged_events(&sent_only), (0, event("one", "10", false)));
-        retitled(&d, "r.db", "two");
-        assert_eq!(merged_events(&d), (0, event("two", "10", true)));
-    }
-
-    /// A description that went through Google and another device's calendar sync
-    /// comes back as plain text: the formatted one stays and nothing is asked. A
-    /// text changed there is still taken.
-    #[test]
-    fn a_description_back_from_google_keeps_its_formatting() {
-        let blocks = |bold: &str| {
-            format!(
-                r#"[{{"id":"a","type":"paragraph","content":[{{"type":"text","text":"{bold}","styles":{{"bold":true}}}}],"children":[]}}]"#
-            )
-        };
-        let (one, two) = (blocks("회의실 3층"), blocks("회의실 4층"));
-        let describe = |d: &Path, side: &str, text: &str| {
-            let c = Connection::open(d.join(side)).unwrap();
-            c.execute("UPDATE events SET description=?1", [text])
-                .unwrap();
-        };
-        let result = |d: &Path| {
-            let (conflicts, rows) = merged_events(d);
-            assert_eq!(rows.len(), 1);
-            let c = Connection::open(d.join("out.db")).unwrap();
-            let text: String = c
-                .query_row("SELECT description FROM events", [], |r| r.get(0))
-                .unwrap();
-            (conflicts, text, rows[0].2)
-        };
-        // (name, base, here, there, wanted). The mark says "in step with Google".
-        let rows = [
-            ("untouched", &*one, &*one, "회의실 3층", &*one),
-            ("edited here", &*one, &*two, "회의실 4층", &*two),
-            ("fetched before", &*one, &*two, "회의실 3층", &*two),
-            ("new text there", &*one, &*one, "로비", "로비"),
-        ];
-        for (name, base, here, there, wanted) in rows {
-            for (mine, other) in [("l.db", "r.db"), ("r.db", "l.db")] {
-                let d = test_dir("merge", &format!("gcal-text-{name}-{mine}"));
-                three(&d, |_| {});
-                for f in ["b.db", "l.db", "r.db"] {
-                    synced(&d, f, 1, "E", "10", 100);
-                }
-                describe(&d, "b.db", base);
-                describe(&d, mine, here);
-                describe(&d, other, there);
-                assert_eq!(result(&d), (0, wanted.to_string(), false), "{name} {mine}");
-            }
-        }
-        // New here, fetched there as a row of its own before the two met.
-        for (mine, other) in [("l.db", "r.db"), ("r.db", "l.db")] {
-            let d = test_dir("merge", &format!("gcal-text-new-{mine}"));
-            three(&d, |_| {});
-            synced(&d, mine, 1, "E", "10", 100);
-            synced(&d, other, 2, "E", "10", 200);
-            describe(&d, mine, &one);
-            describe(&d, other, "회의실 3층");
-            assert_eq!(result(&d), (0, one.clone(), false), "new {mine}");
-        }
-        // The same, but the row fetched there was in the sync before and has
-        // since been dropped for the formatted one: nobody edited it.
-        for (mine, other) in [("l.db", "r.db"), ("r.db", "l.db")] {
-            let d = test_dir("merge", &format!("gcal-text-dropped-{mine}"));
-            three(&d, |_| {});
-            for f in ["b.db", other] {
-                synced(&d, f, 2, "E", "10", 200);
-                describe(&d, f, "회의실 3층");
-            }
-            synced(&d, mine, 1, "E", "10", 100);
-            describe(&d, mine, &one);
-            assert_eq!(result(&d), (0, one.clone(), false), "dropped {mine}");
-        }
-        // Changed on the other side, then back at Google: the newest text is the
-        // one fetched last, and it is the one picked.
-        let d = test_dir("merge", "gcal-text-back");
-        three(&d, |_| {});
-        for (f, start, text) in [
-            ("b.db", "10", &*one),
-            ("l.db", "12", "회의실 3층"),
-            ("r.db", "11", &*two),
-        ] {
-            synced(&d, f, 1, "E", start, 100);
-            describe(&d, f, text);
-        }
-        assert_eq!(result(&d).1, "회의실 3층");
-        // Put back by a merge that was not uploaded, then changed or deleted on
-        // the other device: nobody edited it here, so nothing is asked.
-        for (mine, other) in [("l.db", "r.db"), ("r.db", "l.db")] {
-            for gone in [false, true] {
-                let d = test_dir("merge", &format!("gcal-text-waiting-{gone}-{mine}"));
-                three(&d, |_| {});
-                for (f, updated, text) in [
-                    ("b.db", 100, "회의실 3층"),
-                    (mine, 100, &*one),
-                    (other, 200, "로비"),
-                ] {
-                    synced(&d, f, 1, "E", "10", updated);
-                    describe(&d, f, text);
-                }
-                if gone {
-                    let c = Connection::open(d.join(other)).unwrap();
-                    c.execute("DELETE FROM events", []).unwrap();
-                    let (conflicts, rows) = merged_events(&d);
-                    assert_eq!((conflicts, rows.len()), (0, 0), "{mine}");
-                } else {
-                    assert_eq!(result(&d), (0, "로비".to_string(), false), "{mine}");
-                }
-            }
-        }
-    }
-
-    /// An older app's copy with the words only is told from one that is the same
-    /// or says something else.
-    #[test]
-    fn a_copy_that_lost_its_formatting_is_noticed() {
-        let full = r#"[{"id":"a","type":"paragraph","content":[{"type":"text","text":"회의실 3층","styles":{"bold":true}}],"children":[]}]"#;
-        for (there, id, lost) in [
-            ("회의실 3층", 1, true),
-            ("회의실 3층", 2, true),
-            ("로비", 1, false),
-            (full, 1, false),
-        ] {
-            let d = test_dir("merge", &format!("gcal-lost-{id}-{}", there.len()));
-            three(&d, |_| {});
-            for (f, id, text) in [("l.db", 1, full), ("r.db", id, there)] {
-                synced(&d, f, id, "E", "10", 100);
-                let c = Connection::open(d.join(f)).unwrap();
-                c.execute("UPDATE events SET description=?1", [text])
-                    .unwrap();
-            }
-            let l = Connection::open(d.join("l.db")).unwrap();
-            assert_eq!(
-                lost_formatting(&l, &d.join("r.db")).unwrap(),
-                lost,
-                "{there} {id}"
-            );
-        }
-    }
-
     /// The same key made on both sides with different values is still a conflict
     /// (only screen preferences resolve by themselves).
     #[test]
@@ -1980,14 +2556,7 @@ mod tests {
             json!({"key": "hidden_nav", "value": "[]"}),
         );
         drop(r);
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("out.db"),
-            None,
-        )
-        .unwrap();
+        let rep = merge(&d, None);
         assert_eq!(rep.conflicts, 1);
         assert!(!rep.applied);
     }
@@ -2073,14 +2642,7 @@ mod tests {
             json!({"key": "ui:memo.full", "value": "1"}),
         );
         drop((l, r));
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("out.db"),
-            None,
-        )
-        .unwrap();
+        let rep = merge(&d, None);
         assert_eq!(rep.conflicts, 0);
         assert!(rep.applied);
         let got: Vec<(String, String)> = settings(&d.join("out.db"))
@@ -2124,14 +2686,7 @@ mod tests {
             json!({"id": row, "value": "[{\"name\":\"pc\"}]"}),
         );
         drop(r);
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("out.db"),
-            None,
-        )
-        .unwrap();
+        let rep = merge(&d, None);
         assert_eq!(rep.conflicts, 1);
         assert!(!rep.applied);
     }
@@ -2157,14 +2712,7 @@ mod tests {
         let rid = up(&r, "diary_entries", day);
         drop(r);
         assert_ne!(lid, rid);
-        let rep = merge_files(
-            Some(&d.join("b.db")),
-            &d.join("l.db"),
-            &d.join("r.db"),
-            &d.join("out.db"),
-            None,
-        )
-        .unwrap();
+        let rep = merge(&d, None);
         assert_eq!(rep.conflicts, 0);
         assert!(rep.applied);
         let c = Connection::open(d.join("out.db")).unwrap();

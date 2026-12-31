@@ -191,7 +191,7 @@ export default function SyncSection() {
             <button className="btn" disabled={!!busy || !st.logged_in} onClick={() => act("drive-sync", async () => { const o = await api.syncNow(); if (o.kind !== "needs_choice") toast(describe(o), "ok"); }, "")}><Icon svg={syncIcon} /> <SteadyText sizes={["동기화 중…", "지금 동기화"]}>{busy === "drive-sync" ? "동기화 중…" : "지금 동기화"}</SteadyText></button>
           </div>
           <div className="faint small" style={{ marginTop: 6 }}>
-            드라이브에도 다른 기기의 새 변경이 있으면 덮어쓰지 않고 양쪽을 합친 뒤 올립니다. 같은 항목이 양쪽에서 다르게 바뀐 경우에만 어느 쪽을 우선할지 묻습니다.
+            드라이브에도 다른 기기의 새 변경이 있으면 덮어쓰지 않고 양쪽을 합친 뒤 올립니다. 같은 항목이 양쪽에서 다르게 바뀐 경우에만 어느 쪽을 우선할지 묻습니다. 양쪽에서 고친 일정은 묻지 않고 나중에 고친 쪽을 씁니다.
           </div>
         </div>
         <div className="card">
@@ -219,6 +219,7 @@ export default function SyncSection() {
         <div className="notice" style={{ marginTop: 10 }}>
           각 DB의 마지막 저장 시각으로 어느 쪽이 바뀌었는지 판단합니다. 한쪽만 바뀌었으면 그쪽 내용으로 맞추고, 양쪽 다 바뀌었으면 git처럼 합칩니다.
           같은 항목이 양쪽에서 다르게 바뀐 경우에만 <b>로컬 DB</b>와 <b>구글 드라이브</b> 중 우선할 쪽을 고르는 창이 뜹니다.
+          양쪽에서 고친 일정은 묻지 않고 나중에 고친 쪽을 씁니다. 한쪽에서 지우고 다른 쪽에서 고친 일정은 묻습니다.
           창을 닫을 때·백그라운드로 갈 때는 묻지 않고 건너뛰며, 다음에 켤 때 묻습니다.
         </div>
       </div>
