@@ -1,11 +1,11 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { api } from "../../../lib/api";
+import { api, Row } from "../../../lib/api";
 import { useLoad, useRows, useToday } from "../../../lib/hooks";
 import { daysBetween, fmtDate, parseYmd, weekRange, WEEKDAYS } from "../../../lib/date";
 import { setPref } from "../../../lib/uiPrefs";
 import { useWeekStart } from "../../../lib/weekStart";
 import { run } from "../../../components/ui";
-import { DayModal, EMPTY_DAY, PresetChip, toggleCheck } from "../../daily/DayModal";
+import { DayModal, EMPTY_DAY, noteAt, NoteAt, PresetChip, toggleCheck } from "../../daily/DayModal";
 import type { ViewProps, WidgetDef } from "./types";
 import weekIcon from "@material-symbols/svg-400/rounded/date_range.svg?raw";
 
@@ -19,7 +19,8 @@ import weekIcon from "@material-symbols/svg-400/rounded/date_range.svg?raw";
 
 // ---------- 일일 관리 (이번 주) ----------
 // A day opens the same record dialog as the 일일 관리 page (check, memo, free
-// memo); when the widget is large enough, a check item's chip checks it at once.
+// memo); when the widget is large enough, a check item's chip checks it at once
+// and a memo item's opens its note in that dialog.
 function DailyWeekView(_: ViewProps) {
   useWeekStart(); // follows the week start setting
   const t = useToday();
@@ -29,7 +30,7 @@ function DailyWeekView(_: ViewProps) {
   // Hidden items show only where they were recorded.
   const presets = useRows("daily_presets", { order: [["sort", "asc"], ["id", "asc"]] }).rows;
   const { data } = useLoad(() => api.dailyView(from, to), [from, to], ["daily_logs", "daily_rules", "daily_presets"]);
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<{ date: string; note?: NoteAt } | null>(null);
   // One day column's width and height in px, measured (a grid unit is ~40px on a phone
   // and much wider on a PC, so the widget's size in units says too little).
   const box = useRef<HTMLDivElement>(null);
@@ -67,15 +68,16 @@ function DailyWeekView(_: ViewProps) {
         const day = data?.[d] ?? EMPTY_DAY;
         const done = new Set(day.logs.map((l) => l.preset_id));
         const shown = presets.filter((p) => done.has(p.id) || unticked.current.get(d)?.has(p.id) || (!p.archived && day.planned.includes(p.id)));
-        const tick = (id: number) => {
-          if (done.has(id)) unticked.current.set(d, new Set(unticked.current.get(d)).add(id));
-          void run(() => toggleCheck(d, id, day.logs));
+        const press = (p: Row) => {
+          if (p.kind === "memo") return setOpen({ date: d, note: noteAt(day, p.id) });
+          if (done.has(p.id)) unticked.current.set(d, new Set(unticked.current.get(d)).add(p.id));
+          void run(() => toggleCheck(d, p.id, day.logs));
         };
         // Each day is a <button>, so the widget frame leaves its clicks alone
         // (no page change) and it opens the day dialog instead. The chips inside
         // are <span role="button">: HTML does not allow a button in a button.
         return (
-          <button key={d} type="button" className={`w-day ${d === t ? "today" : ""}`} onClick={() => setOpen(d)} title={`${fmtDate(d)} 기록하기`}>
+          <button key={d} type="button" className={`w-day ${d === t ? "today" : ""}`} onClick={() => setOpen({ date: d })} title={`${fmtDate(d)} 기록하기`}>
             <span className="w-day-head">{WEEKDAYS[parseYmd(d).getDay()]} {Number(d.slice(8))}</span>
             <span className="w-day-items">
               {shown.map((p) =>
@@ -87,16 +89,15 @@ function DailyWeekView(_: ViewProps) {
                     className="w-check"
                     title={p.kind === "memo" ? `${p.label} 메모 쓰기` : done.has(p.id) ? `${p.label} 체크 해제` : `${p.label} 체크`}
                     onClick={(e) => {
-                      if (p.kind === "memo") return; // the day dialog opens for the memo
                       // Keep the click from reaching the day button (which opens the dialog).
                       e.stopPropagation();
-                      tick(p.id);
+                      press(p);
                     }}
                     onKeyDown={(e) => {
-                      if ((e.key !== "Enter" && e.key !== " ") || p.kind === "memo") return;
+                      if (e.key !== "Enter" && e.key !== " ") return;
                       e.preventDefault();
                       e.stopPropagation();
-                      tick(p.id);
+                      press(p);
                     }}
                   >
                     <PresetChip p={p} size={14} faded={!done.has(p.id)} />
@@ -109,7 +110,7 @@ function DailyWeekView(_: ViewProps) {
           </button>
         );
       })}
-      {open && <DayModal date={open} day={data?.[open] ?? EMPTY_DAY} presets={presets.filter((p) => !p.archived)} all={presets} onClose={() => setOpen(null)} />}
+      {open && <DayModal date={open.date} note={open.note} day={data?.[open.date] ?? EMPTY_DAY} presets={presets.filter((p) => !p.archived)} all={presets} onClose={() => setOpen(null)} />}
     </div>
   );
 }

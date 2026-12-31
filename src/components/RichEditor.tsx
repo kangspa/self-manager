@@ -62,7 +62,8 @@ type Props = {
   toolbar?: boolean;
   placeholder?: string;
   editable?: boolean;
-  autoFocus?: boolean;
+  /** Takes the focus at once; "end" = with the cursor after the text (it is opened to be changed). */
+  autoFocus?: boolean | "end";
   /** Gets what the page can do to the live editor once it is ready (null when it goes away). */
   handle?: (h: RichHandle | null) => void;
 };
@@ -503,6 +504,7 @@ function EditorBody({ value: given, onChange, owner, ensureOwner, onAiNote, tool
       replace(readMarkdown(editor, value));
     }
     baseHere.current = docText();
+    if (autoFocus === "end") editor.setTextCursorPosition(editor.document[editor.document.length - 1], "end");
     if (autoFocus) editor.focus();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 

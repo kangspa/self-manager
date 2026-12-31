@@ -27,7 +27,7 @@ export function RichText(props: {
   toolbar?: boolean;
   placeholder?: string;
   editable?: boolean;
-  autoFocus?: boolean;
+  autoFocus?: boolean | "end";
   handle?: (h: RichHandle | null) => void;
 }) {
   const touch = useContext(FormTouch);

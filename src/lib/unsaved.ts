@@ -18,7 +18,7 @@ export function addUnsaved(check: () => boolean, text = FORM) {
 /** What waits for its save button, one line per kind; empty = nothing. Used by: lib/profiles. */
 export const unsavedLines = () => [...new Set([...checks].filter(([check]) => check()).map(([, text]) => text))];
 
-/** addUnsaved for a component, while it is mounted. Used by: features/chat, features/daily, features/home, features/settings. */
+/** addUnsaved for a component, while it is mounted. Used by: components, features (chat, home, settings, timetable). */
 export function useUnsaved(dirty: boolean) {
   const now = useRef(dirty);
   now.current = dirty;

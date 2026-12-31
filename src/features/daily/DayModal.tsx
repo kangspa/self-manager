@@ -1,10 +1,9 @@
-import { useId, useRef, useState } from "react";
+import { ReactNode, useEffect, useId, useRef, useState } from "react";
 import { richPlain } from "../../lib/rich";
-import { db, Row } from "../../lib/api";
-import { useOnce } from "../../lib/hooks";
-import { useUnsaved } from "../../lib/unsaved";
+import { api, db, Row } from "../../lib/api";
+import { useAutosave, useLoad } from "../../lib/hooks";
 import { fmtDate } from "../../lib/date";
-import { Chip, confirmDialog, Empty, Modal } from "../../components/ui";
+import { Chip, confirmDialog, Empty, Modal, run, toast } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { PresetIcon } from "../../components/EmojiPicker";
 import { Icon } from "../../components/Icon";
@@ -15,9 +14,10 @@ import deleteIcon from "@material-symbols/svg-400/rounded/delete.svg?raw";
 
 /**
  * The dialog for one day of 일일 관리: tap a check item to log it as done (tap
- * again to undo), tap a memo item or "자유 메모" to write a short note, and
- * see / delete that day's logs. Every change is written to daily_logs at once;
- * the lists that show the day reload by themselves (useRows / useLoad).
+ * again to undo), tap a memo item or "자유 메모" to write a short note, tap a
+ * written note to change it, and see / delete that day's logs. Everything is
+ * written to daily_logs at once, a note as it is typed (useAutosave); the lists
+ * that show the day reload by themselves (useRows / useLoad).
  *
  * Used by: features/daily/Daily.tsx, features/home/widgets/daily.tsx.
  */
@@ -44,8 +44,8 @@ export function PresetButton({ p, done, planned, onClick }: { p: Row; done: bool
       {p.label}
       {/* Marks: a memo item opens a note box; a done check item shows a check
           (its place is kept, so checking never pushes the buttons after it). */}
-      {p.kind === "memo" && <Icon svg={noteIcon} size={18} label="메모 항목" />}
-      {p.kind !== "memo" && <Icon svg={checkIcon} size={18} label="완료" style={{ visibility: done ? undefined : "hidden" }} />}
+      {p.kind === "memo" && <Icon svg={noteIcon} size={18} label="메모 항목" className="preset-mark" />}
+      {p.kind !== "memo" && <Icon svg={checkIcon} size={18} label="완료" className="preset-mark" style={{ visibility: done ? undefined : "hidden" }} />}
     </button>
   );
 }
@@ -80,116 +80,181 @@ export async function toggleCheck(date: string, presetId: number, logs: Row[]) {
 }
 const ticking = new Set<string>();
 
-/**
- * One day's record: check items, memo items and free memos. Also opened from the home widget.
- * `day` comes from the opener (it reloads after each write), `presets` are the
- * active items (the buttons), `all` the hidden ones too (what the logs are called).
- */
-export function DayModal({ date, day, presets, all, onClose }: { date: string; day: Day; presets: Row[]; all: Row[]; onClose: () => void }) {
-  // The note being written: undefined = no note box, null = a free memo,
-  // a number = a memo for that preset.
-  const [memoFor, setMemoFor] = useState<number | null | undefined>(undefined);
-  const [note, setNote] = useState("");
-  const pending = memoFor !== undefined && !!note.trim();
-  useUnsaved(pending);
-  // Asks before a note being typed is dropped. (Modal's own question, `form`, would miss a text
-  // pasted in one go.) A second Esc can come before the question is on screen: it does not ask again.
-  const asking = useRef(false);
-  const mayDrop = async () => {
-    if (!pending) return true;
-    if (asking.current) return false;
-    asking.current = true;
-    try {
-      return await confirmDialog("적던 메모를 저장하지 않고 버릴까요?", true, "버리기");
-    } finally {
-      asking.current = false;
-    }
-  };
-  const noteLabelId = useId();
-  const logsOf = (pid: number) => day.logs.filter((l) => l.preset_id === pid);
+/** Where a note is written: the item it is for (null = a free memo), and its log when there is one already. */
+export type NoteAt = { preset: number | null; log?: number };
 
-  // Opens the note box for memo item `id` (null = a free memo); pressed again, it keeps the text.
-  const openNote = async (id: number | null) => {
-    if (memoFor === id || !(await mayDrop())) return;
-    setMemoFor(id);
-    setNote("");
-  };
-  // A memo item opens the note box; a check item is checked/unchecked at once.
-  const toggle = (p: Row) => (p.kind === "memo" ? openNote(p.id) : toggleCheck(date, p.id, day.logs));
-  // A note is a log with `note` set (preset_id null for a free memo).
-  const saveNote = useOnce(async () => {
-    if (!note.trim()) return;
-    await db.upsert("daily_logs", { date, preset_id: memoFor ?? null, done: 1, note: note.trim() });
-    setMemoFor(undefined);
-    setNote("");
+/**
+ * What a press on memo item `preset` opens: the newest note it has that day, or a new one. (A log without a
+ * note is a tick from when the item was a check item: it stays as it is.) Used by: the day dialog below, Daily and the home widget.
+ */
+export const noteAt = (day: Day, preset: number): NoteAt => ({ preset, log: day.logs.filter((l) => l.preset_id === preset && l.note).pop()?.id });
+
+/** A row of "이 날의 기록": the item's icon, what was recorded (`children`), the time and the delete button. */
+function LogRow({ p, at, onDelete, children }: { p?: Row; at: number; onDelete: () => void; children: ReactNode }) {
+  return (
+    <div className="list-row day-row">
+      <PresetIcon emoji={p?.emoji} color={p?.color || "#9b9b9b"} />
+      {children}
+      <span className="meta">{new Date(at).toTimeString().slice(0, 5)}</span>
+      <button className="icon-btn danger" onClick={onDelete} aria-label={`${p?.label ?? "메모"} 기록 삭제`} title="기록 삭제">
+        <Icon svg={deleteIcon} size={20} />
+      </button>
+    </div>
+  );
+}
+
+/**
+ * The row of the note being written, in the place where it is read. What is typed is stored by
+ * itself: the first text makes the log (`onMade` tells its id), later ones change it. A note left
+ * without any text is deleted when the row closes.
+ */
+function NoteRow({ date, preset, p, log, onMade, onClose }: { date: string; preset: number | null; p?: Row; log?: Row; onMade: (id: number) => void; onClose: () => void }) {
+  const id = useRef<number | undefined>(log?.id);
+  const [began] = useState(() => Date.now());
+  const [had] = useState(() => !!log?.note);
+  const dropped = useRef(false);
+  // One write after the other: a second text typed while the log is being made must not make another.
+  const writes = useRef<Promise<void>>(Promise.resolve());
+  // Without its log (not stored yet, or gone from the day: deleted on another device) the text stays as it is.
+  const stored = useRef("");
+  if (log) stored.current = log.note ?? "";
+  const [note, setNote] = useAutosave(stored.current, (text) => {
+    writes.current = writes.current.catch(() => undefined).then(async () => {
+      if (dropped.current) return;
+      // No row comes back when another device deleted it meanwhile: what is being written makes a new one.
+      if (id.current && (await db.upsert("daily_logs", { id: id.current, note: text }))) return;
+      if (!text) return;
+      const made = await db.upsert("daily_logs", { date, preset_id: preset, done: 1, note: text });
+      id.current = made.id;
+      onMade(made.id);
+    });
+    return writes.current;
   });
-  const noteBox = useRef<HTMLDivElement>(null);
-  const close = async () => {
-    // On Esc the dialog has let go of the focus. It takes it back before the question, which
-    // returns it there: after 취소, Tab must not walk through the page behind.
-    if (pending && document.activeElement === document.body) noteBox.current?.closest<HTMLElement>("[role=dialog]")?.focus({ preventScroll: true });
-    if (await mayDrop()) onClose();
-  };
-  // 완료 also stores the note still in the box (not stored: it throws, and the dialog stays).
-  const finish = async () => {
-    if (pending) await saveNote();
+  // What was typed last here (null = nothing yet), for the clean-up below.
+  const typed = useRef<string | null>(null);
+  // A tick keeps its log without the note: it still says the item was done.
+  const [tick] = useState(() => !!log && !log.note);
+  const keep = useRef(false);
+  keep.current = tick || (!!p && p.kind !== "memo");
+  // Runs after useAutosave's own clean-up, so after the last text was handed on.
+  useEffect(
+    () => () => {
+      const emptied = typed.current !== null && !richPlain(typed.current).trim();
+      if (!dropped.current && !(emptied && !keep.current)) return;
+      void run(async () => {
+        await writes.current.catch(() => undefined);
+        if (!id.current) return;
+        await db.remove("daily_logs", id.current);
+        if (!dropped.current && had) toast("내용을 비운 메모를 지웠습니다");
+      });
+    },
+    [], // eslint-disable-line react-hooks/exhaustive-deps
+  );
+  const box = useRef<HTMLDivElement>(null);
+  // A new note starts under the others, maybe below the visible part.
+  // (Braces: newer WebViews give a promise back, which React would take for a clean-up.)
+  useEffect(() => {
+    box.current?.closest(".day-row")?.scrollIntoView({ block: "nearest" });
+  }, []);
+  const labelId = useId();
+  const remove = async () => {
+    if (richPlain(note).trim() && !(await confirmDialog("이 메모를 지울까요?", true))) return;
+    dropped.current = true;
     onClose();
   };
+  return (
+    <LogRow p={p} at={log?.created_at ?? began} onDelete={remove}>
+      {/* RichText takes no label of its own; the group names it after the item. */}
+      <div ref={box} className="grow" role="group" aria-labelledby={labelId}>
+        <b id={labelId}>{p?.label ?? "메모"}</b>
+        <RichText value={note} onChange={(v) => { typed.current = v; setNote(v); }} autoFocus="end" placeholder="무엇을 했는지 짧게" />
+      </div>
+    </LogRow>
+  );
+}
+
+/** Counts the notes begun here, so each has its own React key before it has an id. */
+let begun = 0;
+
+/**
+ * One day's record: check items, memo items and free memos. Also opened from the home widget.
+ * A press on a memo (in the list, or its item's button) opens its text right there; it saves itself.
+ * `day` = what the opener knows of it, shown until the dialog has read the day itself: the opener's
+ * period can move on while a note is being written (a new week begins at midnight). `presets` are the
+ * active items (the buttons), `all` the hidden ones too (what the logs are called);
+ * `note` = the note to open at once.
+ */
+export function DayModal({ date, day: known, presets, all, note, onClose }: { date: string; day: Day; presets: Row[]; all: Row[]; note?: NoteAt; onClose: () => void }) {
+  const { data } = useLoad(() => api.dailyView(date, date), [date], ["daily_logs", "daily_rules", "daily_presets"]);
+  const day = data ? data[date] ?? EMPTY_DAY : known;
+  const start = (at: NoteAt) => ({ ...at, key: at.log === undefined ? `new${++begun}` : String(at.log) });
+  // The note being written. `key` stays the same when a new one gets its id, so its editor goes on.
+  const [open, setOpen] = useState(() => (note ? start(note) : null));
+  const list = useRef<HTMLDivElement>(null);
+  const openNote = (at: NoteAt) => {
+    // Its text is open already (자유 메모: a new one with nothing in it yet): typing goes on there.
+    const box = list.current?.querySelector<HTMLElement>("[contenteditable=true]");
+    const again = at.log === undefined && (at.preset !== null || (open?.log === undefined && !box?.innerText.trim()));
+    if (open && open.preset === at.preset && (again || (at.log !== undefined && at.log === open.log))) return box?.focus();
+    setOpen(start(at));
+  };
+  // A memo item opens its note; a check item is checked/unchecked at once.
+  const press = (p: Row) => (p.kind === "memo" ? openNote(noteAt(day, p.id)) : toggleCheck(date, p.id, day.logs));
+
+  const rows: { key: string; preset: number | null; log?: Row }[] = day.logs.map((l) => ({ key: open?.log === l.id ? open.key : String(l.id), preset: l.preset_id, log: l }));
+  // A note begun here is not in the day until it is stored and the day read again.
+  if (open?.key.startsWith("new") && !rows.some((r) => r.key === open.key)) rows.push({ key: open.key, preset: open.preset });
 
   return (
     // steady (and .day-log on a PC): checks and notes change the content's height, not the dialog's.
-    <Modal open steady onClose={close} title={`${fmtDate(date)} 기록`} footer={<button className="btn primary" onClick={finish}>완료</button>}>
+    <Modal
+      open
+      steady
+      onClose={onClose}
+      title={`${fmtDate(date)} 기록`}
+      footer={
+        <>
+          <span className="faint small grow" style={{ alignSelf: "center" }}>메모는 눌러서 고치고, 쓰는 대로 저장됩니다</span>
+          <button className="btn primary" onClick={onClose}>완료</button>
+        </>
+      }
+    >
       <p className="muted small" style={{ marginTop: 0 }}>눌러서 이 날 한 일로 기록합니다. 점선 항목은 이 날 하기로 정해 둔 일입니다.</p>
       <div className="preset-pick">
-        {presets.map((p) => {
-          const done = logsOf(p.id).length > 0;
-          const planned = day.planned.includes(p.id);
-          return (
-            <PresetButton key={p.id} p={p} done={done} planned={planned} onClick={() => toggle(p)} />
-          );
-        })}
-        <button className="preset-btn" onClick={() => openNote(null)}><Icon svg={addIcon} size={18} /> 자유 메모</button>
+        {presets.map((p) => (
+          <PresetButton key={p.id} p={p} done={day.logs.some((l) => l.preset_id === p.id)} planned={day.planned.includes(p.id)} onClick={() => press(p)} />
+        ))}
+        <button className="preset-btn" onClick={() => openNote({ preset: null })}><Icon svg={addIcon} size={18} /> 자유 메모</button>
       </div>
-      {memoFor !== undefined && (
-        <div ref={noteBox} className="section" style={{ marginTop: 14 }}>
-          <div className="field-label" id={noteLabelId}>{memoFor ? presets.find((p) => p.id === memoFor)?.label : "자유 메모"}</div>
-          {/* RichText takes no label of its own; the group names it after the caption. */}
-          <div role="group" aria-labelledby={noteLabelId}>
-            <RichText value={note} onChange={setNote} autoFocus placeholder="무엇을 했는지 짧게" owner={undefined} />
-          </div>
-          {/* Same order as the dialog footers: 취소, then the main action on the right. */}
-          <div className="row" style={{ marginTop: 6, justifyContent: "flex-end" }}>
-            <button className="btn sm" onClick={() => setMemoFor(undefined)}>취소</button>
-            <button className="btn primary sm" onClick={saveNote}>추가</button>
-          </div>
-        </div>
-      )}
-      <div className="section day-log">
+      <div className="section day-log" ref={list}>
         <div className="section-title">이 날의 기록</div>
-        {day.logs.length === 0 && <Empty>아직 기록이 없습니다</Empty>}
-        {day.logs.map((l) => {
-          const p = all.find((x) => x.id === l.preset_id);
+        {rows.length === 0 && <Empty>아직 기록이 없습니다</Empty>}
+        {rows.map(({ key, preset, log: l }) => {
+          const p = all.find((x) => x.id === preset);
+          if (key === open?.key)
+            return <NoteRow key={key} date={date} preset={preset} p={p} log={l} onMade={(id) => setOpen((o) => (o?.key === key ? { ...o, log: id } : o))} onClose={() => setOpen(null)} />;
+          if (!l) return null;
           return (
-            <div key={l.id} className="list-row">
-              <PresetIcon emoji={p?.emoji} color={p?.color || "#9b9b9b"} />
-              <div className="grow">
-                <b>{p?.label ?? "메모"}</b>
-                {l.note && <div className="small" style={{ whiteSpace: "pre-wrap" }}>{richPlain(l.note)}</div>}
-              </div>
-              <span className="meta">{new Date(l.created_at).toTimeString().slice(0, 5)}</span>
-              {/* A plain check is undone in one tap (tapping the item again restores it); a note asks first. */}
-              <button
-                className="icon-btn danger"
-                onClick={async () => {
-                  if (l.note && !(await confirmDialog("이 메모를 지울까요?", true))) return;
-                  await db.remove("daily_logs", l.id);
-                }}
-                aria-label={`${p?.label ?? "메모"} 기록 삭제`}
-                title="기록 삭제"
-              >
-                <Icon svg={deleteIcon} size={20} />
-              </button>
-            </div>
+            <LogRow
+              key={key}
+              p={p}
+              at={l.created_at}
+              // A plain check is undone in one tap (tapping the item again restores it); a note asks first.
+              onDelete={async () => {
+                if (l.note && !(await confirmDialog("이 메모를 지울까요?", true))) return;
+                await db.remove("daily_logs", l.id);
+              }}
+            >
+              {/* A plain check has no text to open. (A memo can be without text too: emptied, then the app was closed.) */}
+              {l.note || preset === null || p?.kind === "memo" ? (
+                <button className="row-btn grow" title="눌러서 고치기" onClick={() => openNote({ preset, log: l.id })}>
+                  <b>{p?.label ?? "메모"}</b>
+                  <span className="day-text">{richPlain(l.note)}</span>
+                </button>
+              ) : (
+                <b className="grow">{p?.label ?? "메모"}</b>
+              )}
+            </LogRow>
           );
         })}
       </div>

@@ -9,7 +9,7 @@ import { useWeekStart } from "../../lib/weekStart";
 import { Empty, PageHeader, pressable, run } from "../../components/ui";
 import { Period, PeriodNav } from "../../components/Period";
 import { DailyIcon } from "../../components/icons";
-import { DayModal, EMPTY_DAY, PresetButton, PresetChip, toggleCheck } from "./DayModal";
+import { DayModal, EMPTY_DAY, noteAt, NoteAt, PresetButton, PresetChip, toggleCheck } from "./DayModal";
 import { Icon } from "../../components/Icon";
 import noteIcon from "@material-symbols/svg-400/rounded/edit_note.svg?raw";
 import tuneIcon from "@material-symbols/svg-400/rounded/tune.svg?raw";
@@ -18,7 +18,7 @@ import tuneIcon from "@material-symbols/svg-400/rounded/tune.svg?raw";
  * The daily-routine page (일일 관리, route "/daily"): a week or month calendar
  * of the items set up in 설정 (presets such as 운동, 독서). Each day shows the
  * items done (logged), the items planned for it by the repeat rules but not
- * done yet (faded), and memos. Clicking a day opens DayModal to record it;
+ * done yet (faded), and memos. Clicking a day opens DayModal to record it (a memo: to change it);
  * today's items stand above the calendar as buttons, ticked in one press.
  * Which items are planned on which day is computed in Rust (api.dailyView).
  *
@@ -27,9 +27,9 @@ import tuneIcon from "@material-symbols/svg-400/rounded/tune.svg?raw";
 
 /**
  * Today's items (planned, or already done) as buttons: a check item is ticked in one press, a memo
- * item and "더 기록" open the day's dialog (`onOpen`). Whatever period is shown below, this is today (`t`).
+ * item opens its note in the day's dialog, "더 기록" the dialog alone (`onOpen`). Whatever period is shown below, this is today (`t`).
  */
-function Today({ t, presets, onOpen }: { t: string; presets: Row[]; onOpen: () => void }) {
+function Today({ t, presets, onOpen }: { t: string; presets: Row[]; onOpen: (note?: NoteAt) => void }) {
   const { data } = useLoad(() => api.dailyView(t, t), [t], ["daily_logs", "daily_rules", "daily_presets"]);
   // Items unticked here stay (an unplanned one would vanish and pull the next button under the pointer).
   const kept = useRef(new Set<number>());
@@ -38,7 +38,7 @@ function Today({ t, presets, onOpen }: { t: string; presets: Row[]; onOpen: () =
   const done = new Set(day.logs.map((l) => l.preset_id));
   const shown = presets.filter((p) => day.planned.includes(p.id) || done.has(p.id) || kept.current.has(p.id));
   const press = (p: Row) => {
-    if (p.kind === "memo") return onOpen();
+    if (p.kind === "memo") return onOpen(noteAt(day, p.id));
     kept.current.add(p.id);
     void run(() => toggleCheck(t, p.id, day.logs));
   };
@@ -46,7 +46,7 @@ function Today({ t, presets, onOpen }: { t: string; presets: Row[]; onOpen: () =
     <section className="card daily-today" aria-label="오늘 할 일">
       <div className="section-title">
         <span>오늘 <span className="muted small">{fmtDate(t)}</span></span>
-        <button className="btn sm" onClick={onOpen}>더 기록</button>
+        <button className="btn sm" onClick={() => onOpen()}>더 기록</button>
       </div>
       {shown.length === 0 ? (
         <span className="faint small">오늘 하기로 정한 항목이 없습니다. "더 기록"에서 다른 항목을 고를 수 있습니다.</span>
@@ -62,13 +62,13 @@ function Today({ t, presets, onOpen }: { t: string; presets: Row[]; onOpen: () =
 /** Stands for a deleted item: its records show as "메모" (its delete question says so). */
 const GONE = { label: "메모", color: null, emoji: null } as unknown as Row;
 
-/** The page. `anchor` is any day of the shown week/month; `open` = the day whose dialog is open. */
+/** The page. `anchor` is any day of the shown week/month; `open` = the day whose dialog is open, and the note to open in it. */
 export default function Daily() {
   // Re-render when the first-day-of-week setting changes.
   useWeekStart();
   const [mode, setMode] = useChoice("daily.mode", ["week", "month"] as const, "week");
   const [anchor, setAnchor] = useState(today());
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<{ date: string; note?: NoteAt } | null>(null);
   // Phone layout (styles.css switches at 760px).
   const narrow = useMediaQuery("(max-width: 760px)");
   // Hidden items too: what was recorded for them still shows. Only the active ones can be picked.
@@ -91,7 +91,7 @@ export default function Daily() {
     setMode: (m: ViewMode) => setMode(m === "month" ? "month" : "week"),
     anchor,
     setAnchor,
-    openDay: setOpen,
+    openDay: (date) => setOpen({ date }),
     range: [from, to] as const,
   };
   const a = parseYmd(v?.anchor ?? anchor);
@@ -121,7 +121,7 @@ export default function Daily() {
       <div
         key={d}
         className={`daily-day ${d === t ? "today" : ""}`}
-        {...pressable(() => setOpen(d))}
+        {...pressable(() => setOpen({ date: d }))}
         title={compact && narrow && pending.length > 0 ? `${pending.length}개 남음` : undefined}
         style={compact ? { minHeight: 96, minWidth: 0, overflow: "hidden", opacity: dd.getMonth() !== a.getMonth() ? 0.45 : 1 } : undefined}
       >
@@ -140,7 +140,19 @@ export default function Daily() {
         {/* An empty week box says it can be tapped, like the diary week's "쓰기". */}
         {!compact && checks.length + pending.length + notes.length === 0 && <span className="faint small">눌러서 기록</span>}
         {!compact && notes.map((l) => (
-          <div key={l.id} className="daily-note" style={{ ["--c" as any]: pmap.get(l.preset_id)?.color }}>{richPlain(l.note)}</div>
+          // A press on a memo goes straight to its text (by keyboard: through the day's dialog).
+          <div
+            key={l.id}
+            className="daily-note"
+            title="눌러서 고치기"
+            style={{ ["--c" as any]: pmap.get(l.preset_id)?.color }}
+            onClick={(e) => {
+              e.stopPropagation();
+              setOpen({ date: d, note: { preset: l.preset_id, log: l.id } });
+            }}
+          >
+            {richPlain(l.note)}
+          </div>
         ))}
         {compact && notes.length > 0 && <span className="faint small row nowrap" style={{ gap: 2 }} title={`메모 ${notes.length}개`}><Icon svg={noteIcon} size={14} />{notes.length}</span>}
       </div>
@@ -150,7 +162,7 @@ export default function Daily() {
   return (
     <div>
       <PageHeader title="일일 관리" icon={<DailyIcon size="1.25em" />} sub="매일 할 일과 한 일을 한눈에" actions={<Link to="/settings#daily" className="btn" aria-label="항목·반복 설정" title="항목·반복 설정"><Icon svg={tuneIcon} /> <span className="btn-label">항목·반복 설정</span></Link>} />
-      {active.length > 0 && <Today key={t} t={t} presets={active} onOpen={() => { setAnchor(t); setOpen(t); }} />}
+      {active.length > 0 && <Today key={t} t={t} presets={active} onOpen={(note) => { setAnchor(t); setOpen({ date: t, note }); }} />}
       <PeriodNav p={period} modes={["week", "month"]} />
       {!presets.loading && active.length === 0 && (
         <Empty action={<Link to="/settings#daily" className="btn primary"><Icon svg={tuneIcon} /> 항목 만들기</Link>}>매일 체크할 항목(운동, 독서 등)을 먼저 만들어 주세요</Empty>
@@ -168,7 +180,7 @@ export default function Daily() {
           )}
         </div>
       )}
-      {open && <DayModal date={open} day={v?.days[open] ?? EMPTY_DAY} presets={active} all={presets.rows} onClose={() => setOpen(null)} />}
+      {open && <DayModal date={open.date} note={open.note} day={v?.days[open.date] ?? EMPTY_DAY} presets={active} all={presets.rows} onClose={() => setOpen(null)} />}
     </div>
   );
 }
