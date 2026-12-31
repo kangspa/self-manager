@@ -15,6 +15,7 @@ import { pageIcon, pageTitle } from "./nav";
 import { Sidebar } from "./Sidebar";
 import { preloadEditor } from "../components/RichText";
 import { useBackendEvents } from "./backendEvents";
+import { tellListening } from "../lib/events";
 import { TabBar } from "./TabBar";
 
 /**
@@ -158,6 +159,8 @@ export default function App() {
   useBackendEvents();
   useDailyReminders();
   useEffect(preloadPages, []);
+  // Runs after the effects of everything below, SyncConflictHost's listener included.
+  useEffect(tellListening, []);
   return (
     <HashRouter>
       <Shell />

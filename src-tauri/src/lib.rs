@@ -52,7 +52,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Listener, Manager, State};
 
 use crate::error::{Error, Result};
 
@@ -1388,13 +1388,10 @@ fn nav_guard<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
 /// The data in `dir` could not be opened: says so and ends the app. Without
 /// this the app just would not appear (a release build has no console), and
 /// deleting the folder would look like the way out.
-/// Called in `setup`, before anything else runs (like the box of `reset::finish`).
+/// Called in `setup`, before there is a window (like the box of `reset::finish`).
 #[cfg(desktop)]
 fn quit_unopened(app: &AppHandle, dir: &std::path::Path, why: &str) -> ! {
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.hide();
-    }
     app.dialog()
         .message(format!(
             "저장된 내용을 열지 못해 앱을 시작할 수 없습니다.\n\n{why}\n\n폴더: {}\n\n이 폴더를 지우지 마세요. 드라이브 백업이나 폴더 안의 live.db.before-load에 이전 내용이 남아 있을 수 있습니다. 다른 프로그램이 파일을 쓰고 있거나 저장 공간이 부족하지 않은지 확인한 뒤 앱을 다시 열어 주세요.",
@@ -1456,7 +1453,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(mobile::init())
         .plugin(nav_guard())
-        // Runs once at start, before the window loads the frontend.
+        // Runs once at start: opens the data, tidies up, then makes the window.
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let cache_dir = app.path().app_cache_dir()?;
@@ -1525,7 +1522,15 @@ pub fn run() {
             profiles::clear_removed(&app.state::<AppState>().data_dir);
             sync::clear_stale_copies(&app.state::<AppState>().cache_dir);
             let _ = attachments::gc_local(app.handle());
-            spawn_auto_load(app.handle());
+            // The first sync, once the screen hears what it has to say (lib/events.ts).
+            let handle = app.handle().clone();
+            app.once("listening", move |_| spawn_auto_load(&handle));
+            // Last, and not by Tauri itself (`create: false` in tauri.conf.json), which makes it
+            // before `setup`: on Android the page runs beside this thread, and a slow start left
+            // its first commands without the state above, so every screen stayed empty.
+            for window in &app.config().app.windows {
+                tauri::WebviewWindowBuilder::from_config(app.handle(), window)?.build()?;
+            }
             Ok(())
         })
         .on_window_event(|window, event| match event {
