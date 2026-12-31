@@ -462,6 +462,23 @@ export function Field({ label, children, hint }: { label: string; children: Reac
   );
 }
 
+/**
+ * Like Field, but not a <label>: for a field that holds buttons, a rich text's own ones included.
+ * A label presses the first of them when anything in it is clicked, so a press into a note took the
+ * cursor away again (and closed a phone's keyboard). Give an input in it its own aria-label.
+ * Used by: features (calendar, ledger, work).
+ */
+export function Block({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
+  const id = useId();
+  return (
+    <div className="field" role="group" aria-labelledby={id}>
+      <span className="field-label" id={id}>{label}</span>
+      {children}
+      {hint && <span className="field-hint">{hint}</span>}
+    </div>
+  );
+}
+
 /** A small count beside a name ("알림함 3"); nothing for 0, "99+" above 99. `what` is read out before it. Used by: app, features/ledger. */
 export function CountBadge({ n, what }: { n: number; what: string }) {
   return n > 0 ? <span className="count-badge"><span className="sr-only">{what} </span>{n > 99 ? "99+" : n}</span> : null;

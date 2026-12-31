@@ -6,7 +6,7 @@ import { isDay, isHm, useLinkQuery } from "../../lib/links";
 import { addDays, daysBetween, eventLastDay, fmtDate, joinEvents, keepLength, monthSpan, overlaps, today } from "../../lib/date";
 import { MonthGrid, PeriodNav, usePeriod, WeekColumns } from "../../components/Period";
 import { scheduleReminder, cancelReminder } from "./reminders";
-import { confirmDialog, Empty, Field, FootError, Modal, PageHeader, pressable, run, toast } from "../../components/ui";
+import { Block, confirmDialog, Empty, Field, FootError, Modal, PageHeader, pressable, run, toast } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { ColorField } from "../../components/ColorField";
 import { Icon } from "../../components/Icon";
@@ -133,12 +133,8 @@ function EventEditor({ ev, onClose }: { ev: Partial<Row>; onClose: () => void })
         </Field>
         <Field label="장소"><input value={d.location ?? ""} onChange={(e) => set("location", e.target.value)} /></Field>
       </div>
-      {/* Not a <Field> (a <label>): a press on its caption would press the first colour. */}
-      <div className="field">
-        <span className="field-label">색</span>
-        <ColorField value={d.color} onChange={(c) => set("color", c)} none="var(--accent)" />
-      </div>
-      <Field label="설명"><RichText value={d.description ?? ""} onChange={(v) => set("description", v)} owner={ev.id ? { table: "events", id: ev.id } : undefined} /></Field>
+      <Block label="색"><ColorField value={d.color} onChange={(c) => set("color", c)} none="var(--accent)" /></Block>
+      <Block label="설명"><RichText value={d.description ?? ""} onChange={(v) => set("description", v)} owner={ev.id ? { table: "events", id: ev.id } : undefined} /></Block>
       {ev.gcal_id && <div className="faint small">구글 캘린더와 연결된 일정</div>}
     </Modal>
   );

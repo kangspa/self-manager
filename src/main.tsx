@@ -9,6 +9,7 @@ import { initBlockRadius } from "./lib/blockRadius";
 import { startPrefSync } from "./lib/uiPrefs";
 import { isAndroid } from "./lib/platform";
 import { trackFullHeight } from "./lib/safeArea";
+import { followCaret } from "./lib/followCaret";
 
 /*
  * Entry point of the screen (index.html loads this file).
@@ -23,7 +24,10 @@ import { trackFullHeight } from "./lib/safeArea";
 initTheme();
 initBlockRadius();
 startPrefSync();
-if (isAndroid) trackFullHeight();
+if (isAndroid) {
+  trackFullHeight();
+  followCaret();
+}
 
 // BlockNote's "open link" button calls window.open. Windows drops new windows
 // (the button did nothing) and Android would load the site over the app. The

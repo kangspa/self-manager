@@ -50,6 +50,9 @@ export function placePopup(el: HTMLElement, x: number, y: number) {
   el.style.top = `${top}px`;
 }
 
+/** The boxes that bring up the on-screen keyboard. Used by: below, lib/followCaret. */
+export const TYPING = "input:not([type='checkbox'], [type='radio'], [type='range'], [type='date']), textarea, [contenteditable='true']";
+
 /**
  * Keeps the CSS variable --full-h: the window's height without the on-screen
  * keyboard, in px (system bars included, like 100dvh). The keyboard makes the WebView (and 100dvh)
@@ -64,7 +67,7 @@ export function trackFullHeight() {
   const set = () => {
     // Shorter while a text is being edited = the keyboard. Any other change
     // (rotation, split screen) counts.
-    const typing = document.activeElement?.matches("input:not([type='checkbox'], [type='radio'], [type='range'], [type='date']), textarea, [contenteditable='true']");
+    const typing = document.activeElement?.matches(TYPING);
     if (typing && window.innerWidth === width && window.innerHeight <= full) return;
     // Turned with the keyboard open: the height without it is the width from before.
     const turned = typing && width > 0 && Math.abs(window.innerWidth - full) < 2;
@@ -83,5 +86,5 @@ export function trackFullHeight() {
 // The height last stored in --full-h (0 on a PC).
 let full = 0;
 
-/** How much of the window the on-screen keyboard takes now, in px (0 on a PC). Used by: lib/keepScroll. */
+/** How much of the window the on-screen keyboard takes now, in px (0 on a PC). Used by: lib/keepScroll, lib/followCaret. */
 export const keyboardHeight = () => Math.max(0, full - window.innerHeight);

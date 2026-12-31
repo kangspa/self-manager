@@ -7,7 +7,7 @@ import { userWrite } from "../../lib/failedWrites";
 import { useRows } from "../../lib/hooks";
 import { readStore, writeStore } from "../../lib/storage";
 import { useHeldRows } from "../../lib/heldRows";
-import { confirmDialog, Empty, Field, Modal, run, Seg, SteadyText, toast } from "../../components/ui";
+import { Block, confirmDialog, Empty, Field, Modal, run, Seg, SteadyText, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import syncIcon from "@material-symbols/svg-400/rounded/sync.svg?raw";
 import editNoteIcon from "@material-symbols/svg-400/rounded/edit_note.svg?raw";
@@ -15,7 +15,7 @@ import deleteSweepIcon from "@material-symbols/svg-400/rounded/delete_sweep.svg?
 import warningIcon from "@material-symbols/svg-400/rounded/warning.svg?raw";
 import { mmdd, won, ymd } from "../../lib/date";
 import { ExpenseEditor } from "./ExpenseEditor";
-import { Block, useLedgerOptions } from "./ledgerShared";
+import { useLedgerOptions } from "./ledgerShared";
 import { BANK_PRESETS } from "./bankPresets";
 import { startValues } from "./notifRule";
 

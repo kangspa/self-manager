@@ -3,11 +3,11 @@ import { api, db, Row } from "../../lib/api";
 import { useLoad, useRows, useToday } from "../../lib/hooks";
 import { changedOnly } from "../../lib/json";
 import { addDays, daysUntil, fmtDate, monthRange, parseYmd, WEEKDAYS, won } from "../../lib/date";
-import { confirmDialog, Empty, Field, Modal, MoneyInput, OptionChip, OptionSelect, pressable, run, toast } from "../../components/ui";
+import { Block, confirmDialog, Empty, Field, Modal, MoneyInput, OptionChip, OptionSelect, pressable, run, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 import { RichText } from "../../components/RichText";
-import { Block, useLedgerOptions } from "./ledgerShared";
+import { useLedgerOptions } from "./ledgerShared";
 import { DayBox } from "../../components/DayBox";
 import { firstLive } from "../../lib/filters";
 
@@ -129,7 +129,7 @@ function SubEditor({ row, onClose }: { row: Partial<Row>; onClose: () => void })
         <Field label="시작일 (선택)"><DayBox value={d.start_date ?? ""} onChange={(v) => set("start_date", v || null)} /></Field>
         <Field label="종료일 (선택)"><DayBox value={d.end_date ?? ""} onChange={(v) => set("end_date", v || null)} /></Field>
       </div>
-      <Field label="메모"><RichText value={d.memo ?? ""} onChange={(v) => set("memo", v)} owner={row.id ? { table: "subscriptions", id: row.id } : undefined} /></Field>
+      <Block label="메모"><RichText value={d.memo ?? ""} onChange={(v) => set("memo", v)} owner={row.id ? { table: "subscriptions", id: row.id } : undefined} /></Block>
       <label className="row"><input type="checkbox" checked={!!d.active} onChange={(e) => set("active", e.target.checked ? 1 : 0)} /> 사용 중</label>
     </Modal>
   );

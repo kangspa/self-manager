@@ -99,18 +99,3 @@ export function BasisToggle({ value, onChange, withDelivery = false }: { value: 
   );
 }
 
-/**
- * Like Field, but not a <label>: for a field whose control or hint holds
- * buttons (a label would press the first one when its text is clicked, and a
- * button inside a label is invalid). Give the input its own aria-label.
- * Used by: Lists (TemplateEditor), ExpenseEditor (출금 날짜), Subscriptions (결제일), Inbox (예시 문구).
- */
-export function Block({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }) {
-  return (
-    <div className="field">
-      <span className="field-label">{label}</span>
-      {children}
-      {hint && <span className="field-hint">{hint}</span>}
-    </div>
-  );
-}

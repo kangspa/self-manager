@@ -4,11 +4,11 @@ import { db, Row } from "../../lib/api";
 import { useAutosave, useRows } from "../../lib/hooks";
 import { today } from "../../lib/date";
 import { LooseFiles } from "../../components/Attachments";
-import { confirmDialog, toast, Field, FootError, Modal, MoneyInput, OptionSelect } from "../../components/ui";
+import { Block, confirmDialog, toast, Field, FootError, Modal, MoneyInput, OptionSelect } from "../../components/ui";
 import { RichText } from "../../components/RichText";
 import { Icon } from "../../components/Icon";
 import openIcon from "@material-symbols/svg-400/rounded/open_in_new.svg?raw";
-import { Block, paidDay, useLedgerOptions } from "./ledgerShared";
+import { paidDay, useLedgerOptions } from "./ledgerShared";
 import { DayBox } from "../../components/DayBox";
 
 /**
@@ -160,9 +160,9 @@ export function ExpenseEditor({ row, onClose, create }: { row: Partial<Row>; onC
           </div>
         </Block>
       </div>
-      <Field label="메모">
+      <Block label="메모">
         <RichText value={d.memo ?? ""} onChange={(v) => set("memo", v)} placeholder="구매 이유, 옵션, 교환/환불 메모 등 자유롭게" owner={row.id ? { table: "expenses", id: row.id } : undefined} />
-      </Field>
+      </Block>
       {/* Attachments need a saved row to hang on, so only for an existing expense. */}
       {!isNew && <LooseFiles ownerTable="expenses" ownerId={row.id} texts={[d.memo]} />}
       {d.raw_text && (

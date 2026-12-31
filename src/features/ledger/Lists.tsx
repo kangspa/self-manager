@@ -5,11 +5,11 @@ import { useMediaQuery, useRows, useStats } from "../../lib/hooks";
 import { usePref } from "../../lib/uiPrefs";
 import { liveIds } from "../../lib/filters";
 import { MultiFilter } from "../../components/MultiFilter";
-import { confirmDialog, Empty, Field, Modal, Seg } from "../../components/ui";
+import { Block, confirmDialog, Empty, Field, Modal, Seg } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 import editIcon from "@material-symbols/svg-400/rounded/edit.svg?raw";
-import { BasisToggle, Block, CapNotice, LedgerTotal, LIST_CAP, useLedgerOptions } from "./ledgerShared";
+import { BasisToggle, CapNotice, LedgerTotal, LIST_CAP, useLedgerOptions } from "./ledgerShared";
 import { ExpenseTable } from "./ExpenseTable";
 import { DEFAULT_TEMPLATE, ListTemplate, listPath, newTemplateId, ORDERS, PASTS, templateQuery, templateSummary, useTemplates } from "./ledgerTemplates";
 
