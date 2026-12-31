@@ -137,15 +137,14 @@ export default function Expenses({ onEdit }: { onEdit: (r: Row) => void }) {
       <MultiFilter label="상태" options={o.status} value={fStatus} onChange={setFStatus} />
     </>
   );
-  const clear = (
-    <button className="link-btn small" style={{ visibility: filtered ? undefined : "hidden" }} onClick={() => (setFLoc([]), setFItem([]), setFStatus([]))}>필터 해제</button>
-  );
+  const clearAll = () => (setFLoc([]), setFItem([]), setFStatus([]));
 
   return (
     <div>
       <div className="row" style={{ marginBottom: 12 }}>
         {/* Range picker; switching to "기간 지정" starts from the range shown now. */}
         <Seg
+          fill
           title="조회 기간"
           value={range.mode === "last" ? range.months : range.mode}
           items={[["month", "월별"], ...LAST.map((n) => [n, n === 12 ? "1년" : `${n}개월`] as const), ["custom", "기간 지정"]]}
@@ -186,9 +185,10 @@ export default function Expenses({ onEdit }: { onEdit: (r: Row) => void }) {
         <>
           <div className="exp-picks">
             {picks}
-            <ChoiceMenu wide label="날짜 기준" value={basis} items={BASES} onChange={setBasis} />
+            <ChoiceMenu wide label="날짜 기준" value={basis} items={BASES} short={BASIS_LABEL} onChange={setBasis} />
             <ChoiceMenu wide label="날짜 정렬" value={order} items={ORDERS} onChange={setOrder} />
-            {clear}
+            {/* The sixth cell, there also with nothing to clear: no hole beside the order. */}
+            <button className="btn ghost exp-clear" disabled={!filtered} onClick={clearAll}>필터 해제</button>
           </div>
           <div className="ledger-sum" style={{ marginBottom: 12 }}><LedgerTotal st={cur} /></div>
         </>
@@ -200,7 +200,7 @@ export default function Expenses({ onEdit }: { onEdit: (r: Row) => void }) {
             <Seg title="날짜 정렬" value={order} items={ORDERS} onChange={setOrder} />
             {/* Here, not beside the filters: it would add a line there whenever a filter is chosen. */}
             <span className="ledger-sum">
-              {clear}
+              <button className="link-btn small" style={{ visibility: filtered ? undefined : "hidden" }} onClick={clearAll}>필터 해제</button>
               <LedgerTotal st={cur} />
             </span>
           </div>

@@ -126,6 +126,7 @@ function TemplateList({ t, onEdit }: { t: ListTemplate; onEdit: (r: Row) => void
  */
 function TemplateEditor({ tpl, isNew, onSave, onDelete, onClose }: { tpl: ListTemplate; isNew: boolean; onSave: (t: ListTemplate) => void; onDelete: () => void; onClose: () => void }) {
   const o = useLedgerOptions();
+  const narrow = useMediaQuery("(max-width: 760px)");
   const [d, setD] = useState(tpl);
   const set = (p: Partial<ListTemplate>) => setD((x) => ({ ...x, ...p }));
   const save = () => onSave({ ...d, name: d.name.trim() || "이름 없는 템플릿" });
@@ -148,13 +149,13 @@ function TemplateEditor({ tpl, isNew, onSave, onDelete, onClose }: { tpl: ListTe
         <input value={d.name} onChange={(e) => set({ name: e.target.value })} onKeyDown={(e) => e.key === "Enter" && !e.nativeEvent.isComposing && save()} autoFocus={isNew} placeholder="예: 이번 분기 식비" />
       </Field>
       <Block label="조회 기간" hint="오늘부터 거슬러 올라갈 기간입니다. 오늘 이후 날짜의 지출은 항상 포함됩니다.">
-        <Seg buttonType="button" value={d.past} items={PASTS} onChange={(past) => set({ past })} style={{ flexWrap: "wrap" }} />
+        <Seg buttonType="button" value={d.past} items={PASTS.map(([k, text]) => [k, text.replace("최근 ", "")] as const)} onChange={(past) => set({ past })} />
       </Block>
       <Block label="날짜 기준"><BasisToggle value={d.basis} onChange={(basis) => set({ basis })} withDelivery /></Block>
       <Block label="정렬"><Seg buttonType="button" value={d.order} items={ORDERS} onChange={(order) => set({ order })} /></Block>
       <Block label="필터 (고르지 않으면 전체)">
-        <div className="row">
-          <MultiFilter label="결제 위치" options={o.loc} value={d.loc} onChange={(loc) => set({ loc })} />
+        <div className="row exp-picks">
+          <MultiFilter label={narrow ? "위치" : "결제 위치"} options={o.loc} value={d.loc} onChange={(loc) => set({ loc })} />
           <MultiFilter label="품목" options={o.item} value={d.item} onChange={(item) => set({ item })} />
           <MultiFilter label="상태" options={o.status} value={d.status} onChange={(status) => set({ status })} />
         </div>

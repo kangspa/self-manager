@@ -254,8 +254,9 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; }
  * Why: a plain .grow is flex-basis 0, so in a wrapping row the name box counts
  * as 0px and the fixed controls squeeze it to nothing. Here it has a real basis,
  * so the controls group wraps to the next line as a whole instead.
- * Phones: the name always takes the first line (beside at most one leading
- * icon / dot, up to 52px wide) and the controls sit on the line below.
+ * Phones: the name takes the first line (beside at most one leading
+ * icon / dot, up to 52px wide) and the controls sit on the line below;
+ * with .one-line they stay beside the name.
  * Works on a .row or a .list-row (add the class next to it).
  */
 .edit-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -267,6 +268,11 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; }
   .edit-tools { flex: 1 1 100%; justify-content: flex-end; }
   /* A select first in the tools (e.g. 체크형/메모형) stays at the left. */
   .edit-tools > select:first-child { margin-right: auto; }
+  /* .one-line: a short name and only small buttons fit beside each other, as on a PC. */
+  .edit-row.one-line { flex-wrap: nowrap; }
+  .edit-row.one-line > .grow { flex: 1 1 0; }
+  .edit-row.one-line > .edit-tools { flex: 0 0 auto; flex-wrap: nowrap; gap: 0; }
+  .edit-row.one-line > .edit-tools > .icon-btn { width: 32px; }
 }
 /* A label + control pair that must not be split or squeezed (e.g. "꼭 해야 하는 날" + its select). */
 .label-pair { display: inline-flex; align-items: center; gap: 8px; flex-wrap: nowrap; max-width: 100%; }
@@ -284,6 +290,23 @@ h1, h2, h3, h4 { margin: 0; font-weight: 650; }
 .btn.danger { color: var(--danger); }
 .modal-foot .btn.danger { background: var(--danger-solid); border-color: var(--danger-solid); color: #fff; }
 .btn.sm { padding: 3px 9px; font-size: 13px; }
+/*
+ * Buttons that belong together: <div className="btn-group"> (page body; dialogs have .modal-foot).
+ * One rule for all of them, 8px apart:
+ *   PC     natural widths beside each other.
+ *   phone, and a half-width card on a PC
+ *          they share the line evenly. One that does not fit beside the others takes a whole line,
+ *          and long ones stand below each other: never a leftover button of an odd width.
+ * A button on its own keeps its width.
+ */
+.btn-group { display: flex; flex-wrap: wrap; gap: 8px; }
+/* A label is never cut there: the button takes a line of its own instead. */
+.btn-group .steady-text { min-width: max-content; }
+.grid2 .btn-group > .btn { flex: 1 1 130px; justify-content: center; }
+@media (max-width: 760px) {
+  .btn-group:not(:has(> :only-child)) { flex: 1 1 100%; }
+  .btn-group > .btn:not(:only-child) { flex: 1 1 130px; justify-content: center; }
+}
 .btn.ghost { border-color: transparent; background: transparent; }
 .btn.ghost:hover { background: var(--hover); }
 /* inline-flex centres the icon (an inline svg would sit on the text baseline, 2-3px high). */
@@ -403,6 +426,12 @@ input[type="radio"] { margin: 0; flex-shrink: 0; }
 .seg::-webkit-scrollbar { display: none; }
 .seg button { border: 0; background: transparent; padding: 6px 12px; cursor: pointer; color: var(--text-soft); white-space: nowrap; flex-shrink: 0; font-weight: 500; }
 .seg button.on { background: var(--accent-soft); color: var(--accent-text); }
+/* As wide as the controls above and below it: in a form always, elsewhere (Seg `fill`) on a phone. */
+.field > .seg button { flex: 1 0 auto; }
+@media (max-width: 760px) {
+  .seg.fill { display: flex; flex: 1 1 100%; }
+  .seg.fill button { flex: 1 0 auto; padding: 6px; }
+}
 
 .chip { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 4px; font-size: 12.5px; white-space: nowrap; background: color-mix(in srgb, var(--c) 18%, transparent); color: color-mix(in srgb, var(--c) var(--chip-ink), var(--text)); font-weight: 550; }
 /* An outline, not a border: switching the chip on or off keeps its size. */
@@ -571,8 +600,10 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .daily-day.today { border-color: var(--accent); }
 .daily-day-h { font-size: 12.5px; font-weight: 650; display: flex; justify-content: space-between; }
 .daily-note { font-size: 12px; color: var(--text-soft); white-space: pre-wrap; border-left: 2px solid var(--c, var(--line)); padding-left: 6px; }
-.preset-pick { display: flex; flex-wrap: wrap; gap: 8px; }
-.preset-btn { border: 1px solid var(--btn-line); background: var(--btn); border-radius: 18px; padding: 6px 14px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; font-weight: 500; }
+/* Equal columns (two on a phone), the mark of each item at its right end. */
+.preset-pick { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 8px; }
+.preset-btn { border: 1px solid var(--btn-line); background: var(--btn); border-radius: 18px; padding: 6px 12px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; font-weight: 500; text-align: left; min-width: 0; overflow-wrap: anywhere; }
+.preset-mark { margin-left: auto; }
 .preset-btn:hover { background: var(--btn-hover); }
 .preset-btn.planned { border-style: dashed; border-color: var(--text-faint); color: var(--text-soft); }
 /* Today's items above the week (Daily): ticked in one press. */
@@ -834,6 +865,11 @@ a.btn { text-decoration: none; color: inherit; }
   .cpick-side { width: 100%; }
 }
 .colors.wrap { flex-wrap: wrap; align-items: center; }
+/* A phone: columns over the whole width, "다른 색" on a line of its own. */
+@media (max-width: 760px) {
+  .colors.wrap { display: grid; grid-template-columns: repeat(auto-fill, 28px); justify-content: space-between; gap: 8px 4px; }
+  .colors.wrap > .color-more { grid-column: 1 / -1; justify-self: start; }
+}
 .color-more { display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--btn-line); background: var(--btn); border-radius: 12px; padding: 1px 9px 1px 3px; font-size: 12.5px; cursor: pointer; height: 24px; }
 .color-more:hover { background: var(--btn-hover); }
 /* The chosen colour is not in the palette: this button shows it. */
@@ -918,11 +954,12 @@ a.btn { text-decoration: none; color: inherit; }
      status / dates. So choosing another kind moves none of them, and the text below stays too.
      The phase box's width leaves no room for it on line 1 and enough for the status beside it. */
   .work-item-meta > .spacer { display: none; }
-  .work-item-meta > .wi-project { flex: 1 1 110px; }
+  .work-item-meta > .wi-kind, .work-item-meta > .wi-project { flex: 1 1 110px; }
   .work-item-meta > .icon-btn { order: 1; margin-left: auto; }
   .work-item-meta > .wi-phase { order: 2; flex: 1 1 calc(100% - 100px); }
   .work-item-meta > .wi-status { order: 3; }
-  .work-item-meta > .date-range { order: 4; }
+  .work-item-meta > .date-range { order: 4; flex: 1 1 100%; }
+  .work-item-meta > .date-range input { flex: 1; min-width: 0; }
   /* Android shows dates as "2026. 11. 22." - wider than on PC. */
   .date-range input { width: 152px; }
   .work-children { margin-left: -4px; }
@@ -1039,7 +1076,9 @@ a.profile-item { text-decoration: none; }
 .chat-empty-title { font-size: 20px; font-weight: 600; }
 /* Even lines on a phone instead of one word left alone on the second line. */
 .chat-empty > .faint { text-wrap: balance; max-width: 34em; }
-.chat-examples { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 10px; }
+/* Two by two on a PC, below each other on a phone. */
+.chat-examples { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 8px; width: min(100%, 580px); margin-top: 10px; }
+.chat-examples > .chip-btn { padding: 8px 14px; }
 .chip-btn { border: 1px solid var(--btn-line); background: var(--btn); color: var(--text); border-radius: 16px; padding: 6px 12px; cursor: pointer; font: inherit; font-size: 13px; }
 .chip-btn:hover { background: var(--btn-hover); }
 .chat-notice { border-color: var(--accent); }
@@ -1161,13 +1200,20 @@ a.profile-item { text-decoration: none; }
 .ai-note-date { min-width: 8.6em; text-align: right; }
 .ai-note-tools { margin-bottom: 8px; }
 .ai-note-status { min-height: 34px; }
-.ai-note-tools input[type="date"] { width: auto; }
+.ai-note-tools input[type="date"] { width: auto; margin-left: auto; }
 .ai-note-tabs { margin: 10px 0; }
 .ai-note-audio { margin-bottom: 8px; min-height: 36px; }
 .ai-note-audio audio { min-width: 200px; height: 36px; }
 /* The player's place until the file is known. */
 .ai-note-audio-wait { flex: 1; min-width: 200px; height: 36px; display: flex; align-items: center; }
 .ai-note-minutes { padding: 4px 6px; }
+@media (max-width: 760px) {
+  /* Below the buttons: the day over the whole line, with delete at its end. */
+  .ai-note-tools input[type="date"] { flex: 1; margin-left: 0; }
+  /* The player over the whole line, then its length and the file button. */
+  .ai-note-audio > .grow, .ai-note-audio-wait { flex: 1 1 100%; }
+  .ai-note-audio > .btn { margin-left: auto; }
+}
 .rec-controls { gap: 6px; flex-shrink: 0; }
 .rec-controls .steady-now { text-align: center; }
 .rec-start { color: var(--danger); }
@@ -1253,6 +1299,7 @@ a.profile-item { text-decoration: none; }
 .multi-filter-pop.fit .chip { white-space: normal; overflow-wrap: anywhere; min-width: 0; }
 .inbox-guess { margin-top: 4px; font-size: 13px; }
 /* The ledger's toolbars (Expenses, Dashboard): every choice takes the same lines, so what stands below never moves. */
+.dash-bar { margin-bottom: 14px; }
 .range-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 12px; }
 .range-ctl { display: flex; align-items: center; gap: 8px; }
 .range-boxes { display: inline-flex; align-items: center; gap: 8px; }
@@ -1272,7 +1319,9 @@ a.profile-item { text-decoration: none; }
 /* No room for the days beside the longest controls: a line of their own in every mode. */
 @media (max-width: 960px) { .range-text { flex: 1 1 100%; text-align: right; } }
 @media (max-width: 760px) {
+  .dash-bar > .spacer { display: none; }
   .range-ctl, .range-boxes { flex: 1 1 100%; }
+  .range-ctl > input[type="month"] { flex: 1; min-width: 0; }
   .range-boxes input { flex: 1 1 0; width: auto; min-width: 0; }
   /* The second line: the days covered, then the two buttons at the right end. */
   .range-text { order: 1; flex: 1; margin-left: 0; text-align: left; line-height: 22.5px; } /* as tall as .range-open, which 월별 does not have */
@@ -1283,6 +1332,7 @@ a.profile-item { text-decoration: none; }
   /* 지출 내역: filters, day basis, order and "필터 해제" in six equal cells. */
   .exp-picks { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 6px; margin-bottom: 10px; }
   .exp-picks .btn { width: 100%; justify-content: space-between; padding: 8px 3px 8px 8px; gap: 0; }
+  .exp-picks .exp-clear { justify-content: center; }
   .exp-picks .steady-now { text-align: left; }
 }
 /* 정기 결제 dialog: the day controls of any cycle, one line of one height. */

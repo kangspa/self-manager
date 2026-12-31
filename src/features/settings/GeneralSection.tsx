@@ -98,7 +98,7 @@ export default function GeneralSection() {
           </div>
         ))}
         {/* Always there, so the card below does not move with the first change. */}
-        <button className="btn sm ghost" style={{ marginTop: 8 }} disabled={order.length === 0} onClick={() => setOrder([])}>기본 순서로</button>
+        <button className="btn sm" style={{ marginTop: 10 }} disabled={order.length === 0} onClick={() => setOrder([])}>기본 순서로</button>
       </div>
     </div>
     <VersionCard />
@@ -142,7 +142,7 @@ function VersionCard() {
 
 /**
  * The colour palette (lib/colors): the fixed colours offered wherever a colour
- * is picked. A press on a colour changes or deletes it; "+" adds one. Colours
+ * is picked. A press on a colour changes or deletes it; "색 추가" adds one. Colours
  * already given to items stay as they are.
  */
 function PaletteCard() {
@@ -160,9 +160,11 @@ function PaletteCard() {
       <div className="section-hint">색을 고르는 곳마다 먼저 보이는 색입니다. 눌러서 바꾸거나 지웁니다. 팔레트를 바꿔도 이미 색을 정한 항목은 그대로입니다.</div>
       <div className="colors wrap">
         {palette.map((c, i) => <button key={c} type="button" className="color-dot" title={c} aria-label={`${c} 바꾸기`} style={{ background: c }} onClick={() => setEdit(i)} />)}
-        {palette.length < PALETTE_MAX && <button type="button" className="color-more" onClick={() => setEdit("new")}><span className="color-more-dot" />색 추가</button>}
       </div>
-      <button className="btn sm ghost" style={{ marginTop: 8 }} disabled={same} onClick={() => save(DEFAULT_PALETTE)}>기본 팔레트로</button>
+      <div className="btn-group" style={{ marginTop: 12 }}>
+        <button className="btn sm" disabled={palette.length >= PALETTE_MAX} title={palette.length >= PALETTE_MAX ? `색은 ${PALETTE_MAX}개까지 둘 수 있습니다` : undefined} onClick={() => setEdit("new")}><span className="color-more-dot" />색 추가</button>
+        <button className="btn sm" disabled={same} onClick={() => save(DEFAULT_PALETTE)}>기본 팔레트로</button>
+      </div>
       {edit !== null && (
         <ColorDialog
           title={edit === "new" ? "팔레트에 색 추가" : "팔레트 색 바꾸기"}

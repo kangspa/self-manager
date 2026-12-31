@@ -83,7 +83,7 @@ function TestModal({ apps, onClose }: { apps: Row[]; onClose: () => void }) {
       </Field>
       {/* A line for every app, with or without examples, so the select just used stays in place. */}
       <Block label="예시 문구">
-        <div className="row" style={{ minHeight: 34 }}>
+        <div className="btn-group" style={{ minHeight: 34, alignItems: "center" }}>
           {samples.map(([name, t, x]) => <button key={name} className="btn sm" onClick={() => { setTitle(t); setText(x); }}>{name}</button>)}
           {samples.length === 0 && <span className="faint small">이 앱은 예시 문구가 없습니다</span>}
         </div>
@@ -237,14 +237,13 @@ export default function Inbox() {
         )}
       </div>
       {/* A Seg, not a second underlined tab bar under the ledger's own tabs. */}
-      <div className="row" style={{ marginBottom: 8 }}>
-        <Seg title="알림 상태" value={tab} onChange={setTab} items={STATUSES} />
-        <span className="spacer" />
+      <div className="row nowrap" style={{ marginBottom: 8 }}>
+        <Seg fill title="알림 상태" value={tab} onChange={setTab} items={STATUSES} />
         {/* The phone's fetch / type-in buttons stay on this tab's own row (the app header
             keeps the ledger-wide buttons, the same on every tab); icons only on a phone. */}
         {isAndroid && (
           <>
-            <button className="btn ledger-icon-m" aria-label="지금 가져오기" title="지금 가져오기" onClick={fetchNow}>
+            <button className="btn ledger-icon-m" style={{ marginLeft: "auto" }} aria-label="지금 가져오기" title="지금 가져오기" onClick={fetchNow}>
               <Icon svg={syncIcon} /> <span className="btn-label">지금 가져오기</span>
             </button>
             <button className="btn ledger-icon-m" aria-label="문구로 추가" title="문구로 추가" onClick={() => setTest(true)}>

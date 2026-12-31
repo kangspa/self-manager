@@ -216,7 +216,7 @@ export function WorkItem({ item, projects, phases, notes, kidsOf, showProject, o
         <div className="work-item-body">
           <div className="work-item-metabox">
           <div className="row work-item-meta">
-            <select value={kind} onChange={(e) => changeKind(item, e.target.value as Kind)} style={{ width: 110 }} aria-label="종류">
+            <select className="wi-kind" value={kind} onChange={(e) => changeKind(item, e.target.value as Kind)} style={{ width: 110 }} aria-label="종류">
               {(Object.keys(KIND) as Kind[]).map((k) => <option key={k} value={k}>{KIND[k].label}</option>)}
             </select>
             {showProject && (

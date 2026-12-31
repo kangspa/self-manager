@@ -102,8 +102,10 @@ function ModelList({ kind, models, selected, onSelect, progress, reload, android
       </div>
       <div className="row">
         <input className="grow" style={{ flexBasis: 200 }} aria-label="추가할 모델 주소" placeholder={gguf ? "다른 모델 추가: https://…/모델.gguf" : "다른 모델 추가: https://…/ggml-….bin"} value={url} onChange={(e) => setUrl(e.target.value)} />
-        <button className="btn sm" disabled={!url.trim()} onClick={() => { download(undefined, url.trim()); setUrl(""); }}>주소로 받기</button>
-        {!android && <button className="btn sm" onClick={importFile}>파일에서 추가</button>}
+        <div className="btn-group">
+          <button className="btn" disabled={!url.trim()} onClick={() => { download(undefined, url.trim()); setUrl(""); }}>주소로 받기</button>
+          {!android && <button className="btn" onClick={importFile}>파일에서 추가</button>}
+        </div>
       </div>
     </>
   );

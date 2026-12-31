@@ -185,22 +185,22 @@ export default function SyncSection() {
       <div className="grid2 section">
         <div className="card">
           <div className="section-title">저장</div>
-          <div className="row">
-            <button className="btn" disabled={!!busy} onClick={() => act("manual", () => api.manualSave(), "현재 내용을 수동 저장했습니다")}><Icon svg={saveIcon} /> 이 기기에 수동 저장</button>
+          <div className="btn-group">
+            <button className="btn" title="이 기기에 따로 한 벌 저장합니다" disabled={!!busy} onClick={() => act("manual", () => api.manualSave(), "현재 내용을 수동 저장했습니다")}><Icon svg={saveIcon} /> 수동 저장</button>
             <button className="btn primary" disabled={!!busy || !st.logged_in} onClick={() => act("drive-up", async () => { const o = await api.driveBackup(); if (o.kind !== "needs_choice") toast(describe(o), "ok"); }, "")}><Icon svg={cloudUploadIcon} /> <SteadyText sizes={["백업 중…", "드라이브에 백업"]}>{busy === "drive-up" ? "백업 중…" : "드라이브에 백업"}</SteadyText></button>
             <button className="btn" disabled={!!busy || !st.logged_in} onClick={() => act("drive-sync", async () => { const o = await api.syncNow(); if (o.kind !== "needs_choice") toast(describe(o), "ok"); }, "")}><Icon svg={syncIcon} /> <SteadyText sizes={["동기화 중…", "지금 동기화"]}>{busy === "drive-sync" ? "동기화 중…" : "지금 동기화"}</SteadyText></button>
           </div>
-          <div className="faint small" style={{ marginTop: 6 }}>
+          <div className="faint small" style={{ marginTop: 10 }}>
             드라이브에도 다른 기기의 새 변경이 있으면 덮어쓰지 않고 양쪽을 합친 뒤 올립니다. 같은 항목이 양쪽에서 다르게 바뀐 경우에만 어느 쪽을 우선할지 묻습니다. 양쪽에서 고친 일정은 묻지 않고 나중에 고친 쪽을 씁니다.
           </div>
         </div>
         <div className="card">
           <div className="section-title">불러오기 (현재 내용 덮어쓰기)</div>
-          <div className="row">
+          <div className="btn-group">
             <button className="btn" disabled={!!busy || !st.manual_saved_at} onClick={async () => (await confirmDialog(`수동 저장본(${fmtTs(st.manual_saved_at)})으로 현재 내용을 덮어씁니다.\n지금 화면의 내용은 사라집니다. 계속할까요?`, true)) && act("load-manual", () => api.loadManual(), "")}>수동 저장본 불러오기</button>
             <button className="btn" disabled={!!busy || !st.drive} onClick={async () => (await confirmDialog(`드라이브 백업(${fmtTs(st.drive?.local_modified)} 내용)으로 현재 내용을 덮어씁니다.\n지금 화면의 내용은 사라집니다. 계속할까요?`, true)) && act("drive-down", () => api.driveLoad(), "")}><SteadyText sizes={["불러오는 중…", "드라이브 백업 불러오기"]}>{busy === "drive-down" ? "불러오는 중…" : "드라이브 백업 불러오기"}</SteadyText></button>
           </div>
-          <div className="faint small" style={{ marginTop: 6 }}>덮어쓰기 직전 내용은 데이터 폴더의 <code>live.db.before-load</code>에 한 벌 남겨 둡니다.</div>
+          <div className="faint small" style={{ marginTop: 10 }}>덮어쓰기 직전 내용은 데이터 폴더의 <code>live.db.before-load</code>에 한 벌 남겨 둡니다.</div>
         </div>
       </div>
 

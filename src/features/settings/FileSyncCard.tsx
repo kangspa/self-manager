@@ -59,7 +59,7 @@ export default function FileSyncCard({ loggedIn }: { loggedIn: boolean }) {
         <span>이 크기 이하 파일만 드라이브에 동기화</span>
         <input type="number" min={0} step={1} value={typed ?? (sum ? String(sum.limit_mb) : "")} onChange={(e) => setTyped(e.target.value)} onBlur={() => typed?.trim() === "" && setTyped(null)} style={{ width: 90 }} aria-label="동기화할 최대 파일 크기(MB)" />
         <span>MB</span>
-        <button className="btn sm" onClick={saveLimit} disabled={limit === null || limit < 0}>적용</button>
+        <button className="btn" onClick={saveLimit} disabled={limit === null || limit < 0}>적용</button>
       </div>
       <p className="faint small" style={{ marginTop: 0 }}>
         기본값은 이 기준을 따르고, 파일마다 <b>길게 누르기(우클릭)</b>로 "항상 동기화 / 동기화 안 함"을 따로 정할 수 있습니다.

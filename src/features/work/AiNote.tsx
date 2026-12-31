@@ -291,10 +291,11 @@ function AiNoteBody({ m }: { m: Row }) {
   return (
     <div className="ai-note-panel">
       <div className="row ai-note-tools">
-        <button className="btn sm" disabled={working || !(m.duration_sec > 0)} onClick={() => run(() => api.meetingTranscribe(mid), "받아쓰기를 마쳤습니다")}>① 받아쓰기</button>
-        <button className="btn sm primary" disabled={working || !hasTranscript} onClick={summarize}>② AI 요약·정리</button>
-        <button className="btn sm" onClick={importFile} disabled={busy || working}>오디오 파일 가져오기</button>
-        <span className="spacer" />
+        <div className="btn-group">
+          <button className="btn sm" disabled={working || !(m.duration_sec > 0)} onClick={() => run(() => api.meetingTranscribe(mid), "받아쓰기를 마쳤습니다")}>① 받아쓰기</button>
+          <button className="btn sm primary" disabled={working || !hasTranscript} onClick={summarize}>② AI 요약·정리</button>
+          <button className="btn sm" onClick={importFile} disabled={busy || working}>오디오 파일 가져오기</button>
+        </div>
         <DayBox value={m.date ?? ""} onChange={(v) => v && db.upsert("meetings", { id: mid, date: v })} aria-label="날짜" />
         <button className="icon-btn danger" aria-label="AI 노트 삭제" title="AI 노트 삭제" onClick={async () => (await confirmDialog("이 AI 노트와 녹음 파일을 삭제할까요?", true)) && deleteNote(mid)}><Icon svg={deleteIcon} size={20} /></button>
       </div>
@@ -354,7 +355,7 @@ function AiNoteBody({ m }: { m: Row }) {
           {/* Both always there (disabled with nothing to use): coming with the first letter or
               the first to-do, they would push the editor being typed in. The count is last,
               and work_log_id (known at once, unlike `item`) names the first one. */}
-          <div className="row" style={{ marginBottom: 6 }}>
+          <div className="btn-group" style={{ marginBottom: 8 }}>
             <button className="btn sm" disabled={!summary || !ownerKnown} onClick={toWorkLog}>{m.work_log_id && !(ownerKnown && !item) ? "업무 내용에 요약 붙이기" : "업무 기록으로 추가"}</button>
             <button className="btn sm tabnum" disabled={!items.length} onClick={toTasks}>할 일 {items.length}개 → 체크리스트</button>
           </div>

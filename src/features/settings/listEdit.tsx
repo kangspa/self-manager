@@ -14,7 +14,7 @@ import deleteIcon from "@material-symbols/svg-400/rounded/delete.svg?raw";
  * the same row layout for every list: a row is
  *   <div className="edit-row"> [icon / colour] <input className="grow" aria-label=…/>
  *     <div className="edit-tools"> [kind select] <MoveButtons/> <HideButton/> <DeleteButton/> </div></div>
- * (.edit-row in styles.css puts the name on its own line on phones;
+ * (.edit-row in styles.css puts the name on its own line on phones, unless it is .one-line;
  * MoveButtons is in components/ui).
  * Used by: OptionsSection (option values), TemplateSections (daily items),
  * GeneralSection (sidebar menus).

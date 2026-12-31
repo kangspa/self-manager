@@ -52,7 +52,7 @@ export function EmojiPicker({ value, onChange }: { value: string | null; onChang
             if (first && /\p{Extended_Pictographic}|\p{Regional_Indicator}/u.test(first)) onChange(first);
           }}
         />
-        <button type="button" className="btn sm" onClick={() => onChange(null)} disabled={!value}>이모지 없음</button>
+        <button type="button" className="btn" onClick={() => onChange(null)} disabled={!value}>이모지 없음</button>
       </div>
     </div>
   );

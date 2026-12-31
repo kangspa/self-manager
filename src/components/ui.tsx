@@ -424,10 +424,12 @@ export function Tabs<T extends string>({ value, onChange, items, label }: { valu
 /**
  * A row of joined toggle buttons where exactly one is on (e.g. 주 | 월). More
  * than five ("many") stand closer together on a phone, to fit without sliding.
+ * `fill`: on a phone it is as wide as the page, like the controls above and below it
+ * (one in a form field always is).
  * Used by: components/Period, features/daily/Daily, features/goals/Goals,
  * features/ledger (Dashboard, Expenses), features/home/widgets (settings).
  */
-export function Seg<T extends string | number>({ value, items, onChange, title, style, buttonType }: {
+export function Seg<T extends string | number>({ value, items, onChange, title, style, buttonType, fill }: {
   value: T;
   items: readonly (readonly [T, ReactNode])[];
   onChange: (v: T) => void;
@@ -435,12 +437,13 @@ export function Seg<T extends string | number>({ value, items, onChange, title, 
   style?: CSSProperties;
   /** "button" inside forms/dialogs, so a press never submits anything. */
   buttonType?: "button";
+  fill?: boolean;
 }) {
   // On a narrow screen the row scrolls sideways: the chosen button stays in
   // view and a faded edge shows there are more buttons that way.
   const { bar, edges, measure } = useScrollEdges(value, items.length);
   return (
-    <div ref={bar} className={`seg ${items.length > 5 ? "many" : ""} ${edges}`} role="group" aria-label={title} title={title} style={style} onScroll={measure}>
+    <div ref={bar} className={`seg ${fill ? "fill" : ""} ${items.length > 5 ? "many" : ""} ${edges}`} role="group" aria-label={title} title={title} style={style} onScroll={measure}>
       {items.map(([k, label]) => (
         <button key={String(k)} type={buttonType} aria-pressed={value === k} className={value === k ? "on" : ""} onClick={() => onChange(k)}>{label}</button>
       ))}

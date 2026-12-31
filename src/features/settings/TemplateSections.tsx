@@ -186,7 +186,7 @@ function TemplateEditor({ t }: { t: Row }) {
         <span className="badge warn nowrap" style={{ flexShrink: 0, marginLeft: "auto", visibility: dirty ? undefined : "hidden" }}>저장 안 됨</span>
       </span>
     }>
-      <div className="edit-row" style={{ marginBottom: 8 }}>
+      <div className="edit-row one-line" style={{ marginBottom: 8 }}>
         <input className="grow" style={{ fontWeight: 650 }} value={name} aria-label="템플릿 이름" onChange={(e) => { setName(e.target.value); latest.current = { ...latest.current, name: e.target.value }; edited(); }} />
         <div className="edit-tools">
         {/* "기본으로" (make default) rewrites is_default, in one write, on the templates where it changes, so exactly one is default.
@@ -201,9 +201,8 @@ function TemplateEditor({ t }: { t: Row }) {
       </div>
       {/* No owner: a template holds text only (a file would belong to no diary day). */}
       <RichText value={body} onChange={(v) => { setBody(v); latest.current = { ...latest.current, body: v }; edited(); }} placeholder="새 일기에 미리 채워 둘 내용을 적으세요" toolbar />
-      <div className="row save-bar">
-        <span className="spacer" />
-        <span className="small muted" style={{ visibility: dirty ? undefined : "hidden" }}>저장하지 않은 변경이 있습니다</span>
+      <div className="row nowrap save-bar">
+        <span className="small muted grow" style={{ textAlign: "right", visibility: dirty ? undefined : "hidden" }}>저장하지 않은 변경이 있습니다</span>
         <button className="btn primary" onClick={save} disabled={!dirty || saving}><SteadyText sizes={["저장 중…"]}>{saving ? "저장 중…" : dirty ? "저장" : "저장됨"}</SteadyText></button>
       </div>
     </Fold>

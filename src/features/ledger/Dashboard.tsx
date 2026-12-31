@@ -1,7 +1,7 @@
 import { useChoice, usePrefJson } from "../../lib/uiPrefs";
 import { api, db, onChange, type Row, type Table } from "../../lib/api";
 import { ItemExpenses, type PickedItem } from "./ItemExpenses";
-import { useLoad } from "../../lib/hooks";
+import { useMediaQuery, useLoad } from "../../lib/hooks";
 import { addDays, dayDiff, fmtDate, today, won } from "../../lib/date";
 import { Empty, run, Seg, toast, useEscLayer } from "../../components/ui";
 import { BasisToggle, useBasis } from "./ledgerShared";
@@ -308,6 +308,7 @@ function HBars({ rows, total, onPick, pickHint }: { rows: HBarRow[]; total: numb
 
 /** The ledger dashboard screen. `onEdit` opens an expense (from 큰 지출 TOP 5 and the 품목별 detail dialog). */
 export default function Dashboard({ onEdit }: { onEdit: (r: Row) => void }) {
+  const narrow = useMediaQuery("(max-width: 760px)");
   const [picked, setPicked] = useState<PickedItem | null>(null);
   // The period (and a custom range) is remembered, like the list's.
   const [p, setP] = useChoice<Period>("ledger.dash.period", ["month", "last", "3m", "year", "custom"], "month");
@@ -339,8 +340,9 @@ export default function Dashboard({ onEdit }: { onEdit: (r: Row) => void }) {
 
   return (
     <div>
-      <div className="row" style={{ marginBottom: 14 }}>
-        <Seg title="기간" value={p} items={[...DASH_PERIODS, ["custom", "기간 지정"]] as [Period, string][]} onChange={setP} />
+      <div className="row dash-bar">
+        {/* "최근" is left out on a phone, so all of them fit the line. */}
+        <Seg fill title="기간" value={p} items={[...DASH_PERIODS.map(([k, text]) => [k, narrow ? text.replace("최근 ", "") : text] as const), ["custom", "기간 지정"]] as [Period, string][]} onChange={setP} />
         {/* Every period shows its days in the boxes, so 기간 지정 adds nothing to the row. */}
         <RangeBoxes from={from} to={to} onFrom={(v) => pick(v, v && v > to ? v : to)} onTo={(v) => pick(v && v < from ? v : from, v)} />
         <span className="spacer" />

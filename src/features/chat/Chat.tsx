@@ -441,9 +441,9 @@ export default function Chat() {
       <PageHeader
         title="챗봇"
         icon={<Icon svg={chatIcon} />}
-        // Only an open conversation's title: with none open the "새 대화" button already
-        // says it. "" keeps the line's room, so the page title stays where it is.
-        sub={sessions.find((s) => s.id === sid)?.title ?? ""}
+        // The open conversation's title; with none open what the page is for, so the line is
+        // never empty and the page title stays where it is.
+        sub={sessions.find((s) => s.id === sid)?.title || "내 기록에서 찾아 답합니다"}
         actions={
           <>
             {/* .chat-list-btn shows only on phones, where the list is a slide-over. */}

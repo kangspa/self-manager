@@ -91,11 +91,11 @@ export function useBasis(withDelivery = false) {
   return [b, (x: Basis) => setV(x)] as const;
 }
 
-/** The "구매일 / 출금일 (/ 배송일) 기준" segmented buttons. Used by Expenses and Dashboard. */
+/** The "구매일 / 출금일 (/ 배송일) 기준" segmented buttons. Used by Expenses, Dashboard and Lists. */
 export function BasisToggle({ value, onChange, withDelivery = false }: { value: Basis; onChange: (b: Basis) => void; withDelivery?: boolean }) {
   const all: Basis[] = withDelivery ? ["purchase", "paid", "delivery"] : ["purchase", "paid"];
   return (
-    <Seg title="어느 날짜로 고르고 셀지" value={value} items={all.map((b) => [b, `${BASIS_LABEL[b]} 기준`] as const)} onChange={onChange} />
+    <Seg fill title="어느 날짜로 고르고 셀지" value={value} items={all.map((b) => [b, `${BASIS_LABEL[b]} 기준`] as const)} onChange={onChange} />
   );
 }
 

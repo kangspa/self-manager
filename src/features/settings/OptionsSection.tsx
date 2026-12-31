@@ -34,8 +34,7 @@ function OptionRow({ o, list, i }: { o: OptionItem; list: OptionItem[]; i: numbe
   // Swap with the neighbour and save the whole order (see listEdit).
   const move = (dir: -1 | 1) => moveRow("option_items", list, i, dir);
   return (
-    // .edit-row: on a phone the name gets the first line (beside its dot), the buttons go below.
-    <div className="list-row edit-row" style={{ opacity: o.archived ? 0.5 : 1 }}>
+    <div className="list-row edit-row one-line" style={{ opacity: o.archived ? 0.5 : 1 }}>
       {/* One dot per row; a press opens the palette and the full picker. */}
       <ColorField compact label={`${o.label} 색 바꾸기`} value={o.color ?? "#9b9b9b"} onChange={(c) => c && db.upsert("option_items", { id: o.id, color: c })} />
       <LabelInput table="option_items" row={o} label="값 이름" />

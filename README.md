@@ -56,7 +56,7 @@ src-tauri/gen/android/app/src/main/java/com/selfmanager/app/  Kotlin: 알림 리
 | 이름 | 파일 | 언제 |
 |---|---|---|
 | 자동 저장 | `live.db` | 모든 변경 즉시 (화면 = 이 파일) |
-| 수동 저장 | `manual.db` | 설정의 "이 기기에 수동 저장" 버튼 |
+| 수동 저장 | `manual.db` | 설정의 "수동 저장" 버튼 |
 | 드라이브 백업 | `SelfManager/selfmanager-backup.db` | 버튼, 또는 자동 백업 |
 | 병합 기준 | `base.db` | 이 기기와 드라이브가 마지막으로 같았던 상태 (자동) |
 | 챗봇 대화 | `chat-sync.db` | 대화할 때마다 (프로필별) |
