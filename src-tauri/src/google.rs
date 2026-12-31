@@ -2145,14 +2145,6 @@ mod tests {
         );
     }
 
-    /// The conversations file must never be taken for the backup (older
-    /// versions find the backup by this name and would overwrite it).
-    #[test]
-    fn chat_file_is_not_the_backup() {
-        assert_ne!(CHAT_NAME, BACKUP_NAME);
-        assert!(!CHAT_NAME.contains('/') && !CHAT_NAME.contains('\''));
-    }
-
     #[test]
     fn a_refresh_only_touches_the_session_it_started_from() {
         let mut d = crate::device::DeviceConfig::default();

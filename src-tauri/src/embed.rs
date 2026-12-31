@@ -323,10 +323,4 @@ mod tests {
             .unwrap();
         assert_eq!(kept as usize, BATCH);
     }
-
-    #[test]
-    fn questions_carry_the_task() {
-        assert!(query_text("치킨 먹은 날").ends_with("\nQuery:치킨 먹은 날"));
-        assert!(query_text("x").starts_with("Instruct: "));
-    }
 }

@@ -82,10 +82,12 @@ mod tests {
     /// Errors are shown in toasts and written to the log.
     #[test]
     fn a_failed_request_never_shows_its_address() {
-        // Port 9 of this computer: nothing answers there.
+        // Port 9 of this computer: nothing answers there. (Windows would go on trying
+        // for two seconds.)
         let url = "http://127.0.0.1:9/tokeninfo?access_token=secret";
-        let sent =
-            tauri::async_runtime::block_on(async { reqwest::Client::new().get(url).send().await });
+        let soon = std::time::Duration::from_millis(50);
+        let client = reqwest::Client::builder().connect_timeout(soon).build();
+        let sent = tauri::async_runtime::block_on(client.unwrap().get(url).send());
         let raw = sent.unwrap_err();
         assert!(
             raw.to_string().contains("secret"),

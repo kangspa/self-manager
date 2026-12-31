@@ -956,9 +956,7 @@ mod tests {
     /// An attachment can only join a record that is there (checked in the insert's transaction).
     #[test]
     fn attachments_only_join_existing_records() {
-        let dir = std::env::temp_dir().join(format!("sm-att-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::db::test_dir("att", "join");
         let db = crate::db::Db::open(dir.join("live.db")).unwrap();
         let memo = db
             .write(|tx| {

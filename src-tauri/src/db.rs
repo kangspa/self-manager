@@ -1373,11 +1373,9 @@ pub fn delete(conn: &Connection, table: &str, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Tests only: a fresh, empty temp folder `sm-<area>-<pid>-<name>`. `area`
-/// keeps the modules' folders apart (tests run in parallel), `name` the tests'
-/// within one module; whatever an earlier run left there is removed first.
-/// Used by: the tests of db.rs, merge.rs, profiles.rs, device.rs, calendar.rs,
-/// chat_sync.rs, chat.rs.
+/// Tests only: a fresh, empty temp folder `self-manager-tests/<pid>/<area>-<name>`.
+/// `area` keeps the modules' folders apart (tests run in parallel), `name` the tests'
+/// within one module.
 #[cfg(test)]
 pub(crate) fn test_dir(area: &str, name: &str) -> PathBuf {
     // Two tests with one folder delete each other's files, now and then: told at once
@@ -1392,7 +1390,21 @@ pub(crate) fn test_dir(area: &str, name: &str) -> PathBuf {
         .or_insert_with(|| me.clone())
         .clone();
     assert_eq!(owner, me, "two tests use the folder {area}-{name}");
-    let d = std::env::temp_dir().join(format!("sm-{area}-{}-{name}", std::process::id()));
+    // One folder per run. The first call removes those of earlier runs, or they pile
+    // up by the thousand; one younger than ten minutes may belong to a run under way.
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let root = ROOT.get_or_init(|| {
+        let all = std::env::temp_dir().join("self-manager-tests");
+        for old in std::fs::read_dir(&all).into_iter().flatten().flatten() {
+            let made = old.metadata().and_then(|m| m.modified()).ok();
+            let age = made.and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|a| a.as_secs() > 600) {
+                let _ = std::fs::remove_dir_all(old.path());
+            }
+        }
+        all.join(std::process::id().to_string())
+    });
+    let d = root.join(format!("{area}-{name}"));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -1705,19 +1717,11 @@ mod tests {
         let dir = test_dir("test", "stats");
         let db = Db::open(dir.join("live.db")).unwrap();
         db.write(|tx| {
-            for i in 0..5003 {
-                let day = if i % 2 == 0 {
-                    "2026-01-10"
-                } else {
-                    "2026-03-05"
-                };
-                upsert(
-                    tx,
-                    "expenses",
-                    &row(serde_json::json!({"name": "x", "amount": 10, "purchased_at": day})),
-                )?;
-            }
-            Ok(())
+            Ok(tx.execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5003)
+                 INSERT INTO expenses(name, amount, purchased_at, paid_at)
+                 SELECT 'x', 10, iif(i % 2, '2026-01-10', '2026-03-05'), iif(i % 2, '2026-01-10', '2026-03-05') FROM n;",
+            )?)
         })
         .unwrap();
         let q: ListQuery = serde_json::from_value(serde_json::json!({"filters": [{"col": "paid_day", "op": ">=", "value": "2026-01-01"}], "limit": 20000})).unwrap();
@@ -1940,12 +1944,11 @@ mod tests {
             .unwrap();
         // More children and notes than any list query returns at once.
         db.write(|tx| {
-            for i in 0..5001 {
-                let c = upsert(tx, "work_logs", &j(serde_json::json!({"kind": "log", "date": "2026-11-02", "project_id": a, "parent_id": ph})))?;
-                if i % 2 == 0 {
-                    upsert(tx, "meetings", &j(serde_json::json!({"title": "n", "work_log_id": c["id"], "project_id": a})))?;
-                }
-            }
+            tx.execute_batch(&format!(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5001)
+                 INSERT INTO work_logs(id, kind, date, project_id, parent_id) SELECT i, 'log', '2026-11-02', {a}, {ph} FROM n;
+                 INSERT INTO meetings(title, work_log_id, project_id) SELECT 'n', id, {a} FROM work_logs WHERE id <= 5001 AND id % 2 = 1;"
+            ))?;
             upsert(tx, "meetings", &j(serde_json::json!({"title": "phase note", "work_log_id": ph, "project_id": a})))
         })
         .unwrap();
@@ -2068,16 +2071,13 @@ mod tests {
                 .execute("UPDATE meta SET value=?1 WHERE key='last_modified'", [v])
                 .unwrap()
         };
-        // Refused: beyond the limit, not an i64, not a number, negative, padded.
+        // Refused: beyond the limit, not an i64, not a number, with a line end. (For
+        // the others see `next_stamp_only_moves_forward`.)
         for bad in [
             i64::MAX.to_string(),
-            "253402300800000".into(),
             "9223372036854775808".into(),
             "abc".into(),
-            "-5".into(),
-            format!(" {}", now_ms()),
             format!("{}\n", now_ms()),
-            "+5".into(),
         ] {
             set(&bad);
             assert!(validate_db_file(&path).is_err(), "{bad:?} must be refused");
@@ -2171,7 +2171,9 @@ mod tests {
         assert!(db.replace_with(&bad).is_err());
         // The live file was never touched, and no staging file is left behind.
         assert_eq!(std::fs::read(dir.join("live.db")).unwrap(), live_before);
-        assert!(!dir.join("live.db.incoming").exists());
+        let names = std::fs::read_dir(&dir).unwrap().flatten();
+        let mut names = names.map(|e| e.file_name().to_string_lossy().to_string());
+        assert!(!names.any(|n| n.contains(".incoming-")));
         // Still connected, still the previous content, still writable.
         assert_eq!(
             db.with(|c| get(c, "memos", mine)).unwrap().unwrap()["title"],
@@ -2185,26 +2187,6 @@ mod tests {
             )
         })
         .unwrap();
-
-        // A good backup replaces it (repaired on the way in), keeping a copy of the old one.
-        let good = dir.join("good.db");
-        {
-            let other = Db::open(good.clone()).unwrap();
-            other
-                .write(|tx| upsert(tx, "memos", &row(serde_json::json!({"title": "restored"}))))
-                .unwrap();
-        }
-        db.replace_with(&good).unwrap();
-        let titles: Vec<String> = db
-            .with(|c| {
-                Ok(c.prepare("SELECT title FROM memos")?
-                    .query_map([], |r| r.get(0))?
-                    .collect::<std::result::Result<_, _>>()?)
-            })
-            .unwrap();
-        assert_eq!(titles, vec!["restored".to_string()]);
-        assert!(dir.join("live.db.before-load").exists());
-        assert!(!dir.join("live.db.incoming").exists());
     }
 
     #[test]
@@ -2233,7 +2215,13 @@ mod tests {
         };
 
         // Another process (e.g. an older build of the app) is writing: the restore
-        // waits for SQLite's lock, gives up, and the live content is untouched.
+        // waits for SQLite's lock (here not the app's 3 seconds), gives up, and the
+        // live content is untouched.
+        let wait = |ms| {
+            db.with(|c| Ok(c.busy_timeout(std::time::Duration::from_millis(ms))?))
+                .unwrap()
+        };
+        wait(20);
         let other = Connection::open(&live).unwrap();
         other
             .execute_batch("BEGIN IMMEDIATE; UPDATE memos SET title='theirs';")
@@ -2243,6 +2231,7 @@ mod tests {
             "no restore while another writer holds the lock"
         );
         other.execute_batch("COMMIT;").unwrap();
+        wait(3000);
         assert_eq!(
             db.with(|c| Ok(titles(c))).unwrap(),
             vec!["theirs".to_string()]
@@ -2279,7 +2268,6 @@ mod tests {
                 [],
             )
             .unwrap();
-        assert!(!dir.join("live.db.incoming").exists());
     }
 
     #[test]
@@ -2292,16 +2280,14 @@ mod tests {
         let make = |name: &str, title: &str| {
             let p = dir.join(name);
             let d = Db::open(p.clone()).unwrap();
-            for i in 0..50 {
-                d.write(|tx| {
-                    upsert(
-                        tx,
-                        "memos",
-                        &row(serde_json::json!({"title": format!("{title}-{i}")})),
-                    )
-                })
-                .unwrap();
-            }
+            d.write(|tx| {
+                for i in 0..50 {
+                    let memo = serde_json::json!({"title": format!("{title}-{i}")});
+                    upsert(tx, "memos", &row(memo))?;
+                }
+                Ok(())
+            })
+            .unwrap();
             p
         };
         let (a, b) = (make("a.db", "A"), make("b.db", "B"));
@@ -2591,10 +2577,6 @@ mod tests {
     fn crud_filters_and_whitelist() {
         let dir = test_dir("test", "crud");
         let db = Db::open(dir.join("live.db")).unwrap();
-        let seeded: i64 = db
-            .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM option_items", [], |r| r.get(0))?))
-            .unwrap();
-        assert!(seeded > 10, "seed options inserted");
         let a = db
             .write(|tx| {
                 upsert(

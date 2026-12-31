@@ -9,6 +9,7 @@
     "build:pc": "node scripts/build-pc.mjs",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
+    "check": "node scripts/check.mjs",
     "tauri": "tauri",
     "site:build": "node scripts/build-site.mjs",
     "site:deploy": "firebase deploy --only hosting"

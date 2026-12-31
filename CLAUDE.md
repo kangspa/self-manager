@@ -46,19 +46,16 @@ General rules (coding principles, tools) come from ~/.claude/CLAUDE.md; this fil
 
 ## Checks before claiming done
 
-Run all of these and quote the result:
+Run this and quote the result:
 
 ```powershell
-cd src-tauri
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features
-cd ..
-npm run build
+npm run check
 ```
 
+- It runs these at once (`scripts/check.mjs`): `tsc --noEmit`, `vite build`, `cargo fmt --all -- --check`, and `cargo clippy --all-targets --all-features -- -D warnings` followed by `cargo test --all-features` (`--lib` while there is no `tests/` folder). The whole outputs are in `src-tauri/target/check/`.
 - If formatting fails, run `cargo fmt --all` and re-check.
-- `npm run build` runs `tsc --noEmit` and `vite build`.
+- While working, run only the tests of the module you change: `cargo test --all-features --lib merge::`.
+- A test has to be able to fail through a mistake in the code: none that repeats another one's case or restates a constant. Put cases of one kind in one table, and those of a merge in one merge (`check_events` in `merge.rs`); no real waiting.
 - For visible UI changes, say which screens a person should look at. `npm run app` (dev) and the built exe use the same app id, so they open the real data folder, can run migrations on it, and back it up to Drive on close. Ask the user before running either; if they agree, switch to the test profile first.
 - Before a release, also run `cargo audit` and report any advisories.
 

@@ -702,16 +702,16 @@ mod tests {
         }
     }
 
-    /// Would run for many minutes if each opening were tried up to the end.
+    /// Would run for minutes if each opening were tried up to the end.
     #[test]
     fn a_page_of_openings_never_closed_is_read_at_once() {
         let started = std::time::Instant::now();
         let (_, text) = page_text(&format!(
             "<p>앞</p>{}",
-            "<!--<script></script>".repeat(200_000)
+            "<!--<script></script>".repeat(50_000)
         ));
         assert_eq!(text, "앞");
-        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
         let (_, text) = page_text("<p>가</p><!--><p>나</p><!-- 끝 --!><p>다</p>");
         assert_eq!(text, "가\n나\n다");
     }

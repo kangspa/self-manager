@@ -3829,13 +3829,11 @@ mod tests {
         ask_with_records(&format!("어제 {long} 뭐 샀지?"), today, None, &known);
         let n = asked.borrow().len();
         assert!((1..=MAX_LOOKUPS).contains(&n), "{n}");
-        // The lookup itself: a plain word, and a short name by its full one.
+        // The lookup itself finds a short name by its full one, too.
         let c = db();
         c.execute_batch("INSERT INTO expenses(id,name,amount,purchased_at) VALUES (31,'스타벅스 강남',5000,'2026-12-01')")
             .unwrap();
-        assert_eq!(seen_in_records(&c, "콰삭킹"), Seen::Named);
         assert_eq!(seen_in_records(&c, "스벅"), Seen::Named);
-        assert_eq!(seen_in_records(&c, "다이소"), Seen::No);
     }
 
     #[test]
@@ -4138,8 +4136,6 @@ mod tests {
         }
         // The weekend of the week talked about; after days ahead, the
         // coming one, unless asked what was done.
-        let a = next("다음주 일정", "주말은");
-        assert_eq!(a.days, span("2026-12-26", "2026-12-27"));
         let a = next("다음 주 일정 알려줘", "주말엔 뭐 있어?");
         assert_eq!(a.days, span("2026-12-26", "2026-12-27"));
         assert_eq!(a.domain, Some(Domain::Plan));

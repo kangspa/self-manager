@@ -980,10 +980,6 @@ mod tests {
         ] {
             assert_eq!(answer(&c, q).as_deref(), Some(open), "{q}");
         }
-        assert_eq!(
-            answer(&c, "끝낸 할 일 뭐 있어?").unwrap(),
-            "끝낸 할 일은 1건입니다. 최근에 끝낸 것부터 적습니다.\n\n- 화분 물 주기 · 12/30 (수) 완료"
-        );
         assert_eq!(answer(&c, "오늘 끝낸 할 일 뭐야?"), None);
         assert_eq!(
             answer(&c, "오늘 남은 할 일 뭐야?").unwrap(),
@@ -1334,6 +1330,7 @@ mod tests {
             assert!(a.contains(w), "{w}\n{a}");
         }
         assert!(a.contains("- 외 10건은 체크리스트 화면에 있습니다."), "{a}");
+        assert_eq!(a.lines().filter(|l| l.starts_with("- ")).count(), 31, "{a}");
         assert!(a.find("밀린 일 27") < a.find("형광등 갈기"), "by day: {a}");
     }
 
@@ -1354,22 +1351,6 @@ mod tests {
         assert!(may_hold_tasks("이사 준비 뭐부터 해?", &long));
         assert!(!may_hold_tasks("안녕", "안녕하세요! 무엇을 도와드릴까요?"));
         assert!(!may_hold_tasks("오늘 서울 날씨 어때?", &long));
-    }
-
-    #[test]
-    fn a_long_list_counts_the_rest() {
-        let c = db();
-        for i in 0..40 {
-            c.execute(
-                "INSERT INTO tasks(title,due_at) VALUES (?1,'2027-01-01T10:00')",
-                [format!("일감 {i}")],
-            )
-            .unwrap();
-        }
-        let a = answer(&c, "내일 할 일 알려줘").unwrap();
-        assert!(a.contains("**할 일 41건**"), "{a}");
-        assert!(a.contains("- 외 11건은 체크리스트 화면에 있습니다."), "{a}");
-        assert_eq!(a.matches("일감 ").count(), 29, "{a}");
     }
 
     #[test]

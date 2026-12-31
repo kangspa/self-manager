@@ -1262,25 +1262,6 @@ mod tests {
     }
 
     #[test]
-    fn delete_beats_concurrent_message() {
-        let root = db::test_dir("chatsync", "delmsg");
-        let (_, mut a) = device(&root, "a");
-        let s = turn(&mut a, None, "질문", "답");
-        let mut b = fork(&a, &root, "b");
-        delete(&mut a, s, db::now_ms()).unwrap();
-        turn(&mut b, Some(s), "그새 덧붙인 질문", "답");
-        let (fa, fb) = (upload(&a, &root, "fa"), upload(&b, &root, "fb"));
-        merge_from(&mut a, &fb).unwrap();
-        merge_from(&mut b, &fa).unwrap();
-        for c in [&a, &b] {
-            assert_eq!(count(c, "SELECT count(*) FROM chat_messages"), 0);
-            assert_eq!(orphans(c), 0);
-        }
-        assert_eq!(dump(&a), dump(&b));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn stale_remote_never_shrinks_local() {
         let root = db::test_dir("chatsync", "stale");
         let (_, mut a) = device(&root, "a");

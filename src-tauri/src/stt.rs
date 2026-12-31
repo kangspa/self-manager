@@ -683,8 +683,7 @@ mod recorder_tests {
     /// with another token (another profile's screen, an older recording) is refused.
     #[test]
     fn chunks_need_the_token_of_the_open_recording() {
-        let dir = std::env::temp_dir().join(format!("sm-rec-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::db::test_dir("rec", "token");
         let rec = Recorder::default();
         let path = dir.join("meeting-7.wav");
         let token = rec.start(&path, 7, Some("transcribed".into())).unwrap();

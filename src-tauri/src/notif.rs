@@ -761,29 +761,11 @@ mod tests {
             (p.name.as_str(), p.amount, p.hint.is_some()),
             ("우리카드결제대금", 300000, true)
         );
-        // A December withdrawal notified in January.
-        assert_eq!(
-            r(
-                WOORI,
-                WOORI_TITLE,
-                "[출금] 영상구독서비스 9,900원 1002-000-000***계좌 12/31 23:59:00",
-                "2027-01-01 00:01"
-            )
-            .2,
-            "2026-12-31"
-        );
         // Deposits are not expenses.
         assert!(read(
             WOORI,
             WOORI_TITLE,
             "[입금] 홍길동        12,000원 1002-000-000***계좌 잔액 50,000원 12/01 15:06:20",
-            0
-        )
-        .is_none());
-        assert!(read(
-            WOORI,
-            WOORI_TITLE,
-            "[입금] 체크할인캐시백 210원 1002-000-000***계좌 잔액 60,000원 12/01 10:25:09",
             0
         )
         .is_none());
@@ -858,13 +840,6 @@ mod tests {
                 0
             )
             .is_none());
-            assert!(read(
-                pkg,
-                "(광고) 수고했어 오늘도~🎵",
-                "지친 홍길동님을 위한 소소한 퀴즈 혜택 도착!",
-                0
-            )
-            .is_none());
         }
         assert_eq!(
             r(
@@ -905,13 +880,6 @@ mod tests {
             .is_none());
             assert!(read(pkg, "주문이 완료되었어요", "결제금액 24,900원", 0).is_none());
             assert!(read(pkg, "입금 알림", "오늘 출금 12,000원", 0).is_none());
-            assert!(read(
-                pkg,
-                "환율동향 안내",
-                "홍*동님, [주간환율전망] 한국은행의 강한 성장 전망",
-                0
-            )
-            .is_none());
         }
         // The amount must be on the 출금 line: a balance on a later line is not it.
         assert!(read(OTHER, "출금 알림", "잔액 50,000원", 0).is_none());

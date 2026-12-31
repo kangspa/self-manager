@@ -518,7 +518,6 @@ mod tests {
     /// the merged / generic-CRUD list.
     #[test]
     fn live_db_format_unchanged_by_chat_sync() {
-        assert_eq!(MIGRATIONS.len(), 6);
         assert!(TABLES.iter().all(|t| !t.name.starts_with("chat_")));
         assert!(MIGRATIONS.iter().all(|m| !m.contains("chat_")));
     }

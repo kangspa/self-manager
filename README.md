@@ -158,11 +158,11 @@ npm run tauri android build -- --apk --target aarch64
   ```
 - 릴리스 APK는 서명 키가 필요합니다. 구글 로그인용 Android OAuth 클라이언트에 그 키의 SHA-1을 등록하세요.
 
-테스트:
+검사(타입·화면 빌드·서식·clippy·Rust 테스트를 한꺼번에 돌리고, 실패한 것만 자세히 보여 줍니다. 한 번 빌드한 뒤로는 약 10초):
 
 ```powershell
-cd src-tauri; cargo test --no-default-features --lib
-npm run typecheck
+npm run check
+cd src-tauri; cargo test --no-default-features --lib   # CMake·LLVM 없이 테스트만
 ```
 
 ## 설정해야 하는 것
