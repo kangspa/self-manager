@@ -1,11 +1,13 @@
 //! Read-heavy aggregate queries that would be wasteful to assemble on the
 //! frontend from generic lists.
 //!
-//! Three read-only reports, each one Tauri command in lib.rs:
+//! Read-only reports, each one Tauri command in lib.rs:
 //! - [`expense_dashboard`] (`expense_dashboard` command): totals of the 지출
 //!   dashboard, grouped by month, day, item, location and status.
 //! - [`subscription_schedule`] (`subscription_schedule` command): the charge
 //!   days of 정기 결제 in a date range, computed from each subscription's cycle.
+//! - [`subscription_reminders`] (`subscription_reminders` command): the
+//!   notification of the day before each of those days.
 //! - [`daily_view`] (`daily_view` command): per day, which 일일 관리 items the
 //!   rules plan and which logs were recorded.
 //!
@@ -13,11 +15,13 @@
 //! `Db::with`) and returns JSON (`serde_json::Value`) the frontend reads as-is.
 //! Dates travel as 'YYYY-MM-DD' strings.
 
-use chrono::{Datelike, Duration, NaiveDate};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use rusqlite::types::Value as SqlValue;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
+use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::chat::won;
 use crate::db::query_json;
 use crate::error::Result;
 
@@ -147,6 +151,87 @@ pub fn subscription_schedule(conn: &Connection, from: &str, to: &str) -> Result<
         }
     }
     out.sort_by(|a, b| a["date"].as_str().cmp(&b["date"].as_str()));
+    Ok(out)
+}
+
+/// The notification of the day before 정기 결제 is paid.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Reminder {
+    /// When it is shown, local time ("2026-12-31T09:00:00" as JSON).
+    pub at: NaiveDateTime,
+    pub title: String,
+    pub body: String,
+}
+
+/// The app_settings row with the time of day of those notifications: "09:00",
+/// or "-09:00" when turned off (the time is kept for turning it on again).
+/// Written by src/features/ledger/reminders.ts.
+const REMIND_KEY: &str = "subscription.remind";
+/// The time without such a row: on, for whoever never touched the setting.
+const REMIND_AT: &str = "09:00";
+
+/// The notifications of the `days` days from `from` on: one for each day
+/// with something to pay the day after, naming all of it. They say the date,
+/// never "내일": Android shows one missed while the phone was off later.
+/// Empty when turned off.
+/// Used by: the `subscription_reminders` command (Android hands them to the
+/// OS) and calendar.rs `spawn_reminder_loop` (desktop).
+pub fn subscription_reminders(
+    conn: &Connection,
+    from: NaiveDate,
+    days: i64,
+) -> Result<Vec<Reminder>> {
+    let set: Option<Option<String>> = conn
+        .query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            [REMIND_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let time = set.flatten().unwrap_or_else(|| REMIND_AT.to_string());
+    let Ok(time) = NaiveTime::parse_from_str(&time, "%H:%M") else {
+        return Ok(vec![]);
+    };
+    let paid = subscription_schedule(
+        conn,
+        &format_date(from + Duration::days(1)),
+        &format_date(from + Duration::days(days)),
+    )?;
+    let mut out = Vec::new();
+    // Sorted by date, so the payments of a day are side by side.
+    for day in paid.chunk_by(|a, b| a["date"] == b["date"]) {
+        let Some(date) = day[0]["date"].as_str().and_then(parse_date) else {
+            continue;
+        };
+        let amount = |s: &Value| s["amount"].as_i64().unwrap_or(0);
+        let mut body = day
+            .iter()
+            .map(|s| {
+                let name = s["name"].as_str().unwrap_or("").trim();
+                let name = if name.is_empty() {
+                    "이름 없음"
+                } else {
+                    name
+                };
+                format!("{name} {}", won(amount(s)))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        if day.len() > 1 {
+            body += &format!(" (모두 {})", won(day.iter().map(amount).sum()));
+        }
+        let weekday = ["일", "월", "화", "수", "목", "금", "토"]
+            [date.weekday().num_days_from_sunday() as usize];
+        out.push(Reminder {
+            at: (date - Duration::days(1)).and_time(time),
+            title: format!(
+                "정기 결제 예정 · {}월 {}일({weekday})",
+                date.month(),
+                date.day()
+            ),
+            body,
+        });
+    }
     Ok(out)
 }
 
@@ -348,6 +433,66 @@ mod tests {
             d("2027-12-31"),
         );
         assert_eq!(y, vec![d("2026-02-15"), d("2027-02-15")]);
+    }
+
+    /// One notification the day before, for all that is paid on a day: at 09:00
+    /// until the setting says another time, none when it is turned off.
+    #[test]
+    fn subscriptions_are_announced_the_day_before() {
+        let db =
+            crate::db::Db::open(crate::db::test_dir("test", "sub-remind").join("live.db")).unwrap();
+        db.with(|c| {
+            c.execute_batch(
+                "INSERT INTO subscriptions(name, amount, cycle, day, month, active, end_date) VALUES
+                 ('넷플릭스', 17000, 'monthly', 31, NULL, 1, NULL),
+                 ('도메인', 22000, 'yearly', 28, 2, 1, NULL),
+                 ('해지한 것', 9900, 'monthly', 28, NULL, 0, NULL),
+                 ('끝난 것', 5000, 'monthly', 28, NULL, 1, '2027-02-27'),
+                 ('통신비', 45000, 'monthly', 1, NULL, 1, NULL)",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let due = |from: &str, days: i64| {
+            db.with(|c| subscription_reminders(c, d(from), days))
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.at.to_string(), r.title, r.body))
+                .collect::<Vec<_>>()
+        };
+        let set = |v: &str| {
+            db.write(|tx| {
+                tx.execute(
+                    "INSERT INTO app_settings(key, value) VALUES ('subscription.remind', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [v],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        };
+        let feb = (
+            "2027-02-27 09:00:00".to_string(),
+            "정기 결제 예정 · 2월 28일(일)".to_string(),
+            "넷플릭스 17,000원, 도메인 22,000원 (모두 39,000원)".to_string(),
+        );
+        // The month's last day stands for the 31st.
+        assert_eq!(due("2027-02-27", 1), vec![feb.clone()]);
+        assert!(due("2027-02-26", 1).is_empty(), "two days before");
+        let mar = due("2027-02-27", 2);
+        assert_eq!(mar[0], feb);
+        assert_eq!(
+            mar[1],
+            (
+                "2027-02-28 09:00:00".to_string(),
+                "정기 결제 예정 · 3월 1일(월)".to_string(),
+                "통신비 45,000원".to_string()
+            )
+        );
+        set("21:30");
+        assert_eq!(due("2027-02-27", 1)[0].0, "2027-02-27 21:30:00");
+        set("-21:30");
+        assert!(due("2027-02-27", 2).is_empty(), "turned off");
     }
 
     /// Each bar's split by item: per month and per day, largest first, an

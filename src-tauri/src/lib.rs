@@ -519,7 +519,7 @@ async fn work_move(
     state.db.write(|tx| db::move_work_item(tx, id, project_id))
 }
 
-// Read-only reports (this and the next two), see queries.rs.
+// Read-only reports (this and the next three), see queries.rs.
 #[tauri::command]
 async fn expense_dashboard(
     state: State<'_, AppState>,
@@ -545,6 +545,20 @@ async fn subscription_schedule(
     state
         .db
         .with(|c| queries::subscription_schedule(c, &from, &to))
+}
+
+/// The 정기 결제 notifications of the `days` days from today on.
+#[tauri::command]
+async fn subscription_reminders(
+    state: State<'_, AppState>,
+    days: i64,
+    profile_token: String,
+) -> Result<Vec<queries::Reminder>> {
+    let _profile = hold(&state, Some(&profile_token))?;
+    let today = chrono::Local::now().date_naive();
+    state
+        .db
+        .with(|c| queries::subscription_reminders(c, today, days.clamp(1, 366)))
 }
 
 #[tauri::command]
@@ -1590,6 +1604,7 @@ pub fn run() {
             db_bulk,
             expense_dashboard,
             subscription_schedule,
+            subscription_reminders,
             daily_view,
             notif_add_typed,
             db_stats,

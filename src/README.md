@@ -37,6 +37,7 @@ src/
     failedWrites.ts     저장에 실패한 내용을 다시 저장될 때까지 기억 (창 닫기·계정 전환 때 물음)
     unsaved.ts          저장 버튼을 눌러야 저장되는 입력이 남아 있는지 (위와 같은 때 물음)
     heldRows.ts, keepScroll.ts   눌러도 목록의 줄과 화면 위치가 움직이지 않게 함
+    notify.ts           휴대폰 알림 예약의 공통 부분(일정, 일일 관리, 정기 결제)
     safeArea.ts, followCaret.ts  휴대폰의 시스템 바와 키보드 높이, 쓰고 있는 자리가 키보드에 가려지지 않게 함
     preload.tsx         화면 코드를 앱이 쉴 때 미리 받아 두기
     uiPrefs.ts          화면 설정(탭, 정렬, 보기 방식) 저장과 기기 간 동기화
@@ -68,7 +69,7 @@ src/
     memos/              메모 (Memos 목록, MemoEditor 편집 창)
     tasks/              체크리스트
     ledger/             가계부 (Ledger 탭 → Expenses·Dashboard·Subscriptions·Inbox, ExpenseEditor 지출 창,
-                        RuleLinks 규칙 연결: 알림 앱마다 채울 선택값)
+                        RuleLinks 규칙 연결: 알림 앱마다 채울 선택값, reminders: 정기 결제 하루 전 알림)
     goals/              목표 (Goals 목록, GoalDetail 상세, goalSort 정렬)
     diary/              일기
     daily/              일일 관리 (Daily 화면, DayModal 하루 기록 창)

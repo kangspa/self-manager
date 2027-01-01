@@ -31,6 +31,8 @@ use crate::chat::rich_plain;
 use crate::db::{now_ms, query_json};
 use crate::error::{Error, Result};
 use crate::google;
+#[cfg(desktop)]
+use crate::queries::subscription_reminders;
 use crate::queries::{format_date, parse_date, rule_hits};
 use crate::AppState;
 
@@ -512,6 +514,8 @@ pub fn daily_reminders_due(conn: &Connection, now: NaiveDateTime) -> Result<Vec<
 /// time has passed by less than 5 minutes. All-day events count as starting at
 /// 09:00. Daily items remind the same way (`daily_reminders_due`). `fired`
 /// remembers "id@time" keys so each reminder shows only once per app run.
+/// What 정기 결제 takes tomorrow is told once a day, from its time on for the
+/// rest of the day: the app may have been closed at that minute.
 #[cfg(desktop)]
 pub fn spawn_reminder_loop(app: AppHandle) {
     use std::collections::HashSet;
@@ -568,6 +572,28 @@ pub fn spawn_reminder_loop(app: AppHandle) {
                             .show();
                     }
                 }
+            }
+            let today = format_date(now.date());
+            if state.device.get().subscriptions_reminded.as_ref() == Some(&today) {
+                continue;
+            }
+            let Ok(due) = state.db.with(|c| subscription_reminders(c, now.date(), 1)) else {
+                continue;
+            };
+            for r in due.iter().filter(|r| r.at <= now) {
+                // `fired` too: a day that cannot be stored must not bring it
+                // back every 30 s.
+                if fired.insert(format!("subscriptions@{}|{}", r.at, r.body)) {
+                    let _ = app
+                        .notification()
+                        .builder()
+                        .title(&r.title)
+                        .body(&r.body)
+                        .show();
+                }
+                let _ = state
+                    .device
+                    .update(|d| d.subscriptions_reminded = Some(today.clone()));
             }
         }
     });

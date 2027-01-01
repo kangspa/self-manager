@@ -1,13 +1,16 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, db, Row } from "../../lib/api";
-import { useLoad, useRows, useToday } from "../../lib/hooks";
+import { useLoad, useRows, useSettingRow, useToday } from "../../lib/hooks";
 import { changedOnly } from "../../lib/json";
 import { addDays, daysUntil, fmtDate, monthRange, parseYmd, WEEKDAYS, won } from "../../lib/date";
 import { Block, confirmDialog, Empty, Field, Modal, MoneyInput, OptionChip, OptionSelect, pressable, run, toast } from "../../components/ui";
 import { Icon } from "../../components/Icon";
 import addIcon from "@material-symbols/svg-400/rounded/add.svg?raw";
 import { RichText } from "../../components/RichText";
+import { askNotifyPermission, notifyAllowed, NOTIFY_OFF } from "../../lib/notify";
+import { isAndroid } from "../../lib/platform";
 import { useLedgerOptions } from "./ledgerShared";
+import { parseRemind, REMIND_KEY, remindValue } from "./reminders";
 import { DayBox } from "../../components/DayBox";
 import { firstLive } from "../../lib/filters";
 
@@ -18,6 +21,7 @@ import { firstLive } from "../../lib/filters";
  * Right column: this month's schedule; a past or upcoming payment can be
  * copied into the expense list with "지출로 기록" (marked 기록됨 once an
  * expense with that subscription_id exists on that day).
+ * Above both: whether and when a notification tells of a payment the day before.
  * The schedule itself (which dates a cycle falls on, month-end clamping,
  * start/end dates) is computed in Rust by api.subscriptionSchedule.
  */
@@ -142,6 +146,63 @@ const schedule = (from: string, to: string) =>
     return [];
   });
 
+/** The notification of the day before a payment: on or off, and its time (see ./reminders). Saved as soon as it is changed. */
+function RemindRow() {
+  const { value, loading, save } = useSettingRow(REMIND_KEY);
+  const { on, time } = parseRemind(value);
+  // What is being typed, until it is stored: the box must not fall back to the
+  // stored time between two keys.
+  const [typed, setTyped] = useState<string | null>(null);
+  const saving = useRef<Promise<unknown>>(Promise.resolve());
+  const change = (next: boolean, at: string) => {
+    saving.current = save(remindValue(next, at));
+    return saving.current;
+  };
+  // On from the start, so a phone that refused the permission would show a
+  // reminder that never rings: said here, also after a visit to its settings.
+  const [allowed, setAllowed] = useState(true);
+  useEffect(() => {
+    if (!isAndroid) return;
+    const look = () => void notifyAllowed().then(setAllowed);
+    look();
+    document.addEventListener("visibilitychange", look);
+    return () => document.removeEventListener("visibilitychange", look);
+  }, []);
+  const turn = async (next: boolean) => {
+    if (next) {
+      const ok = await askNotifyPermission();
+      setAllowed(ok);
+      if (!ok) toast(NOTIFY_OFF, "error");
+    }
+    await change(next, time);
+  };
+  return (
+    <div className="row" style={{ marginBottom: 14, visibility: loading ? "hidden" : undefined }}>
+      <label className="row nowrap"><input type="checkbox" checked={on} onChange={(e) => turn(e.target.checked)} /> 결제 하루 전에 알림</label>
+      <input
+        type="time"
+        aria-label="알림 시각"
+        value={typed ?? time}
+        disabled={!on}
+        onChange={(e) => {
+          setTyped(e.target.value);
+          // A phone's picker gives the time once. Typed on a PC it passes through
+          // others ("오전 8시" on the way to "오후 8시"), and one already past
+          // would ring at once: stored when the box is left.
+          if (e.target.value && isAndroid) void change(on, e.target.value);
+        }}
+        onBlur={() => {
+          if (typed && typed !== time && !isAndroid) void change(on, typed);
+          void saving.current.catch(() => undefined).then(() => setTyped(null));
+        }}
+        style={{ flex: "none", minWidth: 130 }}
+      />
+      {/* One line in every case, so nothing below it moves. */}
+      <span className="faint small">{!isAndroid ? "PC는 앱이 켜져 있는 동안 알려요" : allowed ? "휴대폰 알림으로 알려요" : "휴대폰 설정에서 알림을 켜 주세요"}</span>
+    </div>
+  );
+}
+
 /** The subscriptions screen. No props. */
 export default function Subscriptions() {
   const o = useLedgerOptions();
@@ -189,6 +250,7 @@ export default function Subscriptions() {
           <Icon svg={addIcon} /> 정기 결제 추가
         </button>
       </div>
+      <RemindRow />
       <div className="grid2">
         <div>
           <div className="section-title">등록된 정기 결제</div>

@@ -148,6 +148,9 @@ pub struct DeviceConfig {
     pub stt: SttConfig,
     /// When the Google Calendar sync last finished (see calendar.rs).
     pub gcal_last_sync: Option<i64>,
+    /// Desktop: the day ("YYYY-MM-DD") the 정기 결제 reminder was last shown, so
+    /// an app opened again that day does not repeat it (see calendar.rs).
+    pub subscriptions_reminded: Option<String>,
 }
 
 /// The active profile's settings file (device.json in the profile folder).

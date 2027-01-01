@@ -342,6 +342,8 @@ export const api = {
   },
   expenseDashboard: (from: string, to: string, byPaid = false) => invoke<any>("expense_dashboard", { from, to, byPaid }),
   subscriptionSchedule: (from: string, to: string) => invoke<any[]>("subscription_schedule", { from, to }),
+  /** The notifications of the day before a 정기 결제 is paid, over the next `days` days ("at" is local time); none when turned off. */
+  subscriptionReminders: (days: number) => invoke<{ at: string; title: string; body: string }[]>("subscription_reminders", { days }),
   dailyView: (from: string, to: string) => invoke<Record<string, { planned: number[]; logs: Row[] }>>("daily_view", { from, to }),
   /** Once per database: moves stored notifications that are not withdrawal alerts to 무시함; returns how many. */
   notifResort: async () => {

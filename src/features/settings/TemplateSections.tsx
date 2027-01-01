@@ -3,7 +3,8 @@ import { db, Row } from "../../lib/api";
 import { useRows, useSettingRow } from "../../lib/hooks";
 import { addUnsaved, useUnsaved } from "../../lib/unsaved";
 import { userWrite } from "../../lib/failedWrites";
-import { askNotifyPermission, parseTimes, remindKey } from "../daily/reminders";
+import { askNotifyPermission, NOTIFY_OFF } from "../../lib/notify";
+import { parseTimes, remindKey } from "../daily/reminders";
 import { isAndroid } from "../../lib/platform";
 import { WEEKDAYS } from "../../lib/date";
 import { confirmDialog, Empty, Fold, HeaderActions, Modal, MoveButtons, SteadyText, toast } from "../../components/ui";
@@ -275,7 +276,7 @@ function RemindRow({ presetId }: { presetId: number }) {
   useUnsaved(typed && parseTimes(time).some((x) => !times.includes(x)));
   const add = async () => {
     if (!parseTimes(time).length) return;
-    if (!(await askNotifyPermission())) toast("알림 권한이 꺼져 있어 이 폰에서는 울리지 않습니다. 휴대폰 설정에서 Self Manager 알림을 허용해 주세요.", "error");
+    if (!(await askNotifyPermission())) toast(NOTIFY_OFF, "error");
     setTyped(false); // from here the save itself is waited for, or noted if it fails
     await save((stored) => parseTimes([...parseTimes(stored), time].join(",")).join(","));
   };

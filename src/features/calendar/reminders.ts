@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
-import { cancel, requestPermission, Schedule } from "@tauri-apps/plugin-notification";
-import { keepAfterRestart, notifyAllowed } from "../daily/reminders";
+import { cancel, Schedule } from "@tauri-apps/plugin-notification";
 import type { Row } from "../../lib/api";
+import { askNotifyPermission, keepAfterRestart } from "../../lib/notify";
 import { isAndroid } from "../../lib/platform";
 
 /**
@@ -18,7 +18,7 @@ import { isAndroid } from "../../lib/platform";
 /**
  * The OS notification id of event `id`. Android takes 32-bit ids, and event
  * ids are far larger (db::new_id), so a raw id failed and no reminder was ever
- * set. Kept in 1..1e9: daily reminders use ids from 1.5e9 (features/daily/reminders).
+ * set. Kept in 1..1e9: the other reminders use ids above it (lib/notify alarmSet).
  */
 const osId = (id: number) => (id % 1_000_000_000) + 1;
 
@@ -37,9 +37,7 @@ export async function scheduleReminder(ev: Row) {
     const start = ev.all_day ? new Date(`${ev.start_at.slice(0, 10)}T09:00`) : new Date(ev.start_at);
     const at = new Date(start.getTime() - ev.remind_minutes * 60_000);
     if (at.getTime() <= Date.now()) return;
-    let ok = await notifyAllowed();
-    if (!ok) ok = (await requestPermission()) === "granted";
-    if (!ok) return;
+    if (!(await askNotifyPermission())) return;
     // Stored to survive a phone restart (see keepAfterRestart). The date is in
     // the text, as one missed while the phone was off is shown late.
     const day = `${start.getMonth() + 1}월 ${start.getDate()}일`;

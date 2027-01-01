@@ -4,6 +4,7 @@ import { ConfirmHost, HeaderSlots, Toasts, useEscLayer } from "../components/ui"
 import { SyncConflictHost } from "./SyncConflict";
 import { PageGuard } from "./PageGuard";
 import { useDailyReminders } from "../features/daily/reminders";
+import { useSubscriptionReminders } from "../features/ledger/reminders";
 import Home from "../features/home/Home";
 import { setWeekStart } from "../lib/date";
 import { keepScroll, toTop } from "../lib/keepScroll";
@@ -154,10 +155,11 @@ function Shell() {
   );
 }
 
-/** The root component (drawn by main.tsx). Also starts listening to events sent by Rust, and (Android) keeps daily reminders scheduled. */
+/** The root component (drawn by main.tsx). Also starts listening to events sent by Rust, and (Android) keeps the daily and 정기 결제 reminders scheduled. */
 export default function App() {
   useBackendEvents();
   useDailyReminders();
+  useSubscriptionReminders();
   useEffect(preloadPages, []);
   // Runs after the effects of everything below, SyncConflictHost's listener included.
   useEffect(tellListening, []);
