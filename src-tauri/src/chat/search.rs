@@ -53,6 +53,19 @@ pub(super) fn search_records_in(
     narrow: bool,
 ) -> Result<(String, String)> {
     let mut args = args.clone();
+    // "접수 완료" the model looks for: a state the user set up, not two words.
+    if args.get("values").is_none() {
+        let table = source(args["table"].as_str().unwrap_or("")).map(|s| s.key);
+        let said = values::find(&query_arg(&args), &values::all(c)?, table, &[]);
+        if let (Some(first), Some(o)) = (said.values.first(), args.as_object_mut()) {
+            for k in ["keyword", "keywords", "q", "search", "text"] {
+                o.remove(k);
+            }
+            o.insert("query".into(), json!(said.rest.trim()));
+            o.insert("table".into(), json!(first.value.field.table));
+            o.insert("values".into(), values::to_json(&said.values));
+        }
+    }
     // "업무 기록" as the search words means: the work table, newest first.
     // Such words are never looked for in the rows themselves.
     let words: Vec<String> = query_arg(&args)
@@ -188,7 +201,7 @@ pub(super) fn has_word(hay: &str, w: &str) -> bool {
         // name, as in `find_rows`.
         return hay.contains(w)
             || (w.chars().count() >= LOOSE_LETTERS && hay.replace(' ', "").contains(w))
-            || long_name(w).is_some_and(|l| hay.contains(&l.to_lowercase()));
+            || long_names(w).iter().any(|l| place_of(hay, l).is_some());
     }
     let apart = |c: Option<char>| {
         c.is_none_or(|c| {
@@ -210,22 +223,57 @@ pub(super) fn has_word(hay: &str, w: &str) -> bool {
         ("옷", &["가게"]),
         ("폰", &["케이스"]),
     ];
-    hay.match_indices(w).any(|(i, _)| {
-        let rest = &hay[i + w.len()..];
-        let after = rest.chars().next();
-        apart(hay[..i].chars().next_back())
-            && (apart(after)
-                || (one && after.is_some_and(|c| "을를이은는도과와에만들값".contains(c)))
-                || MADE_OF
-                    .iter()
-                    .any(|(k, tails)| *k == w && tails.iter().any(|t| rest.starts_with(t))))
-    })
+    // "술": a payment for "소주".
+    let other = one && long_names(w).iter().any(|l| place_of(hay, l).is_some());
+    other
+        || hay.match_indices(w).any(|(i, _)| {
+            let rest = &hay[i + w.len()..];
+            let after = rest.chars().next();
+            apart(hay[..i].chars().next_back())
+                && (apart(after)
+                    || (one && after.is_some_and(|c| "을를이은는도과와에만들값".contains(c)))
+                    || MADE_OF
+                        .iter()
+                        .any(|(k, tails)| *k == w && tails.iter().any(|t| rest.starts_with(t))))
+        })
+}
+
+/// Where `hay` (lowercased) has `name`, one of `long_names` ("^": it begins a
+/// word there).
+fn place_of(hay: &str, name: &str) -> Option<usize> {
+    let small = name.trim_start_matches('^').to_lowercase();
+    let begins = name.starts_with('^');
+    let others = NOT_BEFORE.iter().find(|(n, _)| *n == small);
+    let begun = |at: usize| {
+        let before = hay[..at].chars().next_back();
+        !begins || !before.is_some_and(char::is_alphanumeric)
+    };
+    let ended = |at: usize| {
+        let rest = &hay[at + small.len()..];
+        // "CU", not "cup".
+        let latin = begins && small.len() <= 3;
+        let more = latin && rest.starts_with(|c: char| c.is_ascii_alphanumeric());
+        // An ending is on the word itself, a thing may be a word of its own.
+        let other = |t: &&str| match t.chars().count() {
+            1 => rest.starts_with(*t),
+            _ => rest.trim_start().starts_with(*t),
+        };
+        !more && !others.is_some_and(|(_, ends)| ends.iter().any(other))
+    };
+    let mut places = hay.match_indices(&small).map(|m| m.0);
+    places.find(|at| begun(*at) && ended(*at))
 }
 
 /// A row found by `find_rows`.
 pub(super) struct Found {
     /// How many of the search words it has.
     score: usize,
+    /// It has the words as one, in the order they were said ("서울 출장").
+    phrase: bool,
+    /// It has a record's name that the question says (`titles`).
+    name: bool,
+    /// Its whole name is one.
+    whole: bool,
     /// The row as the model reads it (`describe`).
     line: String,
     amount: i64,
@@ -268,7 +316,13 @@ fn around(full: &str, w: &str) -> Option<String> {
             has_word(&near.iter().collect::<String>(), w).then_some((i, i + n))
         })
     };
-    let (a, b) = place(w).or_else(|| place(&long_name(w)?.to_lowercase()))?;
+    let other = || {
+        let names = long_names(w).iter();
+        names
+            .map(|l| l.trim_start_matches('^').to_lowercase())
+            .find_map(|l| place(&l))
+    };
+    let (a, b) = place(w).or_else(other)?;
     let (from, to) = (a.saturating_sub(AROUND), (b + AROUND).min(chars.len()));
     let text: String = chars[from..to].iter().collect();
     Some(format!(
@@ -293,6 +347,9 @@ fn words_in(args: &Value) -> Vec<String> {
 /// most words first, then newest (or biggest payment, when asked so).
 pub(super) fn find_rows(c: &Connection, src: &Source, args: &Value) -> Result<Vec<Found>> {
     let words = words_in(args);
+    let mut phrases: Vec<String> =
+        serde_json::from_value(args["phrases"].clone()).unwrap_or_default();
+    let names = phrases.len();
     let (from, to) = (valid_date(&args["from"]), valid_date(&args["to"]));
     // Builds the WHERE clause as text, but every user/model value goes in as
     // a numbered parameter (?1, ?2, ...), never into the SQL itself. Column
@@ -306,10 +363,13 @@ pub(super) fn find_rows(c: &Connection, src: &Source, args: &Value) -> Result<Ve
             ps.push(format!("%{w}%"));
             let i = ps.len();
             // "스벅": "스타벅스" as well, in the same place.
-            let alt = long_name(w).map(|l| {
-                ps.push(format!("%{l}%"));
-                ps.len()
-            });
+            let alts: Vec<usize> = long_names(w)
+                .iter()
+                .map(|l| {
+                    ps.push(format!("%{}%", l.trim_start_matches('^')));
+                    ps.len()
+                })
+                .collect();
             // "크리스마스이브" in "크리스마스 이브 약속": spacing aside, for a
             // word long enough to tell ("이마트" is not in "같이 마트").
             let loose = w.chars().count() >= LOOSE_LETTERS;
@@ -318,11 +378,18 @@ pub(super) fn find_rows(c: &Connection, src: &Source, args: &Value) -> Result<Ve
                 if loose {
                     any.push(format!("replace({c}, ' ', '') LIKE ?{i}"));
                 }
-                if let Some(j) = alt {
-                    any.push(format!("{c} LIKE ?{j}"));
-                }
+                any.extend(alts.iter().map(|j| format!("{c} LIKE ?{j}")));
                 format!("({})", any.join(" OR "))
             }));
+        }
+        for p in phrases
+            .iter()
+            .filter(|p| p.chars().count() >= LOOSE_LETTERS)
+        {
+            ps.push(format!("%{p}%"));
+            let i = ps.len();
+            let has = |c: &&str| format!("replace({c}, ' ', '') LIKE ?{i}");
+            ors.extend(src.search.iter().map(has));
         }
         inner += &format!(" AND ({})", ors.join(" OR "));
     }
@@ -335,6 +402,7 @@ pub(super) fn find_rows(c: &Connection, src: &Source, args: &Value) -> Result<Ve
         ps.push(t.clone());
         inner += &format!(" AND {} <= ?{}", src.date, ps.len());
     }
+    inner += &values::sql(&values::from_json(&args["values"]), src.key, &mut ps);
     // Every row SQL finds is read (no LIMIT): the count and the sum must be
     // of the rows that really have the words, by the same rule as those
     // shown (`has_word`), even for "음식" over every date.
@@ -348,13 +416,30 @@ pub(super) fn find_rows(c: &Connection, src: &Source, args: &Value) -> Result<Ve
     // Words must be in what the row reads as (not only in its stored JSON),
     // all of it: the line shown is cut.
     // Score = how many of the words the row contains.
-    let amount = |r: &Value| r["amount"].as_i64().unwrap_or(0);
+    let amount = |r: &Value| match src.key {
+        "subscriptions" => recall::monthly_cost(r),
+        _ => r["amount"].as_i64().unwrap_or(0),
+    };
+    // Names of records the question says, and the words searched for as
+    // they stand: a row with one comes before those with the same words apart.
+    if words.len() > 1 {
+        phrases.push(titles::plain(&words.concat()));
+    }
     let mut found: Vec<Found> = Vec::new();
     for r in &rows {
         let mut line = describe(src, r);
-        let mut score = 0;
+        let (mut score, mut phrase, mut name) = (0, false, false);
+        let called = ["name", "title", "label"]
+            .iter()
+            .find_map(|k| r[k].as_str());
+        let called = titles::plain(called.unwrap_or_default());
         if !words.is_empty() {
             let full = describe_full(src, r);
+            if !phrases.is_empty() {
+                let letters = titles::plain(&full);
+                phrase = phrases.iter().any(|p| letters.contains(p));
+                name = phrases.iter().take(names).any(|p| letters.contains(p));
+            }
             let (hay, seen) = (full.to_lowercase(), line.to_lowercase());
             let mut places: Vec<String> = Vec::new();
             for w in words.iter().filter(|w| has_word(&hay, w)) {
@@ -363,6 +448,10 @@ pub(super) fn find_rows(c: &Connection, src: &Source, args: &Value) -> Result<Ve
                     continue;
                 }
                 places.extend(around(&full, w));
+            }
+            // The name asked for, spaced another way ("초코 약값"): all of it.
+            if name {
+                score = words.len();
             }
             if score == 0 {
                 continue;
@@ -373,6 +462,9 @@ pub(super) fn find_rows(c: &Connection, src: &Source, args: &Value) -> Result<Ve
         }
         found.push(Found {
             score,
+            phrase,
+            name,
+            whole: phrases.iter().take(names).any(|p| *p == called),
             line,
             amount: amount(r),
         });
@@ -381,15 +473,30 @@ pub(super) fn find_rows(c: &Connection, src: &Source, args: &Value) -> Result<Ve
     if src.key == "meetings" && found.is_empty() && !words.is_empty() {
         found.extend(rows.iter().map(|r| Found {
             score: 1,
+            phrase: false,
+            name: false,
+            whole: false,
             line: describe(src, r),
             amount: amount(r),
         }));
     }
-    // Stable: newest first within a score.
-    found.sort_by_key(|f| std::cmp::Reverse(f.score));
+    // "언제부터 결제했지?"
+    if args["order"] == "oldest" {
+        found.reverse();
+    }
+    // Stable: newest first within those as close.
+    found.sort_by_key(|f| std::cmp::Reverse((f.score, f.phrase)));
     // "제일 비싼 건?": the biggest payments first (within a score).
     if args["order"] == "amount" {
-        found.sort_by_key(|f| (std::cmp::Reverse(f.score), std::cmp::Reverse(f.amount)));
+        found.sort_by_key(|f| std::cmp::Reverse((f.score, f.phrase, f.amount)));
+    }
+    // The whole name of a record: not those that share some words with it.
+    // "유튜브 구독" is in the name of one and says what all of them are.
+    // "크림 도넛" said alone is "크림 딸기 도넛" too.
+    if args["whole"] == true && found.iter().any(|f| f.whole) {
+        let said = titles::plain(&words.concat());
+        let alone = phrases.iter().take(names).any(|p| *p == said);
+        found.retain(|f| f.name || (alone && f.score == words.len()));
     }
     Ok(found)
 }
@@ -411,6 +518,10 @@ fn rows_text(
     let total = rows.len();
     let sum: i64 = rows.iter().map(|f| f.amount).sum();
     let mut head = format!("{} 검색", src.label);
+    let named = values::from_json(&args["values"]);
+    if !named.is_empty() {
+        head += &format!(" {}", values::tag(&named));
+    }
     if !query.is_empty() {
         head += &format!(" '{query}'");
     }
@@ -425,9 +536,14 @@ fn rows_text(
     if src.key == "expenses" && total > 0 {
         head += &format!(", 금액 합계 {}", won(sum));
     }
+    if src.key == "subscriptions" && sum > 0 {
+        head += &format!(", 지금 한 달에 {}", won(sum));
+    }
     if total > limit {
         head += &if args["order"] == "amount" {
             format!(" (금액 큰 순으로 {limit}건만 표시)")
+        } else if args["order"] == "oldest" {
+            format!(" (오래된 순으로 {limit}건만 표시)")
         } else {
             format!(" (관련 높은 순, 최신 순으로 {limit}건만 표시)")
         };

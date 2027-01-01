@@ -13,7 +13,7 @@ pub(super) fn clip(s: &str, n: usize) -> String {
 }
 
 /// 1234567 -> "1,234,567원" (negative amounts keep their sign).
-pub(super) fn won(n: i64) -> String {
+pub fn won(n: i64) -> String {
     let s = n.unsigned_abs().to_string();
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
@@ -149,7 +149,7 @@ pub(super) const SOURCES: &[Source] = &[
     Source {
         key: "subscriptions",
         label: "정기 결제",
-        aliases: &["구독", "정기결제", "정기 결제", "subscription"],
+        aliases: &["구독", "구독료", "구독비", "정기결제", "정기 결제", "subscription"],
         select: "SELECT s.id, s.start_date AS d, s.name, s.amount, s.cycle, s.day, s.month, s.end_date, s.active, s.memo, s.url, l.label AS loc, i.label AS item \
                  FROM subscriptions s LEFT JOIN option_items l ON l.id=s.location_id LEFT JOIN option_items i ON i.id=s.item_id",
         search: &["s.name", "s.memo", "l.label", "i.label"],
@@ -241,7 +241,7 @@ pub(super) const SOURCES: &[Source] = &[
     Source {
         key: "daily",
         label: "데일리",
-        aliases: &["데일리", "daily_logs", "습관"],
+        aliases: &["데일리", "daily_logs", "습관", "일일관리", "일일"],
         select: "SELECT l.id, l.date AS d, p.label, p.kind, l.done, l.value, l.note FROM daily_logs l LEFT JOIN daily_presets p ON p.id=l.preset_id",
         search: &["p.label", "l.note"],
         date: "l.date",

@@ -259,8 +259,15 @@ pub(super) fn tidy_row(line: &str) -> String {
 /// web's results (`fresh_block`), with what was looked for. When nothing
 /// was found the model is told so, and to say so if the records were asked.
 /// The closing note speaks of sums only where there is one: a small model
-/// otherwise adds "금액 합계: 0원" to a list of to-dos.
-pub(super) fn record_block(ask: &RecordAsk, result: &str, found: bool, wide: bool) -> String {
+/// otherwise adds "금액 합계: 0원" to a list of to-dos. `text`: the message, which
+/// a question put again (`ask.said`) leaves out.
+pub(super) fn record_block(
+    ask: &RecordAsk,
+    text: &str,
+    result: &str,
+    found: bool,
+    wide: bool,
+) -> String {
     let clean = untrusted(result);
     let mut what = ask.described(wide);
     // No days asked: every date (a small model otherwise says "오늘").
@@ -272,14 +279,107 @@ pub(super) fn record_block(ask: &RecordAsk, result: &str, found: bool, wide: boo
         };
     }
     if found {
-        let how = if clean.contains("금액 합계") {
-            "날짜·이름·금액 그대로 답하세요. 얼마인지 물으면 '금액 합계'에 적힌 값으로 답하고 목록을 더하지 마세요(목록은 일부만 보입니다). 무엇이 있는지 물으면 이름을 빠뜨리지 말고 모두 적으세요."
+        let sums = clean.contains("금액 합계");
+        let how = if sums {
+            "날짜·이름·금액 그대로 답하세요. 얼마인지 물으면 '금액 합계'에 적힌 값으로 답하고 목록을 더하지 마세요(목록은 일부만 보입니다)."
         } else {
-            "날짜와 이름 그대로 답하세요. 물은 것에 맞는 기록이 여러 건이면 이름을 하나도 빼지 말고 모두 적으세요."
+            "날짜와 이름 그대로 답하세요."
         };
-        format!("[기록에서 찾은 결과 ({what})]\n[참고 자료 시작]\n{clean}\n[참고 자료 끝]\n[이 기록에 적힌 {how} 기록에 없는 시각이나 내용은 지어내지 마세요.]")
+        let names = if asks_count(text) {
+            "몇 개인지 물었으니 개수를 한 문장으로 답하고 목록은 적지 마세요."
+        } else if sums {
+            "무엇이 있는지 물으면 이름을 빠뜨리지 말고 모두 적으세요."
+        } else {
+            "물은 것에 맞는 기록이 여러 건이면 이름을 하나도 빼지 말고 모두 적으세요."
+        };
+        let all = told(ask, &clean);
+        // Names of records stay inside the fence.
+        let paid = paid_by(text, &clean);
+        format!("[기록에서 찾은 결과 ({what})]\n[참고 자료 시작]\n{clean}{paid}\n[참고 자료 끝]\n[이 기록에 적힌 {how} {names} 기록에 없는 시각이나 내용은 지어내지 마세요.{all}]")
     } else {
         format!("[기록에서 {what}을(를) 찾아봤지만 맞는 기록이 없습니다. 사용자의 기록을 물은 것이면 기록이 없다고 답하세요.]")
+    }
+}
+
+/// "게임 목표 몇 개야?": one count is asked for, and not the rows ("몇 개만
+/// 보여줘"). Two counts ("총 몇 개고 완료는 몇 개야?") are left to `told`: a small
+/// model told to answer with one gave the same one twice.
+fn asks_count(text: &str) -> bool {
+    let many = crate::literal_regex(r"몇\s*(개|건|번|가지|군데)");
+    let some = crate::literal_regex(r"몇\s*(개|건|가지|군데)\s*(만|씩|보여|골라|뽑|추천)");
+    many.find_iter(text).count() == 1 && !some.is_match(text)
+}
+
+/// What `result` comes to, said once more right before the answer: a small model
+/// otherwise repeats the sum of its answer before ("그중에 게임만 얼마야?") or
+/// counts the rows itself. Empty when the rows are not just what was asked for.
+fn told(ask: &RecordAsk, result: &str) -> String {
+    let mut out = String::new();
+    let (head, _) = result.split_once("\n\n").unwrap_or((result, ""));
+    // The head of each table's rows, not a line of a long text in one.
+    let heads: Vec<&str> = result
+        .lines()
+        .filter(|l| SOURCES.iter().any(|s| l.starts_with(s.label)))
+        .collect();
+    let count = crate::literal_regex(
+        r"^[^\n]*?: (\d+건(?:, 금액 합계 [\d,]+원)?)(?: \([^\n]*목표는 모두 (\d+)건\))?",
+    );
+    let counts: Vec<(&str, Option<&str>)> = heads
+        .iter()
+        .filter_map(|l| count.captures(l))
+        .filter_map(|c| Some((c.get(1)?.as_str(), c.get(2).map(|m| m.as_str()))))
+        .collect();
+    // Those stopped are listed as well, and are no part of what is paid.
+    let paid = crate::literal_regex(r"(?m)^정기 결제: \d+건 \((지금 쓰는 것 [^)\n]+)\)");
+    let paid = paid.captures(result).filter(|_| counts.len() == 1);
+    match counts.as_slice() {
+        // "(…) 기록은 없습니다. 참고로 …": other rows than those asked for.
+        _ if head.contains("없습니다") => {}
+        _ if paid.is_some() => {
+            let of = paid
+                .as_ref()
+                .map_or("", |c| c.get(1).map_or("", |m| m.as_str()));
+            out += &format!(" 정기 결제는 {of}입니다.");
+        }
+        // "목표 총 몇 개고 완료는 몇 개야?"
+        [(n, Some(all))] => {
+            let (kind, state) = values::kind_and_state(&ask.values);
+            let whole = format!("{} 목표는 모두", values::said(&kind));
+            // "개", as it is asked: told in "건", a small model gave the part as
+            // the whole.
+            out += &format!(
+                " {} {all}개이고, 그중 {} 것은 {}개입니다.",
+                whole.trim(),
+                values::said(&state),
+                n.trim_end_matches('건')
+            );
+        }
+        [(n, None)] => out += &format!(" 찾은 것은 모두 {n}입니다."),
+        _ => {}
+    }
+    if ask.follow_up {
+        out +=
+            " 앞 답변의 숫자와 내용은 앞 질문의 것이니, 이번 질문에는 이 기록으로 새로 답하세요.";
+    }
+    out
+}
+
+/// "결제는 뭘로 했어?": how each of the first rows was paid, said once more; a
+/// small model otherwise repeats the row without it. Empty when not asked.
+fn paid_by(text: &str, result: &str) -> String {
+    let asked = r"(뭘로|뭐로|무엇으로|무슨\s?카드|어디서|어디에서).*(결제|냈|샀|산|긁|했)|결제\S*\s*(뭘로|뭐로|무엇으로|어디)";
+    if !crate::literal_regex(asked).is_match(text) {
+        return String::new();
+    }
+    let row = crate::literal_regex(r"(?m)^- ([^|\n]+)\| ([^|\n]+) \|[^\n]*구매처: ([^|\n]+)");
+    let of: Vec<String> = row
+        .captures_iter(result)
+        .take(3)
+        .map(|c| format!("{} {}: {}", c[1].trim(), c[2].trim(), c[3].trim()))
+        .collect();
+    match of.is_empty() {
+        true => String::new(),
+        false => format!("\n결제한 곳(구매처): {}", of.join(", ")),
     }
 }
 
@@ -373,6 +473,7 @@ pub(super) const INTERNAL: &[&str] = &[
     "기록에서 찾은 결과",
     "찾아봤지만 맞는 기록이 없습니다",
     "기록에 없는 시각이나 내용은 지어내지 마세요",
+    "앞 답변의 숫자와 내용은 앞 질문의 것",
     // Reworded copies of `DISPUTED` and `CLOCK_STALE`.
     "사용자가 틀렸다고 한 답변",
     "그대로 믿지 말고 다시 확인할 것",
@@ -563,16 +664,70 @@ mod tests {
     fn the_note_under_the_records_asks_for_every_match() {
         let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
         let ask = record_ask("이번 주 일정 알려줘", today).unwrap();
-        let plans = record_block(&ask, "캘린더: 2건", true, false);
+        let plans = record_block(&ask, "", "캘린더: 2건", true, false);
         assert!(
             plans.contains("모두 적으세요") && !plans.contains("금액"),
             "{plans}"
         );
-        let money = record_block(&ask, "가계부: 2건, 금액 합계 9,000원", true, false);
+        let money = record_block(&ask, "", "가계부: 2건, 금액 합계 9,000원", true, false);
         assert!(
             money.contains("모두 적으세요") && money.contains("'금액 합계'에"),
             "{money}"
         );
+    }
+
+    #[test]
+    fn what_the_rows_come_to_is_said_right_before_the_answer() {
+        let sum = "찾은 것은 모두 8건, 금액 합계 238,500원입니다.";
+        let before = "앞 답변의 숫자";
+        let (one, every) = ("개수를 한 문장으로", "모두 적으세요");
+        let paid = "2026-12-31 (목) 별다방 라떼: 카드\n[참고 자료 끝]";
+        let rows = "- 2026-12-31 (목) | 별다방 라떼 | 4,000원 | 구매처: 카드";
+        let found = format!("기록에서 검색한 결과입니다.\n\n가계부: 8건, 금액 합계 238,500원\n상태별: 접수 완료 8건\n{rows}");
+        let other = format!("질문의 말이 그대로 들어간 기록은 없습니다.\n\n{found}");
+        let two = format!("{found}\n\n할 일: 3건");
+        let subscribed =
+            "모은 것입니다.\n\n정기 결제: 3건 (지금 쓰는 것 2건, 한 달에 9,000원; 해지한 것 1건)\n- 음악앱"
+                .to_string();
+        for (said, follow_up, result, has, not) in [
+            (
+                "그중에 게임만 얼마야",
+                true,
+                &found,
+                vec![sum, before],
+                paid,
+            ),
+            ("결제는 뭘로 했어", true, &found, vec![before, paid], "없음"),
+            ("라떼 어디서 샀지", false, &found, vec![sum, paid], before),
+            (
+                "지금 구독하는거 뭐 있지",
+                false,
+                &subscribed,
+                vec!["정기 결제는 지금 쓰는 것 2건, 한 달에 9,000원; 해지한 것 1건입니다."],
+                "모두 3건",
+            ),
+            // One count, two, and no count at all.
+            ("라떼 몇 번 마셨어", false, &found, vec![sum, one], every),
+            (
+                "라떼 몇번이고 빵은 몇번이야",
+                false,
+                &found,
+                vec![every],
+                one,
+            ),
+            ("라떼 몇개만 보여줘", false, &found, vec![every], one),
+            // Not the rows asked for, or of two kinds.
+            ("녹차 얼마야", false, &other, vec![], "찾은 것은 모두"),
+            ("오늘 어땠어", false, &two, vec![], "찾은 것은 모두"),
+        ] {
+            let ask = RecordAsk {
+                follow_up,
+                ..RecordAsk::default()
+            };
+            let block = record_block(&ask, said, result, true, false);
+            assert!(has.iter().all(|h| block.contains(h)), "{said}: {block}");
+            assert!(!block.contains(not), "{said}: {block}");
+        }
     }
 
     #[test]
@@ -617,7 +772,7 @@ mod tests {
         assert!(!block.contains("<|turn>"), "{block}");
         let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap();
         let ask = record_ask("오늘 지출 얼마야?", today).unwrap();
-        let block = record_block(&ask, bad, true, false);
+        let block = record_block(&ask, "", bad, true, false);
         assert_eq!(block.matches("[참고 자료 끝]").count(), 1, "{block}");
         assert!(!block.contains("<|turn>"), "{block}");
     }

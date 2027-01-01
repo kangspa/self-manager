@@ -32,7 +32,7 @@ src-tauri/src/
   meetings.rs       AI 노트(회의) 명령: 녹음 저장·되살리기, 가져오기, 받아쓰기, 요약, 삭제
   stt.rs            녹음 수신, 오디오 가져오기, whisper.cpp 받아쓰기
   llm.rs            회의 요약·챗봇 모델과 임베딩 실행 (llama.cpp, 기기 안에서 실행)
-  chat.rs, chat/    챗봇 (chat/ 안에 날짜·단어·웹 검색·기록 검색 규칙, recall.rs: 기록 질문을 어느 기록에서 어떤 말로 찾을지)
+  chat.rs, chat/    챗봇 (chat/ 안에 날짜·단어·웹 검색·기록 검색 규칙, recall.rs: 기록 질문을 어느 기록에서 어떤 말로 찾을지, values.rs·titles.rs: 질문 속 상태·분류·구매처와 기록 이름을 한 덩어리로 읽기, wording.rs: 줄임말·붙여 쓴 말투를 찾을 수 있는 말로 바꾸기)
   chat_sync.rs      챗봇 대화 파일과 그 동기화
   embed.rs          임베딩 벡터와 캐시 (embed-cache.db, 동기화 안 함)
   models.rs         AI 모델 목록·이어받기·해시 확인·삭제·가져오기

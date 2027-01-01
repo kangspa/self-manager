@@ -6,7 +6,7 @@ use super::*;
 /// "이창혁한테 뭐 사줬지?"), as the app searches them before the model
 /// answers: a small model often answers such a question from nothing
 /// instead of calling search_records.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct RecordAsk {
     /// Words to look for; empty when the dates say enough.
     pub(super) query: String,
@@ -49,6 +49,18 @@ pub(super) struct RecordAsk {
     /// ("가물가물", or a shop never paid at): the block says so. Not kept
     /// in `recall::ask_json`.
     pub(super) missing: Vec<String>,
+    /// The values the user set up that the message names ("접수 완료"): only
+    /// rows with them count (`values`).
+    pub(super) values: Vec<values::Named>,
+    /// The names in quotes that `asked` holds with their spaces closed up
+    /// (`values::join_quoted`), as typed: what is shown.
+    pub(super) quoted: Vec<String>,
+    /// The names of records it says, as `titles::plain` letters: rows with
+    /// one as it stands come first.
+    pub(super) phrases: Vec<String>,
+    /// The tables with a record of just that name, when nothing else is asked
+    /// for: looked in first, and only its rows count.
+    pub(super) named_in: Vec<&'static str>,
 }
 
 /// Rows shown per table for a record question.
@@ -60,6 +72,10 @@ impl RecordAsk {
         let mut a = json!({ "query": self.query, "limit": RECORD_ROWS });
         if self.by_amount {
             a["order"] = json!("amount");
+        } else if crate::literal_regex("언제부터|맨\\s?처음|제일\\s?처음|처음으로|제일\\s?먼저")
+            .is_match(&self.said)
+        {
+            a["order"] = json!("oldest");
         }
         if let Some(t) = self.table {
             a["table"] = json!(t);
@@ -71,7 +87,20 @@ impl RecordAsk {
         if let Some(t) = self.to {
             a["to"] = json!(t.format("%Y-%m-%d").to_string());
         }
+        if !self.values.is_empty() {
+            a["values"] = values::to_json(&self.values);
+        }
+        if !self.phrases.is_empty() {
+            a["phrases"] = json!(self.phrases);
+            a["whole"] = json!(!self.named_in.is_empty());
+        }
         a
+    }
+
+    /// Every open to-do, whenever it is due ("할 일 몇 개야?"): made by
+    /// `default_days`.
+    pub(super) fn wants_open(&self) -> bool {
+        self.table == Some("tasks") && self.days.is_empty() && self.query.is_empty()
     }
 
     /// Made by `overdue_ask`: the open to-dos past their due date.
@@ -84,8 +113,14 @@ impl RecordAsk {
     /// `wide`: the days had nothing, so every date was searched.
     pub(super) fn described(&self, wide: bool) -> String {
         let mut d = Vec::new();
+        if !self.values.is_empty() {
+            d.push(values::tag(&self.values));
+        }
         if !self.asked.is_empty() {
-            d.push(format!("'{}'", self.asked));
+            let asked = self.quoted.iter().fold(self.asked.clone(), |a, q| {
+                a.replace(&q.split(' ').collect::<String>(), q)
+            });
+            d.push(format!("'{asked}'"));
         }
         d.extend(self.topic.map(str::to_string));
         let overdue = self.wants_overdue();
@@ -124,10 +159,10 @@ pub(super) fn span_text((f, t): Days) -> String {
 }
 
 /// A word in the past tense: a syllable ending in ㅆ ("먹었지", "사줬지",
-/// "샀어", "언제였지"), but not 있 or 겠 ("있어", "하겠지").
+/// "샀어", "언제였지"), but not 있, 겠 or 밌 ("있어", "하겠지", "재밌어").
 pub(super) fn past_word(w: &str) -> bool {
     w.chars()
-        .any(|c| jong(c) == Some(20) && !['있', '겠'].contains(&c))
+        .any(|c| jong(c) == Some(20) && !['있', '겠', '밌'].contains(&c))
 }
 
 /// Deeds said with a past form that has no ㅆ ("먹은 게 언제야", "산 거").
@@ -205,7 +240,8 @@ pub(super) fn record_score(text: &str) -> i32 {
     // A period: one named (any day will do to see that one is), or "요즘".
     let named = chrono::NaiveDate::from_ymd_opt(2026, 6, 15)
         .is_some_and(|d| !record_spans(text, d).is_empty());
-    if named || has(&["요즘", "요새", "최근", "근래", "아까", "방금"]) {
+    if named || has(&["요즘", "요새", "최근", "근래", "아까", "방금", "마지막으로"])
+    {
         score += 2;
     }
     if words.iter().any(|w| {
@@ -231,14 +267,36 @@ pub(super) fn record_score(text: &str) -> i32 {
     let spent =
         crate::literal_regex(r"(에|데)\s*쓴|쓴\s*(돈|금액)|지출\s*(금액|액|내역)|소비\s*(금액|액)")
             .is_match(text);
+    // "12월에 쓴 거 중에 제일 큰 거": of a day named, money and not a text written.
+    let spent = spent || (named && crate::literal_regex(r"쓴\s*(거|것|건|게)").is_match(text));
     // "커피에 얼마나 쓰냐": spending, said with 쓰다.
-    let spends =
-        crate::literal_regex(r"(얼마|돈|많이|크게|제일).{0,6}(쓰|썼|쓴)").is_match(&compact);
+    let spends = crate::literal_regex(
+        r"(얼마|돈|많이|크게|제일).{0,6}(쓰|썼|써|쓴|씀|나갔|나가|나감|나간|내고|냈|들었)",
+    )
+    .is_match(&compact);
     let short = words
         .iter()
         .any(|w| ["돈", "잠", "카드"].iter().any(|k| key_in(w, k, false)));
-    if about_records(text) || spent || spends || short || monthly(&compact) || has(LIFE_WORDS) {
+    // "제일 비쌌던 거", "비싼 거 산 거".
+    let dear = crate::literal_regex(r"비싼(거|건|게|것)|비쌌던|비싸게(산|주고)").is_match(&compact);
+    if about_records(text)
+        || spent
+        || spends
+        || short
+        || dear
+        || monthly(&compact)
+        || has(LIFE_WORDS)
+    {
         score += 3;
+    }
+    // "고정비 얼마야", "매달 나가는 거": nothing else pays each month. "목표
+    // 리스트", "총 지출": a kind of record and nothing else is asked to be shown.
+    let list = || {
+        let kinds = |w: &String| source(w).is_some() || GENERIC.contains(&w.as_str());
+        words.len() <= 4 && about_records(text) && record_words(text).0.iter().all(kinds)
+    };
+    if monthly(&compact) || list() {
+        score += 1;
     }
     let deed = words.iter().any(|w| {
         let w = w.trim_end_matches(['?', '？', '.', '!']);
@@ -247,7 +305,7 @@ pub(super) fn record_score(text: &str) -> i32 {
                 .iter()
                 .any(|k| w.starts_with(k))
             // "선물 준거", "보낸게", "시킨게", "카카오페이로 나간거".
-            || ["줬", "준거", "준게", "준적", "보낸", "시킨", "시켰", "나간", "뛰었", "뛴거"]
+            || ["줬", "준거", "준게", "준적", "보낸", "시킨", "시켰", "시켜", "시키", "나간", "뛰었", "뛴거"]
                 .iter()
                 .any(|k| w.starts_with(k))
             // "와이파이 비번 메모해둔거": something the user put down.
@@ -279,15 +337,13 @@ pub(super) fn record_score(text: &str) -> i32 {
         "결산",
         "돌아보",
         "어땠",
-        "어때",
-        "설명",
         "하이라이트",
         "패턴",
         "이룬",
-        "비교",
         "보고용",
         "총정리",
-    ]) {
+    ]) || (has(&["어때", "설명", "비교"]) && (named || spent || spends || about_records(text)))
+    {
         score += 2;
     }
     if has(&[
@@ -329,7 +385,17 @@ pub(super) fn record_score(text: &str) -> i32 {
         || ["냐", "까", "지", "래", "더라", "던가", "는지", "나", "냐고"]
             .iter()
             .any(|e| last.chars().count() >= 2 && last.ends_with(e))
-        || word_starts(&["알려", "보여", "말해", "찾아", "봐줘", "확인해"]);
+        || word_starts(&[
+            "알려",
+            "보여",
+            "말해",
+            "찾아",
+            "봐줘",
+            "확인해",
+            "총액",
+            "합계",
+            "세어",
+        ]);
     if asking {
         score += 1;
     }
@@ -458,6 +524,122 @@ pub(super) fn general_ask(text: &str, strong: bool) -> bool {
     let loose =
         crate::literal_regex("보통|원래|일반적|(올|될|걸릴|나올)까|굳음|굳어|굳냐|아낄수|일어나야");
     sure.is_match(&t) || (!strong && loose.is_match(&t))
+}
+
+/// A question or a remark that no record answers, whatever words of the
+/// records it holds: put to the bot itself ("너 이름이 뭐야"), about a word
+/// ("배송중이 영어로 뭐야"), something to write or to learn ("쿼리 짜줘", "어떻게
+/// 해?"), and facts about a thing anyone could ask ("그 영화 재밌어?", "영업시간",
+/// "출시됐어?") unless the user's own doings or a date are said with it.
+/// Used by: `recall::ask_naming`.
+pub(super) fn outside(text: &str) -> bool {
+    let t: String = text
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && !"?？!.,~\"'".contains(*c))
+        .collect();
+    let says = |re: &'static str| crate::literal_regex(re).is_match(&t);
+    let to_bot = crate::literal_regex(
+        r"^(야\s+)?(너|넌|너는|너의|니|네|당신)\s.*(이름|누구|살이|살이야|몇\s*살|뭐\s*(했|하고|하니|해)|취미)",
+    )
+    .is_match(text.trim())
+        && !says("내가|나는|나랑|내꺼");
+    if to_bot
+        || says(concat!(
+            // A word of thanks, a mood, a goodbye.
+            r"^(아주|정말)?(잘했|좋네|그렇구나|그렇군)|나중에(다시)?(물어|얘기|말할)|물어볼게|기분이?(별로야|별로다|별로네|안좋아|안좋다)$|",
+            // A word in another language.
+            r"(영어|일본어|일어|중국어|한국어|불어|독일어|스페인어|한자)로(는|도)?(뭐|하면|번역|써|바꿔|말|어떻게|$)|번역(해|좀)|",
+            r"(영어|일본어|중국어)로(뭐)?$|",
+            // How something is done.
+            r"(어떻게|어케)(해|하면|하나|하지|하는거|써|쓰|가|만들|구해|함|시작해|시작하|고르|읽)(야|면|지|나|돼|되|해|요|죠|함|는거야)*$|",
+            r"뭐라고해$|뭐부터(해|시작|배|공부)|(만들|되|하|배우)려면.*(뭐|어떻게|얼마나|몇)|",
+            // Sports, rates of the day, what someone else did.
+            r"누가이[겼기]|프로야구|금리|환율|(월드컵|올림픽).*몇번|(뭘|무엇을|누가)(처음)?(발명|발견)|",
+            // A joke, some company.
+            r"(웃긴|재밌는|재미있는|무서운)(얘기|이야기|농담)|농담|심심(해|하다|한데)$|",
+            // What it takes to get there.
+            r"려면.*(몇시간|며칠|몇달|몇개월|얼마나|어떻게|해야)|",
+            // What one feels like, why a day is that day, what one gets back.
+            r"(땡긴|땡기|땡겨|먹고싶|마시고싶)(다|네|어|음|지|는데|당|ㅠ)*$|^\p{L}+(은|는)왜.*(이야|인가|임|일까|인지|인거야)$|",
+            r"(하면|되면|해도)(손해|이득|불이익|위험)|(돌려|환급)받(아|을수|나|냐|지)|까지(괜찮|안전)(아|나|냐|해|은|한)|",
+            // What to eat, a bad day.
+            r"뭐먹(지|을까|을지|냐)$|^(나|난)?(오늘|아까|지금|방금)?(회사에서|학교에서)?(또)?(혼났|속상|우울|피곤|힘들|지쳤|짜증)\p{L}{1,3}$|",
+            // Whether a body, or a thing in general, can take it.
+            r"(을때|할때|할땐|으면|하면|자면|되면)(뭐먹|누구한테|어디에|어디다)|(면|때)(진짜|정말)?(살찌|살쪄|살빠)|어울리는|몇부작|",
+            r"(에서|의)\p{L}+(의미|뜻)(가|이|는|를)?(뭐|알려|무)|물어보면.*(대답|말)|뭐라고대답|잘하는(팁|법|방법)|",
+            r"(축하|감사|인사|고맙|위로).*(문구|문장|메세지|메시지|멘트|말).*(써|추천|하나|만들|알려)|(선물로)\p{L}+(어때|어떰|어떨까)|",
+            r"\p{L}(랑|하고|와|과)\p{L}+차이$|무슨차이|기분(이|은|도)?(좀|너무|영)?(꿀꿀|별로|안좋|더럽|구리)|",
+            r"(볼|할|먹을|읽을|들을|갈|살)만한(거|게|것|데|곳|영화|게임|드라마|책|노래)|얼마나자주\p{L}+야(돼|되|해|하|함|됨)|",
+            r"(몸|건강|피부|위|간)에(안)?(좋|나쁘|나쁜|해로)|(취소|환불|신청|반품|해지)하면(언제|얼마나|며칠|어떻게)",
+        ))
+    {
+        return true;
+    }
+    // "파이썬이 뭐야?": what a word means, unless it is one of a record's own
+    // ("목표가 뭐야", "비밀번호가 뭐야", "제일 비싼 게 뭐야").
+    let asked = crate::literal_regex(
+        r"^([\p{L}\p{N}]+?)(이|가|은|는|란|이란)\s*(뭐야|뭐예요|뭐에요|뭔가요|뭐임|뭐지|무엇인가요|무슨\s*뜻이야)\s*[?？]*$",
+    );
+    if let Some(w) = asked.captures(text.trim()).and_then(|m| m.get(1)) {
+        let own = r"[거것게건]$|번호|비번|이름|주소|계정|아이디|제목|생일|계획|일정|마감|할일|내용|상태|지출|구독";
+        let w = w.as_str();
+        if source(w).is_none()
+            && !GENERIC.contains(&w)
+            && !crate::literal_regex(own).is_match(w)
+            && !about_records(w)
+        {
+            return true;
+        }
+    }
+    // "요즘" is no date of the user's own.
+    let days = crate::literal_regex("요즘|최근|요새|근래").replace_all(text, " ");
+    let dated = chrono::NaiveDate::from_ymd_opt(2026, 6, 15)
+        .is_some_and(|d| !record_spans(&days, d).is_empty());
+    if dated {
+        return false;
+    }
+    // Something to write or to tell apart, with nothing of the records asked
+    // for ("이번 주 업무로 메일 써줘" needs them).
+    let amount = says("얼마|금액|지출|썼|쓴");
+    if says(concat!(
+        r"(코드|쿼리|함수|스크립트|컴포넌트|메일|문구|문자|메시지|편지|양식|템플릿|멘트)(을|를|도)?(하나|한개|좀|영어로)*(짜|만들어|만들|써|작성해|작성)(줘|줄래|주라|봐|달라)|",
+        r"쿼리(를)?어떻게|(만드는|구하는)(쿼리|함수|코드)|(리액트|파이썬|자바|sql).*(코드|쿼리|함수)",
+    )) || (!amount
+        && says("차이(가|는|점이|점)?(뭐|무엇|좀|설명|알려|있)|(뭐가|무엇이)(다른|달라)"))
+        || (!amount
+            && !about_records(text)
+            && says("비교(해|좀|하면)|설명(해|좀)|난이도")
+            && !says("보여"))
+        || (!says("기록|목표|메모|일기|항목")
+            && says("(습관|비결|요령|노하우|꿀팁|비법)(을|이|를)?(좀)?(알려|추천|뭐)"))
+        || says("(쓰는|다니는|하는)사람(들)?(이|은)?(요즘)?(많|있|없)")
+    {
+        return true;
+    }
+    let mine = says(concat!(
+        r"적어|적은|써둔|써놓|메모(해|에|한)|기록|일기|저장|샀|산(거|게|건)|썼|쓴(거|게|건|돈)|냈|시켰|시킨|",
+        r"(나온|한|된|간|온)댔(지|나|더라)|(다고|라고|냐고)했(지|나|더라)|결제(한|했)|받았|갔|봤|깼|했(지|나|더라|었)|내가|나는|가계부|내(목표|일정|메모)|얼마나(갔|했)",
+    ));
+    !mine
+        && says(concat!(
+            r"로할수있(어|나|냐|니|을까|음)(요)?$|(음식|게임|노래|영화|커피|술|책|운동)?좋아(해|하니|하냐|함)$|",
+            // Taste.
+            r"(재밌|재미있|맛있|유명|인기)(어|음|냐|나|니|을까|해|야|있)?(요|요즘|뭐|추천)?$|(재밌|맛있)는(거|게|데)(있|뭐|추천|알려)|",
+            r"뭐가(더|제일)?(재밌|재미|맛있|인기|유명|좋|이득)|뭐(재밌|맛있)|뭐쓰는게|이득이(야|냐)$|",
+            // Facts about a thing.
+            r"왜(이렇게|그렇게|이리|그리|케)?(비싸|비싼|인기|유명|올랐|올라|오르)|",
+            r"출시|신곡|후속작|개봉|컴백|발매|몇기까지|언제나(와|왔|옴|온)|나왔(어|나|니|냐)|몇시간(이면|걸|짜리|하면)|얼마나걸(려|림|릴)|",
+            r"창업|칼로리|합격기준|구독자(수|가)?몇|멤버(가|는)?(몇|누구|소개)|(문법|예문|회화)(을|를)?(좀|하나|몇개)?(만)?(알려|추천|만들)|인구|레시피|줄거리|스토리(좀|가|는)?(알려|뭐|어때)|공략(좀)?(알려|뭐)|혜택|",
+            r"요금제|요금또|올랐대|수수료|만든(회사|사람|곳)|누가(처음|만들|발명)|어느(나라|지역|회사)|디렉터|작가(가|는)?누구|",
+            r"유행|계정공유|영업시간|몇시(까지|에)(해|하|여|열|닫|문|팔|가야)|당첨되면|예의|예절|규정|벌금|훈련며칠|",
+            r"(일어났|발명했|열렸|태어났|돌아가셨|누구였|세워졌|지어졌|만들어졌)(지|어|나|냐|니)|",
+            // What goes wrong, and why.
+            r"왜(그럼|그래|그런|안|남|나|땀)|이유가(뭐|뭘)|떴는데|왔는데사기|오류|에러|안될때|안넘어가|어떡(함|해|하)|사기(임|야|인)|",
+            r"(먹으|마시|긁으|안하|운동하|안가|피우|안자)면(왜|살|잠|키|안|수수|벌금|부|기분|어떻|땀|머리)|",
+            // Words that only begin like a kind of record.
+            r"메모리|메모지|지출결의서|구독경제|목표라는",
+        ))
 }
 
 /// Words for the user's own doings and records beyond the table names
@@ -832,9 +1014,23 @@ pub(super) fn default_days(a: &mut RecordAsk, text: &str, today: chrono::NaiveDa
     if !a.days.is_empty() || !a.asked.is_empty() {
         return;
     }
+    // "여태 쓴 돈": every payment.
+    if a.domain == Some(recall::Domain::Money) && recall::all_time(text) {
+        return;
+    }
     // "해야 될 거 뭐 있어?": a month either side (open to-dos with no due
     // date count from when they were made).
     if about_plans(text) {
+        // "할 일 몇 개야?", "아직 못 한 일": the to-dos, whenever they are due. A
+        // plain list question is answered by the app (`plans::list`).
+        let todo = r"할\s*일|투두|체크리스트|해야\s*(할|될|하는)|(안|못)\s*(끝|한)";
+        if !plans::asks_list(text)
+            && crate::literal_regex(todo).is_match(text)
+            && !crate::literal_regex(r"일정|약속|예약|스케줄|캘린더|끝낸|완료|했").is_match(text)
+        {
+            a.table = Some("tasks");
+            return;
+        }
         let (from, to) = (
             today - chrono::Duration::days(30),
             today + chrono::Duration::days(30),
@@ -915,15 +1111,18 @@ pub(super) fn record_ask_scored(
         from,
         to,
         days,
-        domain: recall::domain_of(text, topic),
+        // "제일 비쌌던 거": a payment, though no word says so.
+        domain: match recall::signal_of(text, topic) {
+            None if by_amount(text) => Some(recall::Domain::Money),
+            _ => recall::domain_of(text, topic),
+        },
         carried: false,
         follow_up: false,
         exact: None,
         said: text.to_string(),
         by_amount: by_amount(text),
         today: Some(today),
-        now: None,
-        missing: Vec::new(),
+        ..RecordAsk::default()
     })
 }
 
@@ -1047,8 +1246,7 @@ fn overdue_ask(text: &str, today: chrono::NaiveDate, days: &[Days]) -> Option<Re
         said: text.to_string(),
         by_amount: false,
         today: Some(today),
-        now: None,
-        missing: Vec::new(),
+        ..RecordAsk::default()
     })
 }
 
@@ -1057,7 +1255,7 @@ fn overdue_ask(text: &str, today: chrono::NaiveDate, days: &[Days]) -> Option<Re
 pub(super) fn by_amount(text: &str) -> bool {
     let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     crate::literal_regex(
-        r"(제일|가장|젤|최고로|많이|크게)(비싼|비쌌|많이|크게|큰|돈)|비싼거|비싼건|비싼게|비싼것|최고액|큰돈|큰지출|많이쓴|많이썼|크게쓴|크게썼|돈많이",
+        r"(비싼|큰|높은|많은)순|지출큰|(제일|가장|젤|최고로|많이|크게)(비싼|비쌌|많이|크게|큰|돈)|비싼거|비싼건|비싼게|비싼것|최고액|큰돈|큰지출|많이쓴|많이썼|크게쓴|크게썼|돈많이",
     )
     .is_match(&t)
 }
@@ -1078,18 +1276,59 @@ pub(super) fn about_weather(text: &str) -> bool {
         })
 }
 
-/// The message asks what is paid each month ("넷플릭스 한 달에 얼마 내?").
+/// The message asks what is paid each month ("넷플릭스 한 달에 얼마 내?",
+/// "고정비 얼마야", "정기적으로 나가는 돈").
 pub(super) fn monthly(text: &str) -> bool {
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    ["한달에", "매달", "매월", "달마다"]
-        .iter()
-        .any(|k| compact.contains(k))
+    let fixed = concat!(
+        r"고정비|고정지출|결제일|납부일|(매달|매월|달마다|정기|정기로|정기적으로)(나가|빠져나가)|정기뭐|",
+        // "구독료 다 합치면 얼마야": of no one thing.
+        r"^(내|나|지금|현재)?(구독|정기결제)(료|비|금액)?(는|가|이|을|를)?(다|전부|모두|총|합|얼마|좀|알려|매달|한달)",
+    );
+    if crate::literal_regex(fixed).is_match(&compact) {
+        return true;
+    }
+    // "작년에 달마다 얼마 썼지": what was spent, month by month (`by_month`).
+    let spent = crate::literal_regex(r"얼마(나|씩)?(썼|쓰|써|쓴)").is_match(&compact)
+        && !compact.contains("구독");
+    !spent
+        && ["한달에", "매달", "매월", "달마다"]
+            .iter()
+            .any(|k| compact.contains(k))
         && compact.contains("얼마")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_no_record_answers_is_told_from_what_one_may() {
+        for text in [
+            "너 이름이 뭐야?",
+            "파이썬이 뭐야?",
+            "배송중이 영어로 뭐야",
+            "접수 완료 안내 문구 하나 만들어줘",
+            "요즘 게임 뭐가 재밌어?",
+            "은행 몇 시까지 해?",
+            "오늘 저녁 뭐 먹지",
+            "웃긴 얘기 해줘",
+            "토익 900 넘으려면 하루에 몇시간 해야 돼",
+        ] {
+            assert!(outside(text), "{text}");
+        }
+        for text in [
+            "이번 달 목표가 뭐야?",
+            "제일 비싼 게 뭐야?",
+            "내가 적어둔 레시피 알려줘",
+            "저번에 몇 시까지 했지",
+            "이번 주 업무로 메일 써줘",
+            "어제 저녁 뭐 먹었지",
+            "발표 결과 언제 나온댔지",
+        ] {
+            assert!(!outside(text), "{text}");
+        }
+    }
 
     #[test]
     fn weather_letters_inside_other_words_are_no_weather() {

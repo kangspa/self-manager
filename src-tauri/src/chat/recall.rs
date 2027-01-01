@@ -119,7 +119,7 @@ const GOAL: &[&str] = &["목표", "다짐"];
 /// "가장 많이 쓴 날", "이번 달엔 덜 썼나": money, unless the message names
 /// what else is written or used up.
 fn spent_word(t: &str) -> bool {
-    crate::literal_regex("(많이|적게|크게|덜|조금)(쓴|썼)").is_match(t)
+    crate::literal_regex("(많이|적게|크게|덜|더|조금)(쓴|썼)").is_match(t)
         && ![
             "일기", "메모", "노트", "기록", "글", "단어", "표현", "말을", "쓴말", "앱", "폰",
             "시간", "신경", "휴가", "연차",
@@ -132,7 +132,7 @@ fn spent_word(t: &str) -> bool {
 const BOUGHT: &[&str] = &["산", "산거", "산게", "산건", "산것", "산걸", "샀던"];
 
 /// The kind of record the message asks about, when its words say so.
-fn signal_of(text: &str, topic: Option<&str>) -> Option<Domain> {
+pub(super) fn signal_of(text: &str, topic: Option<&str>) -> Option<Domain> {
     let t: String = text
         .chars()
         .filter(|c| !c.is_whitespace())
@@ -790,6 +790,12 @@ pub(super) fn rows_in(
     if !spans.is_empty() {
         sql += &format!(" AND ({})", spans.join(" OR "));
     }
+    if src.key == "tasks" && ask.wants_open() {
+        sql += &format!(
+            " AND coalesce(done_at,'') {} ''",
+            if done_tasks(&ask.said) { "<>" } else { "=" }
+        );
+    }
     if lists_overdue(src, ask) {
         if let Some(t) = ask.today {
             ps.push(rusqlite::types::Value::Text(
@@ -801,6 +807,7 @@ pub(super) fn rows_in(
             );
         }
     }
+    sql += &values::sql(&ask.values, src.key, &mut ps);
     sql += &format!(" ORDER BY {} DESC LIMIT {cap}", src.date);
     db::query_json(c, &sql, &ps)
 }
@@ -860,12 +867,58 @@ fn days_by_total(rows: &[Value], ask: &RecordAsk) -> Option<String> {
     Some(format!("하루에 쓴 합계 ({order}): {}", list.join(", ")))
 }
 
+/// "11월이랑 12월 중에 언제 더 썼어?", "올해 달마다 얼마 썼지": what was spent in
+/// each month, the newest first. None for a month or less, or for every date with
+/// no month asked for.
+fn by_month(rows: &[Value], ask: &RecordAsk) -> Option<String> {
+    let each = crate::literal_regex(concat!(
+        r"달\s?마다|월\s?별|매달|매월|달\s?별|한\s?달에|",
+        // "이번 달이랑 지난달 중에 언제 더 썼어?"
+        r"(언제|어느\s?달).*(더|덜|많이|적게)|비교|차이",
+    ))
+    .is_match(&ask.said);
+    let mut by: std::collections::BTreeMap<String, (i64, usize)> = Default::default();
+    for r in rows {
+        let month = by.entry(s(r, "d").chars().take(7).collect()).or_default();
+        month.0 += r["amount"].as_i64().unwrap_or(0);
+        month.1 += 1;
+    }
+    let asked: i64 = ask.days.iter().map(|(f, t)| (*t - *f).num_days() + 1).sum();
+    if by.len() < 2 || !(each || ask.days.len() > 1 || (45..=366).contains(&asked)) {
+        return None;
+    }
+    let list: Vec<String> = by
+        .iter()
+        .rev()
+        .take(24)
+        .map(|(m, (sum, n))| format!("{m} {} ({n}건)", won(*sum)))
+        .collect();
+    Some(format!("월별 합계: {}", list.join(", ")))
+}
+
+/// Any of the words will do, not all of them in a row: "병원이나 약국 간 거", "맥주
+/// 막걸리 소주 같은 거".
+fn either(ask: &RecordAsk) -> bool {
+    let words: Vec<&str> = ask.asked.split_whitespace().collect();
+    let or = crate::literal_regex(r"(\p{L}+?)(?:이나|나|\s또는|\s혹은|\s아니면)\s(\p{L}+)");
+    let pair = or
+        .captures_iter(&ask.said)
+        .any(|c| words.contains(&&c[1]) && words.iter().any(|w| c[2].starts_with(w)));
+    let listed = crate::literal_regex(r"같은\s?(거|것)(들)?(\s\S+)?\s*[?？]?$").is_match(&ask.said);
+    pair || (listed && words.len() > 2)
+}
+
 /// Rows of one table a digest lists; the rest are counted.
 const DIGEST_ROWS: usize = 8;
 /// Over every table ("나 요즘 어때"): fewer rows each, each line cut, so
 /// the diary, the daily items and the goals still fit under the question.
 const DIGEST_ROWS_ALL: usize = 4;
 const DIGEST_LINE: usize = 140;
+/// Of the rows with a value the message names ("접수 완료"): those are what
+/// was asked for, so more of them.
+const VALUE_ROWS: usize = 20;
+/// Tables of short rows: asked for alone, as many of them are listed.
+const SHORT_ROWS: &[&str] = &["goals", "subscriptions", "tasks", "events"];
 /// Rows a digest counts and sums per table: far past `ROW_CAP`, so a year's
 /// ledger totals in full; past it the head says the total is partial.
 pub(super) const DIGEST_CAP: usize = 50_000;
@@ -892,7 +945,15 @@ fn digest(c: &Connection, ask: &RecordAsk, only: &[&str]) -> Result<(String, usi
     let mut parts = Vec::new();
     let mut all = 0;
     let every = only.is_empty();
-    let per = if every { DIGEST_ROWS_ALL } else { DIGEST_ROWS };
+    let per = if every {
+        DIGEST_ROWS_ALL
+    } else if !ask.values.is_empty() || matches!(only, [k] if SHORT_ROWS.contains(k)) {
+        VALUE_ROWS
+    } else if newest_first(&ask.said) {
+        RECORD_ROWS as usize
+    } else {
+        DIGEST_ROWS
+    };
     let mut sum_up = Glance::default();
     // Ids of the to-dos listed by due date, so one also found by the day it
     // was done is counted once.
@@ -934,6 +995,13 @@ fn digest(c: &Connection, ask: &RecordAsk, only: &[&str]) -> Result<(String, usi
         all += n;
         let mut head = if lists_overdue(src, ask) {
             format!("기한 지난 할 일: {n}건")
+        } else if src.key == "tasks" && ask.wants_open() {
+            let which = if done_tasks(&ask.said) {
+                "끝낸"
+            } else {
+                "끝내지 않은"
+            };
+            format!("{which} 할 일: 모두 {n}건")
         } else if partial {
             format!("{}: 최근 {n}건 기준", src.label)
         } else {
@@ -941,6 +1009,16 @@ fn digest(c: &Connection, ask: &RecordAsk, only: &[&str]) -> Result<(String, usi
         };
         let mut lines: Vec<String> = Vec::new();
         let amount = |r: &Value| r["amount"].as_i64().unwrap_or(0);
+        // "상태별로 얼마씩 있어?", "구매 완료랑 접수 완료 금액", "목표 몇 개 중에 몇 개
+        // 완료했어?": each on its own.
+        let by_state = ask.values.len() > 1 || ask.said.contains("상태") || src.key == "goals";
+        if !every && by_state {
+            lines.extend(each(src, &rows, "상태", "status"));
+        }
+        // "현금이랑 카드 각각 얼마야?"
+        if !every && values::several_places(&ask.values) {
+            lines.extend(each(src, &rows, "구매처", "loc"));
+        }
         match src.key {
             "expenses" => {
                 head += &format!(", 금액 합계 {}", won(rows.iter().map(amount).sum()));
@@ -958,6 +1036,7 @@ fn digest(c: &Connection, ask: &RecordAsk, only: &[&str]) -> Result<(String, usi
                     }
                 }
                 by.sort_by_key(|b| std::cmp::Reverse(b.1));
+                lines.extend(by_month(&rows, ask));
                 lines.extend(days_by_total(&rows, ask));
                 if by.len() > 1 {
                     let list: Vec<String> = by
@@ -967,10 +1046,39 @@ fn digest(c: &Connection, ask: &RecordAsk, only: &[&str]) -> Result<(String, usi
                         .collect();
                     lines.push(format!("분류별 합계: {}", list.join(", ")));
                 }
-                if ask.by_amount || n > per {
+                if n > per && !ask.by_amount && newest_first(&ask.said) {
+                    lines.push(format!("최신 순 {}건:", n.min(per)));
+                } else if ask.by_amount || n > per {
                     rows.sort_by_key(|r| std::cmp::Reverse(amount(r)));
                     lines.push(format!("금액 큰 순 {}건:", n.min(per)));
                 }
+            }
+            // "목표 총 몇 개고 완료는 몇 개야?"
+            "goals" if !ask.values.is_empty() => {
+                let (kind, _) = values::kind_and_state(&ask.values);
+                let of = values::said(&kind);
+                let free = RecordAsk {
+                    values: kind,
+                    ..ask.clone()
+                };
+                let n = rows_in(c, src, &free, DIGEST_CAP)?.len();
+                head += &format!(" ({} {n}건)", format!("{of} 목표는 모두").trim());
+            }
+            "subscriptions" => {
+                let on = |r: &Value| r["active"].as_i64().unwrap_or(0) != 0;
+                let paid: Vec<&Value> = rows.iter().filter(|r| on(r)).collect();
+                head += &format!(
+                    " (지금 쓰는 것 {}건, 한 달에 {}",
+                    paid.len(),
+                    won(paid.iter().map(|r| monthly_cost(r)).sum())
+                );
+                head += &match n - paid.len() {
+                    0 => ")".to_string(),
+                    off => format!("; 해지한 것 {off}건)"),
+                };
+                // "해지한 구독 뭐 있어?": those first.
+                let stopped = crate::literal_regex("해지|끊은|끊었|취소").is_match(&ask.said);
+                rows.sort_by_key(|r| on(r) == stopped);
             }
             "daily" => {
                 let mut by: Vec<(String, usize)> = Vec::new();
@@ -993,6 +1101,13 @@ fn digest(c: &Connection, ask: &RecordAsk, only: &[&str]) -> Result<(String, usi
                 if !by.is_empty() {
                     let list: Vec<String> = by.iter().map(|(k, n)| format!("{k} {n}일")).collect();
                     lines.push(format!("항목별 한 날: {}", list.join(", ")));
+                }
+                // "일일 관리에 등록해 둔 항목 뭐야?": those never done as well.
+                if !every {
+                    let sql = "SELECT label FROM daily_presets WHERE archived=0 ORDER BY sort, id";
+                    let set = db::query_json(c, sql, &[])?;
+                    let set: Vec<String> = set.iter().map(|r| s(r, "label")).collect();
+                    lines.push(format!("등록한 항목: {}", set.join(", ")));
                 }
             }
             _ => {}
@@ -1024,6 +1139,45 @@ fn digest(c: &Connection, ask: &RecordAsk, only: &[&str]) -> Result<(String, usi
         parts.insert(0, top);
     }
     Ok((parts.join("\n\n"), all))
+}
+
+/// What a subscription costs a month; one that is stopped, nothing.
+pub(super) fn monthly_cost(r: &Value) -> i64 {
+    let amount = r["amount"].as_i64().unwrap_or(0);
+    match r["cycle"].as_str() {
+        _ if r["active"].as_i64().unwrap_or(0) == 0 => 0,
+        Some("yearly") => amount / 12,
+        Some("weekly") => amount * 52 / 12,
+        _ => amount,
+    }
+}
+
+/// How many of `rows` have each value of `column` (`name`: what it is called),
+/// and their sum for payments. None when they have not two or more.
+fn each(src: &Source, rows: &[Value], name: &str, column: &str) -> Option<String> {
+    let mut by: Vec<(String, i64, usize)> = Vec::new();
+    for r in rows.iter().filter(|r| r.get(column).is_some()) {
+        let k = Some(s(r, column))
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| format!("{name} 없음"));
+        let amount = r["amount"].as_i64().unwrap_or(0);
+        match by.iter_mut().find(|b| b.0 == k) {
+            Some(b) => {
+                b.1 += amount;
+                b.2 += 1;
+            }
+            None => by.push((k, amount, 1)),
+        }
+    }
+    by.sort_by_key(|b| std::cmp::Reverse(b.2));
+    let list: Vec<String> = by
+        .iter()
+        .map(|(k, sum, n)| match src.key {
+            "expenses" => format!("{k} {} ({n}건)", won(*sum)),
+            _ => format!("{k} {n}건"),
+        })
+        .collect();
+    (by.len() > 1).then(|| format!("{name}별: {}", list.join(", ")))
 }
 
 /// To-dos finished within `ask`'s first to last day (by `done_on`, the
@@ -1418,6 +1572,17 @@ fn digest_result(
     let mut head = if ask.wants_overdue() {
         // "~ 2026-12-30의 기록" reads as the day the to-dos were due.
         "아래는 기한 지난 할 일을 모은 것입니다. 이 안내 문장은 답에 옮기지 않습니다.".to_string()
+    } else if !ask.values.is_empty() {
+        let of = if ask.days.is_empty() {
+            "전체 기간"
+        } else {
+            &when
+        };
+        format!(
+            "{lead}{of}의 {} 기록 중 {} 것을 모두 찾은 결과입니다.",
+            only.first().and_then(|t| source(t)).map_or("", |s| s.label),
+            values::said(&ask.values)
+        )
     } else {
         digest_head(lead, &when)
     };
@@ -1533,7 +1698,7 @@ pub(super) fn search_plan(
     // "이번달 목표 150 넘은거아님?", "나 이번달 좀 막쓰나?": the spending and the
     // goal it is set against side by side.
     let check = goal_check(&ask.said);
-    if !check.is_empty() && !ask.days.is_empty() && ask.exact.is_none() {
+    if !check.is_empty() && !ask.days.is_empty() && ask.exact.is_none() && ask.values.is_empty() {
         let mut bare_ask = ask.clone();
         bare_ask.query.clear();
         bare_ask.asked.clear();
@@ -1689,6 +1854,9 @@ fn plan(
     let mut own_ask = ask.clone();
     own_ask.query = without(&ask.query);
     own_ask.asked = without(&ask.asked);
+    if let Some(named) = ask.values.first() {
+        return plan_values(c, &own_ask, named.value.field.table);
+    }
     // No word to look for ("이번 주 어땠어?", "지출 정리해 줘", "내일 일정"):
     // the days at a glance, in the tables of the kind asked about, else in
     // all of them. With neither days nor a kind there is nothing to show.
@@ -1697,6 +1865,13 @@ fn plan(
         if !own_ask.days.is_empty() || !only.is_empty() {
             if let Some(r) = digest_result(c, &own_ask, &only, "")? {
                 return Ok(r);
+            }
+            if own_ask.wants_open() {
+                let none = match done_tasks(&own_ask.said) {
+                    true => "끝낸 할 일은 없습니다.",
+                    false => "끝내지 않은 할 일은 없습니다.",
+                };
+                return Ok((none.into(), "0건".into(), own_ask.args()));
             }
             if own_ask.wants_overdue() {
                 // Days named: there may be others, due before them.
@@ -1724,22 +1899,42 @@ fn plan(
     };
     let ask = &own_ask;
     let mut order: Vec<Vec<&str>> = named.map(|s| vec![s.key]).into_iter().collect();
+    // "넷플릭스 구독료 얼마 냈어": the payments as well.
+    let paid = crate::literal_regex("냈|썼|총|지금까지").is_match(&ask.said);
+    if let Some(first) = order
+        .first_mut()
+        .filter(|o| paid && **o == ["subscriptions"])
+    {
+        first.push("expenses");
+    }
+    if !ask.named_in.is_empty() {
+        order.push(ask.named_in.clone());
+    }
     for tier in tiers(domain) {
         let rest: Vec<&str> = tier
             .iter()
             .copied()
-            .filter(|k| named.is_none_or(|s| s.key != *k))
+            .filter(|k| !order.iter().flatten().any(|o| o == k))
             .collect();
         if !rest.is_empty() {
             order.push(rest);
         }
     }
-    let narrow = ask.topic.is_none();
     let own = ask.asked.split_whitespace().count();
-    // A row must have all of the user's words to end the search; a topic's
-    // words are alternatives.
-    let need = if ask.topic.is_some() { 1 } else { own.max(1) };
     let mut args = ask.args();
+    // "병원비 약값 나간 거", "별다방 도넛 합쳐서 얼마": of each, unless a row has
+    // them all.
+    let added = crate::literal_regex(
+        r"합쳐|합치|합해|둘\s?다|\p{L}(비|값|료)(랑|이랑|하고)?\s\p{L}+(비|값|료)(\s|$)",
+    );
+    let each = ask.topic.is_none() && own > 1 && added.is_match(&ask.said) && {
+        let every: Vec<&str> = order.iter().flatten().copied().collect();
+        search_days_in(c, &args, &ask.days, true, &every)?.2 < own
+    };
+    let narrow = ask.topic.is_none() && !each && !either(ask);
+    // A row must have all of the user's words to end the search; a topic's
+    // words are alternatives, as are those of `either`.
+    let need = if narrow { own.max(1) } else { 1 };
     // A topic with the user's own names for it ("외식", "배달" for food).
     if let Some(t) = ask.topic {
         let mut words: Vec<String> = query_arg(&args)
@@ -1781,6 +1976,20 @@ fn plan(
     }
     if !hits.is_empty() {
         let total: usize = hits.iter().map(|h| h.1).sum();
+        // "영어 공부에 쓴 돈": only a goal has the words.
+        let unpaid = domain == Domain::Money
+            && named.is_none()
+            && ask.named_in.is_empty()
+            && !hits[0].0.contains("가계부")
+            && !hits[0].0.contains("정기 결제");
+        let lead = if unpaid {
+            format!(
+                "가계부와 정기 결제에는 '{}' 기록이 없습니다. 아래는 다른 기록에서 찾은 것입니다.\n\n",
+                ask.asked
+            )
+        } else {
+            String::new()
+        };
         let text = hits
             .into_iter()
             .enumerate()
@@ -1791,7 +2000,7 @@ fn plan(
             })
             .collect::<Vec<_>>()
             .join("\n\n");
-        return Ok((text, format!("{total}건"), args));
+        return Ok((format!("{lead}{text}"), format!("{total}건"), args));
     }
     // A question of its own ("콰삭킹 누구한테 사줬지?") with days only from
     // the question before: its words at any date come before a category
@@ -1829,6 +2038,17 @@ fn plan(
             ));
         }
     }
+    // "별다방 커피" when no row has both: the shop's rows, not every payment of
+    // the category that stands for 커피.
+    let thing = |w: &str| !a_kind(w) && source(w).is_none();
+    if let Some((1, _, _)) = partial
+        .as_ref()
+        .filter(|_| ask.asked.split_whitespace().any(thing))
+    {
+        if let Some((lead, Some((text, note, a)))) = in_part(c, ask, &args, &order, 1)? {
+            return Ok((format!("{lead}\n\n{text}"), note, a));
+        }
+    }
     if let Some(r) = resolve(c, ask, &args, meaning)? {
         for tier in &order {
             let (text, note, _) = search_days_in(c, &r.args, &ask.days, false, tier)?;
@@ -1856,8 +2076,12 @@ fn plan(
             }
         }
     }
-    if let Some((_, text, note)) = partial {
-        return Ok((text, note, args));
+    if let Some((best, text, note)) = partial {
+        return Ok(match in_part(c, ask, &args, &order, best)? {
+            Some((lead, Some((text, note, a)))) => (format!("{lead}\n\n{text}"), note, a),
+            Some((lead, None)) => (format!("{lead}\n\n{text}"), note, args),
+            None => (text, note, args),
+        });
     }
     // A follow-up keeps the days it was given ("옷은?" after "이번 달
     // 식비"): nothing in them is the answer, not rows of other dates. Those
@@ -1888,6 +2112,121 @@ fn plan(
     Ok(digest_result(c, ask, &only, &lead)?.unwrap_or((text, note, args)))
 }
 
+/// (text, note, arguments) of a search.
+type Searched = (String, String, Value);
+
+/// What to say before rows that have only some of the user's words ("김밥천국
+/// 라면": no row has both), and, when they have one word each, the rows of the
+/// word fewest have, which says the most. None for a single word. `order`: the
+/// tables, as `plan` searched them; `best`: the most words a row has.
+fn in_part(
+    c: &Connection,
+    ask: &RecordAsk,
+    args: &Value,
+    order: &[Vec<&str>],
+    best: usize,
+) -> Result<Option<(String, Option<Searched>)>> {
+    let words: Vec<&str> = ask.asked.split_whitespace().take(MAX_WORDS).collect();
+    if words.len() < 2 || ask.topic.is_some() {
+        return Ok(None);
+    }
+    let none = format!(
+        "'{}'이(가) 모두 들어간 기록은 없습니다.",
+        words.join("', '")
+    );
+    if best > 1 {
+        let lead =
+            format!("{none} 아래는 그중 일부만 들어간 기록이니, 물은 것과 맞을 때만 쓰세요.");
+        return Ok(Some((lead, None)));
+    }
+    let mut each: Vec<(&str, usize, Searched)> = Vec::new();
+    for w in words {
+        let mut a = args.clone();
+        a["query"] = json!(w);
+        for tier in order {
+            let (text, note, _) = search_days_in(c, &a, &ask.days, false, tier)?;
+            if note != "0건" {
+                each.push((w, count_of(&note), (text, note, a)));
+                break;
+            }
+        }
+    }
+    let counts: Vec<String> = each
+        .iter()
+        .map(|e| format!("'{}' {}건", e.0, e.1))
+        .collect();
+    // A kind of thing ("커피") says less than a name.
+    let Some((w, _, found)) = each.into_iter().min_by_key(|e| (a_kind(e.0), e.1)) else {
+        return Ok(None);
+    };
+    let lead = format!(
+        "{none} 하나씩 찾으면 {}입니다. 아래는 '{w}'의 기록이니, 물은 것과 맞을 때만 쓰세요.",
+        counts.join(", ")
+    );
+    Ok(Some((lead, Some(found))))
+}
+
+/// The search for the values a message names ("접수 완료 상태인 금액"): the rows
+/// of `table` that have them, every one counted and summed. Other words of
+/// the message choose among those; the days asked about, when nothing is in
+/// them, give way to every date. Either is said.
+fn plan_values(
+    c: &Connection,
+    ask: &RecordAsk,
+    table: &'static str,
+) -> Result<(String, String, Value)> {
+    let only = [table];
+    let mut lead = String::new();
+    if !ask.query.is_empty() {
+        let args = ask.args();
+        let (text, note, _) = search_days_in(c, &args, &ask.days, ask.topic.is_none(), &only)?;
+        if note != "0건" {
+            return Ok((text, note, args));
+        }
+        // "접수 완료된 다이소 금액" when 다이소 is in another state: its rows,
+        // as they are.
+        let mut free = args.clone();
+        if let Some(o) = free.as_object_mut() {
+            o.remove("values");
+        }
+        let (text, note, _) = search_days_in(c, &free, &ask.days, ask.topic.is_none(), &only)?;
+        let what = values::said(&ask.values);
+        if note != "0건" {
+            return Ok((
+                format!("'{}' 기록 중 {what} 것은 없습니다. 참고로 그와 상관없이 찾은 결과입니다.\n\n{text}", ask.asked),
+                note,
+                free,
+            ));
+        }
+        if !ask.asked.is_empty() {
+            lead = format!(
+                "'{}'이(가) 들어간 기록은 그 가운데 없습니다. 참고로 ",
+                ask.asked
+            );
+        }
+    }
+    if let Some(r) = digest_result(c, ask, &only, &lead)? {
+        return Ok(r);
+    }
+    let what = values::said(&ask.values);
+    if !ask.days.is_empty() {
+        let wide = RecordAsk {
+            days: Vec::new(),
+            from: None,
+            to: None,
+            ..ask.clone()
+        };
+        let lead = format!(
+            "{}에는 {what} 기록이 없습니다. 참고로 ",
+            spans_text(&ask.days)
+        );
+        if let Some(r) = digest_result(c, &wide, &only, &lead)? {
+            return Ok(r);
+        }
+    }
+    Ok((format!("{what} 기록이 없습니다."), "0건".into(), ask.args()))
+}
+
 /// Spans as shown, joined: "2026-12-01 ~ 2026-12-16, 2026-12-20".
 fn spans_text(days: &[Days]) -> String {
     days.iter()
@@ -1914,6 +2253,9 @@ pub(super) struct Prior {
     exact: Option<Value>,
     said: String,
     by_amount: bool,
+    values: Vec<values::Named>,
+    phrases: Vec<String>,
+    named_in: Vec<&'static str>,
     /// Answers since it: 0 when it is the answer right before.
     age: usize,
 }
@@ -1985,8 +2327,10 @@ impl Prior {
             exact: self.exact.clone(),
             said: self.said.clone(),
             by_amount: self.by_amount,
-            now: None,
-            missing: Vec::new(),
+            values: self.values.clone(),
+            phrases: self.phrases.clone(),
+            named_in: self.named_in.clone(),
+            ..RecordAsk::default()
         }
     }
 }
@@ -2006,6 +2350,9 @@ pub(super) fn ask_json(ask: &RecordAsk) -> Value {
         "exact": ask.exact,
         "said": ask.said,
         "by_amount": ask.by_amount,
+        "values": values::to_json(&ask.values),
+        "phrases": ask.phrases,
+        "named_in": ask.named_in,
     })
 }
 
@@ -2060,6 +2407,14 @@ pub(super) fn prior_of(v: &Value) -> Option<Prior> {
         exact: v.get("exact").filter(|x| x.is_object()).cloned(),
         said: v["said"].as_str().unwrap_or("").to_string(),
         by_amount: v["by_amount"].as_bool().unwrap_or(false),
+        values: values::from_json(&v["values"]),
+        phrases: serde_json::from_value(v["phrases"].clone()).unwrap_or_default(),
+        named_in: v["named_in"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|k| Some(source(k.as_str()?)?.key))
+            .collect(),
         age: 0,
     })
 }
@@ -2102,7 +2457,7 @@ const PRIOR_AGE: usize = 3;
 
 /// The message asks for every date ("전체 기간", "지금까지"): days of the
 /// question before are not carried.
-fn all_time(text: &str) -> bool {
+pub(super) fn all_time(text: &str) -> bool {
     let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     [
         "전체기간",
@@ -2163,14 +2518,27 @@ pub(super) fn ask_with(
 const MAX_LOOKUPS: usize = 40;
 
 /// `ask_with`, where `known` says where a word is in the user's records
-/// (`seen_in_records`): "치과 언제갔더라" names a thing written down, so it
-/// asks about the records though it says little else. Each word is looked
-/// up once; past `MAX_LOOKUPS` words the rest count as in some text.
+/// (`seen_in_records`).
+#[cfg(test)]
 pub(super) fn ask_with_records(
     text: &str,
     today: chrono::NaiveDate,
     prior: Option<&Prior>,
     known: &dyn Fn(&str) -> Seen,
+) -> Option<RecordAsk> {
+    ask_known(text, today, prior, known, 0)
+}
+
+/// "치과 언제갔더라" names a thing written down, so it asks about the records
+/// though it says little else. Each word is looked up once (`known`); past
+/// `MAX_LOOKUPS` words the rest count as in some text. `named`: what it adds to
+/// `record_score` that the message asks about a record by its name (`titles`).
+fn ask_known(
+    text: &str,
+    today: chrono::NaiveDate,
+    prior: Option<&Prior>,
+    known: &dyn Fn(&str) -> Seen,
+    named: i32,
 ) -> Option<RecordAsk> {
     let memo: RefCell<HashMap<String, Seen>> = RefCell::new(HashMap::new());
     let known = &|w: &str| {
@@ -2184,7 +2552,7 @@ pub(super) fn ask_with_records(
         memo.borrow_mut().insert(w.to_string(), seen);
         seen
     };
-    let mut a = ask_routed(text, today, prior, known)?;
+    let mut a = ask_routed(text, today, prior, known, named)?;
     // "아 근데 꽃 샀나" after a question on tomorrow: what was done is in no
     // day still to come; the days lent by the question before go.
     let said = routing_text(text);
@@ -2214,6 +2582,497 @@ pub(super) fn ask_with_records(
     Some(a)
 }
 
+/// What every row of the ledger or of the goals is, or has: said with a value
+/// or after a question, it is no word to look for ("접수 완료인 결제", "장소는?").
+pub(super) const OF_ROWS: &str = concat!(
+    r"^(결제|지출|구매|소비|물건|상품|데이터|항목|상태|분류|품목|카테고리|구매처|결제처|등록|표시|설정|저장|지정|",
+    r"처리|적힌|적혀|되어|돼|장소|시간|시각|날짜|위치|주소|결제일|기한|마감|가격|금액|지출액|비용|요금|메모|주문|",
+    r"시작|도착|나가|빠져|거래|사용|이용|누적|뜨는|뜬|나오는)",
+);
+
+/// Nothing in `text` but how the rows are to be shown or summed: no word to
+/// look for, no kind of record of its own.
+fn only_asks(text: &str) -> bool {
+    let (own, topic) = record_words(text);
+    topic.is_none()
+        && own
+            .iter()
+            .all(|w| crate::literal_regex(OF_ROWS).is_match(w) || GENERIC.contains(&w.as_str()))
+}
+
+/// `text` asks for rows or their sum ("보여줘", "총액", "몇 건", "빼고").
+fn asks_rows(text: &str, today: chrono::NaiveDate) -> bool {
+    !record_spans(text, today).is_empty()
+        || crate::literal_regex(concat!(
+            r"얼마|총|합계|합쳐|합치|몇\s*(건|개|번)|보여|알려|찾아|골라|목록|리스트|내역|전부|모두|",
+            r"뭐\s*(있|샀)|(거|것|게|건)\s*(있|없|뭐)|쓴|산\s*거|나간|결제|빼고|빼구|말고|말구|제외|만($|[\s?])",
+        ))
+        .is_match(text)
+}
+
+/// `text` speaks of what the user did or paid: days, a payment, a past form
+/// ("샀", "먹었": any syllable closed by ㅆ but "있" and "겠").
+fn of_own_rows(text: &str, today: chrono::NaiveDate) -> bool {
+    let past = |c: char| {
+        let at = u32::from(c).wrapping_sub(0xAC00);
+        at < 11_172 && at % 28 == 20 && !"있겠".contains(c)
+    };
+    text.chars().any(past)
+        || !record_spans(text, today).is_empty()
+        || crate::literal_regex(concat!(
+            r"지출|결제|내역|가계부|목표|합계|총액|합쳐|합치|쓴|낸|나간|시킨|주문한|구매한|구입한|보낸|먹은|마신|",
+            // "굿즈에 얼마 꼴아박음": spent, however it is put.
+            r"에(다가?)?\s*(총\s*)?얼마|",
+            r"(^|\s)산\s*(거|것|건|게|\S*\s)",
+        ))
+        .is_match(text)
+}
+
+/// "이번 달 말고 지난달 지출": the days that are not meant are left out, when
+/// others are named.
+fn meant_days(text: &str, today: chrono::NaiveDate) -> String {
+    let other = crate::literal_regex(concat!(
+        r"((이번|지난|저번|다음)\s*(달|주|해)|올해|작년|재작년|어제|오늘|그제|\d+월|\d{4}년)",
+        r"(은|는|에|꺼|거)?\s*(말고|말구|빼고|아니고|아니라)\s*(는\s*)?",
+    ));
+    let rest = other.replace_all(text, " ").into_owned();
+    let meant = if rest != text && !record_spans(&rest, today).is_empty() {
+        rest
+    } else {
+        text.to_string()
+    };
+    // "12월꺼만", "지난달 거는": the days, and nothing to look for.
+    crate::literal_regex(concat!(
+        r"((?:이번|지난|저번|지지난)\s*(?:달|주)|올해|작년|재작년|어제|오늘|그제|\d+월|\d+일|\d{4}년)",
+        r"\s*(?:꺼|거|것)(?:만|는|은|도|를)?($|[\s?？.!])",
+    ))
+    .replace_all(&meant, "$1 $2")
+    .into_owned()
+}
+
+/// The question before (`p`) put another way, with no word of its own: "목록으로
+/// 보여줘", "몇 건이야?", "비싼 순으로", "11월에는 얼마였는데?", and of one record
+/// "장소는?", "언제 샀지?". The same search again, for the days named now.
+fn same_again(text: &str, p: &Prior, today: chrono::NaiveDate) -> Option<RecordAsk> {
+    let named = !p.phrases.is_empty() || !p.named_in.is_empty();
+    let kept = named || !p.values.is_empty() || !p.asked.is_empty();
+    // "가장 최근 거 뭐야?": the newest of those, not of the last days.
+    let days = match newest_first(text) {
+        true => Vec::new(),
+        false => record_spans(text, today),
+    };
+    let put = crate::literal_regex(concat!(
+        r"목록|리스트|하나씩|하나하나|내역|몇\s*(건|개|번)|[개갯건]수|총|합|순으로|순서|정렬|비싼|자세히|표로|얼마|금액|전부|별로|",
+        r"(가장|제일|젤)\s*최근|마지막",
+    ));
+    let of_one = crate::literal_regex(
+        r"장소|시간|날짜|위치|주소|어디|언제|몇\s*시|결제일|기한|상태|얼마|가격|내용|며칠|몇\s*일|빠져|카테고리|분류|구매처|결제처|뭐로|뭘로|무엇으로|무슨\s*카드",
+    );
+    // "지출 목록 보여줘", "일정은?": another kind of record is a question of
+    // its own.
+    let kind = words_of(text).iter().any(|w| source(&bare(w)).is_some())
+        || signal_of(text, None)
+            .is_some_and(|d| !matches!(d, Domain::Money) && Some(d) != p.domain)
+        || plans::asks_list(text)
+        || about_plans(text);
+    let asks = (put.is_match(text) && (kept || p.domain == Some(Domain::Money)))
+        || (kept && of_one.is_match(text) && !by_amount(text))
+        || (kept && !days.is_empty());
+    if kind || !asks || !only_asks(text) || (!days.is_empty() && !kept) {
+        return None;
+    }
+    let mut a = p.repeat(today);
+    a.by_amount |= by_amount(text);
+    if newest_first(text) {
+        a.by_amount = false;
+        a.said += " 가장 최근";
+    }
+    a.follow_up = true;
+    if !days.is_empty() {
+        a.exact = None;
+        a.carried = false;
+        a.days = if sums_up(text) {
+            join_days(&p.days, days)
+        } else {
+            days
+        };
+    } else if all_time(text) {
+        a.days.clear();
+    }
+    a.from = a.days.first().map(|d| d.0);
+    a.to = a.days.last().map(|d| d.1);
+    Some(a)
+}
+
+/// "가장 최근 거 뭐야?", "마지막으로 산 거": the newest payment, not the biggest.
+fn newest_first(text: &str) -> bool {
+    crate::literal_regex(r"(가장|제일|젤)\s*최근|마지막|최신\s*순|최근\s*순").is_match(text)
+}
+
+/// Added to what was asked before ("물품 준비 중까지 합치면?", "배송중도").
+fn sums_up(text: &str) -> bool {
+    crate::literal_regex(r"합치|합쳐|더하|더해|까지|포함|\p{L}도\s*[?？]*$").is_match(text)
+}
+
+fn join_days(before: &[Days], now: Vec<Days>) -> Vec<Days> {
+    let mut days: Vec<Days> = before.iter().copied().chain(now).collect();
+    days.sort();
+    days.dedup();
+    days
+}
+
+/// `ask_known` for a message that may name values of `set` ("접수 완료") or
+/// records by their names ("민수 형 결혼식"), in quotes or not. Those are read
+/// first, each as one thing; the rest of the message gives the days, the other
+/// words and what it goes on from.
+/// Used by: `answer_with`.
+pub(super) fn ask_naming(
+    text: &str,
+    today: chrono::NaiveDate,
+    prior: Option<&Prior>,
+    known: &dyn Fn(&str) -> Seen,
+    set: &[values::SetValue],
+    names: &titles::Names,
+) -> Option<RecordAsk> {
+    if outside(text) {
+        return None;
+    }
+    // Each word is looked up once, here and below.
+    let memo: RefCell<HashMap<String, Seen>> = RefCell::new(HashMap::new());
+    let known = &|w: &str| {
+        if let Some(seen) = memo.borrow().get(w) {
+            return *seen;
+        }
+        let seen = known(w);
+        memo.borrow_mut().insert(w.to_string(), seen);
+        seen
+    };
+    let text = meant_days(&wording::dated(text, today), today);
+    let (text, prices) = values::prices(&paid_for(&text, known));
+    let near = prior.filter(|p| p.age < PRIOR_AGE);
+    // "완료된 건?" after a question on goals.
+    let before = near.and_then(|p| match p.domain? {
+        Domain::Money | Domain::Food => Some("expenses"),
+        Domain::Goal => Some("goals"),
+        _ => None,
+    });
+    let table_of = |text: &str| match prices.is_empty() {
+        true => values::table_said(text),
+        false => Some("expenses"),
+    };
+    let values_in = |text: &str| {
+        let held: Vec<String> = titles::find(text, names, today)
+            .into_iter()
+            .filter(titles::Title::is_own)
+            // "별그룹 굿즈에 쓴 돈": those of the category, not only the one
+            // whose name has both words.
+            .filter(|t| !(t.is_part() && values::ends_in_sort(&t.typed, set)))
+            .map(|t| t.typed)
+            .collect();
+        let read = |table: Option<&str>| values::find(text, set, table, &held);
+        let own = table_of(text);
+        let mut said = read(own.or(before));
+        if own.is_none() {
+            // "게임 좋아해?" after a question on payments is no category of them.
+            if before.is_some() && !refers_back(text) && !only_asks(&said.rest) {
+                said = read(None);
+            }
+            // "의류 전부 보여줘", "12월 현금 빼고": a value, and rows asked for.
+            if said.values.is_empty() && asks_rows(text, today) {
+                let of = crate::literal_regex(
+                    r"(진행\s*중인|예정인|(^|\s)완료(한|된|했던))\s*(거|것|게|건|게임|공부)",
+                )
+                .is_match(text);
+                let lone = read(Some(if of { "goals" } else { "expenses" }));
+                if only_asks(&lone.rest) {
+                    said = lone;
+                }
+            }
+        }
+        said
+    };
+    // "논문 요약 앱 목표 진행중이야?": asks whether it is, of one thing named.
+    let whether = |said: &mut values::Said| {
+        if values::asks_whether(text.as_str(), &said.values) && !only_asks(&said.rest) {
+            said.values.clear();
+        }
+    };
+    // The values as they were typed ("끝낸 목표", "접수완료된거"); what is left,
+    // or a message without any, in plain words.
+    let mut said = values_in(&text);
+    whether(&mut said);
+    let typed = text.clone();
+    let text = match said.values.is_empty() {
+        true => wording::plain(&typed, known, set, names),
+        false => typed.clone(),
+    };
+    if said.values.is_empty() && text != typed {
+        said = values_in(&text);
+        whether(&mut said);
+    } else if !said.values.is_empty() {
+        said.rest = wording::plain(&said.rest, known, set, names);
+    }
+    let text = text.as_str();
+    let own = table_of(text);
+    let priced = !prices.is_empty();
+    said.values.extend(prices);
+    // "안 끝난 거 뭐 있지", "아직 못 한 일": the open to-dos. "끝낸 할 일 있어?":
+    // those done.
+    let undone = r"^(내가\s*)?(아직\s*)?(안|못)\s*(끝난|끝낸|한)\s*(거|것|게|건|일)";
+    let open =
+        own.is_none() && before.is_none() && crate::literal_regex(undone).is_match(text.trim());
+    if said.values.is_empty()
+        && (open || done_tasks(&typed))
+        && record_spans(text, today).is_empty()
+        && record_words(text).0.iter().all(|w| source(w).is_some())
+    {
+        return Some(RecordAsk {
+            table: Some("tasks"),
+            domain: Some(Domain::Plan),
+            said: typed,
+            today: Some(today),
+            ..RecordAsk::default()
+        });
+    }
+    // "3만원 이하 선물 골라줘" with no payments talked of: something to buy.
+    let pick = crate::literal_regex(r"골라|추천|추려");
+    if priced && before.is_none() && pick.is_match(text) && !of_own_rows(text, today) {
+        return None;
+    }
+    // "구매 완료가 무슨 뜻이야?": about the word, not the rows.
+    if !said.values.is_empty()
+        && crate::literal_regex("무슨\\s*(뜻|의미|말)|뜻이|의미가").is_match(text)
+    {
+        return None;
+    }
+    let by_state = crate::literal_regex(r"상태\s*별").is_match(text);
+    let (rest, quoted) = values::join_quoted(&said.rest, today, &|w| known(w) != Seen::No);
+    let titles = titles::find(&rest, names, today);
+    let own_title = titles.iter().any(titles::Title::is_own);
+    if said.values.is_empty() && !by_state && !own_title {
+        let again = near.filter(|p| p.age == 0);
+        if let Some(a) = again.and_then(|p| same_again(text, p, today)) {
+            return Some(a);
+        }
+    }
+    // Enough by itself, and what the name takes off is given back ("주가
+    // 예측 앱 언제까지야?" is not about shares).
+    let named = titles
+        .iter()
+        .filter(|t| t.asked_about(&rest))
+        .map(|t| RECORD_SCORE - record_score(&t.typed).min(0))
+        .max()
+        .unwrap_or(0);
+    let valued = !said.values.is_empty();
+    // Nothing but the values: the words around them say how to show the rows.
+    let plain = valued && !own_title && only_asks(&rest);
+    // A price or a category may be of anything ("1000만원 이상 증여하면 세금
+    // 얼마야?", "음식은 얼마나 씹어야 해?"); a state or a place is the user's own.
+    let told = by_state
+        || plain
+        || before.is_some()
+        || said.values.iter().any(|n| n.value.is_own())
+        || of_own_rows(text, today)
+        || record_words(&rest).0.iter().all(|w| known(w) != Seen::No);
+    let mut a = match ask_known(&rest, today, prior, known, named).filter(|_| !plain) {
+        Some(a) => a,
+        // "'접수 완료' 뭐 있어?", "상태별로 얼마씩 있어?": what the rows hold,
+        // though little else says so.
+        None if (valued || by_state) && told => record_ask_scored(&rest, today, RECORD_SCORE)?,
+        None => return None,
+    };
+    if plain {
+        a.query.clear();
+        a.asked.clear();
+    }
+    // A name in quotes is looked for whatever it reads like.
+    for q in &quoted {
+        let one: String = q.split(' ').collect();
+        if !a.query.split_whitespace().any(|w| w.contains(&one)) {
+            a.query = format!("{one} {}", a.query).trim().to_string();
+            a.asked = format!("{one} {}", a.asked).trim().to_string();
+        }
+    }
+    a.quoted = quoted;
+    // "음악앱 구독료", "넷플릭스 요금": what is asked of the record named, not a
+    // word in it.
+    let fee =
+        crate::literal_regex("^(구독료|구독비|이용료|요금|월정액|가격|값|비용|정기|정기결제)$");
+    let fees_off = |words: &str| {
+        let left: Vec<&str> = words
+            .split_whitespace()
+            .filter(|w| !fee.is_match(w))
+            .collect();
+        if left.is_empty() {
+            words.to_string()
+        } else {
+            left.join(" ")
+        }
+    };
+    if !titles.is_empty() {
+        a.query = fees_off(&a.query);
+        a.asked = fees_off(&a.asked);
+    }
+    for t in titles.iter().filter(|t| t.is_own()) {
+        a.missing.retain(|w| !t.has(w));
+        if !t.found_by.is_empty() {
+            // Words said apart: as they stand in the name.
+            let others = a.asked.split_whitespace().filter(|w| !t.has(w));
+            let others: Vec<String> = others.map(str::to_string).collect();
+            a.asked = [t.found_by.clone(), others].concat().join(" ");
+            a.query = a.asked.clone();
+        } else if named > 0 && a.topic.is_none() && !a.query.split_whitespace().any(|w| t.has(w)) {
+            // "할 일 정리": every word of the name was read as filler.
+            a.query = format!("{} {}", t.letters[0], a.query).trim().to_string();
+            a.asked = format!("{} {}", t.letters[0], a.asked).trim().to_string();
+        }
+        a.phrases.extend(t.letters.iter().cloned());
+    }
+    // One record's whole name and nothing else to look for: that record.
+    if let [t] = &titles.iter().filter(|t| t.is_own()).collect::<Vec<_>>()[..] {
+        let more = |w: &str| {
+            !t.has(w)
+                && !crate::literal_regex(OF_ROWS).is_match(w)
+                && !crate::literal_regex("^(구독|이용료|값|돈|정기|상황|내용|진행|클리어)")
+                    .is_match(w)
+                && source(w).is_none()
+                && !GENERIC.contains(&w)
+        };
+        if !t.whole.is_empty() && !a.asked.split_whitespace().any(more) {
+            // "11월 교통비": the month is of the name.
+            if record_spans(&rest.replace(&t.typed, " "), today).is_empty() && !a.carried {
+                a.days.clear();
+                a.from = None;
+                a.to = None;
+            }
+            let own: Vec<&str> = a.asked.split_whitespace().filter(|w| t.has(w)).collect();
+            if !own.is_empty() {
+                a.asked = own.join(" ");
+                a.query = a.asked.clone();
+                a.topic = None;
+            }
+            // Where it is looked for first, unless another kind is asked about
+            // ("민수 형 결혼식에 얼마 썼어?": the ledger).
+            let kind = signal_of(&rest, None).map(|d| tiers(d)[0]);
+            a.named_in = t.whole.clone();
+            a.named_in
+                .retain(|k| kind.is_none_or(|tables| tables.contains(k)));
+        }
+    }
+    // "넷플릭스 구독료 얼마야": what it costs a month, before what was paid.
+    if crate::literal_regex(r"구독\s*[료비]|월정액").is_match(text)
+        && !crate::literal_regex("냈|썼|총|지금까지|여태|합").is_match(text)
+        && titles.iter().any(|t| t.is_of("subscriptions"))
+    {
+        a.named_in = vec!["subscriptions"];
+    }
+    if !valued && !by_state {
+        // "음식값 총액", "우리은행으로 낸 것만", "별다방만 골라줘": of those rows still.
+        let one_name = crate::literal_regex(
+            r"^\S*\p{L}만\s*((좀|다|따로)\s*)?(보여|알려|골라|추려|보면)\S*[?？.!\s]*$",
+        );
+        let of = near.filter(|p| p.age == 0 && !p.values.is_empty() && before.is_some());
+        if let Some(p) = of.filter(|_| one_name.is_match(text.trim()) && !a.asked.is_empty()) {
+            a.values = p.values.clone();
+            a.follow_up = true;
+        }
+        return Some(a);
+    }
+    let table = said
+        .values
+        .first()
+        .map(|n| n.value.field.table)
+        .or(own)
+        .filter(|t| *t == "goals")
+        .unwrap_or("expenses");
+    let of_before = near.filter(|_| before == Some(table));
+    // Days nobody named (`default_days`): every row in that state is meant, or
+    // those of the days asked about before.
+    let recent = ["최근", "요즘", "요새", "근래"]
+        .iter()
+        .any(|k| rest.contains(k));
+    let spans = record_spans(&rest, today);
+    if spans.is_empty() && !recent {
+        let lent = of_before.filter(|_| !all_time(text)).map(|p| &p.days);
+        a.days = lent.cloned().unwrap_or_default();
+        a.carried = !a.days.is_empty();
+    } else if let Some(p) = of_before.filter(|_| sums_up(text) && !spans.is_empty()) {
+        a.days = join_days(&p.days, spans);
+    }
+    a.from = a.days.first().map(|d| d.0);
+    a.to = a.days.last().map(|d| d.1);
+    a.domain = Some(match table {
+        "goals" => Domain::Goal,
+        _ => Domain::Money,
+    });
+    // The values say their table; "상태별로" alone is given it.
+    a.table = by_state.then_some(table);
+    a.exact = None;
+    a.named_in.retain(|k| *k == table);
+    // Words of the value itself, from a question an earlier version took
+    // apart ("가계부 접수"), and words no record has: the state says what is
+    // asked for, so one is left out even when it is the only one
+    // (`only_found` keeps it then).
+    let whole: Vec<String> = said
+        .values
+        .iter()
+        .map(|n| n.value.label.to_lowercase().split_whitespace().collect())
+        .collect();
+    let nowhere = |w: &str| {
+        w.chars().count() >= 2
+            && source(w).is_none()
+            && !GENERIC.contains(&w)
+            && known(w) == Seen::No
+    };
+    let keep = |words: &str, gone: &mut Vec<String>| {
+        let mut kept = Vec::new();
+        for w in words.split_whitespace() {
+            if whole.iter().any(|l| l.contains(&w.to_lowercase()))
+                || crate::literal_regex(OF_ROWS).is_match(w)
+            {
+                continue;
+            }
+            if nowhere(w) {
+                gone.push(w.to_string());
+            } else {
+                kept.push(w);
+            }
+        }
+        kept.join(" ")
+    };
+    a.asked = keep(&a.asked, &mut a.missing);
+    // A topic's own words ("식비") are alternatives, known or not.
+    if a.topic.is_none() {
+        a.query = keep(&a.query, &mut Vec::new());
+    }
+    // "그중에 게임만", "음식은 빼고", "배송완료는?": of the rows asked for just
+    // before. "음식에 얼마 썼어?" is a question of its own.
+    let whole_question =
+        crate::literal_regex(r"썼|쓴|샀|산\s|냈|낸\s|결제(했|한)|나갔").is_match(&rest);
+    let only =
+        crate::literal_regex(r"(거|것|건|꺼)만\s*((좀|다)\s*)?((보여|알려|골라)\S*)?[?？.!\s]*$");
+    let leans = refers_back(text)
+        || only.is_match(text)
+        || (said.set_apart && !whole_question)
+        // "그럼 5만원 이상은?"
+        || (priced && only_asks(&rest) && !whole_question)
+        || !rest.chars().any(char::is_alphanumeric);
+    match of_before.filter(|p| leans && (p.age == 0 || refers_back(text))) {
+        Some(p) => {
+            a.values = values::gone_on(&p.values, &said.values, sums_up(text));
+            a.follow_up = true;
+            a.by_amount |= p.by_amount;
+            if a.asked.is_empty() && p.exact.is_none() {
+                a.asked = keep(&p.asked, &mut Vec::new());
+                a.query = a.asked.clone();
+                a.phrases = p.phrases.clone();
+            }
+        }
+        None => a.values = said.values,
+    }
+    Some(a)
+}
+
 /// The words of a search that some record holds: a row must have all the
 /// user's words, so one no row has ("큰일남", "가물가물") finds nothing.
 /// "꽃은", "팀장님": the word without its particle when that is found.
@@ -2221,6 +3080,31 @@ pub(super) fn ask_with_records(
 /// stay. Returns (the words, those left out). With none of them found in
 /// a record, the words as they were: "다이소 지출" must not become every
 /// payment, but a search for 다이소 that finds none.
+/// `w` is a category or a word of one ("커피", "식비"), not the name of a thing.
+fn a_kind(w: &str) -> bool {
+    CONCEPTS.iter().any(|g| g.iter().any(|m| means(w, m)))
+}
+
+/// "보험료", "보험비": what is paid for ("보험"), when records are named by it and
+/// none by the word itself. Not "관리비", which is no 관리 of anything.
+fn paid_for(text: &str, known: &dyn Fn(&str) -> Seen) -> String {
+    let fee = crate::literal_regex(r"^(\p{L}{2,}?)[료비](는|가|도|만|를|로)?$");
+    let thing = |w: &str| -> Option<String> {
+        let s = fee
+            .captures(w.trim_end_matches(['?', '？']))?
+            .get(1)?
+            .as_str();
+        let whole: String = w.chars().take(s.chars().count() + 1).collect();
+        let told = !["관리", "배송"].contains(&s) && !a_kind(&whole);
+        (told && known(&whole) == Seen::No && known(s) == Seen::Named).then(|| s.to_string())
+    };
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(|w| thing(w).unwrap_or_else(|| w.to_string()))
+        .collect();
+    words.join(" ")
+}
+
 fn only_found(query: &str, known: &dyn Fn(&str) -> Seen) -> (String, Vec<String>) {
     // Whether a row has it can be told (not "꽃", "ai": too short).
     let found = |w: &str| {
@@ -2232,11 +3116,7 @@ fn only_found(query: &str, known: &dyn Fn(&str) -> Seen) -> (String, Vec<String>
         "에서", "으로", "이랑", "한테", "하고", "은", "는", "이", "가", "을", "를", "도", "만",
         "에", "서", "로", "랑", "님", "께",
     ];
-    let kind = |w: &str| {
-        source(w).is_some()
-            || GENERIC.contains(&w)
-            || CONCEPTS.iter().any(|g| g.iter().any(|m| means(w, m)))
-    };
+    let kind = |w: &str| source(w).is_some() || GENERIC.contains(&w) || a_kind(w);
     // Only the name of a kind of record or a category ("지출", "음식",
     // "목표"), which the search reads as where to look, not what to find;
     // "메가커피", "약국" are things.
@@ -2482,6 +3362,7 @@ fn ask_routed(
     today: chrono::NaiveDate,
     prior: Option<&Prior>,
     known: &dyn Fn(&str) -> Seen,
+    named: i32,
 ) -> Option<RecordAsk> {
     // Only a question of the last few answers is gone on from.
     let prior = prior.filter(|p| p.age < PRIOR_AGE);
@@ -2502,6 +3383,12 @@ fn ask_routed(
                 a.days = days;
                 a.carried = true;
             }
+            return;
+        }
+        // The days of payments are none of the goals' ("11월 음식 얼마야" then
+        // "진행 중인 목표는?").
+        let goals = |d: Option<Domain>| d == Some(Domain::Goal);
+        if goals(a.domain) != goals(p.domain) && signal_of(text, a.topic).is_some() {
             return;
         }
         // "밀린 할 일 뭐야?" then "그럼 일정은?": "up to yesterday" came with
@@ -2540,11 +3427,28 @@ fn ask_routed(
     let to_bot = text
         .split_whitespace()
         .any(|w| ["너는", "넌", "너도", "니는", "너가", "니가", "네가"].contains(&w));
-    let bonus = if !to_bot
-        && record_score(text) >= KNOWN_BASE
-        && record_words(text).0.iter().any(|w| known(w) == Seen::Named)
-    {
+    let score = record_score(text);
+    let held = || record_words(text).0.iter().any(|w| known(w) == Seen::Named);
+    // "레이저 키보드 사고 싶다고 적은 거 가격": every word is in some record. One
+    // that is in none tells a general question ("대방어 제철이 언제야").
+    let all_held = || {
+        let of_rows = crate::literal_regex(OF_ROWS);
+        let words = record_words(text).0;
+        // "파이썬 리스트 정렬 알려줘": one word of theirs, and to be taught.
+        let taught = crate::literal_regex(
+            r"(알려|설명|추천|가르쳐)\S*[\s?？.!]*$|(뭐|무엇)(야|임|지|예요|에요)[\s?？.!]*$",
+        );
+        (words.len() > 1 || !taught.is_match(text))
+            && words
+                .iter()
+                .all(|w| of_rows.is_match(w) || source(w).is_some() || known(w) != Seen::No)
+    };
+    let bonus = if named > 0 && !to_bot {
+        named
+    } else if !to_bot && score >= KNOWN_BASE && held() {
         KNOWN_SCORE
+    } else if !to_bot && score >= 0 && held() && (of_own_doings(text) || all_held()) {
+        RECORD_SCORE - score
     } else {
         0
     };
@@ -2552,6 +3456,10 @@ fn ask_routed(
         // "아까 일기 얘기로 돌아가서 그때 기분", "아까 그거 언제였지": 아까
         // points at the talk, not at a time of today.
         let back = refers_back(text) || text.contains("돌아가");
+        // "그 중에 이번 달 건 얼마야?": of those in the state asked about.
+        if let Some(p) = prior.filter(|_| back) {
+            a.values = p.values.clone();
+        }
         let said_days = crate::literal_regex("아까|방금").replace_all(text, " ");
         if back && record_spans(&said_days, today).is_empty() {
             a.days.clear();
@@ -2866,8 +3774,14 @@ fn ask_routed(
         said: t.to_string(),
         by_amount: by_amount(t) || (!fresh && p.by_amount),
         today: Some(today),
-        now: None,
-        missing: Vec::new(),
+        // "지난달은?" after "이번 달 접수 완료 금액": of the same state still.
+        // "선물은?" asks for something else.
+        values: if fresh && !narrowed && !only_some(&words) {
+            Vec::new()
+        } else {
+            p.values.clone()
+        },
+        ..RecordAsk::default()
     };
     carry(&mut a, p);
     // Only days carried over: a period the user named stays as named.
@@ -2893,6 +3807,27 @@ const KNOWN_SCORE: i32 = 3;
 /// The `record_score` a message needs for `KNOWN_SCORE` to count: more than
 /// a question alone.
 const KNOWN_BASE: i32 = 2;
+
+/// How far a thing has come, how often it was done or what it came to
+/// ("젤다 다 깬 날짜", "피자 몇 번 시켰나", "적금 매달 며칠에 나가"): of a thing the
+/// records name, only the user's own doings are asked so.
+fn of_own_doings(text: &str) -> bool {
+    crate::literal_regex(concat!(
+        r"진행\s*중|클리어\s*(함|했|한)|(다|언제|아직|못|안)\s*(깬|깼|끝났|끝난|끝냈)|몇\s*번(\s*(이나|갔|했|샀|시|먹|탔|봤)|이|$|\s*[?？])|",
+        r"(매달|매월|다달이).*(나가|나감|빠져|며칠|몇\s*일|얼마)|총액|합계|세어\s*(봐|줘)",
+    ))
+    .is_match(text)
+}
+
+/// "끝낸 할 일 있어?", "완료한 할 일": to-dos done, not those still open.
+fn done_tasks(text: &str) -> bool {
+    let done = crate::literal_regex(concat!(
+        r"(안|못)?\s*(끝낸|끝난|끝냈던|완료한|완료된|다\s?한)\s*(할\s*일|투두|체크리스트)|",
+        r"(할\s*일|투두|체크리스트)\s*(중에?\s*)?(안|못)?\s*(끝낸|끝난|완료한|완료된|다\s?한)",
+    ));
+    let read = done.captures(text);
+    read.is_some_and(|c| c.get(1).is_none() && c.get(5).is_none())
+}
 
 /// Where a word stands in the user's records (`seen_in_records`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -2937,10 +3872,10 @@ pub(super) fn seen_in_records(c: &Connection, word: &str) -> Seen {
 /// titles and labels of a row (`named`), or in its longer text.
 fn in_columns(c: &Connection, word: &str, named: bool) -> bool {
     let n = word.chars().count();
-    // The word, and its full name when it is a short one.
-    let likes: Vec<String> = std::iter::once(word)
-        .chain(long_name(word))
-        .map(|w| format!("%{w}%"))
+    // The word, and its other names when it is a short one.
+    let likes: Vec<String> = std::iter::once(&word)
+        .chain(long_names(word))
+        .map(|w| format!("%{}%", w.trim_start_matches('^')))
         .collect();
     // Names, titles and labels: long text ("좋아" in a diary) says nothing.
     const LONG: &[&str] = &[
@@ -2974,8 +3909,8 @@ fn in_columns(c: &Connection, word: &str, named: bool) -> bool {
             .iter()
             .map(|col| {
                 let mut any = format!("{col} LIKE ?1");
-                if likes.len() > 1 {
-                    any += &format!(" OR {col} LIKE ?2");
+                for i in 2..=likes.len() {
+                    any += &format!(" OR {col} LIKE ?{i}");
                 }
                 if n >= LOOSE_LETTERS {
                     any += &format!(" OR replace({col}, ' ', '') LIKE ?1");
@@ -3939,6 +4874,229 @@ mod tests {
         assert!(ask_with_records(t, today, None, &|w| seen_in_records(&c, w)).is_none());
     }
 
+    /// The app's search of `text`, as `answer_with` makes it: (what the model
+    /// reads, the search to go on from).
+    fn asked(c: &Connection, text: &str, prior: Option<&Prior>) -> (String, Option<Prior>) {
+        let set = values::all(c).unwrap();
+        let known = |w: &str| seen_in_records(c, w);
+        let today = day("2026-12-16");
+        match ask_naming(text, today, prior, &known, &set, &titles::all(c)) {
+            Some(a) => (search_plan(c, &a, None).unwrap().0, prior_of(&ask_json(&a))),
+            None => ("기록 질문이 아님".into(), None),
+        }
+    }
+
+    #[test]
+    fn a_state_of_two_words_is_counted_and_gone_on_from() {
+        let c = db();
+        c.execute_batch(
+            "INSERT INTO option_items(id,set_key,label,sort) VALUES
+               (301,'expense.status','접수 완료',1),(302,'expense.status','구매 완료',2);
+             UPDATE expenses SET status_id=301 WHERE id IN (1,6);
+             UPDATE expenses SET status_id=302 WHERE id IN (2,4,5);",
+        )
+        .unwrap();
+        // Each goes on from the one before in its talk.
+        let talks: [&[(&str, &str)]; 3] = [
+            &[
+                (
+                    "내 가계부에서 접수 완료 상태인 금액의 총합을 알려줘",
+                    "2건, 금액 합계 55,000원",
+                ),
+                (
+                    "아니 데이터가 존재할 텐데 다시 확인해줘",
+                    "2건, 금액 합계 55,000원",
+                ),
+                ("이번 달만 보면?", "1건, 금액 합계 25,000원"),
+                ("그럼 구매 완료는?", "3건, 금액 합계 66,000원"),
+                ("그중에 음식만", "1건, 금액 합계 9,000원"),
+                // In no such row: those it is in, whatever their state.
+                ("구매 완료된 콰삭킹 얼마야", "콰삭킹 | 25,000원"),
+            ],
+            &[
+                ("접수완료 얼마야", "2건, 금액 합계 55,000원"),
+                ("음식은 빼고", "1건, 금액 합계 30,000원"),
+                ("목록으로 보여줘", "1건, 금액 합계 30,000원"),
+                // Nothing of it: not what is to eat next.
+                ("저녁 뭐 먹지", "기록 질문이 아님"),
+            ],
+            &[
+                ("접수완료 얼마야", "2건, 금액 합계 55,000원"),
+                ("콰삭킹만 골라줘", "상태 '접수 완료' '콰삭킹': 1건"),
+            ],
+        ];
+        for talk in talks {
+            let mut prior = None;
+            for (text, want) in talk {
+                let (found, next) = asked(&c, text, prior.as_ref());
+                assert!(found.contains(want), "{text}: {found}");
+                prior = next;
+            }
+        }
+        // The model's own search, which splits nothing either.
+        let args = json!({ "query": "접수 완료", "table": "expenses" });
+        let (found, note) = search_records_in(&c, &args, true).unwrap();
+        assert_eq!(note, "2건", "{found}");
+    }
+
+    /// What one is asked in everyday words, with no quotes, and what is not of
+    /// the records though their words are in it.
+    #[test]
+    fn everyday_wording_finds_what_is_meant() {
+        let c = db();
+        c.execute_batch(
+            "INSERT INTO subscriptions(name,amount,day,active) VALUES
+               ('음악앱 구독',9000,5,1),('한빛 튼튼 건강보험',30000,7,1),('옛 잡지',5000,1,0);
+             INSERT INTO memos(title,body) VALUES ('키보드 후보','레이저 키보드 15만원');
+             INSERT INTO tasks(title,due_at,done_at) VALUES
+               ('이삿짐 싸기','2027-05-01',NULL),('우유 사기','2026-12-15',1765000000000);
+             INSERT INTO expenses(name,amount,purchased_at) VALUES
+               ('별다방 라떼',4000,'2026-12-11'),('별다방 크로플',6000,'2026-12-13'),
+               ('동네 도넛',3000,'2026-12-14'),('골목 생맥주',5000,'2026-12-10'),
+               ('눈사랑안과',20000,'2026-12-09'),('새봄 약국',7000,'2026-12-09'),
+               ('헤어별빛',25000,'2026-07-01'),('헤어 스프레이',9000,'2026-07-01'),('남성 커트',20000,'2026-07-02'),
+               ('플리츠 스커트',39000,'2026-07-03'),('머리끈',3000,'2026-07-04'),
+               ('레드와인',8000,'2026-07-05'),('환급 신청하고 산 우표',500,'2026-07-06');
+             INSERT INTO memos(title,body) VALUES ('고양이 예방접종','봄');
+             INSERT INTO option_items(id,set_key,label,sort) VALUES
+               (401,'expense.item','굿즈',1),(402,'expense.location','현금',1),
+               (403,'expense.location','카드',2);
+             INSERT INTO expenses(name,amount,purchased_at,item_id,location_id) VALUES
+               ('별그룹 굿즈 모음',50000,'2025-12-25',401,402),
+               ('별그룹 열쇠고리',8000,'2025-08-02',401,403);",
+        )
+        .unwrap();
+        for (text, want) in [
+            // No payment has both words: said so, with those of the rarer one.
+            (
+                "별다방 도넛 얼마였지",
+                "'별다방' 2건, '도넛' 1건입니다. 아래는 '도넛'의",
+            ),
+            ("보험료 얼마야", "한빛 튼튼 건강보험 | 30,000원"),
+            ("한빛 건강보험 얼마 나가", "지금 한 달에 30,000원"),
+            (
+                "구독료 다 합치면 얼마야",
+                "지금 쓰는 것 2건, 한 달에 39,000원; 해지한 것 1건",
+            ),
+            // Due in five months, and the one done is not of them.
+            ("할 일 몇 개야?", "끝내지 않은 할 일: 모두 1건"),
+            ("안 끝난 거 뭐 있지", "끝내지 않은 할 일: 모두 1건"),
+            ("끝낸 할일 있음?", "끝낸 할 일: 모두 1건"),
+            ("해지한 구독 뭐 있어", "해지한 것 1건)\n- 옛 잡지"),
+            ("지금 구독중인거 다 합치면 얼마냐", "한 달에 39,000원"),
+            ("여태 쓴 돈", "가계부: 24건"),
+            // Kinds of things, by what a receipt says of them.
+            ("술 얼마나 샀어", "골목 생맥주"),
+            ("별다방 도넛 합쳐서 몇번 샀어", "3건, 금액 합계 13,000원"),
+            ("병원이나 약국 간거 있었나", "2건, 금액 합계 27,000원"),
+            (
+                "작년 8월이랑 12월 중에 언제 더 썼어",
+                "월별 합계: 2025-12 50,000원 (1건), 2025-08 8,000원 (1건)",
+            ),
+            ("작년에 달마다 얼마 썼지", "월별 합계: 2025-12"),
+            ("가장 최근에 산거 한개만", "최신 순"),
+            ("12/9부터 12/10까지 쓴거 중에 제일 큰거", "금액 큰 순"),
+            // Words of the question, none of them in a row.
+            ("작년 크리스마스날 뭐 샀는지 기억 안남", "별그룹 굿즈 모음"),
+            ("별그룹 굿즈에 쓴 돈", "2건, 금액 합계 58,000원"),
+            ("만원 이하로 산 굿즈 있나", "가계부: 1건, 금액 합계 8,000원"),
+            (
+                "현금이랑 카드로 긁은거 각각 얼마",
+                "구매처별: 현금 50,000원 (1건), 카드 8,000원 (1건)",
+            ),
+            ("도넛 시켜먹은거 몇번인지 세어봐", "'도넛': 1건"),
+            ("음성 인식에 쓴 돈 있어?", "가계부와 정기 결제에는"),
+            ("식비 11월꺼 얼마야", "1건, 금액 합계 7,000원"),
+            ("음악앱 어떻게 해지해?", "기록 질문이 아님"),
+            ("음식 먹으면 왜 졸려?", "기록 질문이 아님"),
+            ("도넛 땡기네", "기록 질문이 아님"),
+            // Of things in general, whatever price or category is in it.
+            ("1000만원 이상 증여하면 세금 얼마야?", "기록 질문이 아님"),
+            ("음식은 얼마나 씹어야 해?", "기록 질문이 아님"),
+            ("음식에 얼마나 꼴아박음", "3건, 금액 합계 41,000원"),
+            ("3만원 이하 선물 골라줘", "기록 질문이 아님"),
+            // A kind by other names, not by what is merely spelled with one.
+            ("미용실에 얼마 썼어", "'미용실': 2건, 금액 합계 45,000원"),
+            ("술에 쓴 돈", "'술': 3건, 금액 합계 43,000원"),
+            // One noun twice is no name of two words.
+            (
+                "고양이가 물을 안 마셔 고양이는 물을 얼마나 마셔야 해?",
+                "기록 질문이 아님",
+            ),
+            // Nothing but words of the records, and a word of none.
+            ("레이저 키보드 적은거 가격", "레이저 키보드 15만원"),
+            ("보험을 너무 많이 든거 같은데 몇개지", "한빛 튼튼 건강보험"),
+            ("도넛 반죽 비율이 뭐야", "기록 질문이 아님"),
+            ("건강보험 결제일", "정기 결제 검색 '건강보험': 1건"),
+        ] {
+            let found = asked(&c, text, None).0;
+            assert!(found.contains(want), "{text}: {found}");
+        }
+    }
+
+    #[test]
+    fn goals_are_counted_with_the_whole_they_are_part_of() {
+        let c = db();
+        c.execute_batch(
+            "INSERT INTO option_items(id,set_key,label,sort) VALUES
+               (501,'goal.status','예정',1),(502,'goal.status','완료',2),(503,'goal.category','게임',2);
+             UPDATE goals SET status_id=501;
+             INSERT INTO goals(title,body,category_id,status_id) VALUES
+               ('별 모으기','지금까지: 3건',503,502),('동굴 탈출',NULL,503,501),
+               ('탑 오르기',NULL,503,501),('책 읽기',NULL,NULL,502);",
+        )
+        .unwrap();
+        for (text, want) in [
+            (
+                "목표 총 몇개고 완료는 몇개야",
+                "목표는 모두 5개이고, 그중 상태가 '완료'인 것은 2개입니다.",
+            ),
+            // Of the games, not of every goal.
+            (
+                "게임 목표 총 몇개고 완료는 몇개야",
+                "분류가 '게임'인 목표는 모두 3개이고, 그중 상태가 '완료'인 것은 1개입니다.",
+            ),
+            (
+                "게임 목표 몇개야",
+                "목표는 모두 5개이고, 그중 분류가 '게임'인 것은 3개입니다.",
+            ),
+            ("목표 몇개 중에 몇개 완료했어", "상태별: 예정 3건, 완료 2건"),
+        ] {
+            let set = values::all(&c).unwrap();
+            let known = |w: &str| seen_in_records(&c, w);
+            let names = titles::all(&c);
+            let a = ask_naming(text, day("2026-12-16"), None, &known, &set, &names).unwrap();
+            let found = search_plan(&c, &a, None).unwrap().0;
+            let block = record_block(&a, text, &found, true, false);
+            assert!(block.contains(want), "{text}: {block}");
+        }
+    }
+
+    #[test]
+    fn a_record_named_in_a_question_comes_first() {
+        let c = db();
+        c.execute_batch(
+            "INSERT INTO events(title,start_at) VALUES ('민수 형 결혼식','2026-12-20T13:00');
+             INSERT INTO goals(title,end_date) VALUES ('주가 알림 앱','2027-03-31');
+             INSERT INTO expenses(name,amount,purchased_at) VALUES
+               ('11월 교통비',62000,'2026-12-02'),('교통비 환급',1000,'2026-11-20'),
+               ('별다방 점심',9000,'2026-11-01'),('점심 별다방',8000,'2026-12-01');",
+        )
+        .unwrap();
+        for (text, first) in [
+            ("민수형 결혼식 언제야?", "민수 형 결혼식"),
+            // Not about shares.
+            ("주가 알림 앱 언제까지야?", "주가 알림 앱"),
+            // The month is of the name, not when it was paid.
+            ("11월 교통비 얼마였지", "11월 교통비"),
+            ("별다방 점심 얼마 주고 샀더라", "별다방 점심"),
+        ] {
+            let found = asked(&c, text, None).0;
+            let row = found.lines().find(|l| l.starts_with("- "));
+            assert!(row.is_some_and(|l| l.contains(first)), "{text}: {found}");
+        }
+    }
+
     #[test]
     fn a_sum_on_the_answer_before_is_no_search() {
         let today = day("2026-12-18");
@@ -3969,6 +5127,10 @@ mod tests {
         let prior = prior_of(&ask_json(&first));
         let none = |_: &str| Seen::No;
         let named = |_: &str| Seen::Named;
+        let python = |w: &str| match w {
+            "파이썬" | "커피" => Seen::Named,
+            _ => Seen::No,
+        };
         for t in [
             "제주도 맛집 어디임",
             "제주도 맛집 어디야?",
@@ -4009,7 +5171,7 @@ mod tests {
         assert!(ask_with(t, today, None).is_some());
         // A known word with only a question to go on, or asked of the bot.
         for t in ["파이썬 리스트 정렬 알려줘", "너는 커피 좋아해?"] {
-            assert!(ask_with_records(t, today, None, &named).is_none(), "{t}");
+            assert!(ask_with_records(t, today, None, &python).is_none(), "{t}");
         }
     }
 

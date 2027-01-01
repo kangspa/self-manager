@@ -5,29 +5,161 @@ use super::*;
 /// Common family names, the first letter of a name ("김은지", "안시우").
 pub(super) const SURNAMES: &str = "김이박최정강조윤장임한오서신권황안송류전홍고문양손배백허유남심노하곽성차주우구민진나지엄채원천방공현함변염여추도소석선설마길연위표명기반왕금옥육인맹제모탁국은편용예봉경";
 
-/// Short names of shops and services, with the names the records may hold
-/// instead: a search for one matches either ("스벅 자주 가나" finds
-/// "스타벅스 카페라떼" and a diary's "스벅에서").
-pub(super) const SHORT_NAMES: &[(&str, &str)] = &[
-    ("스벅", "스타벅스"),
-    ("맥날", "맥도날드"),
-    ("올영", "올리브영"),
-    ("배라", "배스킨라빈스"),
-    ("롯리", "롯데리아"),
-    ("버킹", "버거킹"),
-    ("카톡", "카카오톡"),
-    ("넷플", "넷플릭스"),
-    // A coffee is paid in the category "카페" ("스타벅스 카페라떼").
-    ("커피", "카페"),
+/// Short names of shops, services and things, with the names the records may
+/// hold instead: a search for one matches any of them ("스벅 자주 가나" finds
+/// "스타벅스 카페라떼" and a diary's "스벅에서"). "^": only where a word begins
+/// ("카페" of "카페 라떼", not of "보드게임카페").
+pub(super) const SHORT_NAMES: &[(&str, &[&str])] = &[
+    ("스벅", &["스타벅스"]),
+    ("맥날", &["맥도날드"]),
+    ("올영", &["올리브영"]),
+    ("배라", &["배스킨라빈스"]),
+    ("롯리", &["롯데리아"]),
+    ("버킹", &["버거킹"]),
+    ("카톡", &["카카오톡"]),
+    ("넷플", &["넷플릭스"]),
+    ("디플", &["디즈니"]),
+    ("배민", &["배달의민족", "배달의 민족"]),
+    ("삼김", &["삼각김밥"]),
+    ("유튭", &["유튜브"]),
+    ("서브웨이", &["써브웨이"]),
+    ("써브웨이", &["서브웨이"]),
+    ("케잌", &["케이크"]),
+    ("케익", &["케이크"]),
+    ("카카페", &["카카오페이지"]),
+    ("깃블로그", &["GitBlog"]),
+    ("깃허브", &["GitHub"]),
+    ("할나", &["할로우나이트", "할로우 나이트"]),
+    ("몬헌", &["몬스터헌터", "몬스터 헌터"]),
+    ("토익", &["TOEIC"]),
+    ("토플", &["TOEFL"]),
+];
+
+/// Kinds of things a record rarely names as such, with what it says instead. Read
+/// as `SHORT_NAMES` are, but the word itself is kept: "술" is no single drink.
+const KINDS: &[(&str, &[&str])] = &[
+    // A receipt says the drink or the shop, or the category "카페".
+    (
+        "커피",
+        &[
+            "^카페",
+            "라떼",
+            "아메리카노",
+            "콜드브루",
+            "에스프레소",
+            "카푸치노",
+            "스타벅스",
+            "매머드",
+            "이디야",
+            "빽다방",
+            "컴포즈",
+            "할리스",
+        ],
+    ),
+    (
+        "술",
+        &[
+            "소주",
+            "맥주",
+            "막걸리",
+            "와인",
+            "^청하",
+            "위스키",
+            "하이볼",
+            "칵테일",
+            "사케",
+            "호프",
+        ],
+    ),
+    (
+        "배달",
+        &["배민", "배달의민족", "배달의 민족", "요기요", "쿠팡이츠"],
+    ),
+    (
+        "병원",
+        &[
+            "의원",
+            "안과",
+            "치과",
+            "내과",
+            "외과",
+            "피부과",
+            "이비인후과",
+        ],
+    ),
+    (
+        "편의점",
+        &["GS25", "^CU", "세븐일레븐", "이마트24", "미니스톱"],
+    ),
+    (
+        "미용실",
+        &[
+            "헤어",
+            "^이발",
+            "^커트",
+            "남성커트",
+            "여성커트",
+            "^머리 자",
+            "^머리 커트",
+        ],
+    ),
+    // `wording::plain` writes it for "머리 잘랐지".
+    (
+        "머리손질",
+        &[
+            "미용실",
+            "헤어",
+            "^이발",
+            "^커트",
+            "남성커트",
+            "여성커트",
+            "^머리 자",
+            "^머리 잘",
+            "^머리 깎",
+            "^머리 염색",
+            "^머리 펌",
+            "^머리 커트",
+            "^머리 손질",
+        ],
+    ),
+];
+
+/// What follows a name of `KINDS` where it is part of another word ("헤어졌다") or
+/// of a thing sold ("헤어 스프레이"), which is no visit to the shop.
+pub(super) const NOT_BEFORE: &[(&str, &[&str])] = &[
+    (
+        "헤어",
+        &[
+            "지",
+            "졌",
+            "진",
+            "질",
+            "짐",
+            "핀",
+            "스프레이",
+            "드라이",
+            "밴드",
+            "에센스",
+            "오일",
+            "왁스",
+            "트리트먼트",
+        ],
+    ),
+    ("와인", &["색", "컬러"]),
 ];
 
 /// Letters from which a search word matches with the spacing aside
 /// ("크리스마스이브", "엄마생신").
 pub(super) const LOOSE_LETTERS: usize = 4;
 
-/// The full name of a short one in `SHORT_NAMES`.
-pub(super) fn long_name(w: &str) -> Option<&'static str> {
-    SHORT_NAMES.iter().find(|(s, _)| *s == w).map(|(_, l)| *l)
+/// The other names of a short one in `SHORT_NAMES`, or what goes for a kind in
+/// `KINDS`.
+pub(super) fn long_names(w: &str) -> &'static [&'static str] {
+    SHORT_NAMES
+        .iter()
+        .chain(KINDS)
+        .find(|(s, _)| *s == w)
+        .map_or(&[], |(_, l)| *l)
 }
 
 /// Meal words: on their own they say only that food is asked.
@@ -251,6 +383,109 @@ pub(super) fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
         "전체",
         "통틀어",
         "합쳐서",
+        // How the question is put: how many, in what order, paid how.
+        "개야",
+        "개지",
+        "개나",
+        "개임",
+        "개인지",
+        "개였지",
+        "개더라",
+        "건이야",
+        "건인데",
+        "건인지",
+        "건이지",
+        "건임",
+        "건이었지",
+        "건이었어",
+        "건이에요",
+        "번이나",
+        "남음",
+        "남아",
+        "나감",
+        "나가는",
+        "나간",
+        "나간데",
+        "나가지",
+        "빠져나가",
+        "빠져나가는",
+        "빠져나간",
+        "빠져나갈",
+        "씀",
+        "썼음",
+        "내고",
+        "내는",
+        "곳",
+        "쓴데",
+        "쓴곳",
+        "낸거",
+        "낸돈",
+        "여태",
+        "여태까지",
+        "여태껏",
+        "아직",
+        "아직도",
+        "아직까지",
+        "중에서",
+        "애들",
+        "거는",
+        "거도",
+        "것도",
+        "나간돈",
+        "보낸",
+        "되죠",
+        "합계좀",
+        "총액좀",
+        "이렇게",
+        "그렇게",
+        "돈을",
+        "돈이",
+        "돈은",
+        "나오는",
+        "순으로",
+        "순서",
+        "순서로",
+        "순서대로",
+        "순대로",
+        "정렬",
+        "정렬해",
+        "높은",
+        "낮은",
+        "리스트",
+        "리스트로",
+        "목록으로",
+        "내역으로",
+        "하나씩",
+        "하나하나",
+        "해서",
+        "다해서",
+        "개수",
+        "개수는",
+        "갯수",
+        "갯수는",
+        "건수",
+        "건수는",
+        "상관없이",
+        "합친",
+        "합쳐",
+        "합치면",
+        "합쳐봐",
+        "더하면",
+        "총",
+        "고정비",
+        "고정지출",
+        "고정",
+        "정기적으로",
+        "얼마씩",
+        "얼마나",
+        "어치",
+        "보여주라",
+        "모아서",
+        "골라줘",
+        "골라",
+        "싹",
+        "죄다",
+        "몽땅",
         // A follow-up's own words ("전체 기간으로 다시 찾아봐", "그럼 음식
         // 말고 선물은?"): about the search, not in the rows.
         "기간",
@@ -425,6 +660,11 @@ pub(super) fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
         "둘",
         "정도",
         "정도야",
+        // "어떻게 되고 있어?", "얼마 주고 샀더라".
+        "되고",
+        "되어가",
+        "돼가",
+        "주고",
         "적어둔거",
         "적어둔",
         "적어놓은거",
@@ -469,6 +709,33 @@ pub(super) fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
         "급한거",
         "급한건",
         "급한게",
+        "해지한",
+        "해지된",
+        "끊은",
+        "것들",
+        "거들",
+        "세어봐",
+        "세어줘",
+        "세어",
+        "따지면",
+        "거랑",
+        "각각",
+        "각자",
+        "따로",
+        "많나",
+        "많네",
+        "달이",
+        "뭐뭐",
+        "뭐뭐야",
+        "등록해둔",
+        "만드는",
+        "만들",
+        "추려봐",
+        "추려줘",
+        "골라봐",
+        "모아봐",
+        "둘중",
+        "둘중에",
     ];
     // The end of a verb or an adjective, not of a noun ("요약해줘",
     // "같은데", "되가고있냐", "안나"): never a word in a row.
@@ -663,6 +930,17 @@ pub(super) fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
     // "기억이 안 나": about the asking, not a word in a row.
     let said = crate::literal_regex(r"기억이?\s*안\s*(나|남|난다|나네|나요)")
         .replace_all(text, " ")
+        .into_owned();
+    // "그런 데이터가 존재할거야", "기록이 있을 텐데": that there are records, not
+    // what is in them ("데이터 분석", "기록 정리" stay).
+    let said = crate::literal_regex(
+        r"(^|\s)(데이터|기록|자료|항목)(가|이|는|은|도|를|을)?\s*((존재|있을|있는|있었)\S*)",
+    )
+    .replace_all(&said, " ")
+    .into_owned();
+    // "상태별로 얼마씩": how to add it up.
+    let said = crate::literal_regex(r"(^|\s)상태\s*별\S*")
+        .replace_all(&said, " ")
         .into_owned();
     // "안 끝낸 할 일", "아직 못끝낸 거": still to be done ("끝낸 할 일" is done).
     let said = crate::literal_regex(r"(^|\s)(안|못)\s*끝[낸내난나]\S*")
@@ -859,7 +1137,7 @@ pub(super) fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
             None => b,
         };
         // "음식만", "엄마꺼", "집꺼": the noun ("햄버거" keeps its 거).
-        let b = ["에", "엔", "께", "만", "꺼", "부터"]
+        let b = ["에", "엔", "께", "만", "꺼", "부터", "이나"]
             .iter()
             .find_map(|p| {
                 b.strip_suffix(p)
@@ -876,12 +1154,17 @@ pub(super) fn record_words(text: &str) -> (Vec<String>, Option<&'static str>) {
             Some(stem) => stem.to_string(),
             None => b,
         };
-        // "할 일도", "그것도": a filler word with 도 ("포도" stays).
-        if b.strip_suffix('도')
+        // "할 일도", "금액의": a filler word with its particle ("포도" stays).
+        if b.strip_suffix(['도', '의'])
             .is_some_and(|s| SKIP.contains(&s) || META.contains(&s) || GENERIC.contains(&s))
         {
             continue;
         }
+        // "목표도": the kind of record.
+        let b = match b.strip_suffix('도').filter(|s| source(s).is_some()) {
+            Some(kind) => kind.to_string(),
+            None => b,
+        };
         // "습관적으로", "같음", "같아서": how it is said, not a thing in a row.
         if w.ends_with("적으로")
             || w.ends_with("적인")

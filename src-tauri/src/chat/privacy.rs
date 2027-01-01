@@ -183,6 +183,22 @@ impl Privacy {
         }
     }
 
+    /// Marks what `ask` looks for and the user did not type in `text`: a name as
+    /// the records spell it ("세븐일래븐"), a value of the settings told another
+    /// way. The prompt shows them also when no row found has them.
+    pub(super) fn read_ask(&mut self, ask: &RecordAsk, text: &str) {
+        let labels = ask.values.iter().map(|n| n.value.label.as_str());
+        for w in labels
+            .chain([ask.asked.as_str()])
+            .flat_map(str::split_whitespace)
+        {
+            // An amount is the user's own ("만원" is kept as 10000).
+            if w.chars().any(char::is_alphabetic) && !text.contains(w) {
+                self.read(w);
+            }
+        }
+    }
+
     /// Sets the user's date (`clock`): today and the days around it.
     pub(super) fn dated(&mut self, today: chrono::NaiveDate) {
         use chrono::Datelike;
@@ -383,6 +399,21 @@ mod tests {
         let mut p = Privacy::default();
         p.read("모모 카페의 쿠폰");
         assert!(!p.leaks("모모카페 메뉴").is_empty());
+    }
+
+    #[test]
+    fn a_name_spelled_as_the_records_have_it_stays_in() {
+        // Mistyped, and looked for as some record spells it.
+        let typed = "한빛술루션 미팅 했었나";
+        let mut p = Privacy::default();
+        p.typed(typed);
+        let ask = RecordAsk {
+            asked: "한빛솔루션 미팅".into(),
+            ..RecordAsk::default()
+        };
+        p.read_ask(&ask, typed);
+        assert!(!p.leaks("한빛솔루션 전화번호").is_empty());
+        assert!(p.leaks("한빛술루션 미팅 장소").is_empty());
     }
 
     #[test]
